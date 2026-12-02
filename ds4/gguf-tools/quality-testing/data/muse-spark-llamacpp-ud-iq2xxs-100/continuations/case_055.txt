@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: Explain why a large Metal buffer can be worse than overlapping views.
+
+We need to explain Metal buffer concept. Metal is Apple's graphics API. Large buffer vs overlapping views. Probably referring to Metal buffers, memory management, GPU.
+
+We need to explain why a large Metal buffer can be worse

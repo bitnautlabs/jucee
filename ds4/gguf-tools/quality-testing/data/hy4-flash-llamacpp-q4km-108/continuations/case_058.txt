@@ -1,0 +1,1 @@
+Ecco una checklist strutturata per validare che un modello quantizzato (es. INT8, INT4, GPTQ, AWQ, GGUF) segua ancora correttamente le istruzioni (instruction following) rispetto al modello originale in precisione piena (FP16

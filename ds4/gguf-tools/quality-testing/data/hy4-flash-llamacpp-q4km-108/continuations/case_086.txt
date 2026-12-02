@@ -1,0 +1,1 @@
+Checksums catch accidental corruption because they reduce a block of data to a short, fixed-size value computed from all of its contents, so even a small unintended change—such as a flipped bit, altered byte, or transmission error—usually changes the resulting checksum. When the data is later read or received, the checksum

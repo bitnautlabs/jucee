@@ -1,0 +1,5 @@
+On macOS, choosing between `mmap`-ing model weights and copying them into private buffers involves trade-offs across memory efficiency, performance, and security. Here's a detailed comparison:
+
+### 1. **Memory Efficiency**
+- **`mmap` (Memory-Mapped Files):**
+  - **Demand Paging

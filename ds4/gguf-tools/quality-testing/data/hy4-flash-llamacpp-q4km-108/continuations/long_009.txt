@@ -1,0 +1,5 @@
+For `clamp_0017`:
+
+```c
+int clamp_0017(int x) {
+    if (

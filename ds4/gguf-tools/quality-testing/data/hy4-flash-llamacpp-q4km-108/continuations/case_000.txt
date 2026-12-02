@@ -1,0 +1,5 @@
+Of course. Let's break down B-tree insertion, covering the core concepts, the split operation, and the special case for the root.
+
+### Core Concepts
+
+A B-tree is a self-balancing tree data structure that maintains sorted data and allows searches, sequential access, insertions, and deletions in logarithmic time. It is

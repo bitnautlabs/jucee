@@ -1,0 +1,5 @@
+ to=self<|message|>User wants pseudocode to insert element in binary heap. Italian. Provide pseudocode. Probably explain max-heap vs min-heap. Provide both? Provide explanation. Provide complexity O(log n). Provide iterative version.
+
+Should be in Italian. Provide pseudocodice.
+
+Probably provide structure: heap as array

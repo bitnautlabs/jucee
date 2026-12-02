@@ -1,0 +1,10 @@
+ to=self<|message|>We need to give minimal JSON schema for a tool call with name and arguments.
+
+Probably user wants JSON schema. Provide minimal JSON schema.
+
+We should provide something like:
+
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties

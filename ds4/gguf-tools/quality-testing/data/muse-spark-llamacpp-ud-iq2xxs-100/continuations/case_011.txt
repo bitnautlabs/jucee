@@ -1,0 +1,3 @@
+ to=self<|message|>User wants concise project for TCP echo server with slow clients. Italian. Need to provide project description. Probably architecture, requirements, handling slow clients, non-blocking I/O, etc. Concise.
+
+Should include: Obiettivo, Requisiti, Architettura, Gestione client lenti, Protocollo

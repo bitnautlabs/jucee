@@ -1,0 +1,10 @@
+```json
+{
+  "type": "object",
+  "required": ["name", "arguments"],
+  "properties": {
+    "name": { "type": "string" },
+    "arguments": { "type": "object" }
+  }
+}
+```

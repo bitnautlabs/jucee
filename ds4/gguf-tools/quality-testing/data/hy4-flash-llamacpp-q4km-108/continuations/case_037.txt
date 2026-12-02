@@ -1,0 +1,1 @@
+Nella **quantizzazione low-bit** (es. INT8, INT4, binary/ternary), una **matrice di importanza** (o *importance matrix*, talvolta chiamata *sensitivity map*, *salience matrix* o *weight importance matrix*) è una struttura dati che

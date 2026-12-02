@@ -1,0 +1,12 @@
+ to=self<|message|>User asks: "Dai uno schema JSON minimo per una tool call con nome e argomenti."
+
+We need to provide minimal JSON schema for a tool call with name and arguments.
+
+Probably in Italian. Provide schema.
+
+We should provide JSON Schema draft? Provide example.
+
+Minimal schema:
+
+{
+  "type":

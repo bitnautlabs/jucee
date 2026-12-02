@@ -1,0 +1,5 @@
+Evaluating 50 prompts is more informative than relying on a single favorite prompt for several key reasons, rooted in statistics, robustness, and practical utility:
+
+### 1. **Reduces Variance and Random Noise**
+A single prompt’s performance can be heavily influenced by random factors:  
+- **Model stochasticity**: Even with

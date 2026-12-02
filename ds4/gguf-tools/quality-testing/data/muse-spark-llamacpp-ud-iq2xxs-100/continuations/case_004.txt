@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why KV cache checkpointing helps agentic sessions. Likely need to discuss what KV cache is, what agentic sessions are, why checkpointing helps.
+
+We should provide explanation: Agentic sessions involve long-running, multi-turn, tool-using loops, branching, backtracking, etc.

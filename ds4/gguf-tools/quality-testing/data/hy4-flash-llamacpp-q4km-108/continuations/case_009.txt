@@ -1,0 +1,8 @@
+Here are three useful invariants for a tokenizer special-token table:
+
+1. **Unique token strings**
+   - No two special tokens may have the same literal string.
+   - Example invariant:
+     ```text
+     for all a, b in table:
+         a.token_string == b.token_string implies a ==

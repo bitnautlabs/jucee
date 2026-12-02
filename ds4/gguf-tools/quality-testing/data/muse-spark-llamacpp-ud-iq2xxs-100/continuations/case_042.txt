@@ -1,0 +1,5 @@
+ to=self<|message|>We need to explain online softmax in attention using simple variables. Probably explain the trick for FlashAttention, online softmax, numerically stable, incremental computation.
+
+We need to use simple variables. Probably explain softmax definition, then online softmax.
+
+We should explain why needed: attention softmax over large N, can't materialize full

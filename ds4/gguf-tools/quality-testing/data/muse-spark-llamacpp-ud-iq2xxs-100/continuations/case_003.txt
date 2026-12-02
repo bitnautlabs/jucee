@@ -1,0 +1,3 @@
+ to=self<|message|>We need to derive why RMSNorm needs sum of squares and scaling pass. Probably explain RMSNorm formula: RMSNorm(x) = x / sqrt(mean(x^2) + eps) * gamma. Need sum of squares to compute RMS. Scaling pass is second pass to apply normalization.
+
+We should derive mathematically

@@ -1,0 +1,1 @@
+ to=self<|message|>We need to explain why sorted arrays make membership tests faster with binary search. Probably explain binary search vs linear search, O(log n) vs O(n), how sorting enables divide and conquer, comparison, halving search space, prerequisites, complexity analysis, cache locality? Also explain why sorted matters: ordering gives

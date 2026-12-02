@@ -1,0 +1,1 @@
+Ottima domanda! Il fenomeno che descrivi è molto noto nel machine learning, specialmente in contesti di **quantizzazione dei modelli** (es. da float32 a int8), e si lega al concetto di **rappresentatività dei dati di calibraz

@@ -1,0 +1,6 @@
+Ecco un esempio minimale e classico di **race condition** in C usando **thread POSIX (`pthread`)**.
+
+Due thread incrementano la stessa variabile globale **senza sincronizzazione**. Il risultato finale è spesso minore di quello atteso.
+
+```c
+#include <pthread.h

@@ -1,0 +1,3 @@
+Of course. This is an excellent question that gets to the heart of efficient resource management in modern graphics APIs like Metal.
+
+The short answer is that **one large Metal buffer can be worse than multiple overlapping views because it forces the GPU to handle memory in a less efficient, less flexible way, leading to wasted bandwidth,

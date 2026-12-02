@@ -1,0 +1,3 @@
+Un array **ordinato** rende la ricerca di appartenenza molto più veloce perché permette di usare algoritmi che **sfruttano la relazione d’ordine** tra gli elementi, invece di controllarli tutti uno per uno.
+
+Vediamo il perché pass

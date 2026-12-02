@@ -1,0 +1,11 @@
+ to=self<|message|>We need to write simple SQL query that counts rows per category. Probably provide example.
+
+We should respond with SQL. Probably assume table name? Provide generic.
+
+We should be helpful. Provide simple query.
+
+Probably:
+
+SELECT category, COUNT(*) AS row_count FROM table_name GROUP BY category;
+
+Maybe add ORDER BY

@@ -1,0 +1,7 @@
+ to=self<|message|>User asks in Italian: "Rispondi brevemente: chi ha scritto la Divina Commedia?" Answer briefly: Dante Alighieri.
+
+We should respond in Italian, briefly. Probably just "Dante Alighieri."
+
+We should follow system instructions: helpful AI assistant. No constraints.
+
+We should

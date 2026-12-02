@@ -1,0 +1,7 @@
+Certo! Ti spiego **online softmax** dentro l’**attenzione** (tipo quella dei Transformer) usando variabili semplici e un’analogia facile. 😊
+
+---
+
+## 1. Richiamo veloce: cos’è la softmax “normale”?
+
+Nell’

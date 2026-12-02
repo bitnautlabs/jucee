@@ -1,0 +1,5 @@
+ to=self<|message|>User wants explanation of online softmax in attention with simple variables. Italian. Need to explain online softmax in attention. Probably referring to FlashAttention, online softmax trick to compute attention without storing full matrix, incremental.
+
+We need to explain with simple variables. Provide intuitive explanation.
+
+We should cover: standard softmax, problem

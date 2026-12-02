@@ -1,0 +1,5 @@
+ to=self<|message|>We need to answer why mmap page residency differs from virtual address space size. Likely explain virtual memory vs physical memory, demand paging, lazy allocation, overcommit, file-backed vs anonymous, shared mappings, etc.
+
+User asks: Why can mmap page residency differ from virtual address space size?
+
+We should explain

@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: explain why grouping MoE experts can accelerate prefill.
+
+We need to explain MoE (Mixture of Experts), prefill phase in LLM inference, why grouping experts accelerates prefill.
+
+We should discuss: MoE architecture, routing, expert parallelism, memory bandwidth, computation, batch

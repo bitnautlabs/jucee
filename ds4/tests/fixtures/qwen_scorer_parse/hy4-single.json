@@ -1,0 +1,18 @@
+{
+  "name": "hy4-single",
+  "syntax": "auto",
+  "prompt": "<｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜>you are helpful<｜reasoning_mode:6124c78e｜>reasoning_effort:high<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>hi there<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e>",
+  "conversation": {
+    "messages": [
+      {
+        "role": "system",
+        "content": "you are helpful"
+      },
+      {
+        "role": "user",
+        "content": "hi there"
+      }
+    ],
+    "add_generation_prompt": true
+  }
+}

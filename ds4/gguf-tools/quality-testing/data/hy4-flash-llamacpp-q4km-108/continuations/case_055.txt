@@ -1,0 +1,7 @@
+Ottima domanda — è un tema centrale nel design dei database e dei sistemi dati. Spieghiamo bene il perché, partendo dai concetti base.
+
+---
+
+## Il contesto
+
+- **Buffer pool (o buffer cache)**: area di memoria (RAM) usata dal DBMS per

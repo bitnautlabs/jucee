@@ -1,0 +1,93 @@
+{
+  "modelsDir": "/Volumes/Models/gguf",
+  "limit": 128,
+  "truncated": false,
+  "files": [
+    {
+      "file": "DeepSeek-V4-Flash-Q4_K_M.gguf",
+      "bytes": 23622320128,
+      "modifiedAt": 1760000000,
+      "registeredId": "deepseek-v4-flash",
+      "gguf": {
+        "readable": true,
+        "arch": "deepseek4",
+        "name": "DeepSeek V4 Flash",
+        "blockCount": 61,
+        "contextLength": 163840,
+        "tensorCount": 487,
+        "fileBytes": 23622320128,
+        "ds4Family": true,
+        "detail": null
+      }
+    },
+    {
+      "file": "GLM-5.3-Flash-Q4.gguf",
+      "bytes": 65176698880,
+      "modifiedAt": 1760150000,
+      "registeredId": null,
+      "gguf": {
+        "readable": true,
+        "arch": "glm5-next",
+        "name": "GLM 5.3 Flash",
+        "blockCount": 45,
+        "contextLength": 131072,
+        "tensorCount": 492,
+        "fileBytes": 65176698880,
+        "ds4Family": true,
+        "detail": null
+      }
+    },
+    {
+      "file": "gpt-oss-120b-MXFP4.gguf",
+      "bytes": 65176698880,
+      "modifiedAt": 1760100000,
+      "registeredId": null,
+      "gguf": {
+        "readable": true,
+        "arch": "gptoss",
+        "name": "gpt-oss-120b",
+        "blockCount": 36,
+        "contextLength": 131072,
+        "tensorCount": 274,
+        "fileBytes": 65176698880,
+        "ds4Family": false,
+        "detail": null
+      }
+    },
+    {
+      "file": "partial-download.gguf",
+      "bytes": 4194304,
+      "modifiedAt": 1759900000,
+      "registeredId": null,
+      "gguf": {
+        "readable": false,
+        "arch": null,
+        "name": null,
+        "blockCount": 0,
+        "contextLength": 0,
+        "tensorCount": 0,
+        "fileBytes": 4194304,
+        "ds4Family": false,
+        "detail": "truncated: the file ends inside the header"
+      }
+    },
+    {
+      "file": "mmproj-GLM-5.3-Flash-Vision-Encoder.gguf",
+      "bytes": 1127280960,
+      "modifiedAt": 1760000000,
+      "registeredId": null,
+      "gguf": {
+        "readable": true,
+        "arch": "clip",
+        "name": "GLM 5.3 Flash Vision Encoder",
+        "blockCount": 0,
+        "contextLength": 0,
+        "tensorCount": 0,
+        "fileBytes": 1127280960,
+        "ds4Family": false,
+        "detail": null
+      }
+    }
+  ],
+  "detail": null
+}

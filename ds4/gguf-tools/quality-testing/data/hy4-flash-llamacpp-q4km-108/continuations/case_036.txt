@@ -1,0 +1,6 @@
+Ecco un piano breve e operativo per testare il **chunking di prompt lunghi** (es. per LLM con limite di contesto):
+
+---
+
+### 🎯 Obiettivo
+Verificare che un prompt lungo venga suddiviso, processato e ricomposto correttamente

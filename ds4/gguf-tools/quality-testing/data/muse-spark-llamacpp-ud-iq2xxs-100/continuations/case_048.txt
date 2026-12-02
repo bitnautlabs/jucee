@@ -1,0 +1,3 @@
+ to=self<|message|>We need to write a checklist for validating that a quantized model still follows instructions. Probably need to provide comprehensive checklist. Should be helpful. Probably include categories: functional correctness, instruction following, safety, performance, etc.
+
+We should consider quantized model: e.g., INT8, INT4, GPTQ,

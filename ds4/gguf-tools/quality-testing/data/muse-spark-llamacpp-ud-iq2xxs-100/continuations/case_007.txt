@@ -1,0 +1,5 @@
+ to=self<|message|>We need to summarize how speculative decoding preserves exact greedy output. Need to explain speculative decoding mechanism, draft model, target model, verification, acceptance criteria, greedy decoding specifics.
+
+We should provide concise summary but thorough. Probably explain algorithm steps: draft tokens, parallel verification, acceptance, correction.
+
+Greedy output:

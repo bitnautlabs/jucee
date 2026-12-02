@@ -1,0 +1,3 @@
+ to=self<|message|>User asks in Italian: explain why GPU prefill can be faster than single token decode.
+
+We need to explain prefill vs decode in LLM inference. Prefill is processing prompt tokens in parallel, compute-bound, can utilize GPU parallelism, matrix multiplications with large batch. Decode is autoregressive, memory-bound,

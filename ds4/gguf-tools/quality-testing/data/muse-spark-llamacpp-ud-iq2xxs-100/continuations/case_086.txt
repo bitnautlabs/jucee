@@ -1,0 +1,9 @@
+ to=self<|message|>We need to explain why checksums catch accidental corruption in one paragraph. Probably simple.
+
+We must consider policy. This is benign. No issues.
+
+We should provide one paragraph explanation.
+
+We need to ensure we comply with style. One paragraph means single paragraph. Probably not bullet points.
+
+Explain checksums catch accidental

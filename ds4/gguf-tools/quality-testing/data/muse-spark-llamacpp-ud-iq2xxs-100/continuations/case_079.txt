@@ -1,0 +1,5 @@
+ to=self<|message|>User wants a brief checklist for reviewing memory lifetimes in a PR. Italian language. Provide checklist. Probably concise, bullet points. Should cover Rust? Or C++? General? Could be generic. Provide checklist for memory lifetime review.
+
+We should respond in Italian. Provide brief checklist.
+
+Possibly include: ownership

@@ -1,0 +1,45 @@
+#ifndef SUP_UPDATE_H
+
+#define SUP_UPDATE_H
+
+#include "shared.h"
+
+extern char g_app_version[64];
+extern char g_app_token[65];
+extern __thread char t_fetch_build_sig[256];
+
+time_t update_hold_until(void);
+void update_hold_load(void);
+void read_app_version(void);
+void app_token_write(void);
+bool json_download_override(const char *body);
+void pull_staged_follow_disk(void);
+void *autoupdate_loop(void *arg);
+long long download_bytes_written(pid_t pid);
+bool download_is_paused(pid_t pid);
+void *download_queue_worker(void *unused);
+void adopt_running_download(void);
+int start_download(const char *id, bool override, char *why, size_t why_cap);
+void cancel_download(void);
+void stop_transfer(void);
+bool pull_route(const char *host, int port, const char *body,
+                       const peer_route *skip, peer_route *out);
+void *pull_worker(void *arg);
+int start_app_pull(const char *host, int port, const char *build, char *why, size_t why_cap);
+int update_hold_put(const char *body, time_t *until, char *why, size_t why_cap);
+int update_hold_clear(char *why, size_t why_cap);
+enum { COMPANION_TICKET_SIZE = 17, COMPANION_WAIT_SECONDS = 7200 };
+int pull_companion(const char *body, const char *expected_model, const char *expected_attachment, const char *source_identity,
+                   char ticket[COMPANION_TICKET_SIZE], struct stat *confirmed, char *why, size_t why_cap);
+int companion_transfer_status(const char *ticket, struct stat *confirmed, char *why, size_t why_cap);
+bool cancel_active_pull(const char *ticket, bool only_owned);
+int start_pull(const char *host, int port, const char *file, const char *id,
+                      const char *settings, bool slice, char *why, size_t why_cap);
+int slices_delete(const char *model, const char *layers, char *why, size_t why_cap);
+void app_archive_path(char *path, size_t cap);
+void serve_app_bundle(int cfd);
+void *release_loop(void *arg);
+int release_check_now(char *why, size_t cap);
+int release_stage(char *why, size_t cap);
+
+#endif

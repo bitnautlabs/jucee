@@ -1,0 +1,7 @@
+#include "ds4.c"
+#include "models/dsv4/ds4_dsv4.c"
+#include "models/dsv41/ds4_dsv41.c"
+#include "models/glm53/ds4_glm53.c"
+#include "models/qwen4/ds4_qwen4.c"
+#include "models/muse/ds4_muse.c"
+#include "models/hy4/ds4_hy4.c"

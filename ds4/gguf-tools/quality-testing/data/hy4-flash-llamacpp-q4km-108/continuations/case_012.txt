@@ -1,0 +1,1 @@
+Ecco un confronto tecnico dettagliato tra **mmap dei pesi** e **copia completa dei pesi** su **macOS**, con focus su performance, memoria, semantica e casi d’uso tipici (es. inference con LLM, modelli ML, motori

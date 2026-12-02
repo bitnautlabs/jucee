@@ -1,0 +1,5 @@
+Ecco tre invarianti utili per una tabella di token speciali (ad es. in un lexer/parser o in un sistema di autenticazione), espressi in forma formale e con breve spiegazione:
+
+---
+
+**Invariante 1 – Unicità del nome

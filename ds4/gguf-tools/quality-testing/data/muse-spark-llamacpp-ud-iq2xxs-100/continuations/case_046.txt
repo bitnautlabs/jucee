@@ -1,0 +1,5 @@
+ to=self<|message|>We need to answer what is role of router in mixture-of-experts layer. Provide explanation. Probably concise but thorough. Should explain MoE, router gating network, sparse activation, load balancing, etc.
+
+User asks simple question. Provide answer.
+
+We should consider context: likely educational. Provide definition, function

@@ -1,0 +1,1 @@
+ to=self<|message|>User asks in Italian: How does a trie represent a set of strings? Need to explain trie data structure, representation of set of strings. Probably explain nodes, edges labeled with characters, root, path, terminal nodes, etc. Provide example. Discuss properties, operations: insertion, search, prefix. Maybe

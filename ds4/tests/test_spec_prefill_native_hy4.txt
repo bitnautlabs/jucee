@@ -1,0 +1,61 @@
+<｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜># Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"name": "read_file", "description": "Read a file from the repository", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+</tools>
+
+For function call returns, you should first print <tool_calls:6124c78e>
+For each function call, you should return object like:
+<tool_call:6124c78e>{function-name}<arg_key:6124c78e>{arg-key-1}</arg_key:6124c78e><arg_value:6124c78e>{arg-value-1}</arg_value:6124c78e><arg_key:6124c78e>{arg-key-2}</arg_key:6124c78e><arg_value:6124c78e>{arg-value-2}</arg_value:6124c78e>...</tool_call:6124c78e>
+At the end of function call returns, you should print </tool_calls:6124c78e>
+
+You are a careful senior engineer. Explain causes before proposing fixes.<｜reasoning_mode:6124c78e｜>reasoning_effort:high<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>I need help tracking down a duplicate-write bug.
+
+The ingest service reads order events from the queue, validates each one against the schema, enriches it with the customer's region and currency, and writes the result to the warehouse table. Last week the nightly reconciliation found that roughly one order in four thousand was written twice, always within a few hundred milliseconds, and always for customers whose region lookup missed the cache. The ingest service reads order events from the queue, validates each one against the schema, enriches it with the customer's region and currency, and writes the result to the warehouse table. Last week the nightly reconciliation found that roughly one order in four thousand was written twice, always within a few hundred milliseconds, and always for customers whose region lookup missed the cache. 
+
+The retry wrapper around the warehouse write uses an exponential backoff that starts at fifty milliseconds and doubles up to three seconds. The write itself is not idempotent: it inserts a row keyed by a surrogate id the service generates before the call, so a timeout that actually succeeded on the server side is retried with a fresh id. The region lookup goes to a slow upstream when the cache misses, and that path holds the request open long enough for the queue's visibility timeout to expire and redeliver the event to another worker. The retry wrapper around the warehouse write uses an exponential backoff that starts at fifty milliseconds and doubles up to three seconds. The write itself is not idempotent: it inserts a row keyed by a surrogate id the service generates before the call, so a timeout that actually succeeded on the server side is retried with a fresh id. The region lookup goes to a slow upstream when the cache misses, and that path holds the request open long enough for the queue's visibility timeout to expire and redeliver the event to another worker. 
+
+We cannot change the warehouse schema this quarter, and the upstream region service is owned by another team. The queue is a managed service with at-least-once delivery, a visibility timeout we can set per message, and a dead-letter queue after five receives. The workers run as twelve replicas behind no load balancer; each pulls batches of ten. Metrics show the cache hit rate at ninety-seven percent during the day and closer to ninety at night, when the batch exports run and evict entries. We cannot change the warehouse schema this quarter, and the upstream region service is owned by another team. The queue is a managed service with at-least-once delivery, a visibility timeout we can set per message, and a dead-letter queue after five receives. The workers run as twelve replicas behind no load balancer; each pulls batches of ten. Metrics show the cache hit rate at ninety-seven percent during the day and closer to ninety at night, when the batch exports run and evict entries. 
+
+Can you look at the worker's handler and tell me where the duplicate comes from?<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e>I should read the handler before guessing; the retry and the redelivery are both candidates.</think:6124c78e><tool_calls:6124c78e><tool_call:6124c78e>read_file<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>ingest/worker.py</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e><｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>tool<｜hy_middle:6124c78e｜><tool_response:6124c78e>def handle(event):
+    order = validate(event.body)
+    region = region_cache.get(order.customer_id)
+    if region is None:
+        region = upstream.lookup(order.customer_id)
+        region_cache.set(order.customer_id, region)
+    row = enrich(order, region)
+    row.id = uuid4()
+    retry(lambda: warehouse.insert(row), base=0.05, cap=3.0)
+    event.ack()
+def handle(event):
+    order = validate(event.body)
+    region = region_cache.get(order.customer_id)
+    if region is None:
+        region = upstream.lookup(order.customer_id)
+        region_cache.set(order.customer_id, region)
+    row = enrich(order, region)
+    row.id = uuid4()
+    retry(lambda: warehouse.insert(row), base=0.05, cap=3.0)
+    event.ack()
+def handle(event):
+    order = validate(event.body)
+    region = region_cache.get(order.customer_id)
+    if region is None:
+        region = upstream.lookup(order.customer_id)
+        region_cache.set(order.customer_id, region)
+    row = enrich(order, region)
+    row.id = uuid4()
+    retry(lambda: warehouse.insert(row), base=0.05, cap=3.0)
+    event.ack()
+</tool_response:6124c78e><｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e></think:6124c78e>There are two ways the same order reaches the warehouse twice, and the timing you describe fits both.
+
+First, the id is generated before the retried call, so a write that timed out on the client but committed on the server is retried with a new id and lands as a second row. Second, the cache miss path can hold the event past the visibility timeout, so the queue redelivers it to another replica, which writes it again with its own id. The second explains why the duplicates cluster on cache misses; the first explains the few that do not.
+
+Derive the row id from the order instead of generating it, for example a hash of the order id and event version, and make the insert ignore a conflicting id. Extend the message's visibility timeout before the slow lookup, or move the lookup ahead of receiving the batch. Neither change touches the schema or the upstream service.<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>Thanks. Before I change anything, here is more context from the incident notes.
+
+We cannot change the warehouse schema this quarter, and the upstream region service is owned by another team. The queue is a managed service with at-least-once delivery, a visibility timeout we can set per message, and a dead-letter queue after five receives. The workers run as twelve replicas behind no load balancer; each pulls batches of ten. Metrics show the cache hit rate at ninety-seven percent during the day and closer to ninety at night, when the batch exports run and evict entries. The ingest service reads order events from the queue, validates each one against the schema, enriches it with the customer's region and currency, and writes the result to the warehouse table. Last week the nightly reconciliation found that roughly one order in four thousand was written twice, always within a few hundred milliseconds, and always for customers whose region lookup missed the cache. 
+
+The warehouse does support a unique constraint on any column we already have, and the order id is one of them. Does that change your recommendation, and which of the two fixes should land first?<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e>

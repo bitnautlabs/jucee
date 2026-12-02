@@ -1,0 +1,5 @@
+La **decodifica speculativa** mantiene l’output esatto perché **non cambia la distribuzione di probabilità del modello target**, ma solo il modo in cui i token vengono proposti e poi validati.
+
+Ecco il perché, in sintesi:
+
+### 1.

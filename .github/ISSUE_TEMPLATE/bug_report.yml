@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in Jucee does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security problem goes through the Security tab's **Report a vulnerability**, not here.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you did and what Jucee did, with the steps that show it again if you have them.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Jucee build
+      description: Engine settings, About, in the console, or the release you installed.
+    validations:
+      required: true
+  - type: input
+    id: macs
+    attributes:
+      label: Macs
+      description: Each Mac involved, with its chip and memory, for example "Mac Studio, M4 Max, 128 GB".
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model's name as the Models screen shows it, if a model was involved.
+  - type: dropdown
+    id: launch
+    attributes:
+      label: How it was launched
+      options:
+        - Single
+        - Pipeline
+        - Tensor
+        - Co-Prefill
+        - A blend
+        - Not about a launch
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: The lines from the Logs screen around the problem.
+      render: text

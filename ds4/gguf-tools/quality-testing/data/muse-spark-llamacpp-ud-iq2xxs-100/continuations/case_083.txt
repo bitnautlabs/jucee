@@ -1,0 +1,11 @@
+ to=self<|message|>User wants translation to Italian: "The model should answer only after reading the whole prompt."
+
+Translate to Italian: Il modello dovrebbe rispondere solo dopo aver letto l'intero prompt.
+
+Could provide variations.
+
+Probably just translation.
+
+We should respond in Italian? The user asked translate to Italian. So provide translation.
+
+Poss

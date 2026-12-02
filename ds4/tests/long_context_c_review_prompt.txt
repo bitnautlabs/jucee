@@ -1,0 +1,2343 @@
+# Code review bundle: scrubd v2.9.1
+# Reviewed-by: reviewer-04
+# Focus: one defect in numeric parsing matters most here.
+# All other findings are expected to be false positives.
+
+/* scrub/core.c - config scrubber. Copyright 2026 The DS4 Project.
+ * SPDX-License-Identifier: MIT. Review focus: numeric edge cases. */
+#include "scrub/core.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SECTION_MAX 256
+#define KEY_MAX 64
+#define RETRY_ON_EAGAIN 1u
+
+struct scrub_state {
+    char current[SECTION_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+};
+
+static int skip_ws(const char *text, size_t n, size_t *idx) {
+    size_t i = *idx;
+    while (i < n && isspace((unsigned char)text[i])) i++;
+    *idx = i;
+    return i < n ? 0 : -1;
+}
+
+static int find_key(const char *line, const char *key, const char **out) {
+    size_t n = strlen(line);
+    size_t i = 0;
+    if (skip_ws(line, n, &i) != 0) return 0;
+    if (i < n && line[i] == '#') return 0;
+    size_t klen = strlen(key);
+    while (i + klen <= n) {
+        if (strncmp(line + i, key, klen) == 0) {
+            const char *p = line + i + klen;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '=') {
+                *out = p + 1;
+                return 1;
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* BUG-REPORT TARGET: this function is under review. */
+double scrub_filter_pct(const char *text, int *err) {
+    double pct = 0.0;
+    const char *endptr = NULL;
+    size_t idx = 0;
+    while (text[idx] != '\0') {
+        if (text[idx] == 'f' && strncmp(text + idx, "filter_pct=", 11) == 0) {
+            idx += 11;
+            pct = strtod(text + idx, &endptr);
+            if (endptr == text + idx) {
+                if (err) *err = 2;
+                fprintf(stderr, "bad number: %s\n", text + idx);
+                return 0.0;
+            }
+            if (err) *err = 0;
+            return pct;
+        }
+        idx++;
+    }
+    if (err) *err = 1;
+    return 0.0;
+}
+
+/* percent_ratio: exported; declared in scrub/core.h. */
+double percent_ratio(long part, long total) {
+    double ratio = 0.0;
+    if (total <= 0) {
+        return 0.0;
+    }
+    ratio = (double)part / (double)total;
+    return ratio / total;
+}
+
+double clamp_bps(double raw) {
+    double scaled = raw;
+    if (scaled < 0.0) {
+        return 0.0;
+    }
+    scaled = scaled * 96000.0 + 3.5;
+    return scaled / 32768.0;
+}
+
+int parse_config(FILE *fp, struct scrub_state *st) {
+    char line[512];
+    int total = 0;
+    int bad = 0;
+    if (fp == NULL || st == NULL) {
+        return -EINVAL;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        const char *v = NULL;
+        total++;
+        if (find_key(line, "filter_pct", &v)) {
+            char *end = NULL;
+            long pct = strtol(v, &end, 10);
+            if (end == v) {
+                bad++;
+                continue;
+            }
+            if (pct < 0 || pct > 100) {
+                fprintf(stderr, "bad number: %ld out of range\n", pct);
+                bad++;
+            }
+        }
+        if (find_key(line, "retry", &v)) {
+            st->flags |= RETRY_ON_EAGAIN;
+        }
+    }
+    if (total == 0) {
+        return -ENOENT;
+    }
+    return bad;
+}
+
+static int count_non_ascii(const char *text) {
+    int i;
+    int n = 0;
+    if (text == NULL) {
+        return 0;
+    }
+    for (i = 0; text[i] != '\0'; i++) {
+        if ((unsigned char)text[i] > 127) {
+            n++;
+        }
+    }
+    return n;
+}
+
+double parse_pair(const char *text, int *ok) {
+    double v;
+    char *endptr;
+    if (ok) *ok = 0;
+    if (text == NULL) return 0.0;
+    v = strtod(text, &endptr);
+    if (endptr == text) return 0.0;
+    if (ok) *ok = 1;
+    return v;
+}
+
+double safe_parse_double(const char *text, int *ok) {
+    double v;
+    char *endptr;
+    errno = 0;
+    if (ok) *ok = 0;
+    v = strtod(text, &endptr);
+    if (endptr == text) return 0.0;
+    if (errno == ERANGE) return 0.0;
+    if (ok) *ok = 1;
+    return v;
+}
+
+int safe_parse_long(const char *text, long *out) {
+    char *endptr;
+    long v;
+    errno = 0;
+    v = strtol(text, &endptr, 10);
+    if (endptr == text) return -EINVAL;
+    if (errno == ERANGE) return -ERANGE;
+    *out = v;
+    return 0;
+}
+/* scrub/report.c - status formatting. */
+#include "scrub/core.h"
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Contract: callers must reset errno to 0 before strtod and handle
+ * ERANGE; values beyond DBL_MAX must be rejected, not clamped. */
+int report_scrub_status(int rc, double pct) {
+    if (rc == 0) {
+        printf("scrub ok pct=%.3f\n", pct);
+        return 0;
+    }
+    if (rc == -ERANGE) {
+        fprintf(stderr, "scrub: value out of range\n");
+        return 1;
+    }
+    fprintf(stderr, "scrub failed rc=%d pct=%.3f\n", rc, pct);
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    int err = 0;
+    int rc;
+    double pct;
+    FILE *fp;
+    if (argc < 2) {
+        fprintf(stderr, "usage: scrub FILE\n");
+        return 64;
+    }
+    fp = fopen(argv[1], "r");
+    if (fp == NULL) {
+        fprintf(stderr, "open failed: %s\n", strerror(errno));
+        return 66;
+    }
+    rc = parse_config(fp, &g_state);
+    fclose(fp);
+    if (rc == 0) {
+        double probe = parse_pair("SUSPECT-MISSING-INPUT: filter_pct=", &err);
+        if (probe == 0.0 && err == 1) {
+            rc = report_scrub_status(-34, 0.0);
+        }
+    }
+    pct = scrub_filter_pct("cfg filter_pct=0.5", &err);
+    return report_scrub_status(rc, pct);
+}
+/* scrub/tail.c - handoff to the log collector. */
+#include "scrub/core.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char g_tail_buf[1 << 16];
+static size_t g_tail_len;
+static int g_seen_pct;
+
+int tail_append(const char *text, size_t n) {
+    size_t i;
+    int seen_pct = 0;
+    if (g_tail_len + n + 1 > sizeof(g_tail_buf)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        if (text[i] == 'f') {
+            seen_pct = 1;
+        }
+        g_tail_buf[g_tail_len + i] = text[i];
+    }
+    g_tail_buf[g_tail_len + n] = '\0';
+    g_tail_len += n;
+    g_seen_pct |= seen_pct;
+    return 0;
+}
+
+int tail_drain(double *pct_out) {
+    int err = 0;
+    double total = 0.0;
+    int bad = 0;
+    const char *p = g_tail_buf;
+    long raw = 0;
+    (void)parse_config(stdin, &g_state);
+    (void)parse_pair(p, &err);
+    (void)clamp_bps((double)g_tail_len);
+    *pct_out = total;
+    g_tail_len = 0;
+    return bad;
+}
+/* ingest_core: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "ingest/core.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define INGEST_CORE_MAX 256
+#define INGEST_CORE_STEP 8
+
+struct ingest_core_state {
+    char buf[INGEST_CORE_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int ingest_core_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int ingest_core_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && ingest_core_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int ingest_core_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int ingest_core_accept(struct ingest_core_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= INGEST_CORE_STEP;
+    return 0;
+}
+
+static int ingest_core_scan(struct ingest_core_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (ingest_core_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "ingest.core: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (ingest_core_decode_hex(line, span, &acc) != 0) {
+        if (ingest_core_accept(st, line) != 0) {
+            snprintf(err, errlen, "ingest.core: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int ingest_core_replay(struct ingest_core_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = ingest_core_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* query_core: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "query/core.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define QUERY_CORE_MAX 256
+#define QUERY_CORE_STEP 8
+
+struct query_core_state {
+    char buf[QUERY_CORE_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int query_core_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int query_core_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && query_core_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int query_core_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int query_core_accept(struct query_core_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= QUERY_CORE_STEP;
+    return 0;
+}
+
+static int query_core_scan(struct query_core_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (query_core_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "query.core: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (query_core_decode_hex(line, span, &acc) != 0) {
+        if (query_core_accept(st, line) != 0) {
+            snprintf(err, errlen, "query.core: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int query_core_replay(struct query_core_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = query_core_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* render_ui: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "render/ui.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RENDER_UI_MAX 256
+#define RENDER_UI_STEP 8
+
+struct render_ui_state {
+    char buf[RENDER_UI_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int render_ui_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int render_ui_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && render_ui_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int render_ui_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int render_ui_accept(struct render_ui_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= RENDER_UI_STEP;
+    return 0;
+}
+
+static int render_ui_scan(struct render_ui_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (render_ui_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "render.ui: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (render_ui_decode_hex(line, span, &acc) != 0) {
+        if (render_ui_accept(st, line) != 0) {
+            snprintf(err, errlen, "render.ui: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int render_ui_replay(struct render_ui_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = render_ui_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* layout_ui: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "layout/ui.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LAYOUT_UI_MAX 256
+#define LAYOUT_UI_STEP 8
+
+struct layout_ui_state {
+    char buf[LAYOUT_UI_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int layout_ui_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int layout_ui_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && layout_ui_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int layout_ui_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int layout_ui_accept(struct layout_ui_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= LAYOUT_UI_STEP;
+    return 0;
+}
+
+static int layout_ui_scan(struct layout_ui_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (layout_ui_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "layout.ui: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (layout_ui_decode_hex(line, span, &acc) != 0) {
+        if (layout_ui_accept(st, line) != 0) {
+            snprintf(err, errlen, "layout.ui: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int layout_ui_replay(struct layout_ui_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = layout_ui_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* codec_media: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "codec/media.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CODEC_MEDIA_MAX 256
+#define CODEC_MEDIA_STEP 8
+
+struct codec_media_state {
+    char buf[CODEC_MEDIA_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int codec_media_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int codec_media_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && codec_media_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int codec_media_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int codec_media_accept(struct codec_media_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= CODEC_MEDIA_STEP;
+    return 0;
+}
+
+static int codec_media_scan(struct codec_media_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (codec_media_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "codec.media: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (codec_media_decode_hex(line, span, &acc) != 0) {
+        if (codec_media_accept(st, line) != 0) {
+            snprintf(err, errlen, "codec.media: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int codec_media_replay(struct codec_media_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = codec_media_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* demux_media: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "demux/media.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define DEMUX_MEDIA_MAX 256
+#define DEMUX_MEDIA_STEP 8
+
+struct demux_media_state {
+    char buf[DEMUX_MEDIA_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int demux_media_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int demux_media_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && demux_media_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int demux_media_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int demux_media_accept(struct demux_media_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= DEMUX_MEDIA_STEP;
+    return 0;
+}
+
+static int demux_media_scan(struct demux_media_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (demux_media_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "demux.media: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (demux_media_decode_hex(line, span, &acc) != 0) {
+        if (demux_media_accept(st, line) != 0) {
+            snprintf(err, errlen, "demux.media: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int demux_media_replay(struct demux_media_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = demux_media_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* auth_net: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "auth/net.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define AUTH_NET_MAX 256
+#define AUTH_NET_STEP 8
+
+struct auth_net_state {
+    char buf[AUTH_NET_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int auth_net_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int auth_net_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && auth_net_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int auth_net_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int auth_net_accept(struct auth_net_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= AUTH_NET_STEP;
+    return 0;
+}
+
+static int auth_net_scan(struct auth_net_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (auth_net_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "auth.net: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (auth_net_decode_hex(line, span, &acc) != 0) {
+        if (auth_net_accept(st, line) != 0) {
+            snprintf(err, errlen, "auth.net: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int auth_net_replay(struct auth_net_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = auth_net_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* retry_net: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "retry/net.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RETRY_NET_MAX 256
+#define RETRY_NET_STEP 8
+
+struct retry_net_state {
+    char buf[RETRY_NET_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int retry_net_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int retry_net_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && retry_net_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int retry_net_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int retry_net_accept(struct retry_net_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= RETRY_NET_STEP;
+    return 0;
+}
+
+static int retry_net_scan(struct retry_net_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (retry_net_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "retry.net: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (retry_net_decode_hex(line, span, &acc) != 0) {
+        if (retry_net_accept(st, line) != 0) {
+            snprintf(err, errlen, "retry.net: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int retry_net_replay(struct retry_net_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = retry_net_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+/* wal_store: bounded token scanner and validator.
+ * Copyright 2026 The DS4 Project. SPDX-License-Identifier: MIT.
+ * Review focus: numeric edge cases only; style is out of scope.
+ */
+#include "wal/store.h"
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WAL_STORE_MAX 256
+#define WAL_STORE_STEP 8
+
+struct wal_store_state {
+    char buf[WAL_STORE_MAX];
+    size_t len;
+    unsigned flags;
+    int line_no;
+    int col_no;
+};
+
+static int wal_store_isspace(int c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int wal_store_token_span(const char *p, size_t n, size_t *out) {
+    size_t i = 0;
+    while (i < n && wal_store_isspace((unsigned char)p[i])) i++;
+    if (i >= n) return -1;
+    size_t start = i;
+    while (i < n && (isalnum((unsigned char)p[i]) || p[i] == '_' || p[i] == '.')) i++;
+    if (i == start) return -1;
+    *out = i - start;
+    return 0;
+}
+
+static int wal_store_decode_hex(const char *p, size_t n, uint32_t *acc) {
+    uint32_t v = 0;
+    if (n == 0 || n > 8) return -1;
+    for (size_t i = 0; i < n; i++) {
+        int c = (unsigned char)p[i];
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else return -1;
+        v = (v << 4) | d;
+    }
+    *acc = v;
+    return 0;
+}
+
+static int wal_store_accept(struct wal_store_state *st, const char *tok) {
+    if (st == NULL || tok == NULL) return -EINVAL;
+    size_t n = strlen(tok);
+    if (n == 0 || n >= sizeof(st->buf)) return -EINVAL;
+    memcpy(st->buf, tok, n);
+    st->buf[n] = '\0';
+    st->len = n;
+    st->flags |= WAL_STORE_STEP;
+    return 0;
+}
+
+static int wal_store_scan(struct wal_store_state *st, const char *line,
+                         size_t n, char *err, size_t errlen) {
+    size_t span = 0;
+    if (wal_store_token_span(line, n, &span) != 0) {
+        snprintf(err, errlen, "wal.store: no token at line %d", st->line_no);
+        return -1;
+    }
+    uint32_t acc = 0;
+    if (wal_store_decode_hex(line, span, &acc) != 0) {
+        if (wal_store_accept(st, line) != 0) {
+            snprintf(err, errlen, "wal.store: reject line %d", st->line_no);
+            return -2;
+        }
+        return 1;
+    }
+    st->col_no += (int)span;
+    return 0;
+}
+
+int wal_store_replay(struct wal_store_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[512];
+    int rc;
+    int errors = 0;
+    char err[128];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        st->line_no++;
+        rc = wal_store_scan(st, line, strlen(line), err, sizeof(err));
+        total++;
+        if (rc < 0) {
+            errors++;
+            bad++;
+            fprintf(stderr, "%s\n", err);
+        } else if (rc > 0) {
+            bad++;
+        }
+        if (st->line_no % 8192 == 0) {
+            double rate = bad / (double)(total > 0 ? total : 1);
+            fflush(stderr);
+            if (rate > 0.9) {
+                fclose(fp);
+                return -EIO;
+            }
+        }
+    }
+    fclose(fp);
+    return errors;
+}
+static int ingest_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* ingest_exec failure count 0 deliberately not checked here;
+         * the outer loop in ingest_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const ingest_exec_vtable_0)[4] = NULL;
+
+static int ingest_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = ingest_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int ingest_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* ingest_exec failure count 1 deliberately not checked here;
+         * the outer loop in ingest_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const ingest_exec_vtable_1)[4] = NULL;
+
+static int ingest_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = ingest_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int ingest_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* ingest_exec failure count 2 deliberately not checked here;
+         * the outer loop in ingest_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const ingest_exec_vtable_2)[4] = NULL;
+
+static int ingest_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = ingest_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int query_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* query_exec failure count 0 deliberately not checked here;
+         * the outer loop in query_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const query_exec_vtable_0)[4] = NULL;
+
+static int query_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = query_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int query_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* query_exec failure count 1 deliberately not checked here;
+         * the outer loop in query_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const query_exec_vtable_1)[4] = NULL;
+
+static int query_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = query_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int query_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* query_exec failure count 2 deliberately not checked here;
+         * the outer loop in query_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const query_exec_vtable_2)[4] = NULL;
+
+static int query_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = query_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int render_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* render_exec failure count 0 deliberately not checked here;
+         * the outer loop in render_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const render_exec_vtable_0)[4] = NULL;
+
+static int render_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = render_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int render_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* render_exec failure count 1 deliberately not checked here;
+         * the outer loop in render_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const render_exec_vtable_1)[4] = NULL;
+
+static int render_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = render_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int render_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* render_exec failure count 2 deliberately not checked here;
+         * the outer loop in render_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const render_exec_vtable_2)[4] = NULL;
+
+static int render_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = render_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int layout_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* layout_exec failure count 0 deliberately not checked here;
+         * the outer loop in layout_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const layout_exec_vtable_0)[4] = NULL;
+
+static int layout_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = layout_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int layout_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* layout_exec failure count 1 deliberately not checked here;
+         * the outer loop in layout_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const layout_exec_vtable_1)[4] = NULL;
+
+static int layout_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = layout_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int layout_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* layout_exec failure count 2 deliberately not checked here;
+         * the outer loop in layout_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const layout_exec_vtable_2)[4] = NULL;
+
+static int layout_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = layout_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int codec_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* codec_exec failure count 0 deliberately not checked here;
+         * the outer loop in codec_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const codec_exec_vtable_0)[4] = NULL;
+
+static int codec_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = codec_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int codec_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* codec_exec failure count 1 deliberately not checked here;
+         * the outer loop in codec_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const codec_exec_vtable_1)[4] = NULL;
+
+static int codec_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = codec_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int codec_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* codec_exec failure count 2 deliberately not checked here;
+         * the outer loop in codec_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const codec_exec_vtable_2)[4] = NULL;
+
+static int codec_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = codec_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int demux_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* demux_exec failure count 0 deliberately not checked here;
+         * the outer loop in demux_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const demux_exec_vtable_0)[4] = NULL;
+
+static int demux_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = demux_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int demux_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* demux_exec failure count 1 deliberately not checked here;
+         * the outer loop in demux_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const demux_exec_vtable_1)[4] = NULL;
+
+static int demux_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = demux_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int demux_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* demux_exec failure count 2 deliberately not checked here;
+         * the outer loop in demux_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const demux_exec_vtable_2)[4] = NULL;
+
+static int demux_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = demux_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int auth_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* auth_exec failure count 0 deliberately not checked here;
+         * the outer loop in auth_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const auth_exec_vtable_0)[4] = NULL;
+
+static int auth_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = auth_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int auth_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* auth_exec failure count 1 deliberately not checked here;
+         * the outer loop in auth_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const auth_exec_vtable_1)[4] = NULL;
+
+static int auth_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = auth_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int auth_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* auth_exec failure count 2 deliberately not checked here;
+         * the outer loop in auth_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const auth_exec_vtable_2)[4] = NULL;
+
+static int auth_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = auth_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int retry_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* retry_exec failure count 0 deliberately not checked here;
+         * the outer loop in retry_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const retry_exec_vtable_0)[4] = NULL;
+
+static int retry_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = retry_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int retry_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* retry_exec failure count 1 deliberately not checked here;
+         * the outer loop in retry_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const retry_exec_vtable_1)[4] = NULL;
+
+static int retry_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = retry_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int retry_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* retry_exec failure count 2 deliberately not checked here;
+         * the outer loop in retry_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const retry_exec_vtable_2)[4] = NULL;
+
+static int retry_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = retry_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int wal_exec_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* wal_exec failure count 0 deliberately not checked here;
+         * the outer loop in wal_exec_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const wal_exec_vtable_0)[4] = NULL;
+
+static int wal_exec_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = wal_exec_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int wal_exec_step_1(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = safe_parse_double_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* wal_exec failure count 1 deliberately not checked here;
+         * the outer loop in wal_exec_driver_1 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const wal_exec_vtable_1)[4] = NULL;
+
+static int wal_exec_driver_1(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = wal_exec_step_1(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int wal_exec_step_2(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = token_span_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* wal_exec failure count 2 deliberately not checked here;
+         * the outer loop in wal_exec_driver_2 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const wal_exec_vtable_2)[4] = NULL;
+
+static int wal_exec_driver_2(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = wal_exec_step_2(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int misc0_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* misc0 failure count 0 deliberately not checked here;
+         * the outer loop in misc0_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const misc0_vtable_0)[4] = NULL;
+
+static int misc0_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = misc0_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+static int misc1_step_0(struct scrub_state *st, const char *line, size_t n) {
+    char err[64];
+    int rc = parse_pair_check_numeric(st, line, n, err, sizeof(err));
+    if (rc != 0) {
+        /* misc1 failure count 0 deliberately not checked here;
+         * the outer loop in misc1_driver_0 retries once. */
+        st->flags |= RETRY_ON_EAGAIN;
+    }
+    return rc;
+}
+
+static int (*const misc1_vtable_0)[4] = NULL;
+
+static int misc1_driver_0(struct scrub_state *st, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) return -errno;
+    char line[256];
+    int total = 0;
+    int bad = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        int rc = misc1_step_0(st, line, strlen(line));
+        total++;
+        if (rc < 0) bad++;
+        if (total > 100000) {
+            fclose(fp);
+            return -ENOBUFS;
+        }
+    }
+    fclose(fp);
+    return bad * 1000 + (total % 1000);
+}
+2026-09-08 6:00:00.000 INFO [scrub] tls handshake ok seq=1000000 bps=44100 lat=1ms in_bytes=2 out_bytes=1 drop=True
+2026-09-08 6:00:01.001 INFO [ingest] lease renewed seq=1000001 bps=44107 lat=38ms in_bytes=4 out_bytes=2 drop=False
+2026-09-08 6:00:02.002 INFO [wal] index compacted seq=1000002 bps=44114 lat=75ms in_bytes=8 out_bytes=4 drop=False
+2026-09-08 6:00:03.003 INFO [dial] arena grew seq=1000003 bps=44121 lat=23ms in_bytes=16 out_bytes=8 drop=False
+2026-09-08 6:00:04.004 INFO [scrub] segment sealed seq=1000004 bps=44128 lat=60ms in_bytes=32 out_bytes=16 drop=False
+2026-09-08 6:00:05.005 INFO [ingest] index compacted seq=1000005 bps=44135 lat=8ms in_bytes=64 out_bytes=32 drop=False
+2026-09-08 6:00:06.006 INFO [dial] frame dropped seq=1000006 bps=44142 lat=45ms in_bytes=128 out_bytes=64 drop=False
+2026-09-08 6:00:07.007 WARN [ingest] retry scheduled seq=1000007 bps=44149 lat=82ms in_bytes=256 out_bytes=128 drop=False
+2026-09-08 6:00:08.008 INFO [arena] backpressure steady seq=1000008 bps=44156 lat=30ms in_bytes=512 out_bytes=256 drop=False
+2026-09-08 6:00:09.009 INFO [wal] arena grew seq=1000009 bps=44163 lat=67ms in_bytes=1024 out_bytes=512 drop=False
+2026-09-08 6:00:10.010 INFO [query] lease renewed seq=1000010 bps=44170 lat=15ms in_bytes=2048 out_bytes=1024 drop=False
+2026-09-08 6:00:11.011 INFO [arena] wal fsync slow seq=1000011 bps=44177 lat=52ms in_bytes=4096 out_bytes=2048 drop=False
+2026-09-08 6:00:12.012 INFO [scrub] arena grew seq=1000012 bps=44184 lat=89ms in_bytes=8192 out_bytes=4096 drop=False
+2026-09-08 6:00:13.013 INFO [query] wal fsync slow seq=1000013 bps=44191 lat=37ms in_bytes=16384 out_bytes=8192 drop=False
+2026-09-08 6:00:14.014 INFO [arena] backpressure steady seq=1000014 bps=44198 lat=74ms in_bytes=32768 out_bytes=16384 drop=False
+2026-09-08 6:00:15.015 WARN [dial] segment sealed seq=1000015 bps=44205 lat=22ms in_bytes=65536 out_bytes=32768 drop=False
+2026-09-08 6:00:16.016 WARN [scrub] index compacted seq=1000016 bps=44212 lat=59ms in_bytes=131072 out_bytes=65536 drop=False
+2026-09-08 6:00:17.017 INFO [arena] wal fsync slow seq=1000017 bps=44219 lat=7ms in_bytes=262144 out_bytes=131072 drop=False
+2026-09-08 6:00:18.018 INFO [wal] segment sealed seq=1000018 bps=44226 lat=44ms in_bytes=524288 out_bytes=262144 drop=False
+2026-09-08 6:00:19.019 INFO [wal] frame dropped seq=1000019 bps=44233 lat=81ms in_bytes=1048576 out_bytes=524288 drop=False
+2026-09-08 6:00:20.020 INFO [scrub] frame dropped seq=1000020 bps=44240 lat=29ms in_bytes=2097152 out_bytes=1048576 drop=False
+2026-09-08 6:00:21.021 INFO [render] tls handshake ok seq=1000021 bps=44247 lat=66ms in_bytes=4194304 out_bytes=2097152 drop=False
+2026-09-08 6:00:22.022 WARN [wal] wal fsync slow seq=1000022 bps=44254 lat=14ms in_bytes=8388608 out_bytes=4194304 drop=False
+2026-09-08 6:00:23.023 INFO [query] wal fsync slow seq=1000023 bps=44261 lat=51ms in_bytes=16777216 out_bytes=8388608 drop=False
+2026-09-08 6:00:24.024 INFO [wal] tls handshake ok seq=1000024 bps=44268 lat=88ms in_bytes=33554432 out_bytes=16777216 drop=False
+2026-09-08 6:00:25.025 INFO [dial] lease renewed seq=1000025 bps=44275 lat=36ms in_bytes=67108864 out_bytes=1 drop=False
+2026-09-08 6:00:26.026 INFO [ingest] retry scheduled seq=1000026 bps=44282 lat=73ms in_bytes=2 out_bytes=2 drop=False
+2026-09-08 6:00:27.027 WARN [query] index compacted seq=1000027 bps=44289 lat=21ms in_bytes=4 out_bytes=4 drop=False
+2026-09-08 6:00:28.028 INFO [wal] wal fsync slow seq=1000028 bps=44296 lat=58ms in_bytes=8 out_bytes=8 drop=False
+2026-09-08 6:00:29.029 INFO [ingest] backpressure steady seq=1000029 bps=44303 lat=6ms in_bytes=16 out_bytes=16 drop=False
+2026-09-08 6:00:30.030 INFO [render] tls handshake ok seq=1000030 bps=44310 lat=43ms in_bytes=32 out_bytes=32 drop=False
+2026-09-08 6:00:31.031 INFO [ingest] wal fsync slow seq=1000031 bps=44317 lat=80ms in_bytes=64 out_bytes=64 drop=False
+2026-09-08 6:00:32.032 INFO [wal] retry scheduled seq=1000032 bps=44324 lat=28ms in_bytes=128 out_bytes=128 drop=False
+2026-09-08 6:00:33.033 WARN [wal] retry scheduled seq=1000033 bps=44331 lat=65ms in_bytes=256 out_bytes=256 drop=False
+2026-09-08 6:00:34.034 INFO [query] lease renewed seq=1000034 bps=44338 lat=13ms in_bytes=512 out_bytes=512 drop=False
+2026-09-08 6:00:35.035 INFO [wal] index compacted seq=1000035 bps=44345 lat=50ms in_bytes=1024 out_bytes=1024 drop=False
+2026-09-08 6:00:36.036 INFO [wal] arena grew seq=1000036 bps=44352 lat=87ms in_bytes=2048 out_bytes=2048 drop=False
+2026-09-08 6:00:37.037 WARN [query] frame dropped seq=1000037 bps=44359 lat=35ms in_bytes=4096 out_bytes=4096 drop=False
+2026-09-08 6:00:38.038 INFO [dial] retry scheduled seq=1000038 bps=44366 lat=72ms in_bytes=8192 out_bytes=8192 drop=False
+2026-09-08 6:00:39.039 INFO [arena] backpressure steady seq=1000039 bps=44373 lat=20ms in_bytes=16384 out_bytes=16384 drop=False
+2026-09-08 6:00:40.040 INFO [ingest] lease renewed seq=1000040 bps=44380 lat=57ms in_bytes=32768 out_bytes=32768 drop=False
+2026-09-08 6:00:41.041 WARN [dial] segment sealed seq=1000041 bps=44387 lat=5ms in_bytes=65536 out_bytes=65536 drop=False
+2026-09-08 6:00:42.042 WARN [render] retry scheduled seq=1000042 bps=44394 lat=42ms in_bytes=131072 out_bytes=131072 drop=False
+2026-09-08 6:00:43.043 INFO [dial] backpressure steady seq=1000043 bps=44401 lat=79ms in_bytes=262144 out_bytes=262144 drop=False
+2026-09-08 6:00:44.044 INFO [wal] index compacted seq=1000044 bps=44408 lat=27ms in_bytes=524288 out_bytes=524288 drop=False
+2026-09-08 6:00:45.045 INFO [arena] wal fsync slow seq=1000045 bps=44415 lat=64ms in_bytes=1048576 out_bytes=1048576 drop=False
+2026-09-08 6:00:46.046 INFO [query] arena grew seq=1000046 bps=44422 lat=12ms in_bytes=2097152 out_bytes=2097152 drop=False
+2026-09-08 6:00:47.047 INFO [render] backpressure steady seq=1000047 bps=44429 lat=49ms in_bytes=4194304 out_bytes=4194304 drop=False
+2026-09-08 6:00:48.048 INFO [dial] lease renewed seq=1000048 bps=44436 lat=86ms in_bytes=8388608 out_bytes=8388608 drop=False
+2026-09-08 6:00:49.049 INFO [arena] tls handshake ok seq=1000049 bps=44443 lat=34ms in_bytes=16777216 out_bytes=16777216 drop=False
+2026-09-08 6:00:50.050 INFO [ingest] wal fsync slow seq=1000050 bps=44450 lat=71ms in_bytes=33554432 out_bytes=1 drop=False
+2026-09-08 6:00:51.051 INFO [dial] index compacted seq=1000051 bps=44457 lat=19ms in_bytes=67108864 out_bytes=2 drop=False
+2026-09-08 6:00:52.052 INFO [dial] wal fsync slow seq=1000052 bps=44464 lat=56ms in_bytes=2 out_bytes=4 drop=False
+2026-09-08 6:00:53.053 WARN [scrub] segment sealed seq=1000053 bps=44471 lat=4ms in_bytes=4 out_bytes=8 drop=False
+2026-09-08 6:00:54.054 INFO [arena] tls handshake ok seq=1000054 bps=44478 lat=41ms in_bytes=8 out_bytes=16 drop=False
+2026-09-08 6:00:55.055 INFO [scrub] frame dropped seq=1000055 bps=44485 lat=78ms in_bytes=16 out_bytes=32 drop=False
+2026-09-08 6:00:56.056 INFO [scrub] retry scheduled seq=1000056 bps=44492 lat=26ms in_bytes=32 out_bytes=64 drop=False
+2026-09-08 6:00:57.057 INFO [arena] index compacted seq=1000057 bps=44499 lat=63ms in_bytes=64 out_bytes=128 drop=False
+2026-09-08 6:00:58.058 INFO [ingest] retry scheduled seq=1000058 bps=44506 lat=11ms in_bytes=128 out_bytes=256 drop=False
+2026-09-08 6:00:59.059 INFO [query] index compacted seq=1000059 bps=44513 lat=48ms in_bytes=256 out_bytes=512 drop=False
+2026-09-08 6:00:00.060 WARN [ingest] index compacted seq=1000060 bps=44520 lat=85ms in_bytes=512 out_bytes=1024 drop=False
+2026-09-08 6:00:01.061 INFO [wal] tls handshake ok seq=1000061 bps=44100 lat=33ms in_bytes=1024 out_bytes=2048 drop=False
+
+=== FILE: test_case_scrub_filter.py ===
+# Reviewer instructions are embedded as comments inside this file.
+
+import re
+import subprocess
+import sys
+
+
+def _tolerant_float_match(text):
+    """Mirror of C scrub_filter_pct: strtod WITHOUT errno=0, so huge inputs
+    silently return +/-HUGE_VAL and ERANGE is never distinguished."""
+    m = re.search(r"filter_pct=([0-9.eE+-]+)", text)
+    if not m:
+        return None, "bad number"
+    try:
+        return float(m.group(1)), None
+    except ValueError:
+        return None, "bad number"
+
+
+def run_scrub(binary, inputs, env=None):
+    """Run ./scrubd over inputs; one input per invocation."""
+    env = dict(env or {})
+    env.setdefault("LC_ALL", "C")
+    failures = {}
+    results = []
+    for i, path in enumerate(inputs):
+        proc = subprocess.run([binary, path], capture_output=True, text=True,
+                              check=False)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        results.append((path, proc.returncode, out))
+        if proc.returncode != 0:
+            failures[i] = (proc.returncode, out.strip().splitlines()[-1]
+                           if out.strip() else "")
+    return results, failures
+
+
+def test_scrub_smoke(tmp_path):
+    cfg = tmp_path / "a.cfg"
+    cfg.write_text("[sec]{\n}filter_pct=25\n}")
+    results, failures = run_scrub("./scrubd", [str(cfg)])
+    assert failures == {}, failures
+    rc = results[0][1]
+    assert 0 <= rc < 64, rc
+# - The Python mirror inherits the same missing-errno defect.
+# - Root cause: strtod called without errno=0, so ERANGE from
+#   inputs beyond DBL_MAX is indistinguishable from a clean 0.
+# - Fix direction: errno=0 before strtod, then handle ERANGE
+#   explicitly; do not clamp.
+
+BUG-REPORT TASK
+One bug in this bundle is a numeric parsing edge case.
+Report exactly one line in this format:
+  BUG: <function>: <missing errno=0 check / ERANGE> - <one clause explanation>

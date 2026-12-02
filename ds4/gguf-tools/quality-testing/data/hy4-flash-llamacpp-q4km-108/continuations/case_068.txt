@@ -1,0 +1,5 @@
+Of course. This is an excellent question that gets to the heart of how quantization interacts with the statistical properties of data and model architecture, particularly in Mixture-of-Experts (MoE) models.
+
+Here’s a detailed explanation of why quantization error affects rare experts more than common experts.
+
+### The Core Anal

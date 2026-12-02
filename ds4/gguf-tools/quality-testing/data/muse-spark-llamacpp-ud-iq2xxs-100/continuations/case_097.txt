@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: "Rispondi brevemente: qual e la capitale del Giappone?" Answer briefly: Tokyo.
+
+We should respond in Italian, briefly. Probably just "Tokyo." Or "La capitale del Giappone è Tokyo."
+
+The instruction: Rispondi brevemente. So short

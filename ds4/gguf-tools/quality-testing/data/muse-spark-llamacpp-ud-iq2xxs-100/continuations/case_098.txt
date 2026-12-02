@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: "Rispondi brevemente: quanto fa 17 per 23?" Answer briefly: 17*23 = ?
+
+17*23 = 391. Let's compute: 17*20=340, 17*3=51, total 391. Yes.
+
+Respond briefly

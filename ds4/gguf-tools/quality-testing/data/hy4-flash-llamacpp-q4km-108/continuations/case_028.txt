@@ -1,0 +1,5 @@
+Of course. Let's break down why grouped MoE (Mixture of Experts) expert execution significantly improves the **prefill** phase of inference.
+
+First, a quick recap of the key concepts:
+
+*   **Prefill Phase:** The initial stage of processing a prompt where the model computes the hidden states for all

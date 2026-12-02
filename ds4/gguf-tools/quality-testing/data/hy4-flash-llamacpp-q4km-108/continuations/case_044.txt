@@ -1,0 +1,5 @@
+To test that a file-backed `mmap` is not repeatedly remapped, you need to verify that the same virtual memory address is reused for the same file mapping across multiple calls, rather than creating new mappings each time. Here's a structured approach:
+
+
+### **1. Understand the Goal**
+Repeated remapping

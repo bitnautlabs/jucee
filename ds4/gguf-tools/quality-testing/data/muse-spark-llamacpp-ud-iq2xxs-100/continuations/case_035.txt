@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: explain how ring buffer works and how to avoid overwrites.
+
+We need to explain ring buffer (circular buffer). Provide explanation: structure, pointers head/tail, read/write, wrap-around, modulo arithmetic. How to avoid overwrites: different strategies.
+
+We should explain in Italian

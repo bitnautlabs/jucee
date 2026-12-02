@@ -1,0 +1,5 @@
+ to=self<|message|>User asks: Give three examples of useful server metrics.
+
+We should provide three examples. Probably explain what they are, why useful. Could be CPU usage, memory usage, request latency, error rate, disk I/O, network throughput, uptime, etc.
+
+We should give three examples. Probably concise but

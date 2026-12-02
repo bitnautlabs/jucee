@@ -1,0 +1,1040 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-palette="citrus">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121110">
+<title>Jucee</title>
+<meta name="description" content="Operator console for a ds4-server process: cluster topology, throughput, requests, pre-flight.">
+<link rel="icon" type="image/png" href="favicon.png?v=2">
+<link rel="apple-touch-icon" href="apple-touch-icon.png?v=2">
+<link rel="stylesheet" href="styles.css">
+<script defer src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#canvas">Skip to content</a>
+
+<div class="frame">
+  <div class="banner" id="banner" role="alert" hidden>
+    <button class="banner-main" id="banner-main" type="button"></button>
+    <button class="banner-close" id="banner-close" type="button" aria-label="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="frame-body">
+
+  <nav class="rail" id="rail" aria-label="Primary">
+    <div class="rail-head">
+      <button class="rail-btn rail-collapse" id="rail-collapse" type="button" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="rail">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+    </div>
+    <div class="rail-group" role="tablist" aria-orientation="vertical" aria-label="Views">
+      <button class="rail-btn" role="tab" id="tab-topology" data-tab="topology" aria-selected="true" aria-controls="canvas" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1"/><rect x="14" y="14" width="7" height="6" rx="1"/><path d="M6.5 10v4.5h7.5"/></svg>
+        <span class="rail-tip">Topology</span>
+      </button>
+      <button class="rail-btn" role="tab" id="tab-models" data-tab="models" aria-selected="false" aria-controls="canvas" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5-8 4.5-8-4.5z"/><path d="M4 12l8 4.5 8-4.5"/><path d="M4 16.5L12 21l8-4.5"/></svg>
+        <span class="rail-tip">Models</span>
+      </button>
+      <button class="rail-btn" role="tab" id="tab-chat" data-tab="chat" aria-selected="false" aria-controls="canvas" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
+        <span class="rail-tip">Chat</span>
+      </button>
+      <button class="rail-btn" role="tab" id="tab-bench" data-tab="bench" aria-selected="false" aria-controls="canvas" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 17a8 8 0 1 1 15 0"/><path d="M12 13l4-4"/><circle cx="12" cy="13" r="1.2"/></svg>
+        <span class="rail-tip">Benchmark</span>
+      </button>
+      <button class="rail-btn" role="tab" id="tab-metrics" data-tab="metrics" aria-selected="false" aria-controls="canvas" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-6 4 3 5-8 4 5"/></svg>
+        <span class="rail-tip">Metrics</span>
+      </button>
+      <button class="rail-btn" role="tab" id="tab-requests" data-tab="requests" aria-selected="false" aria-controls="canvas" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+        <span class="rail-tip">Requests</span>
+      </button>
+      <button class="rail-btn" role="tab" id="tab-logs" data-tab="logs" aria-selected="false" aria-controls="canvas" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM8 9h8M8 13h8M8 17h5"/></svg>
+        <span class="rail-tip">Logs</span>
+      </button>
+    </div>
+    <div class="rail-foot">
+      <button class="rail-btn rail-update" id="rail-update" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>
+        <span class="rail-tip" id="rail-update-label">Update</span>
+      </button>
+      <a class="rail-notes" id="rail-update-notes" target="_blank" rel="noreferrer" hidden>Release notes</a>
+      <div class="theme-wrap" id="theme-wrap">
+        <button class="rail-btn" id="theme-toggle" type="button" aria-label="Theme" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-pop">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7H16a5 5 0 0 0 5-5c0-4-4-7.2-9-7.2Z"/><circle cx="7.5" cy="11.5" r="1.1"/><circle cx="10" cy="7.5" r="1.1"/><circle cx="15" cy="7.5" r="1.1"/></svg>
+          <span class="rail-tip">Theme</span>
+        </button>
+        <div class="theme-pop" id="theme-pop" role="menu" aria-label="Theme" hidden></div>
+      </div>
+      <button class="rail-btn" role="tab" id="tab-engine" data-tab="engine" aria-selected="false" aria-controls="canvas" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19.3 13.6a7.7 7.7 0 0 0 0-3.2l2-1.4-2-3.4-2.3 1a7.7 7.7 0 0 0-2.7-1.6L14 2.4h-4l-.3 2.6a7.7 7.7 0 0 0-2.7 1.6l-2.3-1-2 3.4 2 1.4a7.7 7.7 0 0 0 0 3.2l-2 1.4 2 3.4 2.3-1a7.7 7.7 0 0 0 2.7 1.6l.3 2.6h4l.3-2.6a7.7 7.7 0 0 0 2.7-1.6l2.3 1 2-3.4-2-1.4Z"/><circle cx="12" cy="12" r="3"/></svg>
+        <span class="rail-tip">Engine settings</span>
+      </button>
+    </div>
+  </nav>
+
+  <div class="main">
+    <header class="header">
+      <div class="header-brand" aria-label="Jucee"><img src="jucee-web-mark.svg" alt="" width="22" height="22">jucee<span>.</span></div>
+
+      <div class="model-picker-wrap">
+        <button class="model-picker-btn" type="button" id="model-picker-toggle"
+                aria-expanded="false" aria-haspopup="listbox" aria-controls="model-picker">
+          <span class="model-picker-tier" id="model-picker-tier" hidden></span>
+          <span class="model-picker-blend" id="model-picker-blend" hidden></span>
+          <span class="model-picker-label" id="model-picker-label">Select a model</span>
+          <span class="model-picker-sub sr-only" id="model-picker-sub"></span>
+          <svg class="model-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <div class="strategy" id="placement">
+          <button class="strategy-btn" type="button" id="strategy-toggle" aria-haspopup="true"
+                  aria-expanded="false" aria-controls="strategy-menu">
+            <span class="strategy-label" id="strategy-label">Auto</span>
+            <svg class="model-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div class="strategy-menu" id="strategy-menu" hidden>
+            <button type="button" class="strategy-auto" id="strategy-auto" aria-pressed="true"><b>Auto</b><small>The best way these Macs can run it</small></button>
+            <div role="radiogroup" aria-label="How to spread this model">
+              <button type="button" role="radio" data-placement="single" aria-checked="false" tabindex="-1"><b>Single</b><small>One Mac runs it</small></button>
+              <button type="button" role="radio" data-placement="pipeline" aria-checked="false" tabindex="-1"><b>Pipeline</b><small>Each Mac runs some of the layers</small></button>
+              <button type="button" role="radio" data-placement="tensor" aria-checked="false" tabindex="-1"><b>Tensor</b><small>Every Mac shares every layer</small></button>
+              <button type="button" role="radio" data-placement="helper" aria-checked="false" tabindex="-1"><b>Co-Prefill</b><small>A second Mac reads long prompts</small></button>
+            </div>
+          </div>
+        </div>
+        <span class="launch-split" id="launch-split">
+          <button class="btn btn-primary" type="button" id="model-launch">Launch</button>
+          <button class="btn launch-more" type="button" id="model-runs" hidden
+                  aria-haspopup="true" aria-expanded="false" aria-controls="model-runs-pop">
+            <span class="launch-more-n" id="model-runs-n"></span><svg class="model-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div class="runs-pop" id="model-runs-pop" role="menu" hidden></div>
+        </span>
+        <span class="launch-note" id="model-launch-note" role="status" aria-live="polite"></span>
+        <span class="loadbar" id="model-launch-bar" hidden>
+          <span class="loadbar-track"><span class="loadbar-fill" id="model-launch-fill"></span></span>
+          <span class="loadbar-text" id="model-launch-pct"></span>
+        </span>
+        <div class="model-picker" id="model-picker" hidden>
+          <div class="model-picker-head">
+            <label class="sr-only" for="model-picker-search">Filter models</label>
+            <input id="model-picker-search" type="search"
+                   placeholder="Filter by name, id or architecture" autocomplete="off">
+            <span class="model-picker-count" id="model-picker-count"></span>
+          </div>
+          <div class="model-picker-list" id="model-picker-list" role="listbox"
+               aria-label="Models"></div>
+        </div>
+      </div>
+
+
+      <div class="header-status">
+        <span class="chip chip-neutral" id="chip-transport" title="Tensor-parallel transport in use" hidden></span>
+        <span class="chip chip-neutral" id="chip-run" title="Running" hidden></span>
+        <span class="run-elapsed" id="run-elapsed" title="How long this machine's engine has been serving"></span>
+        <div class="mach-wrap" id="mach-wrap">
+          <button class="mach" type="button" id="mach-btn"
+                  aria-haspopup="true" aria-expanded="false" aria-controls="mach-pop">
+            <span class="mach-dot" id="mach-dot" aria-hidden="true"></span>
+            <span class="mach-name" id="mach-name"></span>
+            <span class="mach-host" id="mach-host"></span>
+            <svg class="model-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          </button>
+          <div class="mach-pop" id="mach-pop" hidden role="menu">
+            <h4 class="mach-pop-head" id="mach-pop-self-head">This machine</h4>
+            <div class="mach-row" id="mach-self" role="menuitem"></div>
+            <hr class="mach-sep">
+            <h4 class="mach-pop-head" id="mach-pop-others-head" hidden>Other machines on your network</h4>
+            <div class="mach-pop-list" id="mach-others" hidden></div>
+          </div>
+        </div>
+      </div>
+
+    </header>
+
+    <main class="canvas" id="canvas" role="tabpanel" aria-labelledby="tab-topology" tabindex="-1">
+
+      <section class="view" id="view-engine" hidden>
+        <div class="panel engine-panel">
+          <div class="engine-top">
+            <h2>Engine settings</h2>
+            <p>Changes apply the next time you start a model.</p>
+          </div>
+          <div class="engine-body">
+            <nav class="engine-nav" id="engine-nav" aria-label="Sections" hidden></nav>
+            <div class="engine-scroll">
+              <div class="engine-inner">
+                <p id="engine-note" class="engine-note" role="status" hidden></p>
+                <button class="btn" type="button" id="engine-retry" hidden>Try again</button>
+                <form id="engine-form"></form>
+                <section class="panel sec-card" id="engine-port" hidden>
+                  <h2>Network</h2>
+                  <label class="field-row wide engine-port-row" for="engine-port-value">
+                    <span class="field-copy">
+                      <span class="field-head">Port</span>
+                      <span class="field-hint" id="engine-help-port">Every Mac of this cluster listens on it. A change
+                        moves them all, and each starts again on it. Stop any running model first.</span>
+                    </span>
+                    <span class="field-control engine-port-control">
+                      <input type="number" id="engine-port-value" min="1024" max="49151" step="1"
+                             aria-describedby="engine-help-port">
+                      <button class="btn" type="button" id="engine-port-move" disabled>Move the cluster</button>
+                    </span>
+                  </label>
+                  <p id="engine-port-note" class="engine-note engine-port-note" role="status" hidden></p>
+                  <label class="field-row wide engine-port-row" for="engine-host-value" id="engine-host-row" hidden>
+                    <span class="field-copy">
+                      <span class="field-head">Cluster name</span>
+                      <span class="field-hint" id="engine-help-host">Reaches whichever Mac of this cluster is online, as
+                        &lt;name&gt;.local. Leave blank to use a Mac’s own name.</span>
+                    </span>
+                    <span class="field-control engine-port-control">
+                      <input type="text" id="engine-host-value" maxlength="70" autocomplete="off" spellcheck="false"
+                             autocapitalize="off" autocorrect="off" aria-describedby="engine-help-host">
+                      <button class="btn btn-primary" type="button" id="engine-host-save" disabled>Save</button>
+                    </span>
+                  </label>
+                  <p id="engine-host-note" class="engine-note engine-port-note" role="status" hidden></p>
+                  <label class="field-row wide engine-port-row" for="engine-apikey-value" id="engine-apikey-row" hidden>
+                    <span class="field-copy">
+                      <span class="field-head">API key</span>
+                      <span class="field-hint" id="engine-help-apikey">Phones, other computers and API clients send it,
+                        on every Mac of the cluster. Removing it unlocks them all.</span>
+                    </span>
+                    <span class="field-control engine-port-control">
+                      <span class="engine-apikey-field">
+                        <input type="password" id="engine-apikey-value" autocomplete="off" spellcheck="false"
+                               autocapitalize="off" autocorrect="off" aria-describedby="engine-help-apikey">
+                        <button class="btn btn-icon engine-apikey-eye" type="button" id="engine-apikey-toggle" aria-label="Show API key" aria-pressed="false" title="Show API key"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><g class="eye-on"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></g><g class="eye-off"><path d="M3 3l18 18"/><path d="M10.6 10.6a3 3 0 0 0 4.2 4.2"/><path d="M9.9 5.2A10.7 10.7 0 0 1 12 5c6.4 0 10 7 10 7a17.5 17.5 0 0 1-3.2 4.3"/><path d="M6.6 6.6A17.7 17.7 0 0 0 2 12s3.6 7 10 7a10.4 10.4 0 0 0 4.8-1.2"/></g></svg></button>
+                      </span>
+                      <button class="btn btn-icon" type="button" id="engine-apikey-copy" aria-label="Copy the API key" title="Copy"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8h12v13H8zM16 8V3H3v13h5"/></svg></button>
+                    </span>
+                    <span class="engine-apikey-presses">
+                      <button class="btn btn-primary" type="button" id="engine-apikey-save" disabled>Save</button>
+                      <button class="btn" type="button" id="engine-apikey-new">New key</button>
+                      <button class="btn" type="button" id="engine-apikey-remove" disabled>Remove</button>
+                    </span>
+                  </label>
+                  <p id="engine-apikey-note" class="engine-note engine-port-note" role="status" hidden></p>
+                </section>
+                <dialog id="engine-folder-dialog" aria-labelledby="engine-folder-title">
+                  <div class="engine-folder-title" id="engine-folder-title">Choose cache folder</div>
+                  <div class="engine-folder-places" id="engine-folder-places" role="group" aria-label="Places"></div>
+                  <div class="engine-folder-crumbs" id="engine-folder-crumbs"></div>
+                  <ul class="engine-folder-list" id="engine-folder-list"></ul>
+                  <div class="engine-folder-footer"><span id="engine-folder-path"></span><button class="btn" type="button" id="engine-folder-cancel">Cancel</button><button class="btn btn-primary" type="button" id="engine-folder-select">Select this folder</button></div>
+                </dialog>
+              </div>
+            </div>
+          </div>
+          <div class="engine-foot" id="engine-foot">
+            <p class="engine-foot-note" id="engine-foot-note">Empty fields keep the engine&rsquo;s default.</p>
+            <span class="engine-foot-presses">
+              <button class="btn" type="button" id="engine-reset" disabled>Reset to defaults</button>
+              <span class="engine-actions" id="engine-actions" hidden>
+                <button class="btn" type="button" id="engine-cancel">Discard changes</button>
+                <button class="btn btn-primary" type="submit" form="engine-form" id="engine-save">Save settings</button>
+              </span>
+            </span>
+          </div>
+        </div>
+      </section>
+      <section class="view" id="view-models" hidden>
+        <div class="panel" id="models-transfers" hidden>
+          <div class="panel-head">
+            <h2>Transfers</h2>
+          </div>
+          <div id="models-transfers-list"></div>
+        </div>
+        <div class="panel" id="models-partials" hidden>
+          <div class="panel-head">
+            <h2>Unfinished downloads</h2>
+          </div>
+          <div id="models-partials-list"></div>
+        </div>
+        <div class="panel" id="models-run-panel">
+          <div class="panel-head">
+            <h2>Running instance</h2>
+            <span class="panel-note" id="models-run-note"></span>
+          </div>
+          <div class="runbar" id="models-run"></div>
+          <div class="runprogress" id="models-progress" hidden></div>
+        </div>
+
+        <div class="panel models-workspace">
+          <div class="panel-head">
+            <div class="seg" role="radiogroup" aria-label="Model library">
+              <button type="button" id="models-installed-toggle" role="radio" aria-checked="true">Installed</button>
+              <button type="button" id="models-fetch-toggle" role="radio" aria-checked="false" aria-expanded="false" aria-controls="models-fetch">Downloads</button>
+              <button type="button" id="models-blends-toggle" role="radio" aria-checked="false" aria-controls="models-table-panel">Blends</button>
+            </div>
+            <span class="panel-note" id="models-registry-note"></span>
+            <span class="panel-note" id="models-catalog-note" hidden></span>
+            <div class="panel-actions">
+              <label class="sr-only" id="models-kind-label" for="models-kind">Show</label>
+              <select id="models-kind">
+                <option value="configured">Ready to run</option>
+                <option value="folder">Not set up yet</option>
+                <option value="all">All files</option>
+                <option value="companion">Add-on files</option>
+              </select>
+              <label class="sr-only" for="models-search">Filter</label>
+              <input id="models-search" type="search" autocomplete="off" spellcheck="false" placeholder="Filter models">
+              <button class="btn" type="button" id="models-add-toggle" aria-expanded="false" aria-controls="models-add">Add model</button>
+              <button class="btn" type="button" id="models-token" aria-haspopup="dialog" hidden>HF token</button>
+            </div>
+          </div>
+
+          <div class="subpanel" id="models-config" hidden>
+            <h2 class="models-detail-heading">Model settings</h2>
+            <header class="config-head" id="config-head">
+              <div class="config-tier-col" id="config-tier" hidden></div>
+              <div class="config-head-main">
+                <h3 class="config-name" id="config-name"><button class="config-rename" type="button" id="config-rename" title="Rename"><span id="config-title">Launch settings</span><svg class="config-rename-mark" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/></svg></button></h3>
+                <label class="sr-only" for="config-name-input">Name</label>
+                <input class="config-name-input" id="config-name-input" type="text" maxlength="80" autocomplete="off" spellcheck="false" hidden>
+                <dl class="installed-facts" id="config-facts"></dl>
+                <details class="config-fullpath" id="config-fullpath" hidden>
+                  <summary>Details</summary>
+                  <div class="config-details">
+                    <div class="config-detail-row" id="config-detail-id" hidden>
+                      <span class="config-detail-k">ID</span>
+                      <code id="config-alias"></code>
+                    </div>
+                    <div class="config-detail-row" id="config-file" hidden>
+                      <span class="config-detail-k">File</span>
+                      <code id="config-full-path"></code>
+                      <button class="btn btn-icon config-copy" type="button" id="config-copy-path"
+                              aria-label="Copy path" title="Copy path"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8h12v13H8zM16 8V3H3v13h5"/></svg></button>
+                    </div>
+                  </div>
+                </details>
+                <div class="config-conflicts" id="config-conflicts" hidden></div>
+              </div>
+            </header>
+            <form class="field-form sec-cards" id="models-config-form">
+              <section class="panel sec-card">
+                <h2>Memory</h2>
+                <label class="field-row" for="config-ctx">
+                  <span class="field-copy"><span class="field-head">Context</span><span class="field-hint" id="config-help-ctx">Maximum tokens the model can hold in memory</span></span>
+                  <span class="field-control"><input id="config-ctx" type="number" min="1" step="1" aria-describedby="config-help-ctx"></span>
+                </label>
+                <label class="field-row toggle" for="config-stream">
+                  <input id="config-stream" type="checkbox" aria-describedby="config-help-stream">
+                  <span class="field-copy"><span class="field-head">SSD streaming</span><span class="field-hint" id="config-help-stream">Stream weights from disk instead of RAM</span></span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+                <label class="field-row" for="config-stream-cache">
+                  <span class="field-copy"><span class="field-head">Expert cache</span></span>
+                  <span class="field-control"><input id="config-stream-cache" type="text"></span>
+                </label>
+                <label class="field-row" for="config-stream-layers">
+                  <span class="field-copy"><span class="field-head">Full layers</span></span>
+                  <span class="field-control"><input id="config-stream-layers" type="number" min="0" step="1"></span>
+                </label>
+              </section>
+              <section class="panel sec-card">
+                <h2>Sampling</h2>
+                <label class="field-row" for="config-temperature">
+                  <span class="field-copy"><span class="field-head">Temperature</span><span class="field-hint" id="config-help-temperature">Higher values give more random output</span></span>
+                  <span class="field-control"><input id="config-temperature" type="number" min="0" step="any" placeholder="Default" aria-describedby="config-help-temperature"></span>
+                </label>
+                <label class="field-row" for="config-top_p">
+                  <span class="field-copy"><span class="field-head">Top-p</span><span class="field-hint" id="config-help-top_p">Cumulative probability cutoff for tokens</span></span>
+                  <span class="field-control"><input id="config-top_p" type="number" min="0" step="any" placeholder="Default" aria-describedby="config-help-top_p"></span>
+                </label>
+                <label class="field-row" for="config-top_k">
+                  <span class="field-copy"><span class="field-head">Top-k</span><span class="field-hint" id="config-help-top_k">Only consider the k most likely tokens</span></span>
+                  <span class="field-control"><input id="config-top_k" type="number" min="0" step="1" placeholder="Default" aria-describedby="config-help-top_k"></span>
+                </label>
+                <label class="field-row" for="config-min_p">
+                  <span class="field-copy"><span class="field-head">Min-p</span><span class="field-hint" id="config-help-min_p">Minimum probability relative to the top token</span></span>
+                  <span class="field-control"><input id="config-min_p" type="number" min="0" step="any" placeholder="Default" aria-describedby="config-help-min_p"></span>
+                </label>
+                <label class="field-row" for="config-max_tokens">
+                  <span class="field-copy"><span class="field-head">Max tokens</span><span class="field-hint" id="config-help-max_tokens">The longest answer when a request names no limit of its own. Applies the next time the model starts</span></span>
+                  <span class="field-control"><input id="config-max_tokens" type="number" min="1" step="1" placeholder="Default" aria-describedby="config-help-max_tokens"></span>
+                </label>
+              </section>
+              <details class="config-advanced" id="config-advanced">
+                <summary id="config-advanced-summary">Advanced settings</summary>
+                <section class="panel sec-card">
+                  <h2>Loading</h2>
+                  <label class="field-row toggle" for="config-warm">
+                    <input id="config-warm" type="checkbox" aria-describedby="config-help-warm">
+                    <span class="field-copy"><span class="field-head">Warm weights</span><span class="field-hint" id="config-help-warm">Preload weights into memory on load</span></span>
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                  <label class="field-row" for="config-ngrams">
+                    <span class="field-copy"><span class="field-head">N-grams</span><span class="field-hint" id="config-help-ngrams">Where the n-gram tables are read from. Default lets the engine choose by each machine&rsquo;s memory</span></span>
+                    <span class="field-control"><select id="config-ngrams" aria-describedby="config-help-ngrams"><option value="">Default</option><option value="ram">RAM</option><option value="ssd">SSD</option></select></span>
+                  </label>
+                </section>
+                <section class="panel sec-card">
+                  <h2>Speculation</h2>
+                  <label class="field-row toggle" for="config-spec" hidden>
+                    <input id="config-spec" type="checkbox" aria-describedby="config-help-spec">
+                    <span class="field-copy"><span class="field-head">Speculative prefill</span><span class="field-hint" id="config-help-spec">Speed up processing of long prompts</span></span>
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                  <label class="field-row toggle" for="config-mtp">
+                    <input id="config-mtp" type="checkbox" aria-describedby="config-help-mtp">
+                    <span class="field-copy"><span class="field-head">MTP</span><span class="field-hint" id="config-help-mtp">Drafts tokens with the prediction block in the model&rsquo;s own file</span></span>
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                  <label class="field-row toggle" for="config-dspark">
+                    <input id="config-dspark" type="checkbox" aria-describedby="config-help-dspark">
+                    <span class="field-copy"><span class="field-head">DSpark speculation</span><span class="field-hint" id="config-help-dspark">Drafts tokens with the DSpark support file beside the model</span></span>
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                  <label class="field-row toggle" for="config-dflash">
+                    <input id="config-dflash" type="checkbox" aria-describedby="config-help-dflash">
+                    <span class="field-copy"><span class="field-head">DFlash speculation</span><span class="field-hint" id="config-help-dflash">Drafts tokens with the DFlash 2 file beside the model</span></span>
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                </section>
+                <section class="panel sec-card">
+                  <h2>Runtime</h2>
+                  <label class="field-row" for="config-ttl">
+                    <span class="field-copy"><span class="field-head">Unload when idle</span><span class="field-hint" id="config-help-ttl">Unload the model after this much idle time</span></span>
+                    <span class="field-control"><input id="config-ttl" type="number" min="0" step="1" placeholder="Default" aria-describedby="config-help-ttl"></span>
+                  </label>
+                  <label class="field-row" for="config-tp-kda">
+                    <span class="field-copy"><span class="field-head">KDA attention split</span><span class="field-hint" id="config-tp-kda-help">Splits KDA attention by head across machines</span></span>
+                    <span class="field-control"><select id="config-tp-kda" aria-describedby="config-tp-kda-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-dense">
+                    <span class="field-copy"><span class="field-head">Dense FFN split</span><span class="field-hint" id="config-tp-dense-help">Splits the leading dense layers by rows</span></span>
+                    <span class="field-control"><select id="config-tp-dense" aria-describedby="config-tp-dense-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-vocab">
+                    <span class="field-copy"><span class="field-head">Vocabulary split</span><span class="field-hint" id="config-tp-vocab-help">Each machine computes its rows of the output head</span></span>
+                    <span class="field-control"><select id="config-tp-vocab" aria-describedby="config-tp-vocab-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-attn">
+                    <span class="field-copy"><span class="field-head">Attention split</span><span class="field-hint" id="config-tp-attn-help">Splits full attention by head across machines</span></span>
+                    <span class="field-control"><select id="config-tp-attn" aria-describedby="config-tp-attn-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-kv-f32">
+                    <span class="field-copy"><span class="field-head">Full-precision KV</span><span class="field-hint" id="config-kv-f32-help">Keeps the attention cache in 32-bit floats, twice the memory of the half-precision default</span></span>
+                    <span class="field-control"><select id="config-kv-f32" aria-describedby="config-kv-f32-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-shared">
+                    <span class="field-copy"><span class="field-head">Shared expert split</span><span class="field-hint" id="config-tp-shared-help">Splits the shared expert by rows</span></span>
+                    <span class="field-control"><select id="config-tp-shared" aria-describedby="config-tp-shared-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-delta">
+                    <span class="field-copy"><span class="field-head">Delta-net split</span><span class="field-hint" id="config-tp-delta-help">Splits the delta-net layers by value head</span></span>
+                    <span class="field-control"><select id="config-tp-delta" aria-describedby="config-tp-delta-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-rows">
+                    <span class="field-copy"><span class="field-head">Rows by rank</span><span class="field-hint" id="config-tp-rows-help">A tensor prefill chunk’s per-row work on each machine’s own rows, the experts over every row.</span></span>
+                    <span class="field-control"><select id="config-tp-rows" aria-describedby="config-tp-rows-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-merge">
+                    <span class="field-copy"><span class="field-head">Reduced logits merge</span><span class="field-hint" id="config-tp-merge-help">Machines send their best tokens, not every logit</span></span>
+                    <span class="field-control"><select id="config-tp-merge" aria-describedby="config-tp-merge-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-follow">
+                    <span class="field-copy"><span class="field-head">Split follows the machines</span><span class="field-hint" id="config-tp-follow-help">A tensor run moves its split between the machines as their speeds change. A launch that names its split keeps it.</span></span>
+                    <span class="field-control"><select id="config-tp-follow" aria-describedby="config-tp-follow-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-lead">
+                    <span class="field-copy"><span class="field-head">Decode on the leader</span><span class="field-hint" id="config-tp-lead-help">The machines share a prompt’s prefill and the leader writes the answer alone. It takes a prompt back from a machine that falls to half its own speed. Default does this unless a benchmark of this split decoding on every machine was faster. A launch that names its split keeps every machine decoding.</span></span>
+                    <span class="field-control"><select id="config-tp-lead" aria-describedby="config-tp-lead-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-home">
+                    <span class="field-copy"><span class="field-head">Own rows in prefill</span><span class="field-hint" id="config-tp-home-help">Each machine runs every expert for its own rows of a prompt, so no rows cross to another machine. Every machine then holds every expert. Default does this where every machine keeps 16 GiB free beside them. A launch that names its split sends rows to the experts’ owners.</span></span>
+                    <span class="field-control"><select id="config-tp-home" aria-describedby="config-tp-home-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row" for="config-tp-mesh">
+                    <span class="field-copy"><span class="field-head">Gate mesh</span><span class="field-hint" id="config-tp-mesh-help">Workers exchange sums directly, not through the leader</span></span>
+                    <span class="field-control"><select id="config-tp-mesh" aria-describedby="config-tp-mesh-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
+                  </label>
+                  <label class="field-row wide" for="config-args">
+                    <span class="field-copy"><span class="field-head">Engine args</span><span class="field-hint" id="config-help-args">Extra flags passed to the engine</span></span>
+                    <span class="field-control"><input id="config-args" type="text" aria-describedby="config-help-args"></span>
+                  </label>
+                  <label class="field-row wide" for="config-env">
+                    <span class="field-copy"><span class="field-head">Engine variables</span><span class="field-hint" id="config-help-env">DS4_ variables for the engine, as NAME=VALUE</span></span>
+                    <span class="field-control"><input id="config-env" type="text" aria-describedby="config-help-env"></span>
+                  </label>
+                </section>
+              </details>
+              <div class="addform-actions" id="config-actions" hidden>
+                <span class="addform-note" id="config-note" role="status"></span>
+                <button class="btn" type="button" id="config-cancel" hidden>Discard changes</button>
+                <button class="btn" type="submit" id="config-save" hidden>Save settings</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="subpanel" id="models-blend" hidden>
+            <h2 class="models-detail-heading">Blend</h2>
+            <header class="config-head" id="blend-head">
+              <div class="config-tier-col" id="blend-tier" hidden></div>
+              <div class="config-head-main">
+                <h3 class="config-name" id="blend-name"><button class="config-rename" type="button" id="blend-rename" title="Rename"><span id="blend-title">Blend</span><svg class="config-rename-mark" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/></svg></button></h3>
+                <label class="sr-only" for="blend-name-input">Name</label>
+                <input class="config-name-input" id="blend-name-input" type="text" maxlength="80" autocomplete="off" spellcheck="false" hidden>
+                <dl class="installed-facts" id="blend-facts"></dl>
+              </div>
+            </header>
+            <div class="sec-cards">
+              <section class="panel sec-card" id="blend-plan" hidden>
+                <h2 id="blend-plan-heading" hidden>Plan if launched now</h2>
+                <div class="sec-card-body">
+                  <div id="blend-banner" hidden></div>
+                  <div class="blend-split" id="blend-split" hidden></div>
+                  <div class="blend-split-scale" id="blend-split-scale" hidden></div>
+                  <div class="blend-plan-rows" id="blend-plan-rows"></div>
+                  <div class="blend-out" id="blend-out" hidden></div>
+                </div>
+              </section>
+              <section class="panel sec-card blend-notes" id="blend-notes" hidden>
+                <h2>What the plan says</h2>
+                <div class="sec-card-body" id="blend-notes-list"></div>
+              </section>
+              <section class="panel sec-card blend-saved" id="blend-saved" hidden>
+                <h2>Saved in the registry</h2>
+                <div class="sec-card-body">
+                  <pre id="blend-saved-lines"></pre>
+                  <p class="blend-saved-hint">Layers, sizes and fit are worked out again every time this blend
+                    launches, so they follow the machines’ current state. Only these three lines are stored.</p>
+                </div>
+              </section>
+              <div class="blend-why" id="blend-why" role="status" hidden></div>
+              <div class="addform-actions" id="blend-actions" hidden>
+                <span class="addform-note" id="blend-note" role="status"></span>
+                <button class="btn" type="button" id="blend-cancel" hidden>Discard changes</button>
+                <button class="btn" type="button" id="blend-save" hidden>Save</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="subpanel" id="models-fetch" hidden>
+            <div class="dl-rambar" id="models-fetch-rambar" hidden></div>
+            <div id="models-fetch-list"></div>
+          </div>
+          <div class="fetchbar" id="models-fetch-bar" hidden></div>
+
+          <dialog id="hf-token-dialog" aria-labelledby="hf-token-title">
+            <div class="hf-token-title" id="hf-token-title">Hugging Face token</div>
+            <p class="hf-token-note">Add a token to download faster and pull private
+              repositories. It's stored on this machine, so you won't need to enter it
+              again.</p>
+            <div class="hf-token-field">
+              <label for="hf-token-value">Token</label>
+              <input id="hf-token-value" type="password" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="hf-token-actions">
+              <span class="hf-token-state" id="hf-token-state" role="status"></span>
+              <button class="btn" type="button" id="hf-token-cancel">Cancel</button>
+              <button class="btn btn-primary" type="button" id="hf-token-save" disabled>Save token</button>
+            </div>
+          </dialog>
+
+          <div class="subpanel" id="models-add" hidden>
+            <p class="subpanel-copy">
+              Scans the server's model folder for weight files that are not in
+              the registry yet. A file is only offered if it is a readable,
+              runnable GGUF inside that folder. A component (a vision
+              projector, an encoder, a draft that rides on a model) or a file
+              already registered is not offered; nothing is downloaded.
+            </p>
+            <div class="subpanel-body" id="models-scan-list">
+            </div>
+          </div>
+          <div class="subpanel" id="models-registration" hidden>
+            <h2 class="models-detail-heading">Register model</h2>
+            <p class="models-registration-file" id="add-selected-file"></p>
+            <form class="field-form sec-cards" id="models-add-form">
+              <label hidden><span>Model file</span><select id="add-model" required></select></label>
+              <section class="panel sec-card">
+                <label class="field-row wide" for="add-id">
+                  <span class="field-copy"><span class="field-head">Registry id</span><span class="field-hint" id="add-help-id">Lowercase letters, digits, dots, dashes and underscores</span></span>
+                  <span class="field-control"><input id="add-id" type="text" pattern="[a-z0-9][a-z0-9._-]*" maxlength="63" autocomplete="off" aria-describedby="add-help-id"></span>
+                </label>
+                <label class="field-row" for="add-ctx">
+                  <span class="field-copy"><span class="field-head">Context</span><span class="field-hint" id="add-help-ctx">Maximum tokens the model can hold in memory</span></span>
+                  <span class="field-control"><input id="add-ctx" type="number" min="1" step="1" aria-describedby="add-help-ctx"></span>
+                </label>
+                <label class="field-row toggle" for="add-warm">
+                  <input id="add-warm" type="checkbox" aria-describedby="add-help-warm">
+                  <span class="field-copy"><span class="field-head">Warm weights</span><span class="field-hint" id="add-help-warm">Preload weights into memory on load</span></span>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </section>
+              <div class="addform-actions">
+                <span class="addform-note" id="add-note"></span>
+                <button class="btn" type="button" id="add-cancel">Cancel</button>
+                <button class="btn btn-primary" type="submit" id="add-submit">Add to registry</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="models-table-panel" id="models-table-panel">
+            <table class="table" id="models-table">
+                <caption class="sr-only">Registered models</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Model</th>
+                    <th scope="col">Architecture</th>
+                    <th scope="col">Size</th>
+                    <th scope="col">Context</th>
+                    <th scope="col">State</th>
+                    <th scope="col"><span class="sr-only">Actions</span></th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+          </div>
+
+          <div class="empty-state" id="models-empty" hidden>
+            <h3 id="models-empty-title"></h3>
+            <p id="models-empty-line"></p>
+            <p id="models-empty-line2" hidden></p>
+            <button class="btn" id="models-empty-action" hidden></button>
+          </div>
+        </div>
+
+        <div class="panel" id="models-slices" hidden>
+          <div class="panel-head">
+            <h2>Cached slices</h2>
+          </div>
+          <div id="models-slices-list"></div>
+        </div>
+
+      </section>
+
+      <section class="view" id="view-topology">
+        <div class="topo-layout" id="topo-layout">
+          <div class="panel topo-main" id="topo-main">
+            <div class="panel-head">
+              <h2>Cluster</h2>
+              <button class="api-addr" type="button" id="api-addr" hidden>
+                <span class="api-addr-text" id="api-addr-text"></span>
+                <svg class="api-addr-icon" id="api-addr-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8h12v13H8zM16 8V3H3v13h5"/></svg>
+              </button>
+              <span class="panel-note" id="topo-note"></span>
+              <span class="reveal" id="topo-legend-wrap" data-reveal="legend">
+                <button class="reveal-btn" type="button" aria-label="What the map&#8217;s marks mean"
+                        aria-expanded="false"><svg class="reveal-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="4.75" r="1" fill="currentColor"/><path d="M8 7.5v4.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+                <span class="reveal-pop topo-legend" id="topo-legend" role="note"></span>
+              </span>
+              <button class="panel-head-action" type="button" id="topo-save-blend" hidden
+                      title="Name this plan and keep it as a deployment in the Blends list.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg>Save as blend
+              </button>
+              <button class="panel-head-action" type="button" id="topo-add-machines" hidden
+                      title="Install Jucee on another Mac of yours and add it to this cluster.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Add machines
+              </button>
+            </div>
+            <div class="topo-run" id="topo-run" hidden></div>
+            <div class="topo-plan" id="topo-plan"></div>
+            <div class="topo dot-field" id="topo">
+              <svg class="topo-graph" id="topo-graph" viewBox="0 0 640 300"
+                   preserveAspectRatio="xMidYMid meet" role="group"
+                   aria-label="Cluster topology graph"></svg>
+              <div class="topo-state" id="topo-state" hidden></div>
+            </div>
+          </div>
+          <aside class="panel topo-side" id="topo-side" aria-label="Machine detail"></aside>
+        </div>
+      </section>
+
+      <section class="view" id="view-metrics" hidden>
+        <div class="panel metrics-summary" id="metrics-summary">
+          <div class="panel-head" id="metrics-head">
+            <h2>Metrics</h2>
+            <div class="panel-actions" id="metrics-actions">
+              <div class="export-menu"><button class="btn btn-icon export-toggle" id="export" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="export-menu" aria-label="Export samples" title="Export"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M5 15v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg><svg class="model-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="export-list" id="export-menu" role="menu" hidden><button type="button" role="menuitem" data-format="csv">CSV</button><button type="button" role="menuitem" data-format="json">JSON</button></div></div>
+            </div>
+          </div>
+          <p class="view-status" id="metrics-status" hidden></p>
+          <div class="tiles" id="tiles"></div>
+
+          <div class="metrics-empty dot-field" id="metrics-empty" hidden>
+            <div class="empty-state">
+              <h3>See your metrics.</h3>
+              <p>Your metrics will appear once a model is loaded.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="metrics-body" id="metrics-body">
+
+        <div class="panel" id="metrics-chart-panel">
+          <div class="panel-head metrics-head">
+            <div class="seg" role="radiogroup" aria-label="Graph">
+              <button type="button" role="radio" id="view-prefill" aria-checked="true" tabindex="0">Prefill</button>
+              <button type="button" role="radio" id="view-decode" aria-checked="false" tabindex="-1">Decode</button>
+              <button type="button" role="radio" id="view-memory" aria-checked="false" tabindex="-1">Memory</button>
+            </div>
+            <div class="panel-actions">
+              <label id="measure-label">Show
+                <select id="measure">
+                  <option value="share">Time in prefill (%)</option>
+                  <option value="speed">Speed (tok/s)</option>
+                  <option value="duration">Duration (s)</option>
+                </select>
+              </label>
+              <label class="switch inline"><input type="checkbox" id="scale" checked><span class="switch-track" aria-hidden="true"></span><span class="switch-text">Log scale</span></label>
+            </div>
+          </div>
+          <div class="plot"><svg id="chart" viewBox="0 0 1200 320" role="group" aria-label="Measured values compared with the context size each request started with"></svg></div>
+          <div class="chart-foot" id="chart-foot" hidden><span id="chart-detail" role="status"></span></div>
+        </div>
+
+        <div class="panel" id="metrics-gpu-panel">
+          <div class="panel-head"><h2>Accelerator</h2><span class="panel-note" id="gpu-note"></span></div>
+          <div class="tiles tiles-3" id="gpu-tiles"></div>
+        </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-requests" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Requests</h2>
+            <span class="req-run" id="req-run" hidden></span>
+            <span class="panel-note" id="req-note"></span>
+            <div class="panel-actions">
+              <div class="filter-field">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M15.5 15.5L21 21"/></svg>
+                <label class="sr-only" for="search">Search requests</label>
+                <input id="search" type="search" autocomplete="off" spellcheck="false" aria-keyshortcuts="/" placeholder="Search requests">
+                <kbd aria-hidden="true">/</kbd>
+              </div>
+              <select id="req-client" aria-label="Client" hidden></select>
+              <label class="switch inline"><input type="checkbox" id="filter-errors"><span class="switch-track" aria-hidden="true"></span><span class="switch-text">Errors only</span></label>
+              <div class="export-menu"><button class="btn btn-icon export-toggle" id="req-export" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="req-export-menu" aria-label="Export visible requests" title="Export"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M5 15v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4"/></svg><svg class="model-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button><div class="export-list" id="req-export-menu" role="menu" hidden><button type="button" role="menuitem" data-format="csv">CSV</button><button type="button" role="menuitem" data-format="json">JSON</button></div></div>
+            </div>
+          </div>
+          <div class="table-wrap" tabindex="0" role="region" aria-labelledby="req-caption">
+            <table class="table wide" id="req-table">
+              <caption class="sr-only" id="req-caption">Recent requests, scrollable</caption>
+              <thead>
+                <tr id="req-head"></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+            <div class="empty" id="req-empty" hidden></div>
+          </div>
+          <div class="req-footer" id="req-footer" hidden><span id="req-count" role="status"></span><span>Times are local · Select a row for details</span></div>
+        </div>
+      </section>
+
+
+      <section class="view" id="view-logs" hidden>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Logs</h2>
+            <span class="panel-note" id="logs-note"></span>
+            <div class="logs-tools">
+              <button class="btn btn-icon" id="logs-copy" type="button" aria-label="Copy filtered raw logs" title="Copy filtered raw logs"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8h12v13H8zM16 8V3H3v13h5"/></svg></button>
+              <button class="btn btn-icon" id="logs-export" type="button" aria-label="Export filtered raw logs" title="Export filtered raw logs"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M5 16v5h14v-5"/></svg></button>
+            </div>
+            <div class="panel-actions logs-filters">
+              <span class="logs-search">
+                <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+                <label class="sr-only" for="logs-search">Search</label><input id="logs-search" type="search" autocomplete="off" placeholder="Search logs">
+              </span>
+              <label class="sr-only" for="logs-node">Machine</label>
+              <select id="logs-node" title="Machine"></select>
+              <label class="sr-only" for="logs-voice">Source</label>
+              <select id="logs-voice" title="Source">
+                <option value="all">All sources</option>
+                <option value="supervisor">jucee-supervisor</option>
+                <option value="model">ds4-server</option>
+              </select>
+              <label class="sr-only" for="logs-scope">Run</label>
+              <select id="logs-scope" title="Run"><option value="current">Current run</option><option value="all">All runs</option></select>
+              <label class="sr-only" for="logs-level">Level</label>
+              <select id="logs-level" title="Level"><option value="all">All levels</option><option value="warn">Warnings + errors</option><option value="error">Errors only</option></select>
+              <label class="logs-toggle"><input id="logs-wrap" type="checkbox" checked><span>Wrap</span></label>
+              <button class="logs-live" type="button" id="logs-follow" aria-pressed="true">Following</button>
+            </div>
+          </div>
+          <div class="logs-columns" aria-hidden="true"><span>Time</span><span>Source</span><span>Message</span></div>
+          <div class="code logs" id="logs-text" tabindex="0" role="region" aria-label="Server and model log"></div>
+          <div class="logs-footer"><span id="logs-count"></span><span id="logs-feedback" role="status"></span><button class="btn" id="logs-latest" type="button" hidden>Jump to latest</button></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-bench" hidden>
+        <div class="bench-home" id="bench-home">
+          <div class="bench-switch" id="bench-switch" role="group" aria-label="Benchmarks" hidden></div>
+          <div class="bench-top">
+            <div class="bench-cluster-slot" id="bench-cluster-slot"></div>
+            <div class="bench-side">
+              <section class="panel bench-card" id="bench-tests">
+                <div class="panel-head bench-card-head"><h2>Tests</h2><span class="bench-card-note" id="bench-tests-note"></span>
+                  <button class="btn bench-edit" type="button" id="bench-edit" aria-expanded="false" aria-controls="bench-editor">Customize</button></div>
+                <div class="bench-presets" id="bench-presets" role="group" aria-label="Test presets"></div>
+                <div class="bench-chips bench-asks" id="bench-asks" aria-label="What the tests ask"></div>
+                <div class="bench-editor" id="bench-editor" hidden>
+                  <div class="bench-sub" id="bench-perf">
+                    <h3 class="bench-sub-head" id="bench-lengths-label">Prompt lengths</h3>
+                    <div class="bench-chips" id="bench-lengths" role="group" aria-labelledby="bench-lengths-label"></div>
+                    <div class="bench-inline">
+                      <span class="bench-pair"><label for="bench-gen">Tokens generated</label><select id="bench-gen"></select></span>
+                      <span class="bench-pair"><label for="bench-repeats">Runs per length</label><select id="bench-repeats"></select></span>
+                      <span class="bench-pair"><label for="bench-at-once">Concurrent requests</label><select id="bench-at-once"></select></span>
+                    </div>
+                  </div>
+                  <div class="bench-sub" id="bench-intel">
+                    <h3 class="bench-sub-head">Question sets</h3>
+                    <div class="bench-sets" id="bench-sets"></div>
+                  </div>
+                  <div class="bench-sub" id="bench-scoring" hidden>
+                    <h3 class="bench-sub-head">Score sets</h3>
+                    <div class="bench-sets" id="bench-score-sets"></div>
+                  </div>
+                  <label class="bench-set bench-thinking" id="bench-thinking-row" for="bench-thinking">
+                    <span class="switch"><input id="bench-thinking" type="checkbox"><span class="switch-track" aria-hidden="true"></span></span>
+                    <span class="bench-set-name">Thinking</span>
+                    <span class="bench-card-note">reasons before it answers</span>
+                  </label>
+                </div>
+              </section>
+
+              <section class="panel bench-card" id="bench-latest" hidden>
+                <div class="panel-head bench-card-head"><h2>Latest result</h2><span class="bench-card-note" id="bench-latest-when"></span><span class="bench-legend" id="bench-latest-key" hidden><span><span class="bench-dot is-prose"></span>Prose</span><span><span class="bench-dot is-code"></span>Code</span></span>
+                  <button class="btn bench-open" type="button" id="bench-latest-open">Report</button></div>
+                <div class="bench-tiles" id="bench-tiles"></div>
+                <div class="bench-bars" id="bench-latest-bars"></div>
+              </section>
+
+              <section class="panel bench-card" id="bench-progress" hidden>
+                <div class="panel-head bench-card-head"><h2>Progress</h2><span class="bench-card-note" id="bench-progress-note"></span></div>
+                <div class="bench-steps" id="bench-steps"></div>
+                <dl class="bench-facts bench-live-thermals" id="bench-live-thermals" hidden></dl>
+              </section>
+              <section class="panel bench-card" id="bench-answers" hidden>
+                <div class="panel-head bench-card-head"><h2>Answers</h2><span class="bench-card-note" id="bench-answers-note"></span></div>
+                <div class="bench-qsets" id="bench-live-sets"></div>
+                <div class="bench-qlegend" id="bench-qlegend" aria-hidden="true"></div>
+              </section>
+            </div>
+          </div>
+
+          <section class="panel bench-card" id="bench-live-perf" hidden>
+            <div class="panel-head bench-card-head"><h2>Performance</h2><span class="bench-card-note" id="bench-live-perf-note"></span></div>
+            <div id="bench-live-table"></div>
+          </section>
+
+          <section class="panel bench-card" id="bench-history" hidden>
+            <div class="panel-head bench-card-head"><h2>History</h2><span class="bench-card-note" id="bench-history-note"></span><span class="bench-legend" id="bench-history-key" hidden><span><span class="bench-dot is-prose"></span>Prose</span><span><span class="bench-dot is-code"></span>Code</span></span>
+              <div class="bench-history-tools">
+                <div class="filter-field">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M15.5 15.5L21 21"/></svg>
+                  <label class="sr-only" for="bench-history-search">Search results</label>
+                  <input id="bench-history-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search results">
+                </div>
+                <select id="bench-history-ctx" aria-label="Context measured"></select>
+                <button class="btn bench-compare" type="button" id="bench-compare" disabled>Compare</button>
+              </div></div>
+            <div class="bench-picks" id="bench-history-picks" hidden></div>
+            <div class="table-wrap" id="bench-history-wrap">
+              <table class="table wide bench-results" id="bench-results-table">
+                <thead><tr id="bench-history-head"></tr></thead>
+                <tbody id="bench-history-body"></tbody>
+              </table>
+            </div>
+            <div class="bench-none dot-field" id="bench-history-none" hidden></div>
+            <div class="bench-pager" id="bench-history-pager" hidden>
+              <span class="bench-card-note" id="bench-history-range"></span>
+              <nav class="bench-pages" id="bench-history-pages" aria-label="History pages"></nav>
+            </div>
+          </section>
+
+          <div class="bench-runbar" id="bench-runbar">
+            <div class="bench-runbar-sum" id="bench-runbar-sum"></div>
+            <div class="bench-runbar-status" id="bench-runbar-status" role="status" aria-live="polite">
+              <div class="bench-runbar-words">
+                <b class="bench-runbar-head" id="bench-runbar-head"></b>
+                <span class="bench-runbar-detail" id="bench-runbar-detail"></span>
+              </div>
+              <span class="bench-runbar-mark" id="bench-runbar-mark" aria-hidden="true"></span>
+            </div>
+            <button class="btn btn-primary bench-runbar-go" type="button" id="bench-run">Run benchmark</button>
+            <button class="btn btn-stop bench-runbar-go" type="button" id="bench-stop" aria-label="Stop benchmark" title="Stop benchmark" hidden></button>
+            <div class="bench-runbar-edge" id="bench-runbar-edge" aria-hidden="true" hidden><span></span></div>
+          </div>
+        </div>
+
+        <div class="bench-report" id="bench-report" hidden>
+          <div class="bench-report-head">
+            <button class="btn btn-icon bench-back" type="button" id="bench-report-back" aria-label="Back to results" title="Back"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg></button>
+            <h2 id="bench-report-title"></h2>
+            <span class="bench-report-actions" id="bench-report-actions"></span>
+          </div>
+          <div class="bench-report-body" id="bench-report-body"></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-chat" hidden>
+        <div id="omp-chat" class="omp-chat" hidden>
+          <div class="omp-chat-terminal" id="omp-chat-terminal" aria-label="omp terminal"></div>
+        </div>
+        <div class="chat-layout">
+        <div class="panel chat">
+          <div class="panel-head"><h2>Chat</h2><span class="panel-note" id="chat-count"></span><button class="panel-head-action is-omp" type="button" id="chat-omp" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>Open project in omp</button><button class="btn btn-icon" type="button" id="chat-clear"
+                  aria-label="Clear the conversation" title="Clear the conversation"></button></div>
+          <div class="chat-status" id="chat-status"><span class="chat-note" id="chat-note" role="status"></span></div>
+          <div class="chat-log" id="chat-log" role="log" aria-label="Conversation" aria-live="polite" tabindex="0"></div>
+          <form class="chat-form" id="chat-form">
+            <label class="sr-only" for="chat-input">Message</label>
+            <textarea id="chat-input" rows="3" placeholder="Ask a question or paste something to work on…" aria-describedby="chat-keys"></textarea>
+            <div class="chat-image" id="chat-image" hidden>
+              <img id="chat-image-thumb" alt="">
+              <span class="chat-image-meta" id="chat-image-meta"></span>
+              <button class="btn btn-icon" type="button" id="chat-image-clear" aria-label="Remove the image" title="Remove the image"></button>
+            </div>
+            <div class="chat-actions">
+              <button class="btn btn-icon" type="button" id="chat-attach" aria-label="Attach an image" title="Attach an image"></button>
+              <input type="file" id="chat-image-file" accept="image/png,image/jpeg,image/webp" hidden>
+              <span id="chat-keys">Press Enter to send · Shift + Enter for a new line</span>
+              <button class="btn btn-primary" type="submit" id="chat-send" aria-label="Send" title="Send"></button>
+              <button class="btn btn-stop" type="button" id="chat-stop" aria-label="Stop" title="Stop" hidden></button>
+            </div>
+          </form>
+        </div>
+        <aside class="panel chat-side" id="chat-side" aria-label="The model this conversation talks to">
+          <div class="panel-head"><h2>Talking to</h2><span class="panel-note" id="chat-run-state"></span></div>
+          <div class="chat-side-section chat-choose" id="chat-target-wrap" hidden>
+            <label class="sr-only" for="chat-target">Model to talk to</label>
+            <select id="chat-target"></select>
+          </div>
+          <div class="chat-side-section" id="chat-run-block"><h3 id="chat-run-model">No model running</h3><span class="chat-run-mode" id="chat-run-mode"></span></div>
+          <div class="chat-participants" id="chat-health-block" hidden><div class="side-label">Macs</div><p class="chat-side-note" id="chat-run-note"></p><ul id="chat-machines" aria-label="Macs serving this model" tabindex="0"></ul></div>
+          <div class="chat-side-section" id="chat-request-block" hidden><span class="side-label">Last request</span><dl class="kv"><div class="kv-pair"><dt>Status</dt><dd id="chat-request-status"></dd></div><div class="kv-pair"><dt>Prompt</dt><dd id="chat-request-prompt"></dd></div><div class="kv-pair"><dt>Answer</dt><dd id="chat-request-response"></dd></div><div class="kv-pair"><dt>Speed</dt><dd id="chat-request-speed"></dd></div></dl></div>
+          <div class="chat-side-section" id="chat-context-block" hidden><div class="usage-row"><span class="usage-name">Context</span><span class="usage-value" id="chat-context-used"></span></div><div class="usage-bar"><i id="chat-context-fill"></i></div></div>
+        </aside>
+        </div>
+      </section>
+
+    </main>
+    </div>
+  </div>
+</div>
+
+<dialog id="blend-dialog" aria-labelledby="blend-dialog-title">
+  <div class="blend-dialog-title" id="blend-dialog-title">Save blend</div>
+  <p class="blend-dialog-note">Names this plan as a deployment you can
+    launch from the Blends list.</p>
+  <div class="blend-dialog-field">
+    <label for="blend-dialog-name">Name</label>
+    <input id="blend-dialog-name" type="text" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="blend-dialog-actions">
+    <span class="blend-dialog-state" id="blend-dialog-state" role="status"></span>
+    <button class="btn" type="button" id="blend-dialog-cancel">Cancel</button>
+    <button class="btn btn-primary" type="button" id="blend-dialog-save" disabled>Save</button>
+  </div>
+</dialog>
+
+<dialog id="remove-model-dialog" aria-labelledby="remove-model-title">
+  <div class="remove-model-head">
+    <div class="remove-model-title" id="remove-model-title">Remove from the registry</div>
+    <p class="remove-model-note" id="remove-model-note"><b>Remove</b> takes it out of the registry and
+      keeps every file. <b>Delete</b> also erases the checked files from disk.</p>
+  </div>
+  <div class="remove-model-files" id="remove-model-files" hidden>
+    <div class="remove-model-group" id="remove-model-own-head" hidden>
+      <span>Files only this model uses</span>
+      <label class="remove-model-all" id="remove-model-all-wrap" hidden>
+        <input type="checkbox" id="remove-model-all"> Select all</label>
+    </div>
+    <div id="remove-model-own"></div>
+    <div class="remove-model-group" id="remove-model-kept-head" hidden>
+      <span>Shared with other models (kept)</span></div>
+    <div id="remove-model-kept"></div>
+  </div>
+  <div class="remove-model-actions">
+    <button class="btn" type="button" id="remove-model-cancel">Cancel</button>
+    <button class="btn" type="button" id="remove-model-row">Remove</button>
+    <button class="btn btn-danger" type="button" id="remove-model-files-go" hidden></button>
+  </div>
+</dialog>
+
+<dialog id="pull-weights-dialog" aria-labelledby="pull-weights-title">
+  <div class="remove-model-head">
+    <div class="remove-model-title" id="pull-weights-title">Copy and launch?</div>
+    <p class="remove-model-note" id="pull-weights-note"></p>
+  </div>
+  <div class="remove-model-actions">
+    <button class="btn" type="button" id="pull-weights-cancel">Cancel</button>
+    <button class="btn btn-primary" type="button" id="pull-weights-go">Copy and launch</button>
+  </div>
+</dialog>
+
+<dialog id="add-machines-dialog" aria-labelledby="add-machines-title" tabindex="-1">
+  <div class="remove-model-head add-machines-head">
+    <div class="remove-model-title" id="add-machines-title">Add machines</div>
+    <button class="btn btn-icon add-machines-x" type="button" id="add-machines-close" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <p class="remove-model-note" id="add-machines-note"></p>
+    <p class="add-machines-how" id="add-machines-how" hidden></p>
+  </div>
+  <div class="add-machines-wait" id="add-machines-wait" role="status" hidden>
+    <img class="wait-mark add-machines-mark" src="jucee-bounce.svg" alt=""><span id="add-machines-wait-text"></span>
+  </div>
+  <div class="add-machines-list" id="add-machines-list"></div>
+  <p class="add-machines-key" id="add-machines-key"></p>
+  <form class="add-machines-login" id="add-machines-login" hidden>
+    <label>Mac login <input type="text" id="add-machines-user" autocomplete="username" spellcheck="false"></label>
+    <label>Mac login password <input type="password" id="add-machines-password" autocomplete="current-password"></label>
+    <details class="add-machines-hostkey-wrap" id="add-machines-hostkey-wrap">
+      <summary>SSH host key</summary>
+      <p class="add-machines-hostkey" id="add-machines-hostkey"></p>
+    </details>
+  </form>
+  <ol class="add-machines-steps" id="add-machines-steps" hidden></ol>
+  <p class="add-machines-after" id="add-machines-after" hidden>Other devices on your network will now need this cluster’s API key to open Jucee.</p>
+  <div class="remove-model-actions add-machines-foot">
+    <button class="btn" type="button" id="add-machines-back" hidden>Back</button>
+    <span class="add-machines-other" id="add-machines-other" hidden></span>
+    <button class="btn btn-primary" type="button" id="add-machines-airdrop" hidden>Send Jucee by AirDrop</button>
+    <button class="btn btn-primary" type="button" id="add-machines-go" hidden></button>
+  </div>
+</dialog>
+
+<dialog id="setup-dialog" aria-labelledby="setup-title" tabindex="-1">
+  <div class="setup-top">
+    <ol class="setup-dots" id="setup-dots" aria-hidden="true"></ol>
+    <button class="btn btn-icon setup-x" type="button" id="setup-close" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+  </div>
+  <div class="setup-body" id="setup-body"></div>
+  <div class="remove-model-actions setup-foot" id="setup-foot"></div>
+</dialog>
+
+<dialog id="login-dialog" aria-labelledby="login-title">
+  <div class="remove-model-head">
+    <div class="remove-model-title" id="login-title">Log in</div>
+    <p class="remove-model-note">This Jucee is part of a cluster. Its API key is under API key in the Cluster
+      panel of Jucee on any of your Macs.</p>
+  </div>
+  <form class="add-machines-login" id="login-form">
+    <label>API key <input type="password" id="login-key" autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off"></label>
+    <label class="login-remember"><input type="checkbox" id="login-remember" checked> Remember this browser</label>
+    <p class="login-error" id="login-error" hidden></p>
+  </form>
+  <div class="remove-model-actions">
+    <button class="btn" type="button" id="login-back" hidden>Back to this Mac</button>
+    <button class="btn btn-primary" type="submit" form="login-form" id="login-go">Log in</button>
+  </div>
+</dialog>
+
+
+<template id="tpl-glyph">
+  <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"></svg>
+</template>
+
+</body>
+</html>

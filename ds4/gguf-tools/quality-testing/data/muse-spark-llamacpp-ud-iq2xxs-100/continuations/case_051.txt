@@ -1,0 +1,1 @@
+ to=self<|message|>User asks in Italian: Why small differences in logits can change a greedy continuation? Need to explain greedy decoding, argmax, sensitivity to small logit differences, temperature, softmax, etc. Probably discuss logits, softmax, argmax, tie-breaking, floating point, etc. Explain that greedy picks max logit,

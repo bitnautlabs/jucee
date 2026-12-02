@@ -1,0 +1,396 @@
+ds4: Metal device Apple M5 Max, 128.00 GiB RAM
+ds4: Metal 4 tensor API enabled for Tensor kernels
+ds4: drift-patch flags hc_stable=on norm_unify=on kv_raw_f32=off rope_exp2_log2=off math_safe=off tensor_matmul=on
+ds4: Metal model views created in 2.607 ms, residency requested in 11292.974 ms, warmup 3.846 ms (mapped 90916.81 MiB from offset 9.07 MiB)
+ds4: Metal mapped mmaped model as 2 overlapping shared buffers
+ds4: metal backend initialized for graph diagnostics
+ds4: memory: KV 0.09 GiB (raw 0.00 + compressed 0.09) + buffers 2.93 GiB + resident model 88.79 GiB = 91.81 GiB planned
+ds4: memory detail: ctx=8192 prefill_cap=2048 raw_kv_rows=0 compressed_kv_rows=8192 backend=metal
+0928 23:26:38 ds4-server: context buffers 3093.91 MiB (ctx=8192, backend=metal, prefill_chunk=2048, raw_kv_rows=0, compressed_kv_rows=8192)
+ds4: GLM session ctx=8192 (model max=1048576); prefill/work cap=4096; dense attention limit=2051
+ds4: GLM graph using compact DSA KV only; expanded full-attention KV cache is skipped
+ds4: GLM graph allocating compact DSA cache: rows=8192 logical_ctx=8192 kv_layers=45 indexer_layers=11 f16 0.09 GiB
+ds4: GLM compact indexed prefill chunk=2048 score_rows=2048 score_scratch=16.00 MiB
+0928 23:26:38 ds4-server: listening on http://127.0.0.1:18080
+0928 23:27:02 ds4-server: chat ctx=0..38:38 prompt start
+0928 23:27:02 ds4-server: chat ctx=0..38:38 prefill chunk 38/38 (100.0%) chunk=0.00 t/s avg=82.47 t/s 0.461s
+0928 23:27:02 ds4-server: chat ctx=0..38:38 prompt done 0.461s
+0928 23:27:02 ds4-server: chat ctx=0..38:38 TTFT(first generated token)=0.461s | draft/scorer=0.000s | GLM native target prefill=0.461s | first target token=0.000s | other=0.000s | prompt raw=38 evaluated=38
+0928 23:27:04 ds4-server: chat ctx=38..88:50 gen=50 decoding chunk=30.77 t/s avg=30.77 t/s 1.625s
+0928 23:27:06 ds4-server: chat ctx=88..138:50 gen=100 decoding chunk=28.10 t/s avg=29.37 t/s 3.404s
+0928 23:27:07 ds4-server: chat ctx=138..166:28 gen=128 decoding chunk=28.25 t/s avg=29.12 t/s 4.395s
+0928 23:27:07 ds4-server: chat ctx=0..38:38 gen=128 finish=length 4.856s
+0928 23:27:07 ds4-server: live kv cache miss live=166 prompt=22 common=3 vision=match reason=token-mismatch
+0928 23:27:07 ds4-server: chat ctx=0..22:22 prompt start
+0928 23:27:07 ds4-server: chat ctx=0..22:22 prefill chunk 22/22 (100.0%) chunk=0.00 t/s avg=57.28 t/s 0.384s
+0928 23:27:07 ds4-server: chat ctx=0..22:22 prompt done 0.384s
+0928 23:27:07 ds4-server: chat ctx=0..22:22 TTFT(first generated token)=0.384s | draft/scorer=0.000s | GLM native target prefill=0.384s | first target token=0.000s | other=0.000s | prompt raw=22 evaluated=22
+0928 23:27:09 ds4-server: chat ctx=22..72:50 gen=50 decoding chunk=29.73 t/s avg=29.73 t/s 1.682s
+0928 23:27:11 ds4-server: chat ctx=72..122:50 gen=100 decoding chunk=28.85 t/s avg=29.29 t/s 3.415s
+0928 23:27:12 ds4-server: chat ctx=122..150:28 gen=128 decoding chunk=28.52 t/s avg=29.11 t/s 4.397s
+0928 23:27:12 ds4-server: chat ctx=0..22:22 gen=128 finish=length 4.781s
+0928 23:27:12 ds4-server: live kv cache miss live=150 prompt=43 common=3 vision=match reason=token-mismatch
+0928 23:27:12 ds4-server: chat ctx=0..43:43 prompt start
+0928 23:27:12 ds4-server: chat ctx=0..43:43 prefill chunk 43/43 (100.0%) chunk=0.00 t/s avg=62.83 t/s 0.684s
+0928 23:27:12 ds4-server: chat ctx=0..43:43 prompt done 0.684s
+0928 23:27:12 ds4-server: chat ctx=0..43:43 TTFT(first generated token)=0.685s | draft/scorer=0.000s | GLM native target prefill=0.684s | first target token=0.000s | other=0.000s | prompt raw=43 evaluated=43
+0928 23:27:14 ds4-server: chat ctx=43..93:50 gen=50 decoding chunk=30.79 t/s avg=30.79 t/s 1.624s
+0928 23:27:16 ds4-server: chat ctx=93..143:50 gen=100 decoding chunk=29.26 t/s avg=30.01 t/s 3.332s
+0928 23:27:17 ds4-server: chat ctx=143..171:28 gen=128 decoding chunk=28.79 t/s avg=29.73 t/s 4.305s
+0928 23:27:17 ds4-server: chat ctx=0..43:43 gen=128 finish=length 4.990s
+0928 23:27:17 ds4-server: live kv cache miss live=171 prompt=67 common=3 vision=match reason=token-mismatch
+0928 23:27:17 ds4-server: chat ctx=0..67:67 prompt start
+0928 23:27:17 ds4-server: chat ctx=0..67:67 prefill chunk 67/67 (100.0%) chunk=0.00 t/s avg=77.08 t/s 0.869s
+0928 23:27:17 ds4-server: chat ctx=0..67:67 prompt done 0.869s
+0928 23:27:17 ds4-server: chat ctx=0..67:67 TTFT(first generated token)=0.870s | draft/scorer=0.000s | GLM native target prefill=0.869s | first target token=0.000s | other=0.000s | prompt raw=67 evaluated=67
+0928 23:27:19 ds4-server: chat ctx=67..117:50 gen=50 decoding chunk=31.23 t/s avg=31.23 t/s 1.601s
+0928 23:27:21 ds4-server: chat ctx=117..167:50 gen=100 decoding chunk=29.89 t/s avg=30.55 t/s 3.274s
+0928 23:27:22 ds4-server: chat ctx=167..195:28 gen=128 decoding chunk=29.26 t/s avg=30.26 t/s 4.231s
+0928 23:27:22 ds4-server: chat ctx=0..67:67 gen=128 finish=length 5.100s
+0928 23:27:22 ds4-server: live kv cache miss live=195 prompt=2590 common=3 vision=match reason=token-mismatch
+0928 23:27:22 ds4-server: chat ctx=0..2590:2590 prompt start
+0928 23:27:27 ds4-server: chat ctx=0..2590:2590 prefill chunk 2048/2590 (79.1%) chunk=0.00 t/s avg=370.57 t/s 5.527s
+0928 23:27:30 ds4-server: chat ctx=0..2590:2590 prefill chunk 2590/2590 (100.0%) chunk=215.40 t/s avg=322.03 t/s 8.043s
+0928 23:27:30 ds4-server: chat ctx=0..2590:2590 prompt done 8.043s
+0928 23:27:30 ds4-server: chat ctx=0..2590:2590 TTFT(first generated token)=8.046s | draft/scorer=0.000s | GLM native target prefill=8.043s | first target token=0.000s | other=0.003s | prompt raw=2590 evaluated=2590
+0928 23:27:31 ds4-server: chat ctx=2590..2640:50 gen=50 decoding chunk=28.29 t/s avg=28.29 t/s 1.768s
+0928 23:27:33 ds4-server: chat ctx=2640..2690:50 gen=100 decoding chunk=25.63 t/s avg=26.89 t/s 3.718s
+0928 23:27:35 ds4-server: chat ctx=2690..2718:28 gen=128 decoding chunk=24.74 t/s avg=26.39 t/s 4.850s
+0928 23:27:35 ds4-server: chat ctx=0..2590:2590 gen=128 finish=length 12.893s
+0928 23:27:35 ds4-server: live kv cache miss live=2718 prompt=2574 common=2555 vision=match reason=token-mismatch
+0928 23:27:35 ds4-server: chat ctx=0..2574:2574 prompt start
+0928 23:27:40 ds4-server: chat ctx=0..2574:2574 prefill chunk 2048/2574 (79.6%) chunk=0.00 t/s avg=365.21 t/s 5.608s
+0928 23:27:43 ds4-server: chat ctx=0..2574:2574 prefill chunk 2574/2574 (100.0%) chunk=211.99 t/s avg=318.21 t/s 8.089s
+0928 23:27:43 ds4-server: chat ctx=0..2574:2574 prompt done 8.089s
+0928 23:27:43 ds4-server: chat ctx=0..2574:2574 TTFT(first generated token)=8.093s | draft/scorer=0.000s | GLM native target prefill=8.089s | first target token=0.001s | other=0.003s | prompt raw=2574 evaluated=2574
+0928 23:27:44 ds4-server: chat ctx=2574..2624:50 gen=50 decoding chunk=28.11 t/s avg=28.11 t/s 1.779s
+0928 23:27:46 ds4-server: chat ctx=2624..2674:50 gen=100 decoding chunk=26.34 t/s avg=27.20 t/s 3.677s
+0928 23:27:47 ds4-server: chat ctx=2674..2702:28 gen=128 decoding chunk=25.35 t/s avg=26.77 t/s 4.782s
+0928 23:27:47 ds4-server: chat ctx=0..2574:2574 gen=128 finish=length 12.871s
+0928 23:27:47 ds4-server: live kv cache miss live=2702 prompt=2595 common=2555 vision=match reason=token-mismatch
+0928 23:27:47 ds4-server: chat ctx=0..2595:2595 prompt start
+0928 23:27:53 ds4-server: chat ctx=0..2595:2595 prefill chunk 2048/2595 (78.9%) chunk=0.00 t/s avg=360.70 t/s 5.678s
+0928 23:27:56 ds4-server: chat ctx=0..2595:2595 prefill chunk 2595/2595 (100.0%) chunk=205.06 t/s avg=310.95 t/s 8.345s
+0928 23:27:56 ds4-server: chat ctx=0..2595:2595 prompt done 8.345s
+0928 23:27:56 ds4-server: chat ctx=0..2595:2595 TTFT(first generated token)=8.348s | draft/scorer=0.000s | GLM native target prefill=8.345s | first target token=0.000s | other=0.003s | prompt raw=2595 evaluated=2595
+0928 23:27:57 ds4-server: chat ctx=2595..2645:50 gen=50 decoding chunk=28.38 t/s avg=28.38 t/s 1.762s
+0928 23:27:59 ds4-server: chat ctx=2645..2695:50 gen=100 decoding chunk=26.00 t/s avg=27.14 t/s 3.685s
+0928 23:28:00 ds4-server: chat ctx=2695..2723:28 gen=128 decoding chunk=26.04 t/s avg=26.89 t/s 4.760s
+0928 23:28:00 ds4-server: chat ctx=0..2595:2595 gen=128 finish=length 13.106s
+0928 23:28:00 ds4-server: live kv cache miss live=2723 prompt=2619 common=2555 vision=match reason=token-mismatch
+0928 23:28:00 ds4-server: chat ctx=0..2619:2619 prompt start
+0928 23:28:06 ds4-server: chat ctx=0..2619:2619 prefill chunk 2048/2619 (78.2%) chunk=0.00 t/s avg=366.69 t/s 5.585s
+0928 23:28:09 ds4-server: chat ctx=0..2619:2619 prefill chunk 2619/2619 (100.0%) chunk=207.47 t/s avg=314.13 t/s 8.337s
+0928 23:28:09 ds4-server: chat ctx=0..2619:2619 prompt done 8.337s
+0928 23:28:09 ds4-server: chat ctx=0..2619:2619 TTFT(first generated token)=8.341s | draft/scorer=0.000s | GLM native target prefill=8.337s | first target token=0.000s | other=0.003s | prompt raw=2619 evaluated=2619
+0928 23:28:11 ds4-server: chat ctx=2619..2669:50 gen=50 decoding chunk=28.49 t/s avg=28.49 t/s 1.755s
+0928 23:28:13 ds4-server: chat ctx=2669..2719:50 gen=100 decoding chunk=25.62 t/s avg=26.98 t/s 3.707s
+0928 23:28:14 ds4-server: chat ctx=2719..2747:28 gen=128 decoding chunk=25.94 t/s avg=26.74 t/s 4.786s
+0928 23:28:14 ds4-server: chat ctx=0..2619:2619 gen=128 finish=length 13.124s
+0928 23:28:14 ds4-server: live kv cache miss live=2747 prompt=38 common=3 vision=match reason=token-mismatch
+0928 23:28:14 ds4-server: chat ctx=0..38:38 prompt start
+0928 23:28:14 ds4-server: chat ctx=0..38:38 prefill chunk 38/38 (100.0%) chunk=0.00 t/s avg=56.62 t/s 0.671s
+0928 23:28:14 ds4-server: chat ctx=0..38:38 prompt done 0.671s
+0928 23:28:14 ds4-server: chat ctx=0..38:38 TTFT(first generated token)=0.672s | draft/scorer=0.000s | GLM native target prefill=0.671s | first target token=0.000s | other=0.000s | prompt raw=38 evaluated=38
+0928 23:28:16 ds4-server: chat ctx=38..88:50 gen=50 decoding chunk=31.43 t/s avg=31.43 t/s 1.591s
+0928 23:28:18 ds4-server: chat ctx=88..138:50 gen=100 decoding chunk=28.97 t/s avg=30.15 t/s 3.317s
+0928 23:28:19 ds4-server: chat ctx=138..166:28 gen=128 decoding chunk=29.48 t/s avg=30.00 t/s 4.267s
+0928 23:28:19 ds4-server: chat ctx=0..38:38 gen=128 finish=length 4.938s
+0928 23:28:19 ds4-server: live kv cache miss live=166 prompt=22 common=3 vision=match reason=token-mismatch
+0928 23:28:19 ds4-server: chat ctx=0..22:22 prompt start
+0928 23:28:19 ds4-server: chat ctx=0..22:22 prefill chunk 22/22 (100.0%) chunk=0.00 t/s avg=57.80 t/s 0.381s
+0928 23:28:19 ds4-server: chat ctx=0..22:22 prompt done 0.381s
+0928 23:28:19 ds4-server: chat ctx=0..22:22 TTFT(first generated token)=0.381s | draft/scorer=0.000s | GLM native target prefill=0.381s | first target token=0.000s | other=0.000s | prompt raw=22 evaluated=22
+0928 23:28:21 ds4-server: chat ctx=22..72:50 gen=50 decoding chunk=31.03 t/s avg=31.03 t/s 1.611s
+0928 23:28:22 ds4-server: chat ctx=72..122:50 gen=100 decoding chunk=29.17 t/s avg=30.07 t/s 3.325s
+0928 23:28:23 ds4-server: chat ctx=122..150:28 gen=128 decoding chunk=29.64 t/s avg=29.98 t/s 4.270s
+0928 23:28:23 ds4-server: chat ctx=0..22:22 gen=128 finish=length 4.651s
+0928 23:28:23 ds4-server: live kv cache miss live=150 prompt=43 common=3 vision=match reason=token-mismatch
+0928 23:28:23 ds4-server: chat ctx=0..43:43 prompt start
+0928 23:28:24 ds4-server: chat ctx=0..43:43 prefill chunk 43/43 (100.0%) chunk=0.00 t/s avg=63.11 t/s 0.681s
+0928 23:28:24 ds4-server: chat ctx=0..43:43 prompt done 0.681s
+0928 23:28:24 ds4-server: chat ctx=0..43:43 TTFT(first generated token)=0.682s | draft/scorer=0.000s | GLM native target prefill=0.681s | first target token=0.000s | other=0.000s | prompt raw=43 evaluated=43
+0928 23:28:25 ds4-server: chat ctx=43..93:50 gen=50 decoding chunk=31.76 t/s avg=31.76 t/s 1.574s
+0928 23:28:27 ds4-server: chat ctx=93..143:50 gen=100 decoding chunk=29.70 t/s avg=30.69 t/s 3.258s
+0928 23:28:28 ds4-server: chat ctx=143..171:28 gen=128 decoding chunk=29.60 t/s avg=30.45 t/s 4.204s
+0928 23:28:28 ds4-server: chat ctx=0..43:43 gen=128 finish=length 4.885s
+0928 23:28:28 ds4-server: live kv cache miss live=171 prompt=67 common=3 vision=match reason=token-mismatch
+0928 23:28:28 ds4-server: chat ctx=0..67:67 prompt start
+0928 23:28:29 ds4-server: chat ctx=0..67:67 prefill chunk 67/67 (100.0%) chunk=0.00 t/s avg=76.98 t/s 0.870s
+0928 23:28:29 ds4-server: chat ctx=0..67:67 prompt done 0.870s
+0928 23:28:29 ds4-server: chat ctx=0..67:67 TTFT(first generated token)=0.871s | draft/scorer=0.000s | GLM native target prefill=0.870s | first target token=0.000s | other=0.000s | prompt raw=67 evaluated=67
+0928 23:28:31 ds4-server: chat ctx=67..117:50 gen=50 decoding chunk=31.71 t/s avg=31.71 t/s 1.577s
+0928 23:28:32 ds4-server: chat ctx=117..167:50 gen=100 decoding chunk=29.83 t/s avg=30.74 t/s 3.253s
+0928 23:28:33 ds4-server: chat ctx=167..195:28 gen=128 decoding chunk=28.96 t/s avg=30.33 t/s 4.220s
+0928 23:28:33 ds4-server: chat ctx=0..67:67 gen=128 finish=length 5.090s
+0928 23:28:33 ds4-server: live kv cache miss live=195 prompt=2590 common=3 vision=match reason=token-mismatch
+0928 23:28:33 ds4-server: chat ctx=0..2590:2590 prompt start
+0928 23:28:39 ds4-server: chat ctx=0..2590:2590 prefill chunk 2048/2590 (79.1%) chunk=0.00 t/s avg=348.69 t/s 5.873s
+0928 23:28:42 ds4-server: chat ctx=0..2590:2590 prefill chunk 2590/2590 (100.0%) chunk=210.08 t/s avg=306.39 t/s 8.453s
+0928 23:28:42 ds4-server: chat ctx=0..2590:2590 prompt done 8.453s
+0928 23:28:42 ds4-server: chat ctx=0..2590:2590 TTFT(first generated token)=8.455s | draft/scorer=0.000s | GLM native target prefill=8.453s | first target token=0.000s | other=0.002s | prompt raw=2590 evaluated=2590
+0928 23:28:43 ds4-server: chat ctx=2590..2640:50 gen=50 decoding chunk=28.00 t/s avg=28.00 t/s 1.785s
+0928 23:28:45 ds4-server: chat ctx=2640..2690:50 gen=100 decoding chunk=26.24 t/s avg=27.09 t/s 3.691s
+0928 23:28:46 ds4-server: chat ctx=2690..2718:28 gen=128 decoding chunk=25.85 t/s avg=26.81 t/s 4.774s
+0928 23:28:46 ds4-server: chat ctx=0..2590:2590 gen=128 finish=length 13.227s
+0928 23:28:46 ds4-server: live kv cache miss live=2718 prompt=2574 common=2555 vision=match reason=token-mismatch
+0928 23:28:46 ds4-server: chat ctx=0..2574:2574 prompt start
+0928 23:28:52 ds4-server: chat ctx=0..2574:2574 prefill chunk 2048/2574 (79.6%) chunk=0.00 t/s avg=365.63 t/s 5.601s
+0928 23:28:55 ds4-server: chat ctx=0..2574:2574 prefill chunk 2574/2574 (100.0%) chunk=206.39 t/s avg=315.83 t/s 8.150s
+0928 23:28:55 ds4-server: chat ctx=0..2574:2574 prompt done 8.150s
+0928 23:28:55 ds4-server: chat ctx=0..2574:2574 TTFT(first generated token)=8.152s | draft/scorer=0.000s | GLM native target prefill=8.150s | first target token=0.000s | other=0.002s | prompt raw=2574 evaluated=2574
+0928 23:28:56 ds4-server: chat ctx=2574..2624:50 gen=50 decoding chunk=28.01 t/s avg=28.01 t/s 1.785s
+0928 23:28:58 ds4-server: chat ctx=2624..2674:50 gen=100 decoding chunk=26.32 t/s avg=27.14 t/s 3.685s
+0928 23:28:59 ds4-server: chat ctx=2674..2702:28 gen=128 decoding chunk=22.76 t/s avg=26.04 t/s 4.915s
+0928 23:28:59 ds4-server: chat ctx=0..2574:2574 gen=128 finish=length 13.065s
+0928 23:28:59 ds4-server: live kv cache miss live=2702 prompt=2595 common=2555 vision=match reason=token-mismatch
+0928 23:28:59 ds4-server: chat ctx=0..2595:2595 prompt start
+0928 23:29:06 ds4-server: chat ctx=0..2595:2595 prefill chunk 2048/2595 (78.9%) chunk=0.00 t/s avg=331.38 t/s 6.180s
+0928 23:29:08 ds4-server: chat ctx=0..2595:2595 prefill chunk 2595/2595 (100.0%) chunk=197.94 t/s avg=290.15 t/s 8.944s
+0928 23:29:08 ds4-server: chat ctx=0..2595:2595 prompt done 8.944s
+0928 23:29:08 ds4-server: chat ctx=0..2595:2595 TTFT(first generated token)=8.946s | draft/scorer=0.000s | GLM native target prefill=8.944s | first target token=0.000s | other=0.002s | prompt raw=2595 evaluated=2595
+0928 23:29:10 ds4-server: chat ctx=2595..2645:50 gen=50 decoding chunk=27.82 t/s avg=27.82 t/s 1.797s
+0928 23:29:12 ds4-server: chat ctx=2645..2695:50 gen=100 decoding chunk=25.36 t/s avg=26.53 t/s 3.769s
+0928 23:29:13 ds4-server: chat ctx=2695..2723:28 gen=128 decoding chunk=24.83 t/s avg=26.14 t/s 4.896s
+0928 23:29:13 ds4-server: chat ctx=0..2595:2595 gen=128 finish=length 13.840s
+0928 23:29:13 ds4-server: live kv cache miss live=2723 prompt=2619 common=2555 vision=match reason=token-mismatch
+0928 23:29:13 ds4-server: chat ctx=0..2619:2619 prompt start
+0928 23:29:19 ds4-server: chat ctx=0..2619:2619 prefill chunk 2048/2619 (78.2%) chunk=0.00 t/s avg=353.95 t/s 5.786s
+0928 23:29:22 ds4-server: chat ctx=0..2619:2619 prefill chunk 2619/2619 (100.0%) chunk=200.56 t/s avg=303.37 t/s 8.633s
+0928 23:29:22 ds4-server: chat ctx=0..2619:2619 prompt done 8.633s
+0928 23:29:22 ds4-server: chat ctx=0..2619:2619 TTFT(first generated token)=8.635s | draft/scorer=0.000s | GLM native target prefill=8.633s | first target token=0.000s | other=0.002s | prompt raw=2619 evaluated=2619
+0928 23:29:24 ds4-server: chat ctx=2619..2669:50 gen=50 decoding chunk=27.62 t/s avg=27.62 t/s 1.810s
+0928 23:29:26 ds4-server: chat ctx=2669..2719:50 gen=100 decoding chunk=25.09 t/s avg=26.30 t/s 3.803s
+0928 23:29:27 ds4-server: chat ctx=2719..2747:28 gen=128 decoding chunk=24.53 t/s avg=25.89 t/s 4.944s
+0928 23:29:27 ds4-server: chat ctx=0..2619:2619 gen=128 finish=length 13.577s
+0928 23:29:27 ds4-server: GLM live prefix rewind from 2747 to 2618 requires rebuild
+0928 23:29:27 ds4-server: live kv cache miss live=2747 prompt=2619 common=2619 vision=match reason=token-mismatch
+0928 23:29:27 ds4-server: chat ctx=0..2619:2619 prompt start
+0928 23:29:33 ds4-server: chat ctx=0..2619:2619 prefill chunk 2048/2619 (78.2%) chunk=0.00 t/s avg=337.17 t/s 6.074s
+0928 23:29:36 ds4-server: chat ctx=0..2619:2619 prefill chunk 2619/2619 (100.0%) chunk=189.27 t/s avg=288.09 t/s 9.091s
+0928 23:29:36 ds4-server: chat ctx=0..2619:2619 prompt done 9.091s
+0928 23:29:36 ds4-server: chat ctx=0..2619:2619 TTFT(first generated token)=9.093s | draft/scorer=0.000s | GLM native target prefill=9.091s | first target token=0.000s | other=0.002s | prompt raw=2619 evaluated=2619
+0928 23:29:38 ds4-server: chat ctx=2619..2669:50 gen=50 decoding chunk=28.02 t/s avg=28.02 t/s 1.785s
+0928 23:29:40 ds4-server: chat ctx=2669..2719:50 gen=100 decoding chunk=24.30 t/s avg=26.03 t/s 3.842s
+0928 23:29:41 ds4-server: chat ctx=2719..2747:28 gen=128 decoding chunk=24.48 t/s avg=25.67 t/s 4.986s
+0928 23:29:41 ds4-server: chat ctx=0..2619:2619 gen=128 finish=length 14.077s
+0928 23:29:41 ds4-server: live kv cache miss live=2747 prompt=2595 common=2555 vision=match reason=token-mismatch
+0928 23:29:41 ds4-server: chat ctx=0..2595:2595 prompt start
+0928 23:29:47 ds4-server: chat ctx=0..2595:2595 prefill chunk 2048/2595 (78.9%) chunk=0.00 t/s avg=343.14 t/s 5.968s
+0928 23:29:50 ds4-server: chat ctx=0..2595:2595 prefill chunk 2595/2595 (100.0%) chunk=192.79 t/s avg=294.69 t/s 8.806s
+0928 23:29:50 ds4-server: chat ctx=0..2595:2595 prompt done 8.806s
+0928 23:29:50 ds4-server: chat ctx=0..2595:2595 TTFT(first generated token)=8.808s | draft/scorer=0.000s | GLM native target prefill=8.806s | first target token=0.000s | other=0.002s | prompt raw=2595 evaluated=2595
+0928 23:29:52 ds4-server: chat ctx=2595..2645:50 gen=50 decoding chunk=26.66 t/s avg=26.66 t/s 1.875s
+0928 23:29:54 ds4-server: chat ctx=2645..2695:50 gen=100 decoding chunk=24.46 t/s avg=25.51 t/s 3.919s
+0928 23:29:55 ds4-server: chat ctx=2695..2723:28 gen=128 decoding chunk=24.50 t/s avg=25.29 t/s 5.062s
+0928 23:29:55 ds4-server: chat ctx=0..2595:2595 gen=128 finish=length 13.868s
+0928 23:29:55 ds4-server: live kv cache miss live=2723 prompt=2574 common=2555 vision=match reason=token-mismatch
+0928 23:29:55 ds4-server: chat ctx=0..2574:2574 prompt start
+0928 23:30:01 ds4-server: chat ctx=0..2574:2574 prefill chunk 2048/2574 (79.6%) chunk=0.00 t/s avg=349.00 t/s 5.868s
+0928 23:30:03 ds4-server: chat ctx=0..2574:2574 prefill chunk 2574/2574 (100.0%) chunk=193.85 t/s avg=299.95 t/s 8.582s
+0928 23:30:03 ds4-server: chat ctx=0..2574:2574 prompt done 8.582s
+0928 23:30:03 ds4-server: chat ctx=0..2574:2574 TTFT(first generated token)=8.584s | draft/scorer=0.000s | GLM native target prefill=8.582s | first target token=0.000s | other=0.002s | prompt raw=2574 evaluated=2574
+0928 23:30:05 ds4-server: chat ctx=2574..2624:50 gen=50 decoding chunk=27.30 t/s avg=27.30 t/s 1.831s
+0928 23:30:07 ds4-server: chat ctx=2624..2674:50 gen=100 decoding chunk=23.90 t/s avg=25.49 t/s 3.924s
+0928 23:30:08 ds4-server: chat ctx=2674..2702:28 gen=128 decoding chunk=24.61 t/s avg=25.29 t/s 5.061s
+0928 23:30:08 ds4-server: chat ctx=0..2574:2574 gen=128 finish=length 13.643s
+0928 23:30:08 ds4-server: live kv cache miss live=2702 prompt=2590 common=2555 vision=match reason=token-mismatch
+0928 23:30:08 ds4-server: chat ctx=0..2590:2590 prompt start
+0928 23:30:14 ds4-server: chat ctx=0..2590:2590 prefill chunk 2048/2590 (79.1%) chunk=0.00 t/s avg=345.45 t/s 5.928s
+0928 23:30:17 ds4-server: chat ctx=0..2590:2590 prefill chunk 2590/2590 (100.0%) chunk=191.04 t/s avg=295.47 t/s 8.766s
+0928 23:30:17 ds4-server: chat ctx=0..2590:2590 prompt done 8.766s
+0928 23:30:17 ds4-server: chat ctx=0..2590:2590 TTFT(first generated token)=8.768s | draft/scorer=0.000s | GLM native target prefill=8.766s | first target token=0.000s | other=0.002s | prompt raw=2590 evaluated=2590
+0928 23:30:19 ds4-server: chat ctx=2590..2640:50 gen=50 decoding chunk=27.17 t/s avg=27.17 t/s 1.840s
+0928 23:30:21 ds4-server: chat ctx=2640..2690:50 gen=100 decoding chunk=23.89 t/s avg=25.43 t/s 3.933s
+0928 23:30:22 ds4-server: chat ctx=2690..2718:28 gen=128 decoding chunk=24.59 t/s avg=25.24 t/s 5.072s
+0928 23:30:22 ds4-server: chat ctx=0..2590:2590 gen=128 finish=length 13.837s
+0928 23:30:22 ds4-server: live kv cache miss live=2718 prompt=67 common=3 vision=match reason=token-mismatch
+0928 23:30:22 ds4-server: chat ctx=0..67:67 prompt start
+0928 23:30:23 ds4-server: chat ctx=0..67:67 prefill chunk 67/67 (100.0%) chunk=0.00 t/s avg=74.68 t/s 0.897s
+0928 23:30:23 ds4-server: chat ctx=0..67:67 prompt done 0.897s
+0928 23:30:23 ds4-server: chat ctx=0..67:67 TTFT(first generated token)=0.898s | draft/scorer=0.000s | GLM native target prefill=0.897s | first target token=0.000s | other=0.000s | prompt raw=67 evaluated=67
+0928 23:30:25 ds4-server: chat ctx=67..117:50 gen=50 decoding chunk=29.92 t/s avg=29.92 t/s 1.671s
+0928 23:30:27 ds4-server: chat ctx=117..167:50 gen=100 decoding chunk=27.96 t/s avg=28.90 t/s 3.460s
+0928 23:30:28 ds4-server: chat ctx=167..195:28 gen=128 decoding chunk=27.46 t/s avg=28.57 t/s 4.480s
+0928 23:30:28 ds4-server: chat ctx=0..67:67 gen=128 finish=length 5.377s
+0928 23:30:28 ds4-server: live kv cache miss live=195 prompt=43 common=3 vision=match reason=token-mismatch
+0928 23:30:28 ds4-server: chat ctx=0..43:43 prompt start
+0928 23:30:28 ds4-server: chat ctx=0..43:43 prefill chunk 43/43 (100.0%) chunk=0.00 t/s avg=59.60 t/s 0.722s
+0928 23:30:28 ds4-server: chat ctx=0..43:43 prompt done 0.722s
+0928 23:30:28 ds4-server: chat ctx=0..43:43 TTFT(first generated token)=0.722s | draft/scorer=0.000s | GLM native target prefill=0.722s | first target token=0.000s | other=0.000s | prompt raw=43 evaluated=43
+0928 23:30:30 ds4-server: chat ctx=43..93:50 gen=50 decoding chunk=29.67 t/s avg=29.67 t/s 1.685s
+0928 23:30:32 ds4-server: chat ctx=93..143:50 gen=100 decoding chunk=27.89 t/s avg=28.75 t/s 3.478s
+0928 23:30:33 ds4-server: chat ctx=143..171:28 gen=128 decoding chunk=27.61 t/s avg=28.49 t/s 4.492s
+0928 23:30:33 ds4-server: chat ctx=0..43:43 gen=128 finish=length 5.214s
+0928 23:30:33 ds4-server: live kv cache miss live=171 prompt=22 common=3 vision=match reason=token-mismatch
+0928 23:30:33 ds4-server: chat ctx=0..22:22 prompt start
+0928 23:30:33 ds4-server: chat ctx=0..22:22 prefill chunk 22/22 (100.0%) chunk=0.00 t/s avg=53.27 t/s 0.413s
+0928 23:30:33 ds4-server: chat ctx=0..22:22 prompt done 0.413s
+0928 23:30:33 ds4-server: chat ctx=0..22:22 TTFT(first generated token)=0.413s | draft/scorer=0.000s | GLM native target prefill=0.413s | first target token=0.000s | other=0.000s | prompt raw=22 evaluated=22
+0928 23:30:35 ds4-server: chat ctx=22..72:50 gen=50 decoding chunk=28.95 t/s avg=28.95 t/s 1.727s
+0928 23:30:37 ds4-server: chat ctx=72..122:50 gen=100 decoding chunk=27.92 t/s avg=28.42 t/s 3.518s
+0928 23:30:38 ds4-server: chat ctx=122..150:28 gen=128 decoding chunk=27.55 t/s avg=28.23 t/s 4.535s
+0928 23:30:38 ds4-server: chat ctx=0..22:22 gen=128 finish=length 4.948s
+0928 23:30:38 ds4-server: live kv cache miss live=150 prompt=38 common=3 vision=match reason=token-mismatch
+0928 23:30:38 ds4-server: chat ctx=0..38:38 prompt start
+0928 23:30:39 ds4-server: chat ctx=0..38:38 prefill chunk 38/38 (100.0%) chunk=0.00 t/s avg=52.48 t/s 0.724s
+0928 23:30:39 ds4-server: chat ctx=0..38:38 prompt done 0.724s
+0928 23:30:39 ds4-server: chat ctx=0..38:38 TTFT(first generated token)=0.725s | draft/scorer=0.000s | GLM native target prefill=0.724s | first target token=0.001s | other=0.000s | prompt raw=38 evaluated=38
+0928 23:30:40 ds4-server: chat ctx=38..88:50 gen=50 decoding chunk=29.68 t/s avg=29.68 t/s 1.685s
+0928 23:30:42 ds4-server: chat ctx=88..138:50 gen=100 decoding chunk=27.71 t/s avg=28.66 t/s 3.489s
+0928 23:30:43 ds4-server: chat ctx=138..166:28 gen=128 decoding chunk=27.66 t/s avg=28.44 t/s 4.501s
+0928 23:30:43 ds4-server: chat ctx=0..38:38 gen=128 finish=length 5.226s
+0928 23:30:43 ds4-server: GLM live prefix rewind from 166 to 37 requires rebuild
+0928 23:30:43 ds4-server: live kv cache miss live=166 prompt=38 common=38 vision=match reason=token-mismatch
+0928 23:30:43 ds4-server: chat ctx=0..38:38 prompt start
+0928 23:30:44 ds4-server: chat ctx=0..38:38 prefill chunk 38/38 (100.0%) chunk=0.00 t/s avg=47.98 t/s 0.792s
+0928 23:30:44 ds4-server: chat ctx=0..38:38 prompt done 0.792s
+0928 23:30:44 ds4-server: chat ctx=0..38:38 TTFT(first generated token)=0.792s | draft/scorer=0.000s | GLM native target prefill=0.792s | first target token=0.000s | other=0.000s | prompt raw=38 evaluated=38
+0928 23:30:46 ds4-server: chat ctx=38..88:50 gen=50 decoding chunk=29.46 t/s avg=29.46 t/s 1.697s
+0928 23:30:47 ds4-server: chat ctx=88..138:50 gen=100 decoding chunk=27.73 t/s avg=28.57 t/s 3.500s
+0928 23:30:48 ds4-server: chat ctx=138..166:28 gen=128 decoding chunk=27.78 t/s avg=28.39 t/s 4.508s
+0928 23:30:48 ds4-server: chat ctx=0..38:38 gen=128 finish=length 5.300s
+0928 23:30:48 ds4-server: live kv cache miss live=166 prompt=22 common=3 vision=match reason=token-mismatch
+0928 23:30:48 ds4-server: chat ctx=0..22:22 prompt start
+0928 23:30:49 ds4-server: chat ctx=0..22:22 prefill chunk 22/22 (100.0%) chunk=0.00 t/s avg=52.91 t/s 0.416s
+0928 23:30:49 ds4-server: chat ctx=0..22:22 prompt done 0.416s
+0928 23:30:49 ds4-server: chat ctx=0..22:22 TTFT(first generated token)=0.416s | draft/scorer=0.000s | GLM native target prefill=0.416s | first target token=0.000s | other=0.000s | prompt raw=22 evaluated=22
+0928 23:30:51 ds4-server: chat ctx=22..72:50 gen=50 decoding chunk=28.73 t/s avg=28.73 t/s 1.741s
+0928 23:30:52 ds4-server: chat ctx=72..122:50 gen=100 decoding chunk=27.75 t/s avg=28.23 t/s 3.542s
+0928 23:30:53 ds4-server: chat ctx=122..150:28 gen=128 decoding chunk=27.86 t/s avg=28.15 t/s 4.547s
+0928 23:30:53 ds4-server: chat ctx=0..22:22 gen=128 finish=length 4.963s
+0928 23:30:53 ds4-server: live kv cache miss live=150 prompt=43 common=3 vision=match reason=token-mismatch
+0928 23:30:53 ds4-server: chat ctx=0..43:43 prompt start
+0928 23:30:54 ds4-server: chat ctx=0..43:43 prefill chunk 43/43 (100.0%) chunk=0.00 t/s avg=57.80 t/s 0.744s
+0928 23:30:54 ds4-server: chat ctx=0..43:43 prompt done 0.744s
+0928 23:30:54 ds4-server: chat ctx=0..43:43 TTFT(first generated token)=0.744s | draft/scorer=0.000s | GLM native target prefill=0.744s | first target token=0.000s | other=0.000s | prompt raw=43 evaluated=43
+0928 23:30:56 ds4-server: chat ctx=43..93:50 gen=50 decoding chunk=29.31 t/s avg=29.31 t/s 1.706s
+0928 23:30:58 ds4-server: chat ctx=93..143:50 gen=100 decoding chunk=27.97 t/s avg=28.62 t/s 3.494s
+0928 23:30:59 ds4-server: chat ctx=143..171:28 gen=128 decoding chunk=27.54 t/s avg=28.38 t/s 4.510s
+0928 23:30:59 ds4-server: chat ctx=0..43:43 gen=128 finish=length 5.254s
+0928 23:30:59 ds4-server: live kv cache miss live=171 prompt=67 common=3 vision=match reason=token-mismatch
+0928 23:30:59 ds4-server: chat ctx=0..67:67 prompt start
+0928 23:31:00 ds4-server: chat ctx=0..67:67 prefill chunk 67/67 (100.0%) chunk=0.00 t/s avg=71.37 t/s 0.939s
+0928 23:31:00 ds4-server: chat ctx=0..67:67 prompt done 0.939s
+0928 23:31:00 ds4-server: chat ctx=0..67:67 TTFT(first generated token)=0.939s | draft/scorer=0.000s | GLM native target prefill=0.939s | first target token=0.000s | other=0.000s | prompt raw=67 evaluated=67
+0928 23:31:01 ds4-server: chat ctx=67..117:50 gen=50 decoding chunk=30.21 t/s avg=30.21 t/s 1.655s
+0928 23:31:03 ds4-server: chat ctx=117..167:50 gen=100 decoding chunk=27.99 t/s avg=29.06 t/s 3.442s
+0928 23:31:04 ds4-server: chat ctx=167..195:28 gen=128 decoding chunk=27.19 t/s avg=28.63 t/s 4.472s
+0928 23:31:04 ds4-server: chat ctx=0..67:67 gen=128 finish=length 5.411s
+0928 23:31:04 ds4-server: live kv cache miss live=195 prompt=2590 common=3 vision=match reason=token-mismatch
+0928 23:31:04 ds4-server: chat ctx=0..2590:2590 prompt start
+0928 23:31:10 ds4-server: chat ctx=0..2590:2590 prefill chunk 2048/2590 (79.1%) chunk=0.00 t/s avg=342.10 t/s 5.987s
+0928 23:31:13 ds4-server: chat ctx=0..2590:2590 prefill chunk 2590/2590 (100.0%) chunk=195.59 t/s avg=295.74 t/s 8.758s
+0928 23:31:13 ds4-server: chat ctx=0..2590:2590 prompt done 8.758s
+0928 23:31:13 ds4-server: chat ctx=0..2590:2590 TTFT(first generated token)=8.761s | draft/scorer=0.000s | GLM native target prefill=8.758s | first target token=0.000s | other=0.003s | prompt raw=2590 evaluated=2590
+0928 23:31:15 ds4-server: chat ctx=2590..2640:50 gen=50 decoding chunk=26.99 t/s avg=26.99 t/s 1.852s
+0928 23:31:17 ds4-server: chat ctx=2640..2690:50 gen=100 decoding chunk=24.06 t/s avg=25.44 t/s 3.930s
+0928 23:31:18 ds4-server: chat ctx=2690..2718:28 gen=128 decoding chunk=24.13 t/s avg=25.15 t/s 5.090s
+0928 23:31:18 ds4-server: chat ctx=0..2590:2590 gen=128 finish=length 13.848s
+0928 23:31:18 ds4-server: live kv cache miss live=2718 prompt=2574 common=2555 vision=match reason=token-mismatch
+0928 23:31:18 ds4-server: chat ctx=0..2574:2574 prompt start
+0928 23:31:24 ds4-server: chat ctx=0..2574:2574 prefill chunk 2048/2574 (79.6%) chunk=0.00 t/s avg=344.97 t/s 5.937s
+0928 23:31:27 ds4-server: chat ctx=0..2574:2574 prefill chunk 2574/2574 (100.0%) chunk=195.18 t/s avg=298.21 t/s 8.632s
+0928 23:31:27 ds4-server: chat ctx=0..2574:2574 prompt done 8.632s
+0928 23:31:27 ds4-server: chat ctx=0..2574:2574 TTFT(first generated token)=8.634s | draft/scorer=0.000s | GLM native target prefill=8.632s | first target token=0.000s | other=0.002s | prompt raw=2574 evaluated=2574
+0928 23:31:28 ds4-server: chat ctx=2574..2624:50 gen=50 decoding chunk=27.03 t/s avg=27.03 t/s 1.850s
+0928 23:31:30 ds4-server: chat ctx=2624..2674:50 gen=100 decoding chunk=23.67 t/s avg=25.24 t/s 3.963s
+0928 23:31:32 ds4-server: chat ctx=2674..2702:28 gen=128 decoding chunk=24.06 t/s avg=24.97 t/s 5.126s
+0928 23:31:32 ds4-server: chat ctx=0..2574:2574 gen=128 finish=length 13.758s
+0928 23:31:32 ds4-server: live kv cache miss live=2702 prompt=2595 common=2555 vision=match reason=token-mismatch
+0928 23:31:32 ds4-server: chat ctx=0..2595:2595 prompt start
+0928 23:31:38 ds4-server: chat ctx=0..2595:2595 prefill chunk 2048/2595 (78.9%) chunk=0.00 t/s avg=343.18 t/s 5.968s
+0928 23:31:40 ds4-server: chat ctx=0..2595:2595 prefill chunk 2595/2595 (100.0%) chunk=190.29 t/s avg=293.47 t/s 8.842s
+0928 23:31:40 ds4-server: chat ctx=0..2595:2595 prompt done 8.842s
+0928 23:31:40 ds4-server: chat ctx=0..2595:2595 TTFT(first generated token)=8.845s | draft/scorer=0.000s | GLM native target prefill=8.842s | first target token=0.000s | other=0.002s | prompt raw=2595 evaluated=2595
+0928 23:31:42 ds4-server: chat ctx=2595..2645:50 gen=50 decoding chunk=27.19 t/s avg=27.19 t/s 1.839s
+0928 23:31:44 ds4-server: chat ctx=2645..2695:50 gen=100 decoding chunk=23.97 t/s avg=25.48 t/s 3.925s
+0928 23:31:46 ds4-server: chat ctx=2695..2723:28 gen=128 decoding chunk=24.25 t/s avg=25.20 t/s 5.080s
+0928 23:31:46 ds4-server: chat ctx=0..2595:2595 gen=128 finish=length 13.922s
+0928 23:31:46 ds4-server: live kv cache miss live=2723 prompt=2619 common=2555 vision=match reason=token-mismatch
+0928 23:31:46 ds4-server: chat ctx=0..2619:2619 prompt start
+0928 23:31:51 ds4-server: chat ctx=0..2619:2619 prefill chunk 2048/2619 (78.2%) chunk=0.00 t/s avg=345.71 t/s 5.924s
+0928 23:31:54 ds4-server: chat ctx=0..2619:2619 prefill chunk 2619/2619 (100.0%) chunk=193.83 t/s avg=295.27 t/s 8.870s
+0928 23:31:54 ds4-server: chat ctx=0..2619:2619 prompt done 8.870s
+0928 23:31:54 ds4-server: chat ctx=0..2619:2619 TTFT(first generated token)=8.873s | draft/scorer=0.000s | GLM native target prefill=8.870s | first target token=0.000s | other=0.003s | prompt raw=2619 evaluated=2619
+0928 23:31:56 ds4-server: chat ctx=2619..2669:50 gen=50 decoding chunk=27.08 t/s avg=27.08 t/s 1.847s
+0928 23:31:58 ds4-server: chat ctx=2669..2719:50 gen=100 decoding chunk=23.99 t/s avg=25.44 t/s 3.931s
+0928 23:32:00 ds4-server: chat ctx=2719..2747:28 gen=128 decoding chunk=24.23 t/s avg=25.16 t/s 5.087s
+0928 23:32:00 ds4-server: chat ctx=0..2619:2619 gen=128 finish=length 13.957s
+0928 23:32:00 ds4-server: GLM live prefix rewind from 2747 to 2618 requires rebuild
+0928 23:32:00 ds4-server: live kv cache miss live=2747 prompt=2619 common=2619 vision=match reason=token-mismatch
+0928 23:32:00 ds4-server: chat ctx=0..2619:2619 prompt start
+0928 23:32:05 ds4-server: chat ctx=0..2619:2619 prefill chunk 2048/2619 (78.2%) chunk=0.00 t/s avg=345.97 t/s 5.920s
+0928 23:32:08 ds4-server: chat ctx=0..2619:2619 prefill chunk 2619/2619 (100.0%) chunk=195.16 t/s avg=296.08 t/s 8.845s
+0928 23:32:08 ds4-server: chat ctx=0..2619:2619 prompt done 8.845s
+0928 23:32:08 ds4-server: chat ctx=0..2619:2619 TTFT(first generated token)=8.848s | draft/scorer=0.000s | GLM native target prefill=8.845s | first target token=0.000s | other=0.002s | prompt raw=2619 evaluated=2619
+0928 23:32:10 ds4-server: chat ctx=2619..2669:50 gen=50 decoding chunk=27.06 t/s avg=27.06 t/s 1.848s
+0928 23:32:12 ds4-server: chat ctx=2669..2719:50 gen=100 decoding chunk=23.85 t/s avg=25.35 t/s 3.944s
+0928 23:32:13 ds4-server: chat ctx=2719..2747:28 gen=128 decoding chunk=24.10 t/s avg=25.07 t/s 5.106s
+0928 23:32:13 ds4-server: chat ctx=0..2619:2619 gen=128 finish=length 13.952s
+0928 23:32:13 ds4-server: live kv cache miss live=2747 prompt=2595 common=2555 vision=match reason=token-mismatch
+0928 23:32:13 ds4-server: chat ctx=0..2595:2595 prompt start
+0928 23:32:19 ds4-server: chat ctx=0..2595:2595 prefill chunk 2048/2595 (78.9%) chunk=0.00 t/s avg=341.18 t/s 6.003s
+0928 23:32:22 ds4-server: chat ctx=0..2595:2595 prefill chunk 2595/2595 (100.0%) chunk=191.40 t/s avg=292.87 t/s 8.861s
+0928 23:32:22 ds4-server: chat ctx=0..2595:2595 prompt done 8.861s
+0928 23:32:22 ds4-server: chat ctx=0..2595:2595 TTFT(first generated token)=8.863s | draft/scorer=0.000s | GLM native target prefill=8.861s | first target token=0.000s | other=0.002s | prompt raw=2595 evaluated=2595
+0928 23:32:24 ds4-server: chat ctx=2595..2645:50 gen=50 decoding chunk=27.24 t/s avg=27.24 t/s 1.836s
+0928 23:32:26 ds4-server: chat ctx=2645..2695:50 gen=100 decoding chunk=23.73 t/s avg=25.36 t/s 3.943s
+0928 23:32:27 ds4-server: chat ctx=2695..2723:28 gen=128 decoding chunk=24.25 t/s avg=25.11 t/s 5.098s
+0928 23:32:27 ds4-server: chat ctx=0..2595:2595 gen=128 finish=length 13.958s
+0928 23:32:27 ds4-server: live kv cache miss live=2723 prompt=2574 common=2555 vision=match reason=token-mismatch
+0928 23:32:27 ds4-server: chat ctx=0..2574:2574 prompt start
+0928 23:32:34 ds4-server: chat ctx=0..2574:2574 prefill chunk 2048/2574 (79.6%) chunk=0.00 t/s avg=334.30 t/s 6.126s
+0928 23:32:36 ds4-server: chat ctx=0..2574:2574 prefill chunk 2574/2574 (100.0%) chunk=192.35 t/s avg=290.49 t/s 8.861s
+0928 23:32:36 ds4-server: chat ctx=0..2574:2574 prompt done 8.861s
+0928 23:32:36 ds4-server: chat ctx=0..2574:2574 TTFT(first generated token)=8.863s | draft/scorer=0.000s | GLM native target prefill=8.861s | first target token=0.000s | other=0.002s | prompt raw=2574 evaluated=2574
+0928 23:32:38 ds4-server: chat ctx=2574..2624:50 gen=50 decoding chunk=27.05 t/s avg=27.05 t/s 1.848s
+0928 23:32:40 ds4-server: chat ctx=2624..2674:50 gen=100 decoding chunk=23.83 t/s avg=25.34 t/s 3.946s
+0928 23:32:41 ds4-server: chat ctx=2674..2702:28 gen=128 decoding chunk=24.46 t/s avg=25.14 t/s 5.091s
+0928 23:32:41 ds4-server: chat ctx=0..2574:2574 gen=128 finish=length 13.952s
+0928 23:32:41 ds4-server: live kv cache miss live=2702 prompt=2590 common=2555 vision=match reason=token-mismatch
+0928 23:32:41 ds4-server: chat ctx=0..2590:2590 prompt start
+0928 23:32:47 ds4-server: chat ctx=0..2590:2590 prefill chunk 2048/2590 (79.1%) chunk=0.00 t/s avg=347.80 t/s 5.889s
+0928 23:32:50 ds4-server: chat ctx=0..2590:2590 prefill chunk 2590/2590 (100.0%) chunk=194.69 t/s avg=298.65 t/s 8.672s
+0928 23:32:50 ds4-server: chat ctx=0..2590:2590 prompt done 8.672s
+0928 23:32:50 ds4-server: chat ctx=0..2590:2590 TTFT(first generated token)=8.675s | draft/scorer=0.000s | GLM native target prefill=8.672s | first target token=0.000s | other=0.002s | prompt raw=2590 evaluated=2590
+0928 23:32:52 ds4-server: chat ctx=2590..2640:50 gen=50 decoding chunk=27.22 t/s avg=27.22 t/s 1.837s
+0928 23:32:54 ds4-server: chat ctx=2640..2690:50 gen=100 decoding chunk=24.02 t/s avg=25.52 t/s 3.918s
+0928 23:32:55 ds4-server: chat ctx=2690..2718:28 gen=128 decoding chunk=24.38 t/s avg=25.26 t/s 5.067s
+0928 23:32:55 ds4-server: chat ctx=0..2590:2590 gen=128 finish=length 13.739s
+0928 23:32:55 ds4-server: live kv cache miss live=2718 prompt=67 common=3 vision=match reason=token-mismatch
+0928 23:32:55 ds4-server: chat ctx=0..67:67 prompt start
+0928 23:32:56 ds4-server: chat ctx=0..67:67 prefill chunk 67/67 (100.0%) chunk=0.00 t/s avg=75.54 t/s 0.887s
+0928 23:32:56 ds4-server: chat ctx=0..67:67 prompt done 0.887s
+0928 23:32:56 ds4-server: chat ctx=0..67:67 TTFT(first generated token)=0.888s | draft/scorer=0.000s | GLM native target prefill=0.887s | first target token=0.000s | other=0.000s | prompt raw=67 evaluated=67
+0928 23:32:58 ds4-server: chat ctx=67..117:50 gen=50 decoding chunk=30.58 t/s avg=30.58 t/s 1.635s
+0928 23:32:59 ds4-server: chat ctx=117..167:50 gen=100 decoding chunk=27.92 t/s avg=29.19 t/s 3.426s
+0928 23:33:00 ds4-server: chat ctx=167..195:28 gen=128 decoding chunk=27.45 t/s avg=28.79 t/s 4.447s
+0928 23:33:00 ds4-server: chat ctx=0..67:67 gen=128 finish=length 5.334s
+0928 23:33:00 ds4-server: live kv cache miss live=195 prompt=43 common=3 vision=match reason=token-mismatch
+0928 23:33:00 ds4-server: chat ctx=0..43:43 prompt start
+0928 23:33:01 ds4-server: chat ctx=0..43:43 prefill chunk 43/43 (100.0%) chunk=0.00 t/s avg=57.36 t/s 0.750s
+0928 23:33:01 ds4-server: chat ctx=0..43:43 prompt done 0.750s
+0928 23:33:01 ds4-server: chat ctx=0..43:43 TTFT(first generated token)=0.750s | draft/scorer=0.000s | GLM native target prefill=0.750s | first target token=0.000s | other=0.000s | prompt raw=43 evaluated=43
+0928 23:33:03 ds4-server: chat ctx=43..93:50 gen=50 decoding chunk=29.76 t/s avg=29.76 t/s 1.680s
+0928 23:33:05 ds4-server: chat ctx=93..143:50 gen=100 decoding chunk=28.26 t/s avg=28.99 t/s 3.449s
+0928 23:33:06 ds4-server: chat ctx=143..171:28 gen=128 decoding chunk=27.67 t/s avg=28.69 t/s 4.461s
+0928 23:33:06 ds4-server: chat ctx=0..43:43 gen=128 finish=length 5.211s
+0928 23:33:06 ds4-server: live kv cache miss live=171 prompt=22 common=3 vision=match reason=token-mismatch
+0928 23:33:06 ds4-server: chat ctx=0..22:22 prompt start
+0928 23:33:06 ds4-server: chat ctx=0..22:22 prefill chunk 22/22 (100.0%) chunk=0.00 t/s avg=53.84 t/s 0.409s
+0928 23:33:06 ds4-server: chat ctx=0..22:22 prompt done 0.409s
+0928 23:33:06 ds4-server: chat ctx=0..22:22 TTFT(first generated token)=0.409s | draft/scorer=0.000s | GLM native target prefill=0.409s | first target token=0.000s | other=0.000s | prompt raw=22 evaluated=22
+0928 23:33:08 ds4-server: chat ctx=22..72:50 gen=50 decoding chunk=28.94 t/s avg=28.94 t/s 1.728s
+0928 23:33:10 ds4-server: chat ctx=72..122:50 gen=100 decoding chunk=27.56 t/s avg=28.23 t/s 3.543s
+0928 23:33:11 ds4-server: chat ctx=122..150:28 gen=128 decoding chunk=28.16 t/s avg=28.21 t/s 4.537s
+0928 23:33:11 ds4-server: chat ctx=0..22:22 gen=128 finish=length 4.946s
+0928 23:33:11 ds4-server: live kv cache miss live=150 prompt=38 common=3 vision=match reason=token-mismatch
+0928 23:33:11 ds4-server: chat ctx=0..38:38 prompt start
+0928 23:33:11 ds4-server: chat ctx=0..38:38 prefill chunk 38/38 (100.0%) chunk=0.00 t/s avg=51.79 t/s 0.734s
+0928 23:33:11 ds4-server: chat ctx=0..38:38 prompt done 0.734s
+0928 23:33:11 ds4-server: chat ctx=0..38:38 TTFT(first generated token)=0.734s | draft/scorer=0.000s | GLM native target prefill=0.734s | first target token=0.000s | other=0.000s | prompt raw=38 evaluated=38
+0928 23:33:13 ds4-server: chat ctx=38..88:50 gen=50 decoding chunk=29.27 t/s avg=29.27 t/s 1.708s
+0928 23:33:15 ds4-server: chat ctx=88..138:50 gen=100 decoding chunk=27.64 t/s avg=28.43 t/s 3.517s
+0928 23:33:16 ds4-server: chat ctx=138..166:28 gen=128 decoding chunk=27.51 t/s avg=28.22 t/s 4.535s
+0928 23:33:16 ds4-server: chat ctx=0..38:38 gen=128 finish=length 5.269s

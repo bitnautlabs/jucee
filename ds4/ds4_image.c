@@ -1,0 +1,1317 @@
+#include "ds4_image.h"
+#include "ds4_sha256.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define JPEG_IMPLEMENTATION
+#define PNG_IMPLEMENTATION
+#include "third_party/iris/jpeg.h"
+#include "third_party/iris/png.h"
+
+#if defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#endif
+
+static void ds4_image_error(char *error, size_t cap, const char *message) {
+    if (!error || cap == 0) return;
+    snprintf(error, cap, "%s", message);
+}
+
+static uint16_t ds4_exif_u16(const uint8_t *p, int little) {
+    return little ? (uint16_t)(p[0] | (p[1] << 8))
+                  : (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static uint32_t ds4_exif_u32(const uint8_t *p, int little) {
+    if (little) {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    }
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int ds4_jpeg_orientation(const uint8_t *data, size_t len) {
+    size_t pos = 2;
+    while (pos + 4 <= len && data[pos] == 0xff) {
+        uint8_t marker = data[pos + 1];
+        pos += 2;
+        if (marker == 0xd8 || (marker >= 0xd0 && marker <= 0xd9)) continue;
+        if (pos + 2 > len) break;
+        size_t segment = ((size_t)data[pos] << 8) | data[pos + 1];
+        if (segment < 2 || segment > len - pos) break;
+        if (marker == 0xe1 && segment >= 14 &&
+            memcmp(data + pos + 2, "Exif\0\0", 6) == 0) {
+            const uint8_t *tiff = data + pos + 8;
+            size_t tiff_len = segment - 8;
+            if (tiff_len < 8) break;
+            int little = tiff[0] == 'I' && tiff[1] == 'I';
+            int big = tiff[0] == 'M' && tiff[1] == 'M';
+            if ((!little && !big) || ds4_exif_u16(tiff + 2, little) != 42) break;
+            uint32_t ifd = ds4_exif_u32(tiff + 4, little);
+            if (ifd > tiff_len || tiff_len - ifd < 2) break;
+            uint16_t count = ds4_exif_u16(tiff + ifd, little);
+            size_t entries = (size_t)count * 12;
+            if (entries > tiff_len - ifd - 2) break;
+            for (uint16_t i = 0; i < count; i++) {
+                const uint8_t *entry = tiff + ifd + 2 + (size_t)i * 12;
+                if (ds4_exif_u16(entry, little) == 0x0112 &&
+                    ds4_exif_u16(entry + 2, little) == 3 &&
+                    ds4_exif_u32(entry + 4, little) == 1) {
+                    int orientation = ds4_exif_u16(entry + 8, little);
+                    return orientation >= 1 && orientation <= 8 ? orientation : 1;
+                }
+            }
+        }
+        if (marker == 0xda) break;
+        pos += segment;
+    }
+    return 1;
+}
+
+static int ds4_oriented_rgb(
+        ds4_image *out,
+        const uint8_t *pixels,
+        uint32_t width,
+        uint32_t height,
+        uint32_t channels,
+        int orientation) {
+    uint32_t out_width = orientation >= 5 ? height : width;
+    uint32_t out_height = orientation >= 5 ? width : height;
+    size_t bytes = (size_t)out_width * out_height * 3;
+    uint8_t *rgb = malloc(bytes);
+    if (!rgb) return 0;
+
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            uint32_t ox = x, oy = y;
+            switch (orientation) {
+                case 2: ox = width - 1 - x; break;
+                case 3: ox = width - 1 - x; oy = height - 1 - y; break;
+                case 4: oy = height - 1 - y; break;
+                case 5: ox = y; oy = x; break;
+                case 6: ox = height - 1 - y; oy = x; break;
+                case 7: ox = height - 1 - y; oy = width - 1 - x; break;
+                case 8: ox = y; oy = width - 1 - x; break;
+                default: break;
+            }
+            const uint8_t *src = pixels + ((size_t)y * width + x) * channels;
+            uint8_t *dst = rgb + ((size_t)oy * out_width + ox) * 3;
+            if (channels < 3) {
+                dst[0] = dst[1] = dst[2] = src[0];
+            } else {
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+            }
+        }
+    }
+
+    out->width = out_width;
+    out->height = out_height;
+    out->rgb = rgb;
+    ds4_sha256 sha;
+    ds4_sha256_init(&sha);
+    ds4_sha256_update(&sha, &out_width, sizeof(out_width));
+    ds4_sha256_update(&sha, &out_height, sizeof(out_height));
+    ds4_sha256_update(&sha, rgb, bytes);
+    ds4_sha256_final(&sha, out->fingerprint);
+    return 1;
+}
+
+#if defined(__APPLE__)
+static int ds4_image_is_webp(const uint8_t *p, size_t n) {
+    return n >= 12 && memcmp(p, "RIFF", 4) == 0 && memcmp(p + 8, "WEBP", 4) == 0;
+}
+
+static int ds4_image_decode_via_imageio(
+        ds4_image *out,
+        const uint8_t *encoded,
+        size_t encoded_len,
+        char *error,
+        size_t error_cap) {
+    CFDataRef data = CFDataCreate(NULL, encoded, (CFIndex)encoded_len);
+    if (!data) {
+        ds4_image_error(error, error_cap, "out of memory reading image");
+        return 0;
+    }
+    CGImageSourceRef source = CGImageSourceCreateWithData(data, NULL);
+    CFRelease(data);
+    if (!source) {
+        ds4_image_error(error, error_cap, "unreadable image data");
+        return 0;
+    }
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    if (!image) {
+        ds4_image_error(error, error_cap, "image has no decodable frame");
+        return 0;
+    }
+
+    const size_t width = CGImageGetWidth(image);
+    const size_t height = CGImageGetHeight(image);
+    if (width == 0 || height == 0 ||
+        width > DS4_IMAGE_MAX_DIMENSION || height > DS4_IMAGE_MAX_DIMENSION ||
+        width * height > DS4_IMAGE_MAX_PIXELS) {
+        CGImageRelease(image);
+        ds4_image_error(error, error_cap,
+                        "image dimensions are outside the supported range");
+        return 0;
+    }
+
+    const size_t stride = width * 4;
+    uint8_t *rgba = malloc(stride * height);
+    if (!rgba) {
+        CGImageRelease(image);
+        ds4_image_error(error, error_cap, "unable to allocate decode buffer");
+        return 0;
+    }
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = space ?
+        CGBitmapContextCreate(rgba, width, height, 8, stride, space,
+                              kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big) :
+        NULL;
+    if (space) CGColorSpaceRelease(space);
+    if (!ctx) {
+        free(rgba);
+        CGImageRelease(image);
+        ds4_image_error(error, error_cap, "unable to create a decode context");
+        return 0;
+    }
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height));
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height),
+                       image);
+    CGContextRelease(ctx);
+    CGImageRelease(image);
+
+    int ok = ds4_oriented_rgb(out, rgba, (uint32_t)width, (uint32_t)height, 4, 1);
+    free(rgba);
+    if (!ok) ds4_image_error(error, error_cap, "unable to allocate decoded pixels");
+    return ok;
+}
+#endif
+
+int ds4_image_decode_memory(
+        ds4_image *out,
+        const uint8_t *encoded,
+        size_t encoded_len,
+        char *error,
+        size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!encoded || encoded_len == 0 || encoded_len > DS4_IMAGE_MAX_ENCODED_BYTES) {
+        ds4_image_error(error, error_cap, "image is empty or exceeds the 64 MiB encoded limit");
+        return 0;
+    }
+
+    if (encoded_len >= 8 &&
+        memcmp(encoded, "\x89PNG\r\n\x1a\n", 8) == 0) {
+        png_image *decoded = png_load_mem(encoded, encoded_len);
+        if (!decoded) {
+            ds4_image_error(error, error_cap, "invalid or unsupported PNG image");
+            return 0;
+        }
+        int ok = ds4_oriented_rgb(out, decoded->data,
+                                  (uint32_t)decoded->width,
+                                  (uint32_t)decoded->height,
+                                  (uint32_t)decoded->channels, 1);
+        png_free(decoded);
+        if (!ok) ds4_image_error(error, error_cap, "unable to allocate decoded PNG pixels");
+        return ok;
+    }
+    if (encoded_len >= 2 && encoded[0] == 0xff && encoded[1] == 0xd8) {
+        jpeg_image *decoded = jpeg_load_mem(encoded, encoded_len);
+        if (!decoded) {
+            ds4_image_error(error, error_cap, "invalid or unsupported JPEG image");
+            return 0;
+        }
+        int orientation = ds4_jpeg_orientation(encoded, encoded_len);
+        int ok = ds4_oriented_rgb(out, decoded->data,
+                                  (uint32_t)decoded->width,
+                                  (uint32_t)decoded->height,
+                                  (uint32_t)decoded->channels, orientation);
+        jpeg_free(decoded);
+        if (!ok) ds4_image_error(error, error_cap, "unable to allocate decoded JPEG pixels");
+        return ok;
+    }
+
+#if defined(__APPLE__)
+    if (ds4_image_is_webp(encoded, encoded_len))
+        return ds4_image_decode_via_imageio(out, encoded, encoded_len, error,
+                                            error_cap);
+    ds4_image_error(error, error_cap, "image must be PNG, JPEG or WebP");
+#else
+    ds4_image_error(error, error_cap, "image must be JPEG or PNG");
+#endif
+    return 0;
+}
+
+int ds4_image_decode_file(
+        ds4_image *out,
+        const char *path,
+        char *error,
+        size_t error_cap) {
+    if (!out || !path || !path[0]) {
+        ds4_image_error(error, error_cap, "image path is empty");
+        return 0;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (error && error_cap) snprintf(error, error_cap, "%s: %s", path, strerror(errno));
+        return 0;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) goto io_error;
+    long end = ftell(fp);
+    if (end <= 0 || (unsigned long)end > DS4_IMAGE_MAX_ENCODED_BYTES) {
+        fclose(fp);
+        ds4_image_error(error, error_cap, "image is empty or exceeds the 64 MiB encoded limit");
+        return 0;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) goto io_error;
+    size_t len = (size_t)end;
+    uint8_t *data = malloc(len);
+    if (!data) {
+        fclose(fp);
+        ds4_image_error(error, error_cap, "unable to allocate encoded image buffer");
+        return 0;
+    }
+    if (fread(data, 1, len, fp) != len) {
+        free(data);
+        goto io_error;
+    }
+    fclose(fp);
+    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
+    free(data);
+    return ok;
+
+io_error:
+    if (error && error_cap) snprintf(error, error_cap, "%s: %s", path, strerror(errno));
+    fclose(fp);
+    return 0;
+}
+
+void ds4_image_free(ds4_image *image) {
+    if (!image) return;
+    free(image->rgb);
+    memset(image, 0, sizeof(*image));
+}
+
+static uint32_t ds4_align_u32(uint32_t value, uint32_t factor) {
+    return (value + factor - 1) / factor * factor;
+}
+
+static int ds4_glm53_smart_resize(
+        uint32_t height,
+        uint32_t width,
+        uint32_t min_tokens,
+        uint32_t max_tokens,
+        uint32_t *target_height,
+        uint32_t *target_width) {
+    const uint32_t temporal = 2, factor = 28;
+    uint64_t pixels_per_token = (uint64_t)temporal * factor * factor;
+    uint64_t min_pixels = (uint64_t)min_tokens * pixels_per_token;
+    uint64_t max_pixels = (uint64_t)max_tokens * pixels_per_token;
+    uint32_t aligned_height = ds4_align_u32(height, factor);
+    uint32_t aligned_width = ds4_align_u32(width, factor);
+    uint64_t budget = (uint64_t)temporal * aligned_height * aligned_width;
+
+    if (budget < min_pixels) {
+        double scale = sqrt((double)min_pixels /
+                            ((double)temporal * height * width));
+        aligned_height = ds4_align_u32((uint32_t)ceil(height * scale), factor);
+        aligned_width = ds4_align_u32((uint32_t)ceil(width * scale), factor);
+        budget = (uint64_t)temporal * aligned_height * aligned_width;
+    }
+    if (budget > max_pixels) {
+        if (max_pixels < (uint64_t)temporal * factor * factor) return 0;
+        uint32_t low = 1, high = height;
+        aligned_height = aligned_width = factor;
+        while (low <= high) {
+            uint32_t content_height = low + (high - low) / 2;
+            uint32_t content_width = (uint32_t)floor(
+                    (double)width * content_height / height);
+            if (content_width < 1) content_width = 1;
+            uint32_t candidate_height = ds4_align_u32(content_height, factor);
+            uint32_t candidate_width = ds4_align_u32(content_width, factor);
+            uint64_t candidate = (uint64_t)temporal * candidate_height * candidate_width;
+            if (candidate <= max_pixels) {
+                aligned_height = candidate_height;
+                aligned_width = candidate_width;
+                low = content_height + 1;
+            } else {
+                high = content_height - 1;
+            }
+        }
+    }
+    *target_height = aligned_height;
+    *target_width = aligned_width;
+    return 1;
+}
+
+static double ds4_cubic(double x, double a) {
+    x = fabs(x);
+    if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+    if (x < 2.0) return ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
+    return 0.0;
+}
+
+static void ds4_resize_rgb_bicubic(
+        const uint8_t *src,
+        uint32_t src_width,
+        uint32_t src_height,
+        float *dst,
+        uint32_t dst_width,
+        uint32_t dst_height,
+        uint32_t dst_stride) {
+    double scale_x = (double)src_width / dst_width;
+    double scale_y = (double)src_height / dst_height;
+    double filter_x = scale_x >= 1.0 ? 1.0 / scale_x : 1.0;
+    double filter_y = scale_y >= 1.0 ? 1.0 / scale_y : 1.0;
+    double support_x = scale_x >= 1.0 ? 2.0 * scale_x : 2.0;
+    double support_y = scale_y >= 1.0 ? 2.0 * scale_y : 2.0;
+
+    for (uint32_t dy = 0; dy < dst_height; dy++) {
+        double center_y = scale_y * ((double)dy + 0.5);
+        int y0 = (int)(center_y - support_y + 0.5);
+        int y1 = (int)(center_y + support_y + 0.5);
+        if (y0 < 0) y0 = 0;
+        if (y1 > (int)src_height) y1 = (int)src_height;
+        for (uint32_t dx = 0; dx < dst_width; dx++) {
+            double center_x = scale_x * ((double)dx + 0.5);
+            int x0 = (int)(center_x - support_x + 0.5);
+            int x1 = (int)(center_x + support_x + 0.5);
+            if (x0 < 0) x0 = 0;
+            if (x1 > (int)src_width) x1 = (int)src_width;
+            double sum[3] = {0, 0, 0};
+            double weight_sum = 0;
+            for (int iy = y0; iy < y1; iy++) {
+                double wy = ds4_cubic(((double)iy + 0.5 - center_y) * filter_y,
+                                      -0.5);
+                for (int ix = x0; ix < x1; ix++) {
+                    double wx = ds4_cubic(((double)ix + 0.5 - center_x) * filter_x,
+                                          -0.5);
+                    double weight = wx * wy;
+                    const uint8_t *pixel = src +
+                        ((size_t)iy * src_width + (uint32_t)ix) * 3;
+                    sum[0] += pixel[0] * weight;
+                    sum[1] += pixel[1] * weight;
+                    sum[2] += pixel[2] * weight;
+                    weight_sum += weight;
+                }
+            }
+            float *pixel = dst + ((size_t)dy * dst_stride + dx) * 3;
+            for (unsigned c = 0; c < 3; c++) {
+                double value = round(sum[c] / weight_sum);
+                if (value < 0.0) value = 0.0;
+                if (value > 255.0) value = 255.0;
+                pixel[c] = (float)value;
+            }
+        }
+    }
+}
+
+int ds4_image_preprocess_glm53(
+        ds4_image_patches *out,
+        const ds4_image *image,
+        uint32_t min_image_tokens,
+        uint32_t max_image_tokens,
+        char *error,
+        size_t error_cap) {
+    static const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    static const float stddev[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0 ||
+        min_image_tokens == 0 || max_image_tokens < min_image_tokens ||
+        max_image_tokens > 8000) {
+        ds4_image_error(error, error_cap, "invalid GLM 5.3 image preprocessing parameters");
+        return 0;
+    }
+
+    uint32_t target_height, target_width;
+    if (!ds4_glm53_smart_resize(image->height, image->width,
+                                min_image_tokens, max_image_tokens,
+                                &target_height, &target_width)) {
+        ds4_image_error(error, error_cap, "image token budget is too small");
+        return 0;
+    }
+    double scale = fmin((double)target_height / image->height,
+                        (double)target_width / image->width);
+    uint64_t min_pixels = (uint64_t)2 * 28 * 28 * min_image_tokens;
+    if ((uint64_t)2 * image->height * image->width >= min_pixels && scale > 1.0) {
+        scale = 1.0;
+    }
+    uint32_t content_height = (uint32_t)floor(image->height * scale);
+    uint32_t content_width = (uint32_t)floor(image->width * scale);
+    if (content_height < 1) content_height = 1;
+    if (content_width < 1) content_width = 1;
+    if (content_height > target_height) content_height = target_height;
+    if (content_width > target_width) content_width = target_width;
+
+    size_t canvas_values = (size_t)target_height * target_width * 3;
+    float *canvas = calloc(canvas_values, sizeof(float));
+    if (!canvas) {
+        ds4_image_error(error, error_cap, "unable to allocate resized image");
+        return 0;
+    }
+    if (content_width == image->width && content_height == image->height) {
+        for (uint32_t y = 0; y < content_height; y++) {
+            for (uint32_t x = 0; x < content_width; x++) {
+                const uint8_t *src = image->rgb + ((size_t)y * image->width + x) * 3;
+                float *dst = canvas + ((size_t)y * target_width + x) * 3;
+                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+            }
+        }
+    } else {
+        ds4_resize_rgb_bicubic(image->rgb, image->width, image->height,
+                               canvas, content_width, content_height, target_width);
+    }
+
+    for (uint32_t y = 0; y < target_height; y++) {
+        for (uint32_t x = 0; x < target_width; x++) {
+            float *pixel = canvas + ((size_t)y * target_width + x) * 3;
+            for (unsigned c = 0; c < 3; c++) {
+                float value = (x < content_width && y < content_height) ? pixel[c] : 0.0f;
+                pixel[c] = (value / 255.0f - mean[c]) / stddev[c];
+            }
+        }
+    }
+
+    uint32_t grid_height = target_height / 14;
+    uint32_t grid_width = target_width / 14;
+    uint32_t patch_count = grid_height * grid_width;
+    size_t patch_values = (size_t)patch_count * 3 * 2 * 14 * 14;
+    float *patches = malloc(patch_values * sizeof(float));
+    if (!patches) {
+        free(canvas);
+        ds4_image_error(error, error_cap, "unable to allocate vision patches");
+        return 0;
+    }
+
+    size_t index = 0;
+    for (uint32_t block_y = 0; block_y < grid_height / 2; block_y++) {
+        for (uint32_t block_x = 0; block_x < grid_width / 2; block_x++) {
+            for (uint32_t merge_y = 0; merge_y < 2; merge_y++) {
+                for (uint32_t merge_x = 0; merge_x < 2; merge_x++) {
+                    uint32_t patch_y = block_y * 2 + merge_y;
+                    uint32_t patch_x = block_x * 2 + merge_x;
+                    for (uint32_t channel = 0; channel < 3; channel++) {
+                        for (uint32_t temporal = 0; temporal < 2; temporal++) {
+                            (void)temporal;
+                            for (uint32_t y = 0; y < 14; y++) {
+                                for (uint32_t x = 0; x < 14; x++) {
+                                    const float *pixel = canvas +
+                                        ((size_t)(patch_y * 14 + y) * target_width +
+                                         patch_x * 14 + x) * 3;
+                                    patches[index++] = pixel[channel];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(canvas);
+    if (index != patch_values) {
+        free(patches);
+        ds4_image_error(error, error_cap, "internal vision patch layout mismatch");
+        return 0;
+    }
+
+    out->content_width = content_width;
+    out->content_height = content_height;
+    out->padded_width = target_width;
+    out->padded_height = target_height;
+    out->grid_width = grid_width;
+    out->grid_height = grid_height;
+    out->patch_count = patch_count;
+    out->image_token_count = patch_count / 4;
+    out->patches = patches;
+    return 1;
+}
+
+static float *ds4_image_smart_resize_normalized(
+        const ds4_image *image,
+        double factor,
+        double min_pixels,
+        double max_pixels,
+        double (*round_half)(double),
+        double first_floor,
+        uint32_t *out_width,
+        uint32_t *out_height,
+        char *error,
+        size_t error_cap) {
+    const double h = image->height, w = image->width;
+    if (fmax(h, w) / fmin(h, w) > 200.0) {
+        ds4_image_error(error, error_cap, "image aspect ratio must be below 200");
+        return NULL;
+    }
+    double h_bar = fmax(first_floor, round_half(h / factor) * factor);
+    double w_bar = fmax(first_floor, round_half(w / factor) * factor);
+    if (h_bar * w_bar > max_pixels) {
+        const double beta = sqrt(h * w / max_pixels);
+        h_bar = fmax(factor, floor(h / beta / factor) * factor);
+        w_bar = fmax(factor, floor(w / beta / factor) * factor);
+    } else if (h_bar * w_bar < min_pixels) {
+        const double beta = sqrt(min_pixels / (h * w));
+        h_bar = ceil(h * beta / factor) * factor;
+        w_bar = ceil(w * beta / factor) * factor;
+    }
+    const uint32_t target_height = (uint32_t)h_bar, target_width = (uint32_t)w_bar;
+    if (target_width > DS4_IMAGE_MAX_DIMENSION || target_height > DS4_IMAGE_MAX_DIMENSION ||
+        (uint64_t)target_width * target_height > DS4_IMAGE_MAX_PIXELS) {
+        ds4_image_error(error, error_cap, "resized image is too large");
+        return NULL;
+    }
+    float *canvas = malloc((size_t)target_height * target_width * 3 * sizeof(float));
+    if (!canvas) {
+        ds4_image_error(error, error_cap, "unable to allocate resized image");
+        return NULL;
+    }
+    if (target_width == image->width && target_height == image->height) {
+        for (size_t i = 0; i < (size_t)target_height * target_width * 3; i++) canvas[i] = image->rgb[i];
+    } else {
+        ds4_resize_rgb_bicubic(image->rgb, image->width, image->height,
+                               canvas, target_width, target_height, target_width);
+    }
+    for (size_t i = 0; i < (size_t)target_height * target_width * 3; i++) {
+        canvas[i] = (canvas[i] / 255.0f - 0.5f) / 0.5f;
+    }
+    *out_width = target_width;
+    *out_height = target_height;
+    return canvas;
+}
+
+static int ds4_image_patchify_rows(
+        ds4_image_patches *out,
+        float *canvas,
+        uint32_t target_width,
+        uint32_t target_height,
+        uint32_t patch_size,
+        uint32_t merge,
+        char *error,
+        size_t error_cap) {
+    const uint32_t grid_height = target_height / patch_size, grid_width = target_width / patch_size;
+    const uint32_t patch_count = grid_height * grid_width;
+    const size_t patch_values = (size_t)patch_count * 3 * patch_size * patch_size;
+    float *patches = malloc(patch_values * sizeof(float));
+    if (!patches) {
+        free(canvas);
+        ds4_image_error(error, error_cap, "unable to allocate vision patches");
+        return 0;
+    }
+    size_t index = 0;
+    for (uint32_t py = 0; py < grid_height; py++) {
+        for (uint32_t px = 0; px < grid_width; px++) {
+            for (uint32_t channel = 0; channel < 3; channel++) {
+                for (uint32_t y = 0; y < patch_size; y++) {
+                    for (uint32_t x = 0; x < patch_size; x++) {
+                        patches[index++] = canvas[((size_t)(py * patch_size + y) * target_width + px * patch_size + x) * 3 + channel];
+                    }
+                }
+            }
+        }
+    }
+    free(canvas);
+    out->content_width = target_width;
+    out->content_height = target_height;
+    out->padded_width = target_width;
+    out->padded_height = target_height;
+    out->grid_width = grid_width;
+    out->grid_height = grid_height;
+    out->patch_count = patch_count;
+    out->image_token_count = (grid_height / merge) * (grid_width / merge);
+    out->patches = patches;
+    return 1;
+}
+
+int ds4_image_preprocess_qwen4(
+        ds4_image_patches *out,
+        const ds4_image *image,
+        uint32_t min_image_tokens,
+        uint32_t max_image_tokens,
+        char *error,
+        size_t error_cap) {
+    const uint32_t patch = 16, factor = 32;
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0 ||
+        min_image_tokens == 0 || max_image_tokens < min_image_tokens) {
+        ds4_image_error(error, error_cap, "invalid Qwen3.8 image preprocessing parameters");
+        return 0;
+    }
+    const double min_pixels = (double)min_image_tokens * factor * factor;
+    const double max_pixels = (double)max_image_tokens * factor * factor;
+    uint32_t target_width = 0, target_height = 0;
+    float *canvas = ds4_image_smart_resize_normalized(image, factor, min_pixels, max_pixels, round, factor,
+                                                      &target_width, &target_height, error, error_cap);
+    if (!canvas) return 0;
+    const uint32_t grid_height = target_height / patch, grid_width = target_width / patch;
+    const uint32_t patch_count = grid_height * grid_width;
+    const size_t patch_values = (size_t)patch_count * 3 * patch * patch;
+    float *patches = malloc(patch_values * sizeof(float));
+    if (!patches) {
+        free(canvas);
+        ds4_image_error(error, error_cap, "unable to allocate vision patches");
+        return 0;
+    }
+    size_t index = 0;
+    for (uint32_t block_y = 0; block_y < grid_height / 2; block_y++) {
+        for (uint32_t block_x = 0; block_x < grid_width / 2; block_x++) {
+            for (uint32_t merge_y = 0; merge_y < 2; merge_y++) {
+                for (uint32_t merge_x = 0; merge_x < 2; merge_x++) {
+                    const uint32_t patch_y = block_y * 2 + merge_y, patch_x = block_x * 2 + merge_x;
+                    for (uint32_t channel = 0; channel < 3; channel++) {
+                        for (uint32_t y = 0; y < patch; y++) {
+                            for (uint32_t x = 0; x < patch; x++) {
+                                patches[index++] = canvas[((size_t)(patch_y * patch + y) * target_width +
+                                                           patch_x * patch + x) * 3 + channel];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(canvas);
+    out->content_width = target_width;
+    out->content_height = target_height;
+    out->padded_width = target_width;
+    out->padded_height = target_height;
+    out->grid_width = grid_width;
+    out->grid_height = grid_height;
+    out->patch_count = patch_count;
+    out->image_token_count = patch_count / 4;
+    out->patches = patches;
+    return 1;
+}
+
+static double ds4_lanczos3(double x) {
+    if (x == 0.0) return 1.0;
+    if (x <= -3.0 || x >= 3.0) return 0.0;
+    const double px = M_PI * x;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+
+static void ds4_resize_axis_lanczos(const float *src, uint32_t src_n, uint32_t src_stride, uint32_t src_lines, uint32_t line_stride,
+                                    float *dst, uint32_t dst_n, uint32_t dst_stride, uint32_t dst_line_stride) {
+    const double scale = (double)src_n / (double)dst_n;
+    const double filter_scale = scale > 1.0 ? scale : 1.0;
+    const double support = 3.0 * filter_scale;
+    for (uint32_t d = 0; d < dst_n; d++) {
+        const double centre = ((double)d + 0.5) * scale;
+        int32_t lo = (int32_t)floor(centre - support), hi = (int32_t)ceil(centre + support);
+        if (lo < 0) lo = 0;
+        if (hi > (int32_t)src_n - 1) hi = (int32_t)src_n - 1;
+        double weights[64];
+        double total = 0.0;
+        int32_t n = hi - lo + 1;
+        if (n > 64) { hi = lo + 63; n = 64; }
+        for (int32_t i = 0; i < n; i++) {
+            weights[i] = ds4_lanczos3(((double)(lo + i) + 0.5 - centre) / filter_scale);
+            total += weights[i];
+        }
+        for (uint32_t line = 0; line < src_lines; line++) {
+            const float *s = src + (size_t)line * line_stride;
+            for (uint32_t c = 0; c < 3; c++) {
+                double acc = 0.0;
+                for (int32_t i = 0; i < n; i++) acc += weights[i] * s[(size_t)(lo + i) * src_stride + c];
+                dst[(size_t)line * dst_line_stride + (size_t)d * dst_stride + c] = total != 0.0 ? (float)(acc / total) : 0.0f;
+            }
+        }
+    }
+}
+
+int ds4_image_preprocess_muse(
+        ds4_image_patches *out,
+        const ds4_image *image,
+        uint32_t patch_size,
+        uint32_t merge,
+        uint32_t max_patches,
+        char *error,
+        size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0 || patch_size == 0 || merge == 0 ||
+        max_patches == 0) {
+        ds4_image_error(error, error_cap, "invalid Muse Spark image preprocessing parameters");
+        return 0;
+    }
+    const double factor = (double)patch_size * merge;
+    const double h = image->height, w = image->width;
+    double ideal_h = h / factor, ideal_w = w / factor;
+    const double ratio = ideal_h > 0.0 ? ideal_w / ideal_h : 1.0;
+    const double budget = (double)max_patches / (double)(merge * merge);
+    if (ideal_h * ideal_w > budget) {
+        ideal_h = sqrt(budget / ratio);
+        ideal_w = ideal_h * ratio;
+    }
+    uint32_t best_h = 0, best_w = 0;
+    double best_err = 1e300;
+    const double hs[2] = { floor(ideal_h), ceil(ideal_h) }, ws[2] = { floor(ideal_w), ceil(ideal_w) };
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) {
+            const double gh = hs[i], gw = ws[j];
+            if (gh < 1.0 || gw < 1.0 || gh * gw > budget) continue;
+            const double err = fabs(gh / gw - h / w);
+            if (err < best_err) { best_err = err; best_h = (uint32_t)gh; best_w = (uint32_t)gw; }
+        }
+    }
+    if (best_h == 0) {
+        best_h = (uint32_t)fmax(1.0, round(ideal_h));
+        best_w = (uint32_t)fmax(1.0, round(ideal_w));
+    }
+    const uint32_t target_height = best_h * patch_size * merge, target_width = best_w * patch_size * merge;
+    if (target_width > DS4_IMAGE_MAX_DIMENSION || target_height > DS4_IMAGE_MAX_DIMENSION ||
+        (uint64_t)target_width * target_height > DS4_IMAGE_MAX_PIXELS) {
+        ds4_image_error(error, error_cap, "resized image is too large");
+        return 0;
+    }
+    float *src = malloc((size_t)image->height * image->width * 3 * sizeof(float));
+    float *mid = malloc((size_t)image->height * target_width * 3 * sizeof(float));
+    float *canvas = malloc((size_t)target_height * target_width * 3 * sizeof(float));
+    if (!src || !mid || !canvas) {
+        free(src); free(mid); free(canvas);
+        ds4_image_error(error, error_cap, "unable to allocate resized image");
+        return 0;
+    }
+    for (size_t i = 0; i < (size_t)image->height * image->width * 3; i++) src[i] = image->rgb[i];
+    ds4_resize_axis_lanczos(src, image->width, 3, image->height, image->width * 3, mid, target_width, 3, target_width * 3);
+    ds4_resize_axis_lanczos(mid, image->height, target_width * 3, target_width, 3, canvas, target_height, target_width * 3, 3);
+    free(src); free(mid);
+    for (size_t i = 0; i < (size_t)target_height * target_width * 3; i++) {
+        const float v = canvas[i] < 0.0f ? 0.0f : canvas[i] > 255.0f ? 255.0f : canvas[i];
+        canvas[i] = (v / 255.0f - 0.5f) / 0.5f;
+    }
+    return ds4_image_patchify_rows(out, canvas, target_width, target_height, patch_size, merge, error, error_cap);
+}
+
+int ds4_image_preprocess_hy4(
+        ds4_image_patches *out,
+        const ds4_image *image,
+        uint32_t patch_size,
+        uint32_t merge,
+        uint64_t min_pixels,
+        uint64_t max_pixels,
+        char *error,
+        size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0 || patch_size == 0 || merge == 0 ||
+        min_pixels == 0 || max_pixels < min_pixels) {
+        ds4_image_error(error, error_cap, "invalid HY4-Flash image preprocessing parameters");
+        return 0;
+    }
+    uint32_t target_width = 0, target_height = 0;
+    float *canvas = ds4_image_smart_resize_normalized(image, (double)patch_size * merge, (double)min_pixels,
+                                                      (double)max_pixels, nearbyint, 0.0,
+                                                      &target_width, &target_height, error, error_cap);
+    if (!canvas) return 0;
+    return ds4_image_patchify_rows(out, canvas, target_width, target_height, patch_size, merge, error, error_cap);
+}
+
+void ds4_image_patches_free(ds4_image_patches *patches) {
+    if (!patches) return;
+    free(patches->patches);
+    memset(patches, 0, sizeof(*patches));
+}
+
+static uint32_t ds4_deepseek4_grid_tokens(
+        uint32_t height,
+        uint32_t width,
+        uint32_t *grid_height,
+        uint32_t *grid_width,
+        bool v41) {
+    const uint32_t h = (height / 14u + 2u) / 3u;
+    const uint32_t w = (width / 14u + 2u) / 3u;
+    uint64_t count = (uint64_t)h * (w + 1u) + 2u;
+    if (!v41) {
+        if (h & 1u) count += w + 1u;
+        if ((((h + 1u) / 2u) * (w + 1u)) & 1u) count += 2u;
+    }
+    if (grid_height) *grid_height = h;
+    if (grid_width) *grid_width = w;
+    return count <= UINT32_MAX ? (uint32_t)count : UINT32_MAX;
+}
+
+static int ds4_deepseek4_solve_resize(
+        uint32_t height,
+        uint32_t width,
+        uint32_t budget,
+        uint32_t *best_height,
+        uint32_t *best_width,
+        bool v41) {
+    const double ratio = (double)height / width;
+    const double max_w_float = sqrt(((double)budget - 2.0) / ratio + 0.25) - 0.5;
+    const double max_h_float = max_w_float * ratio;
+    uint32_t max_h, max_w;
+    if (max_w_float < 1.0) {
+        max_w = 1;
+        max_h = (budget - 2u) / (max_w + 1u);
+        if (!v41) max_h &= ~1u;
+        if (max_h == 0) return 0;
+        *best_width = max_w * 42u;
+        *best_height = max_h * 42u;
+    } else if (max_h_float < (v41 ? 1.0 : 2.0)) {
+        max_h = v41 ? 1u : 2u;
+        max_w = (budget - 2u) / max_h - 1u;
+        if (max_w <= 1u) return 0;
+        *best_width = max_w * 42u;
+        *best_height = max_h * 42u;
+    } else {
+        max_w = (uint32_t)floor(max_w_float);
+        max_h = (uint32_t)floor(max_h_float);
+        if (!v41) max_h &= ~1u;
+        if (max_w == 0 || max_h == 0) return 0;
+        const double scale = fmin((double)max_w * 42.0 / width,
+                                  (double)max_h * 42.0 / height);
+        *best_width = (uint32_t)floor(width * scale / 14.0) * 14u;
+        *best_height = (uint32_t)floor(height * scale / 14.0) * 14u;
+    }
+    return *best_width != 0 && *best_height != 0;
+}
+
+static int ds4_deepseek4_safe_resize(
+        uint32_t height,
+        uint32_t width,
+        uint32_t *best_height,
+        uint32_t *best_width,
+        uint32_t *llm_height,
+        uint32_t *llm_width,
+        bool v41) {
+    const uint32_t max_tokens = v41 ? 1024u : 381u;
+    uint32_t budget = max_tokens;
+    uint32_t tokens = ds4_deepseek4_grid_tokens(
+            *best_height, *best_width, llm_height, llm_width, v41);
+    while (tokens > max_tokens) {
+        if (budget <= 4u ||
+            !ds4_deepseek4_solve_resize(height, width, budget,
+                                        best_height, best_width, v41)) {
+            return 0;
+        }
+        tokens = ds4_deepseek4_grid_tokens(
+                *best_height, *best_width, llm_height, llm_width, v41);
+        budget--;
+    }
+    return 1;
+}
+
+static int ds4_image_preprocess_deepseek(
+        ds4_deepseek4_image_patches *out,
+        const ds4_image *image,
+        char *error,
+        size_t error_cap,
+        bool v41) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
+        ds4_image_error(error, error_cap,
+                        "invalid DeepSeek V4 image preprocessing input");
+        return 0;
+    }
+
+    uint32_t planned_width = image->width;
+    uint32_t planned_height = image->height;
+    if (!v41 && (uint64_t)planned_width > (uint64_t)planned_height * 8u) {
+        planned_width = planned_height * 8u;
+    }
+    const uint64_t planned_pixels =
+        (uint64_t)planned_width * planned_height;
+    const uint32_t min_pixels = v41 ? 295936u : 147456u;
+    if (planned_pixels < min_pixels) {
+        const double scale = sqrt((double)min_pixels / planned_pixels);
+        planned_width = (uint32_t)(planned_width * scale);
+        planned_height = (uint32_t)(planned_height * scale);
+        if (planned_width == 0) planned_width = 1;
+        if (planned_height == 0) planned_height = 1;
+    }
+
+    uint32_t best_width = ds4_align_u32(planned_width, 14u);
+    uint32_t best_height = ds4_align_u32(planned_height, 14u);
+    uint32_t llm_height = 0, llm_width = 0;
+    if (!ds4_deepseek4_safe_resize(planned_height, planned_width,
+                                   &best_height, &best_width,
+                                   &llm_height, &llm_width, v41)) {
+        ds4_image_error(error, error_cap,
+                        "unable to fit image within the vision token budget");
+        return 0;
+    }
+    if (best_width > DS4_IMAGE_MAX_DIMENSION ||
+        best_height > DS4_IMAGE_MAX_DIMENSION ||
+        (uint64_t)best_width * best_height > DS4_IMAGE_MAX_PIXELS) {
+        ds4_image_error(error, error_cap,
+                        "resized image exceeds the decoded image limits");
+        return 0;
+    }
+
+    size_t canvas_values = (size_t)best_width * best_height * 3u;
+    float *canvas = malloc(canvas_values * sizeof(*canvas));
+    if (!canvas) {
+        ds4_image_error(error, error_cap, "unable to allocate resized image");
+        return 0;
+    }
+    for (size_t i = 0; i < canvas_values; i++) canvas[i] = 127.0f;
+
+    uint32_t content_width = best_width;
+    uint32_t content_height = best_height;
+    uint32_t offset_x = 0, offset_y = 0;
+    const bool force_resize =
+        !v41 && (uint64_t)image->width >= (uint64_t)image->height * 8u;
+    if (!force_resize) {
+        const double scale = fmin((double)best_width / image->width,
+                                  (double)best_height / image->height);
+        content_width = (uint32_t)lrint(image->width * scale);
+        content_height = (uint32_t)lrint(image->height * scale);
+        if (content_width < 1) content_width = 1;
+        if (content_height < 1) content_height = 1;
+        if (content_width > best_width) content_width = best_width;
+        if (content_height > best_height) content_height = best_height;
+        offset_x = (uint32_t)lrint((best_width - content_width) * 0.5);
+        offset_y = (uint32_t)lrint((best_height - content_height) * 0.5);
+    }
+
+    float *resized = canvas + ((size_t)offset_y * best_width + offset_x) * 3u;
+    ds4_resize_rgb_bicubic(image->rgb, image->width, image->height,
+                           resized, content_width, content_height, best_width);
+    for (size_t i = 0; i < canvas_values; i++) {
+        canvas[i] = canvas[i] / 127.5f - 1.0f;
+    }
+
+    const uint32_t grid_height = best_height / 14u;
+    const uint32_t grid_width = best_width / 14u;
+    const uint32_t patch_count = grid_height * grid_width;
+    const size_t patch_values = (size_t)patch_count * 3u * 14u * 14u;
+    float *patches = malloc(patch_values * sizeof(*patches));
+    if (!patches) {
+        free(canvas);
+        ds4_image_error(error, error_cap, "unable to allocate vision patches");
+        return 0;
+    }
+    size_t index = 0;
+    for (uint32_t patch_y = 0; patch_y < grid_height; patch_y++) {
+        for (uint32_t patch_x = 0; patch_x < grid_width; patch_x++) {
+            for (uint32_t channel = 0; channel < 3u; channel++) {
+                for (uint32_t y = 0; y < 14u; y++) {
+                    for (uint32_t x = 0; x < 14u; x++) {
+                        const float *pixel = canvas +
+                            ((size_t)(patch_y * 14u + y) * best_width +
+                             patch_x * 14u + x) * 3u;
+                        patches[index++] = pixel[channel];
+                    }
+                }
+            }
+        }
+    }
+    free(canvas);
+    if (index != patch_values) {
+        free(patches);
+        ds4_image_error(error, error_cap,
+                        "internal DeepSeek vision patch layout mismatch");
+        return 0;
+    }
+
+    out->content_width = content_width;
+    out->content_height = content_height;
+    out->padded_width = best_width;
+    out->padded_height = best_height;
+    out->grid_width = grid_width;
+    out->grid_height = grid_height;
+    out->llm_grid_width = llm_width;
+    out->llm_grid_height = llm_height;
+    out->patch_count = patch_count;
+    out->patches = patches;
+    return 1;
+}
+
+int ds4_image_preprocess_deepseek4(
+        ds4_deepseek4_image_patches *out, const ds4_image *image,
+        char *error, size_t error_cap) {
+    return ds4_image_preprocess_deepseek(out, image, error, error_cap, false);
+}
+
+int ds4_image_preprocess_deepseek41(
+        ds4_deepseek4_image_patches *out, const ds4_image *image,
+        char *error, size_t error_cap) {
+    return ds4_image_preprocess_deepseek(out, image, error, error_cap, true);
+}
+
+int ds4_deepseek41_image_layout_build(
+        ds4_deepseek4_image_layout *out, uint32_t height, uint32_t width,
+        char *error, size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    const uint64_t count = (uint64_t)height * ((uint64_t)width + 1u) + 2u;
+    if (!height || !width || count > 1024u) {
+        ds4_image_error(error, error_cap, "invalid V4.1 image token grid");
+        return 0;
+    }
+    uint8_t *types = malloc((size_t)count);
+    uint32_t *perm = malloc((size_t)height * width * sizeof(*perm));
+    if (!types || !perm) {
+        free(types); free(perm);
+        ds4_image_error(error, error_cap, "unable to allocate V4.1 image layout");
+        return 0;
+    }
+    uint32_t token = 0, image = 0;
+    types[token++] = DS4_DEEPSEEK4_IMAGE_START;
+    for (uint32_t row = 0; row < height; row++) {
+        for (uint32_t col = 0; col < width; col++) {
+            types[token++] = DS4_DEEPSEEK4_IMAGE;
+            perm[image] = image;
+            image++;
+        }
+        types[token++] = DS4_DEEPSEEK4_IMAGE_NEWLINE;
+    }
+    types[token++] = DS4_DEEPSEEK4_IMAGE_END;
+    *out = (ds4_deepseek4_image_layout){token, image, types, perm};
+    return 1;
+}
+
+int ds4_deepseek4_image_layout_build(
+        ds4_deepseek4_image_layout *out,
+        uint32_t grid_height,
+        uint32_t grid_width,
+        uint32_t start_pos,
+        char *error,
+        size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (grid_height == 0 || grid_width == 0) {
+        ds4_image_error(error, error_cap, "invalid DeepSeek image token grid");
+        return 0;
+    }
+    const uint32_t pad_height = grid_height & 1u;
+    const uint32_t rows = grid_height + pad_height;
+    const uint32_t row_length = grid_width + 1u;
+    const uint32_t compress_pad = 3u - start_pos % 4u;
+    const uint32_t pad_last = (((rows / 2u) * row_length) & 1u) * 2u;
+    const uint64_t body_count64 = (uint64_t)rows * row_length;
+    const uint64_t token_count64 =
+        compress_pad + 1u + body_count64 + pad_last + 1u;
+    const uint64_t image_count64 = (uint64_t)grid_height * grid_width;
+    if (token_count64 > 384u || token_count64 > UINT32_MAX ||
+        image_count64 > UINT32_MAX) {
+        ds4_image_error(error, error_cap,
+                        "DeepSeek image token layout exceeds its model limit");
+        return 0;
+    }
+
+    const uint32_t body_count = (uint32_t)body_count64;
+    uint8_t *body_types = malloc(body_count);
+    int32_t *body_images = malloc((size_t)body_count * sizeof(*body_images));
+    uint8_t *types = malloc((size_t)token_count64);
+    uint32_t *perm = malloc((size_t)image_count64 * sizeof(*perm));
+    if (!body_types || !body_images || !types || !perm) {
+        free(body_types);
+        free(body_images);
+        free(types);
+        free(perm);
+        ds4_image_error(error, error_cap,
+                        "unable to allocate DeepSeek image token layout");
+        return 0;
+    }
+
+    for (uint32_t row = 0; row < rows; row++) {
+        for (uint32_t column = 0; column < row_length; column++) {
+            const uint32_t index = row * row_length + column;
+            if (row < grid_height && column < grid_width) {
+                body_types[index] = DS4_DEEPSEEK4_IMAGE;
+                body_images[index] = (int32_t)(row * grid_width + column);
+            } else {
+                body_types[index] = row < grid_height
+                    ? DS4_DEEPSEEK4_IMAGE_NEWLINE
+                    : DS4_DEEPSEEK4_IMAGE_PAD;
+                body_images[index] = -1;
+            }
+        }
+    }
+
+    uint32_t type_pos = 0, perm_pos = 0;
+    for (uint32_t i = 0; i < compress_pad; i++)
+        types[type_pos++] = DS4_DEEPSEEK4_IMAGE_PAD;
+    types[type_pos++] = DS4_DEEPSEEK4_IMAGE_START;
+    for (uint32_t pair = 0; pair < rows / 2u; pair++) {
+        for (uint32_t column = 0; column < row_length; column++) {
+            for (uint32_t row_in_pair = 0; row_in_pair < 2u; row_in_pair++) {
+                const uint32_t source =
+                    (pair * 2u + row_in_pair) * row_length + column;
+                types[type_pos++] = body_types[source];
+                if (body_images[source] >= 0)
+                    perm[perm_pos++] = (uint32_t)body_images[source];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < pad_last; i++)
+        types[type_pos++] = DS4_DEEPSEEK4_IMAGE_PAD;
+    types[type_pos++] = DS4_DEEPSEEK4_IMAGE_END;
+    free(body_images);
+    free(body_types);
+    if (type_pos != token_count64 || perm_pos != image_count64) {
+        free(types);
+        free(perm);
+        ds4_image_error(error, error_cap,
+                        "internal DeepSeek image token layout mismatch");
+        return 0;
+    }
+    out->token_count = type_pos;
+    out->image_count = perm_pos;
+    out->types = types;
+    out->perm = perm;
+    return 1;
+}
+
+void ds4_deepseek4_image_patches_free(ds4_deepseek4_image_patches *patches) {
+    if (!patches) return;
+    free(patches->patches);
+    memset(patches, 0, sizeof(*patches));
+}
+
+void ds4_deepseek4_image_layout_free(ds4_deepseek4_image_layout *layout) {
+    if (!layout) return;
+    free(layout->types);
+    free(layout->perm);
+    memset(layout, 0, sizeof(*layout));
+}
+
+int ds4_deepseek4_next_image_span(
+        const int *tokens,
+        uint32_t   token_count,
+        uint32_t   vocab_size,
+        uint32_t  *cursor,
+        uint32_t  *block_start,
+        uint32_t  *image_start,
+        uint32_t  *image_end) {
+    if (!tokens || !cursor || !block_start || !image_start || !image_end ||
+        vocab_size == 0 || *cursor > token_count) return -1;
+
+    uint32_t i = *cursor;
+    while (i < token_count && tokens[i] >= 0 &&
+           (uint32_t)tokens[i] < vocab_size) i++;
+    if (i == token_count) {
+        *cursor = i;
+        return 0;
+    }
+    if (tokens[i] < 0) return -1;
+
+    const uint32_t block = i;
+    const int pad = (int)vocab_size + DS4_DEEPSEEK4_IMAGE_PAD;
+    while (i < token_count && tokens[i] == pad) i++;
+    if (i == token_count ||
+        tokens[i] != (int)vocab_size + DS4_DEEPSEEK4_IMAGE_START) {
+        return -1;
+    }
+    const uint32_t start = i++;
+    while (i < token_count) {
+        const int token = tokens[i];
+        if (token < (int)vocab_size ||
+            token > (int)vocab_size + DS4_DEEPSEEK4_IMAGE_END ||
+            token == (int)vocab_size + DS4_DEEPSEEK4_IMAGE_START) {
+            return -1;
+        }
+        if (token == (int)vocab_size + DS4_DEEPSEEK4_IMAGE_END) {
+            *block_start = block;
+            *image_start = start;
+            *image_end = i;
+            *cursor = i + 1u;
+            return 1;
+        }
+        i++;
+    }
+    return -1;
+}
+
+int ds4_deepseek4_prefill_chunk(
+        const int *tokens,
+        uint32_t   token_count,
+        uint32_t   vocab_size,
+        uint32_t   pos0,
+        uint32_t   cap,
+        uint32_t  *chunk) {
+    if (!tokens || !chunk || vocab_size == 0 || cap == 0 ||
+        pos0 >= token_count) return 0;
+    uint32_t limit = pos0 +
+        (token_count - pos0 < cap ? token_count - pos0 : cap);
+    uint32_t cursor = pos0;
+    for (;;) {
+        uint32_t block_start, image_start, image_end;
+        const int parsed = ds4_deepseek4_next_image_span(
+                tokens, token_count, vocab_size, &cursor,
+                &block_start, &image_start, &image_end);
+        (void)image_start;
+        if (parsed < 0) return 0;
+        if (parsed == 0 || block_start >= limit) break;
+        const uint32_t after_image = image_end + 1u;
+        if (after_image > limit) {
+            if (after_image - pos0 > cap) {
+                if (block_start == pos0) return 0;
+                limit = block_start;
+                break;
+            }
+            limit = after_image;
+        }
+    }
+    *chunk = limit - pos0;
+    return *chunk != 0;
+}
+
+int ds4_deepseek4_attention_bounds(
+        const int *tokens,
+        uint32_t   token_count,
+        uint32_t   vocab_size,
+        uint32_t   pos0,
+        uint32_t   n_raw,
+        uint32_t   window,
+        uint32_t  *bounds) {
+    if (!tokens || !bounds || token_count == 0 || vocab_size == 0 ||
+        pos0 > UINT32_MAX - token_count || n_raw == 0 ||
+        n_raw > pos0 + token_count) return 0;
+    const uint32_t first_raw_pos = pos0 + token_count - n_raw;
+    const uint32_t last_raw_pos = first_raw_pos + n_raw - 1u;
+    for (uint32_t q = 0; q < token_count; q++) {
+        const uint32_t qpos = pos0 + q;
+        uint32_t lo = first_raw_pos;
+        if (window != 0 && qpos + 1u > window) {
+            const uint32_t window_lo = qpos + 1u - window;
+            if (window_lo > lo) lo = window_lo;
+        }
+        bounds[2u * q] = lo;
+        bounds[2u * q + 1u] = qpos < last_raw_pos ? qpos : last_raw_pos;
+    }
+
+    uint32_t cursor = 0;
+    for (;;) {
+        uint32_t block_start, image_start, image_end;
+        const int parsed = ds4_deepseek4_next_image_span(
+                tokens, token_count, vocab_size, &cursor,
+                &block_start, &image_start, &image_end);
+        (void)block_start;
+        if (parsed < 0) return 0;
+        if (parsed == 0) break;
+        for (uint32_t q = image_start; q <= image_end; q++) {
+            const uint32_t qpos = pos0 + q;
+            const uint32_t left = q - image_start < 383u
+                ? q - image_start : 383u;
+            const uint32_t right = image_end - q < 384u
+                ? image_end - q : 384u;
+            const uint32_t left_add = window != 0 && left >= window
+                ? left - (window - 1u) : 0u;
+            uint32_t lo = 0;
+            if (window != 0) {
+                const uint32_t back = window - 1u + left_add;
+                lo = qpos > back ? qpos - back : 0u;
+            }
+            uint32_t hi = qpos + right;
+            if (lo < first_raw_pos) lo = first_raw_pos;
+            if (hi > last_raw_pos) hi = last_raw_pos;
+            bounds[2u * q] = lo;
+            bounds[2u * q + 1u] = hi;
+        }
+    }
+    return 1;
+}

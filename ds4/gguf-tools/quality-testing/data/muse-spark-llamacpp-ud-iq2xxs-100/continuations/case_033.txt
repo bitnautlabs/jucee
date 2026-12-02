@@ -1,0 +1,3 @@
+ to=self<|message|>User asks in Italian: What does backpressure mean in a network server?
+
+We need to explain backpressure in network server context. Provide definition, why needed, examples, mechanisms, consequences without it, strategies: TCP flow control, bounded queues, reactive streams, circuit breaker, load shedding, etc. Provide

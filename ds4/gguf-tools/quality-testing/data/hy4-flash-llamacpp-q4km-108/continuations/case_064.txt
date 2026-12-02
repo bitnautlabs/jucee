@@ -1,0 +1,5 @@
+Of course! This is a fundamental concept in computing and networking. Here’s a clear explanation of the difference between latency and throughput, complete with analogies and examples.
+
+### The Short Answer
+
+*   **Latency** is the **time it takes for one unit of data to get from point A to point B.**

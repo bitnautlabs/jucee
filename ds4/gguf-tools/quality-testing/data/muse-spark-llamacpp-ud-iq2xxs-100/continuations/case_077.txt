@@ -1,0 +1,3 @@
+ to=self<|message|>User asks in Italian: Why can the residency of mmap pages differ from virtual size? Need to explain mmap, virtual memory vs resident memory, demand paging, lazy allocation, page faults, overcommit, sparse files, MAP_ANONYMOUS, etc.
+
+Probably talk about RSS vs VSZ, /proc

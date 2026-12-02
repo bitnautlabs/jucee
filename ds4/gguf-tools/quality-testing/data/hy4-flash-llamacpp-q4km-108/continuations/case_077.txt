@@ -1,0 +1,1 @@
+Ottima domanda! Il comportamento che descrivi — **la residenza (RSS) di una pagina `mmap`ata può essere diversa dalla dimensione virtuale (VSZ)** — è del tutto normale e dipende da come il kernel Linux (e i sistemi operativi

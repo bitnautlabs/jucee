@@ -1,0 +1,59 @@
+# Every default the app ships, one row a setting (and, for the drafters, a family and a launch mode): the value as
+# shipped, where it comes from, how a run shows it, and the check that holds it. supervisor/README.md ("What the app
+# ships by default") says why. Written 2026-10-27 after two misses nothing caught: V4.1's DSpark drafter sat off every
+# entry from 10-26 (a test queue's restore step wrote dspark = false), and every drafter was checked on greedy
+# requests while the app's requests sample.
+#
+# The checks: scripts/defaults-check.py reads the `entry` column against every registered model's settings (/models)
+# and says which entries disagree, run by hand, since an entry's settings are its owner's; the long-path gate reads the drafter rows against
+# each launch's engine lines (a `yes` row that printed no drafter line or no `drafts steps=` line, a `no` row that
+# drafted). `not checked` in the evidence column is a row nobody has verified yet: it is not a claim.
+#
+# scope	setting	family	mode	default	entry	evidence	confirmed
+request	temperature	all	-	1 (the engine's; the console sends a model's or the machine's own where set)	-	ds4/ds4.h:66; settings.c ("the engine's own defaults")	every gate, golden run and the Benchmark send 0; the sampled-drafting measurement sends 1 (2026-10-27)
+request	top_p	all	-	1	-	ds4/ds4.h:67	-
+request	top_k	all	-	0, the whole vocabulary	-	settings.c (the machine's sampling rows)	-
+request	min_p	all	-	0.05	-	ds4/ds4.h:68	-
+request	per-model sampling	all	-	the console carries a model's or the machine's own on its requests, and the supervisor writes them into any other request that leaves a knob out (each knob its endpoint reads); a knob the request names stands	temperature/top_p/top_k/min_p may be set (qwen38-q4k holds 1 / 0.95 / 20)	relay.c (sampling_filled); the suite's "own sampling reaches a request" section	before 2026-10-27 only the console's requests had them: OMP and pi name none, and the engine's line read temperature=1 top_p=1 top_k=0 min_p=0.05 on their requests to qwen38-q4k (0.95 / 20 in its entry); after: OMP's and pi's requests read temperature=1 top_p=0.95 top_k=20 min_p=0.05 (2026-10-27 1:45 PM, both exit 0)
+request	exact sampling	all	-	on with every drafter: a sampled request keeps each draft with the target's probability of it and replaces the first one it drops by a draw from the residual; on a tensor world the leader judges and its workers take the verdict	-	ds4/docs/SPECULATIVE_DECODING.md "Sampling and reproducibility"; supervisor/engine_ds4.c passes --mtp-exact-sampling on the serving rank of a drafting launch	measured 2026-10-27
+model	ctx	all	-	the entry's, written when the model is registered	set	/models 2026-10-27: 262144, 131072 for ds41f-q2 and the full GLM-5.3; the engine alone takes 32768	-
+model	vision	all	-	the encoder beside the model, attached once (registry_default_vision)	the encoder's file where one is on disk	supervisor/README.md "gets the encoder that is already on disk"	no gate sends an image: not checked
+model	spec_prefill	all	-	off, opt-in model by model	absent or false	the long-path gate and queue tools put back what they read	-
+model	spec_prefill_model, spec_prefill_draft_ctx, spec_prefill_min_bytes	all	-	written only with the switch on (console/app.js specPrefillDefaults)	-	-	-
+model	mtp, mtp_model, dspark, dflash	by family	by mode	the drafter rows below	the drafter rows below	registry_default_drafts, engine_command_line	the drafter rows
+model	mtp_draft	all	-	absent: the engine's own depth	absent	ds4_server.c parse_options	-
+model	prefill_chunk	all	-	absent: the family's own chunk	absent	the batched arm reads the chunk lines (4,096 GLM-5.3 Flash and V4, 8,192 Qwen3.8)	-
+model	batched_session	all	-	absent on the machine and the model: two sessions (SESSIONS_BY_DEFAULT, engine_ds4.c), as many as the plan fits; a pipeline's stage after its coordinator none	absent	-	-
+model	threads	all	-	absent: the engine's own	absent	-	-
+model	warm_weights	all	-	off	absent or false	/models 2026-10-27	-
+model	ssd_streaming, ssd_streaming_cache_experts, ssd_streaming_full_layers	all	-	off; a V4.1 pipeline stage leaves them home (engine_ds4.c)	absent or false	/models 2026-10-27: ds41f-mxfp4 false, ds41f-q2 absent	verified from /models on both machines and the launch code
+model	extra_args, extra_env	all	-	empty	empty	-	-
+model	ttl	all	-	absent: the machine's Engine settings, else 1800 s (SUP_TTL_DEFAULT_SECONDS)	-	settings.c ttl_effective_seconds; neither machine's engine.ini sets one (2026-10-27)	verified from the code and both machines' engine.ini
+run	the split (tp shares, layers, transport)	all	-	the planner's (POST /plan)	-	planner.c	launch modes: HTTP 200 on the planner's pair
+machine	kv_mem_cache and the kv_* settings	all	-	the engine's own: no memory cache (kv_mem_bytes 0), min 512 tokens, cold max 30000, continued interval 10000, boundary trim 32 and align 2048 (ds4_kvstore.c:33-42); an empty field sends no override (docs/CONSOLE.md)	-	the MacBook Pro's engine.ini sets none; the Studio's sets kv_mem_cache = 20GB and kv_cache_reject_different_quant = true (2026-10-27)	verified from the code and both machines' engine.ini
+#
+# The drafters: whether a family's drafter runs, by launch mode.
+# The engine line proves the drafter ran: a `drafts steps=` line on a greedy request (V4's "DSpark support model
+# detected" prints with DSpark off as well, ds4.c), or the drafter's own loaded line where the drafter prints one.
+# arch	mode	drafts	drafter	engine line	measured
+drafter	glm5-next	alone	yes	DFly2 (the entry's --mtp-model, GLM-5.3-Flash-DFly2-Q4_K.gguf, with --dflash): 3 MoE draft layers sharing target DSA layers 35, 39, 43 KV and top-2048 indices, cost-adaptive verify window	GLM-5.3 DFly2 drafter (layers=	Studio alone, Q4_K-AttnQ8 (2026-11-27, bf66b3f + 33d1142): 8/8 greedy texts equal to plain across 4K/8K/48K/110K prose+code, mean 82.9 t/s vs 75.4 embedded MTP (+10.0%) and 73.4 DFlash 2 (+12.9%), 52.8 plain; 110K speed-gate decodeLong 72.9 vs 61.1 MTP (+19.3%)
+drafter	glm5-next	tensor	yes	DFly2 on every rank (the entry's --mtp-model with --dflash): leader drafts with full-vocab Q4_0 head, all ranks verify cost-adaptive window, exact sampling supported	GLM-5.3 DFly2 drafter (layers=	pinned pair (177,111 / 40,24 / 182,106 / 40,24), Q4_K-AttnQ8 (2026-11-27, bf66b3f): 8/8 greedy texts equal to plain across 4K/8K/48K/110K prose+code; DFly2 won 8/8 prompts, mean 67.8 t/s vs 60.0 MTP (+13.0%) and 53.5 plain (+26.7%)
+drafter	glm5-next	pipeline	yes	DFly2 on every stage (the entry's --mtp-model with --dflash): tail stage holds target layers 35, 39, 43 and drafts cost-adaptive depth 1..5 through ds4_spec_pipeline_cycle; DS4_GLM_DFLY2=0 falls back to embedded MTP	GLM-5.3 DFly2 drafter (layers=	Studio 0:14 | MacBook 15:output (2026-11-27, bf66b3f): 8/8 greedy texts equal to plain across 4K/8K/48K/110K prose+code; mean 63.1 t/s vs 57.8 MTP (+9.2%) and 56.2 DFlash 2 (+12.3%), 110K prefill 2,074 vs 1,320 t/s (+57% vs DFlash 2); N=3 (0:14 | 15:24 | 25:output) 4/4 greedy texts equal to plain
+drafter	glm-dsa	alone	yes	DFlash 2 (the entry's --mtp-model, GLM-5.3-DFlash2-Q8_0.gguf, with --dflash)	DFlash 2 drafter loaded	the Studio alone, glm53-full-q2 at 32,768 tokens: drafted greedy texts equal drafting off's, 6 of 6 requests kept drafts (2026-10-27)
+drafter	glm-dsa	tensor	no	none until its verify is exact; a tensor launch takes no --dflash, file or --mtp	-	glm53-full-q2 on the pair at ctx 65536 (2026-10-27 9:36 PM): drafted greedy texts parted from drafting off in 6 of 6 prompts, 21.02 -> 25.26 t/s
+drafter	glm-dsa	pipeline	no	none until its verify is exact; a pipeline launch takes no --dflash, file or --mtp	-	its drafted greedy texts parted from drafting off in 3 of 4 prompts at near-ties (2026-10-27 11:55 AM); the suite: "the full GLM-5.3 as a pipeline takes no drafter"
+drafter	deepseek4	alone	yes	DSpark (<family>-DSpark-support-*.gguf beside the model)	drafts steps=	Studio 66.6 -> 101.6 t/s, same text
+drafter	deepseek4	tensor	yes	DSpark on every rank	drafts steps=	the pair's long-path gate drafts (2026-10-27); DSpark line and drafts seen on the pair 2026-10-27 8:56 AM
+drafter	deepseek4	pipeline	yes	DSpark on every stage, the file on the head (the head stage holds the drafter's target layers, drafts and judges; every stage verifies the block on the one-row step's kernels)	drafts steps=	not checked
+drafter	deepseek41	alone	yes	DFly2 (DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf beside the model, with --dflash)	V4.1 DFly2 drafter	Studio alone, ds41f-q2 (2026-11-28, build eaaa72e6c): 61.1 / 118.1 (4K), 64.4 / 92.1 (8K), 58.4 / 95.5 (48K), 59.8 / 100.1 (110K) t/s prose/code, mean 81.19 vs 80.34 DSpark (+1.1%, 7/8 wins, 4/4 at 48K+110K, 8/8 greedy texts equal); exact sampling T=1.0 51.7-52.0 t/s, vision 6/6, native batched C2 74.7-78.6 t/s, SSD streaming 15.0-15.2 t/s
+drafter	deepseek41	pipeline	yes	DFly2 on every stage (--dflash), the file on the head stage (--mtp-model)	drafts steps=	Studio+MBP N=2 pipeline (2026-11-27, build e2ad4ef): ds41f-q2 (0:19 | 20:output) 41.0-41.3 t/s, ds41f-mxfp4 (0:13 | 14:output) 42.5-42.9 t/s (180-185 accepted/512); N=3 (0:13 | 14:19 | 20:output) vision 6/6 + text 41.4-43.4 t/s (174-175 accepted/512)
+drafter	deepseek41	tensor	yes	DFly2: the leader is given --dflash, the drafter file and --mtp-exact-sampling, a worker --dflash	V4.1 DFly2 drafter	TP pair (2026-11-28, build eaaa72e6c): ds41f-q2 mean 84.66 vs 82.85 t/s DSpark (110K code identical text 110.8 vs 100.6, +10.1%); ds41f-mxfp4 mean 76.78 vs 70.49 t/s (+8.9%, 48K+110K 77.58 vs 66.83 +16.1%, prefill faster 8/8); 6/6 vision quality passed; TP SSD streaming 14.4-14.9 t/s (166-201 accepted/512)
+drafter	qwen4exp	alone	yes	built-in MTP	drafts steps=	M5 Max 50.8 -> 70 t/s; 104 drafted requests seen 2026-10-27 10:21 AM
+drafter	qwen4exp	tensor	yes	built-in MTP on every rank	drafts steps=	the pair's long-path gate drafts (2026-10-27); drafts seen on the pair 2026-10-27 8:55 AM
+drafter	qwen4exp	pipeline	yes	built-in MTP, the head stage judging	drafts steps=	the planner's pipeline Studio 0:23 | MacBook 24:output (2026-10-27, build d4a4f78): drafted greedy texts equal drafting off's, 6 of 6 requests kept drafts, decode 55.24 -> 80.62 t/s median a request
+drafter	muse-spark	alone	yes	DFlash 2 (the entry's --mtp-model, Muse-Spark-Open-DFlash2-Q8_0.gguf, with --dflash), through the core's verify window	DFlash 2 drafter loaded	not checked
+drafter	muse-spark	tensor	yes	DFlash 2 (the entry's --mtp-model with --dflash, given to every rank): the leader drafts and its ranks verify the rows it sends; with the row split a prompt split by rank gathers each rank's captures on the leader	DFlash 2 drafter loaded	not checked
+drafter	muse-spark	pipeline	yes	DFlash 2 on every stage (the entry's --mtp-model with --dflash): the coordinator drafts, each stage captures its target layers and passes them back through the stages before it, the head stage judges	DFlash 2 drafter loaded	not checked
+drafter	hy_v4_flash	alone	yes	DFly2 (the entry's --mtp-model, Hy4-flash-DFly2-Q8_0.gguf, with --dflash): a seven-token block one target pass verifies	DFly2 drafter (layers=	not checked
+drafter	hy_v4_flash	tensor	yes	DFly2 (the entry's --mtp-model with --dflash, given to every rank)	DFly2 drafter (layers=	not checked
+drafter	hy_v4_flash	pipeline	yes	DFly2 on every stage (the entry's --mtp-model with --dflash)	DFly2 drafter (layers=	not checked

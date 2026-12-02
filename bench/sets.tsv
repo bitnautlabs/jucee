@@ -1,0 +1,13 @@
+# id	label	kind	questions	file	arch	context
+mmlu	MMLU	choice	1140	data/mmlu.jsonl
+arc	ARC-Challenge	choice	1172	data/arc.jsonl
+hellaswag	HellaSwag	choice	1000	data/hellaswag.jsonl
+truthfulqa	TruthfulQA	choice	817	data/truthfulqa.jsonl
+winogrande	Winogrande	choice	1267	data/winogrande.jsonl
+gsm8k	GSM8K	number	1319	data/gsm8k.jsonl
+v41-official	V4.1 Flash official	score	256	data/score-v41-official.jsonl	deepseek41	98373
+glm53-official	GLM-5.3 Flash official	score	100	data/score-glm53-official.jsonl	glm5-next	164
+qwen38-official	Qwen3.8 Flash official	score	100	data/score-qwen38-official.jsonl	qwen4exp	98
+muse-official	Muse Spark official	score	100	data/score-muse-official.jsonl	muse-spark	229
+v4-official	V4 Flash official	score	100	data/score-v4-official.jsonl	deepseek4	92
+hy4-official	HY4 Flash official	score	108	data/score-hy4-official.jsonl	hy_v4_flash	6421

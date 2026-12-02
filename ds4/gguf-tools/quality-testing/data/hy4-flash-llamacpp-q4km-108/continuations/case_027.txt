@@ -1,0 +1,2 @@
+In low-bit quantization (e.g., 4-bit, 3-bit, or even 2-bit inference for LLMs), an **importance matrix** is a weight-derived score map that tells the quantization algorithm **which weights matter more** and should therefore get more precision (or be protected from aggressive rounding/clipping).
+

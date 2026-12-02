@@ -1,0 +1,81 @@
+{
+  "sets": [
+    {
+      "id": "mmlu",
+      "label": "MMLU",
+      "kind": "choice",
+      "questions": 1140
+    },
+    {
+      "id": "arc",
+      "label": "ARC-Challenge",
+      "kind": "choice",
+      "questions": 1172
+    },
+    {
+      "id": "hellaswag",
+      "label": "HellaSwag",
+      "kind": "choice",
+      "questions": 1000
+    },
+    {
+      "id": "truthfulqa",
+      "label": "TruthfulQA",
+      "kind": "choice",
+      "questions": 817
+    },
+    {
+      "id": "winogrande",
+      "label": "Winogrande",
+      "kind": "choice",
+      "questions": 1267
+    },
+    {
+      "id": "gsm8k",
+      "label": "GSM8K",
+      "kind": "number",
+      "questions": 1319
+    },
+    {
+      "id": "v41-official",
+      "label": "V4.1 Flash official",
+      "kind": "score",
+      "questions": 256,
+      "arch": "deepseek41",
+      "context": 98373
+    },
+    {
+      "id": "glm53-official",
+      "label": "GLM-5.3 Flash official",
+      "kind": "score",
+      "questions": 100,
+      "arch": "glm5-next",
+      "context": 164
+    },
+    {
+      "id": "qwen38-official",
+      "label": "Qwen3.8 Flash official",
+      "kind": "score",
+      "questions": 100,
+      "arch": "qwen4exp",
+      "context": 98
+    },
+    {
+      "id": "muse-official",
+      "label": "Muse Spark official",
+      "kind": "score",
+      "questions": 100,
+      "arch": "muse-spark",
+      "context": 229
+    },
+    {
+      "id": "v4-official",
+      "label": "V4 Flash official",
+      "kind": "score",
+      "questions": 100,
+      "arch": "deepseek4",
+      "context": 92
+    }
+  ],
+  "corpus": true
+}

@@ -1,0 +1,6 @@
+Of course! This is a fundamental concept in modern large language model architecture. Here’s a detailed breakdown of the router's role in a Mixture-of-Experts (MoE) layer.
+
+### The Core Idea: A Simple Analogy
+
+Think of an MoE layer as a specialized hospital emergency room.
+

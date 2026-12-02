@@ -1,0 +1,3 @@
+ to=self<|message|>We need to answer what is importance matrix in low-bit quantization. Likely referring to quantization importance matrix, maybe in context of LLM quantization, like AWQ, GPTQ, etc. Importance matrix determines which weights are more important to preserve precision.
+
+We should explain concept: In low-bit quantization (e.g

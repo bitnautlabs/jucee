@@ -1,0 +1,8 @@
+Ecco un progetto conciso per un **server TCP echo** in Python, pensato per gestire **client lenti** senza bloccare gli altri (usa `selectors` → I/O multiplexing, single-thread, zero thread per client).
+
+---
+
+## 📁 Struttura
+
+```
+echo

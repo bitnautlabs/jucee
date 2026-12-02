@@ -1,0 +1,3 @@
+ to=self<|message|>We need to write a brief plan for testing long-context prompt chunking. Probably need to outline objectives, methodology, metrics, test cases, etc. Should be concise but thorough. Possibly include steps: define chunking strategies, datasets, evaluation metrics, baselines, ablation, etc.
+
+User wants brief

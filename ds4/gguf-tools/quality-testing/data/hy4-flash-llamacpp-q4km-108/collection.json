@@ -1,0 +1,199 @@
+{
+  "schema": "ds4-official-continuations-v1",
+  "reference_kind": "independent-local",
+  "created_at": "2026-11-23T20:42:26Z",
+  "model": "hy4-flash-q4km",
+  "observed_models": [
+    "hy4-flash-q4km"
+  ],
+  "system": null,
+  "temperature": 0,
+  "top_logprobs": 20,
+  "thinking": "disabled",
+  "reasoning_effort": "no_think",
+  "case_count": 108,
+  "manifest_paths_relative_to": "collection",
+  "groups": {
+    "short": {
+      "case_count": 100,
+      "max_tokens": 64,
+      "prompts_sha256": "007757e6c4b340c209aba8a7e159024ce43b0edb237547cdbc3ca51a4853999a"
+    },
+    "long": {
+      "case_count": 8,
+      "max_tokens": 24,
+      "prompt_source": "data/qwen38-flash-alibaba-long/prompts",
+      "prompts_sha256": {
+        "000": "df7729d69c15e7b94ae50fe32e9164faa379613ee786d9f561f2ce549c3cd9de",
+        "001": "7b4b1aa9415b44da8911a77cbe3639b4f1abc25b7ff405478ac022d8b303c7d2",
+        "002": "3d4e122ba12757a7e6b2454c7c957b5c77bc6c714c334cadc75ff69c1ca50896",
+        "003": "3dba2600ad5fb3d5b3d741d49bc210a06fe612fbc70c0c8687ba27f9ae85053f",
+        "006": "a202c91d1268f4ed1c7ff9c35870d07c01d2fb2386a07aff3b0b000a11bbfaaf",
+        "007": "c6a4924fd653a3e973af990dae3abf39e36c7e28ec83ce047cc0758c769dd6d0",
+        "008": "05e4aeba59003b04905999f704a3fa1c9167f0594d188ff3a54027fc004b1a7c",
+        "009": "b204a7d3f5037fd979085d22c6dd247ee136bf19d3c38cf09721d6707d2f4ed2"
+      }
+    }
+  },
+  "gguf": {
+    "basename": "Hy4-flash-Q4_K_M.gguf",
+    "file_bytes": 168347133440,
+    "stat_unchanged": true,
+    "source": "https://huggingface.co/AngelSlim/Hy4-flash-GGUF/tree/b85056a1a1eacae21317df7481d3c0f06912ae02",
+    "published_source_shard_lfs_sha256": {
+      "Hy4-flash-Q4_K_M-00001-of-00002.gguf": "d6f76e5620f949bb50b23d0104786a4d091c487b6bee331facbeb996445ebe14",
+      "Hy4-flash-Q4_K_M-00002-of-00002.gguf": "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839"
+    },
+    "model_ftype": "Q4_K - Medium",
+    "architecture": "hy_v4_flash",
+    "vocab_size": 120832
+  },
+  "reference_server": {
+    "source": "https://github.com/Little0o0/llama.cpp",
+    "source_sha": "384369199f34299b2a0389ab50c43d2f0b1663b5",
+    "build_info": "b1-384369199f34299b2a0389ab50c43d2f0b1663b5",
+    "patch": "llama-hy4-token-probs.patch",
+    "patch_sha256": "62396eb2b09ccca68c640164f4a40a4111e6a07db8da7a823e8163c16c7b2d74",
+    "probability_format": "raw-token-bytes-v1",
+    "flags": [
+      "--model",
+      "Hy4-flash-Q4_K_M.gguf",
+      "--alias",
+      "hy4-flash-q4km",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "<private>",
+      "--api-prefix",
+      "<private>",
+      "--offline",
+      "--device",
+      "MTL0",
+      "--n-gpu-layers",
+      "all",
+      "--fit",
+      "off",
+      "--ctx-size",
+      "8192",
+      "--parallel",
+      "1",
+      "--spec-type",
+      "none",
+      "--n-predict",
+      "64",
+      "--no-mmproj",
+      "--no-webui",
+      "--no-slots",
+      "--no-cache-prompt",
+      "--cache-ram",
+      "0",
+      "--no-context-shift",
+      "--jinja",
+      "--special",
+      "--chat-template-kwargs",
+      "{\"reasoning_effort\":\"no_think\"}",
+      "--timeout",
+      "300",
+      "--log-colors",
+      "off",
+      "--log-verbosity",
+      "4"
+    ],
+    "metal_offloaded_layers": [
+      44,
+      44
+    ],
+    "speculation_startup_evidence": "no implementations specified for speculative decoding"
+  },
+  "template": {
+    "source": "https://huggingface.co/tencent/Hy4-flash/blob/eccd3123eec73f2040f4c9ed0de1883593470510/chat_template.jinja",
+    "embedded_sha256": "edd9b4b4ca35a60bc32d6872e3ff9bb811b2faf985a7bb1f53d77342e456de0e",
+    "gguf_marker_namespace": "6124c78e",
+    "control_token_ids": {
+      "<｜hy_start:6124c78e｜>": 120000,
+      "<｜hy_middle:6124c78e｜>": 120001,
+      "<｜hy_end:6124c78e｜>": 120025,
+      "<think:6124c78e>": 120029,
+      "</think:6124c78e>": 120030,
+      "<｜reasoning_mode:6124c78e｜>": 120039
+    },
+    "added_bos": false
+  },
+  "completion_request": {
+    "temperature": 0,
+    "seed": 0,
+    "samplers": [
+      "temperature"
+    ],
+    "stream": false,
+    "cache_prompt": false,
+    "n_probs": 20,
+    "post_sampling_probs": false,
+    "backend_sampling": false,
+    "return_tokens": true
+  },
+  "score": {
+    "short": {
+      "visible_tokens": 6047,
+      "nll": 672.3941969013831,
+      "avg_nll": 0.11119467453305493
+    },
+    "long": {
+      "visible_tokens": 192,
+      "nll": 5.689610266415258,
+      "avg_nll": 0.029633386804246136
+    }
+  },
+  "continuation_retokenization_differs": [
+    "case_002",
+    "case_004",
+    "case_005",
+    "case_006",
+    "case_007",
+    "case_009",
+    "case_010",
+    "case_011",
+    "case_015",
+    "case_017",
+    "case_018",
+    "case_019",
+    "case_020",
+    "case_023",
+    "case_024",
+    "case_026",
+    "case_028",
+    "case_029",
+    "case_036",
+    "case_042",
+    "case_043",
+    "case_045",
+    "case_046",
+    "case_047",
+    "case_053",
+    "case_055",
+    "case_060",
+    "case_061",
+    "case_062",
+    "case_063",
+    "case_067",
+    "case_068",
+    "case_070",
+    "case_071",
+    "case_073",
+    "case_074",
+    "case_076",
+    "case_080",
+    "case_081",
+    "case_082",
+    "case_083",
+    "case_087",
+    "case_088",
+    "case_089",
+    "case_090",
+    "case_091",
+    "long_006",
+    "long_007",
+    "long_008",
+    "long_009"
+  ]
+}

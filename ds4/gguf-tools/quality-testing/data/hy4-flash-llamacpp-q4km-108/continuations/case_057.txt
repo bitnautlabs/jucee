@@ -1,0 +1,1 @@
+In ambito di database a colonne (come **ClickHouse**, **Apache Cassandra**, **HBase**, **RocksDB**, ecc.), si parla di **righe KV raw** e **righe KV compresse** per descrivere due modalità di memorizzazione dei dati chiave-valore

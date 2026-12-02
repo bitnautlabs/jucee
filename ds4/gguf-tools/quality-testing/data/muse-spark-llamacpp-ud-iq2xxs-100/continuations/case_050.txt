@@ -1,0 +1,7 @@
+ to=self<|message|>User reports slow decode with long context. List five initial measures.
+
+We need to respond in Italian presumably. The user says: "Un utente segnala decode lento a contesto lungo. Elenca cinque misure iniziali."
+
+We need to list five initial measures to diagnose / mitigate slow decode with long context.
+
+We

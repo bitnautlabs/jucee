@@ -1,0 +1,5 @@
+ to=self<|message|>User wants a brief example of race condition in C. Provide code. Probably show two threads incrementing shared variable without mutex. Explain. Provide fix with mutex. Use Italian language as user is Italian. Provide brief example.
+
+We should provide code snippet. Use pthread. Show race condition.
+
+Possibly also show

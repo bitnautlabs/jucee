@@ -1,0 +1,1 @@
+La **ricerca binaria del punto di inserimento** (spesso chiamata *lower bound* o *bisect left*) è una variante della ricerca binaria che, invece di cercare un elemento esatto, trova **la posizione in cui un nuovo elemento dovrebbe essere inserito**

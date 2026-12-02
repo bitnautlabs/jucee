@@ -1,0 +1,3 @@
+ to=self<|message|>We need to describe a safe format for saving header of a model checkpoint. This is presumably about AI safety? The user asks to describe a safe format for saving header of a model checkpoint. This is benign. We can comply. Provide description of format safe for saving header of a model checkpoint.
+
+We should

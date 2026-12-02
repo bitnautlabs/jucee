@@ -1,0 +1,11 @@
+#!/bin/bash
+# jcurl CURL-ARGS...: curl to a Jucee supervisor. ":PORT/" in a URL becomes the machine's port (JUCEE_PORT, else
+# ~/.jucee/port, else 8000: the machines of a cluster share one), and the cluster's API key goes as the bearer
+# (JUCEE_API_KEY, else this Mac's own, which GET /cluster/apikey gives over loopback only): a machine in a cluster
+# refuses a read from another machine without it. A machine in no cluster gets no header.
+[ $# -gt 0 ] || { sed -n '2,5p' "$0"; exit 2; }
+P=${JUCEE_PORT:-$(cat ~/.jucee/port 2>/dev/null || echo 8000)}
+K=${JUCEE_API_KEY:-$(curl -s -m 3 http://127.0.0.1:$P/cluster/apikey 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("apiKey") or "")' 2>/dev/null)}
+args=()
+for a in "$@"; do args+=("${a//:PORT\//:$P/}"); done
+if [ -n "$K" ]; then exec curl -H "Authorization: Bearer $K" "${args[@]}"; else exec curl "${args[@]}"; fi

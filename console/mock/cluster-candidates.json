@@ -1,0 +1,13 @@
+{
+  "clusterKeyed": false,
+  "remoteLogin": [
+    {
+      "name": "Mac Studio",
+      "host": "studio.local"
+    },
+    {
+      "name": "Mac mini",
+      "host": "mini.local"
+    }
+  ]
+}

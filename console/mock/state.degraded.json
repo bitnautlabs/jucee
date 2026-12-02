@@ -1,0 +1,149 @@
+{
+  "seq": 7,
+  "updatedAt": 1770000000.5,
+  "nodeId": "c3db55a17267f12d",
+  "topology": {
+    "nodes": [
+      "c3db55a17267f12d",
+      "0b9e44c1a2de7710"
+    ],
+    "connections": {
+      "c3db55a17267f12d": {
+        "0b9e44c1a2de7710": [
+          {
+            "sinkMultiaddr": {
+              "ip_address": "192.168.16.44",
+              "address_type": "tcp",
+              "port": 57312
+            }
+          }
+        ]
+      }
+    }
+  },
+  "nodeIdentities": {
+    "c3db55a17267f12d": {
+      "friendlyName": "macbook",
+      "modelId": "Mac17,7",
+      "chipId": "Apple M5 Max",
+      "osVersion": "27.0",
+      "role": "leader",
+      "identitySource": "ephemeral"
+    },
+    "0b9e44c1a2de7710": {
+      "friendlyName": "peer@192.168.16.44",
+      "role": "worker",
+      "identitySource": "link"
+    }
+  },
+  "memoryUsage": {
+    "c3db55a17267f12d": {
+      "used": {
+        "inBytes": 51539607552
+      },
+      "available": {
+        "inBytes": 84148469760
+      }
+    },
+    "0b9e44c1a2de7710": {
+      "used": null,
+      "available": null
+    }
+  },
+  "networkInfo": {
+    "c3db55a17267f12d": {
+      "interfaces": [
+        {
+          "name": "lo0",
+          "ipv4": "127.0.0.1",
+          "ipv6": "::1",
+          "up": true,
+          "loopback": true
+        },
+        {
+          "name": "en0",
+          "ipv4": "192.168.16.22",
+          "ipv6": "fe80::2",
+          "up": true,
+          "loopback": false
+        },
+        {
+          "name": "awdl0",
+          "ipv4": null,
+          "ipv6": "fe80::1823:b9ff:fed4:3359",
+          "up": true,
+          "loopback": false
+        }
+      ]
+    }
+  },
+  "systemPerformanceProfile": {
+    "c3db55a17267f12d": {
+      "cpuLoad1m": 11.42,
+      "gpuUsage": null,
+      "temp": null,
+      "sysPower": null
+    }
+  },
+  "instances": {},
+  "downloads": {},
+  "engine": {
+    "name": "ds4",
+    "build": {
+      "os": "macOS",
+      "arch": "arm64",
+      "time": "Sep 19 2026 01:13:31"
+    },
+    "server": {
+      "host": "0.0.0.0",
+      "port": 8000,
+      "model": "Qwen3.8-Preview",
+      "modelPath": "/Volumes/models/qwen38-preview.gguf",
+      "modelBytes": 68719476736,
+      "backend": "metal",
+      "ctxSize": 131072,
+      "defaultTokens": 131072,
+      "sessions": 1,
+      "batched": false,
+      "cors": false,
+      "dashboard": true,
+      "trace": true,
+      "vision": true,
+      "startedAt": 1769999940.0,
+      "uptimeSeconds": 60.5
+    },
+    "tp": {
+      "enabled": true,
+      "role": "leader",
+      "rank": 0,
+      "transport": "tcp",
+      "rdmaDevice": null,
+      "failed": true,
+      "peerCtx": 65536,
+      "listenHost": "192.168.16.22",
+      "listenPort": 9911,
+      "peerAttached": true,
+      "peerHost": "192.168.16.44",
+      "peerPort": 57312
+    },
+    "metrics": {
+      "requestsTotal": 0,
+      "requestsErrors": 0,
+      "requestsActive": 0,
+      "promptTokensTotal": 0,
+      "completionTokensTotal": 0,
+      "avgTokensPerSecond": null,
+      "lastTokensPerSecond": null,
+      "peakTokensPerSecond": null,
+      "lastLatencySeconds": null,
+      "peakLatencySeconds": null,
+      "samples": [],
+      "recent": [],
+      "processMemoryBytes": null,
+      "peakProcessMemoryBytes": null,
+      "peakProcessMemory": null,
+      "memorySamples": []
+    },
+    "gpuTelemetryAvailable": false
+  }
+}

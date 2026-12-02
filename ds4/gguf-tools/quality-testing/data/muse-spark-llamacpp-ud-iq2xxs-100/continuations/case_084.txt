@@ -1,0 +1,7 @@
+ to=self<|message|>User wants translation to English: "La quantizzazione riduce memoria ma puo alterare i logit."
+
+Italian: "Quantization reduces memory but can alter the logits."
+
+We should provide translation. Possibly note "può" with accent. Provide translation.
+
+We should respond in English? The user asked

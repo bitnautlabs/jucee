@@ -1,0 +1,8 @@
+Here’s a concise design for a TCP echo server that gracefully handles slow clients.
+
+---
+
+## **Design: Non‑Blocking, Event‑Driven Echo Server with Backpressure**
+
+### **1. Core Architecture**
+- **I/O Model**: Non‑blocking sockets + `epoll` (Linux) /

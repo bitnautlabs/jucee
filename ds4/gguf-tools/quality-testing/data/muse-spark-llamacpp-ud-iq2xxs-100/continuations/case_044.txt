@@ -1,0 +1,5 @@
+ to=self<|message|>We need to answer: How would you test that a file-backed mmap is not repeatedly remapped?
+
+Context: likely Linux, performance testing, mmap. Need to test that file-backed mmap is not repeatedly remapped. Could be interview question, system programming.
+
+We need to explain methods: strace, /

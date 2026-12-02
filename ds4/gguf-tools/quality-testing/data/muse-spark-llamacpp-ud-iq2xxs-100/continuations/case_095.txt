@@ -1,0 +1,7 @@
+ to=self<|message|>We need to give short answer: derivative of x squared is 2x.
+
+We should comply. The user asks short answer: what is derivative of x squared? Answer: 2x.
+
+We should provide short answer. Probably just "2x". Could add explanation but request short answer.
+
+We should

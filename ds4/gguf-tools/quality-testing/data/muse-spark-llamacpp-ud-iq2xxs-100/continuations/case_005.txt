@@ -1,0 +1,3 @@
+ to=self<|message|>We need to give pseudocode for binary heap push operation. Probably min-heap or max-heap? Provide generic. Should be clear.
+
+We should provide pseudocode. Probably include explanation. Use 0-indexed or 1-indexed array. Common to use 1-indexed for simplicity. Provide

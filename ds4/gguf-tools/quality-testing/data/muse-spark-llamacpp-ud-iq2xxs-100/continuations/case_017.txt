@@ -1,0 +1,7 @@
+ to=self<|message|>User asks in Italian: summarize why speculative decoding can maintain exact output.
+
+We need to explain speculative decoding maintains exact output. Provide summary.
+
+We should explain concept: draft model proposes tokens, target model verifies, acceptance via rejection sampling, etc. Maintains distribution.
+
+Probably need to explain in Italian. Provide concise

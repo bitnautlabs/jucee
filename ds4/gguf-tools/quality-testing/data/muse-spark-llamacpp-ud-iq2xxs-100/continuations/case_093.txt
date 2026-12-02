@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why page cache can make second file read faster. Probably need to explain OS page cache, disk I/O vs memory, etc. Provide simple explanation. Possibly user wants technical explanation. Should be concise but thorough.
+
+We should explain: first read goes to disk, slow, data copied

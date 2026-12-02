@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why quantization error can affect rare experts more than common experts. This is likely in context of Mixture of Experts (MoE) models, quantization of LLMs. Need to explain.
+
+We should discuss: quantization error, rare experts vs common experts, frequency of activation, calibration data, quantization

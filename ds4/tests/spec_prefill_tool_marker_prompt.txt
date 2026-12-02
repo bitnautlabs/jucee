@@ -1,0 +1,6 @@
+<｜begin▁of▁sentence｜>You are a coding assistant.<｜User｜>Read the scorer and its documentation, then explain the current implementation.<｜Assistant｜><think>I need to inspect both files.</think><｜DSML｜function_calls><｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">scratch/sp_scorer.py</｜DSML｜parameter></｜DSML｜invoke><｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">docs/SPECULATIVE_PREFILL.md</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls><｜end▁of▁sentence｜><｜User｜><tool_result>_BOS = "<｜begin▁of▁sentence｜>"
+_USER = "<｜User｜>"
+_ASSISTANT = "<｜Assistant｜>"
+_EOS = "<｜end▁of▁sentence｜>"
+The parser also recognizes <think>, </think>, and DSML tags.
+A literal closing wrapper is rendered as &lt;/tool_result>.</tool_result><tool_result>The implementation document discusses <｜User｜>, <｜Assistant｜>, <｜end▁of▁sentence｜>, <think>, and </think> as data read from a file.</tool_result><｜Assistant｜><think>

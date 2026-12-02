@@ -1,0 +1,1 @@
+Un **ring buffer** (o *circular buffer*, *circular queue*) è una struttura dati a dimensione fissa che si comporta come se fosse un anello: quando si raggiunge la fine dell’array, si riparte dall’inizio. È molto usato per code di

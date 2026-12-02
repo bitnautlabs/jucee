@@ -1,0 +1,6 @@
+ to=self<|message|>We need to give short answer: who wrote The Divine Comedy? Answer: Dante Alighieri.
+
+We should consider policy. This is straightforward. Provide short answer.
+
+We must not add extra fluff? The user asks give a short answer. So we should give short answer: Dante Alighieri.
+

@@ -1,0 +1,6 @@
+Below is a practical checklist for validating that a quantized model still follows instructions. It’s designed to catch regressions in instruction adherence, safety behavior, formatting, and task performance after quantization.
+
+## 1. Define the validation scope
+
+- [ ] Identify the exact quantized model artifact and quantization method:
+  - [ ] Post

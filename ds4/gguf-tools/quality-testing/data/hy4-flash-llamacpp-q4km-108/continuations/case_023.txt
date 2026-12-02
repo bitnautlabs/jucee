@@ -1,0 +1,3 @@
+In a network server, **backpressure** is the mechanism by which a server (or any component in a data pipeline) signals to its client or upstream producer that it is overwhelmed and cannot process data at the current incoming rate.
+
+It’s a flow-control strategy to prevent resource exhaustion, crashes, or unbounded memory

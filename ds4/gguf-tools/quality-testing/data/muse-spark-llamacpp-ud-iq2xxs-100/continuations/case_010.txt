@@ -1,0 +1,2 @@
+ to=self<|message|>We need to explain insertion in B-tree, including split and root. Italian language. Provide explanation. Probably need to define B-tree properties: order m, min/max keys, etc. Explain insertion algorithm step by step. Include split and root handling. Possibly example. Should be clear, didactic.
+

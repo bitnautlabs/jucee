@@ -1,0 +1,6 @@
+A safe checkpoint header should be **self-describing, versioned, minimal, and validated before any model data is loaded**. A practical format is a small **JSON metadata block with a fixed prefix and length**, followed by the tensor payload.
+
+Example layout:
+
+```text
+MAGIC | HEADER_LENGTH | HEAD

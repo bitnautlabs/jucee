@@ -1,0 +1,80 @@
+# input (C escapes: \\ \t \n \r \xHH), a tab, the pieces' byte lengths; made by
+# gguf-tools/gen_joyai_pretokenizer_cases.py from tencent/Hy4-flash tokenizer.json's
+# pre_tokenizer (the joyai-llm/deepseek-v3/hy_v4 regex), tokenizers 0.22.2
+Hello world	5 6
+The capital of France is Paris.	3 8 3 7 3 6 1
+don't DON'T it's we're I've 'sure 'quoted' "quoted"	3 2 4 2 3 2 3 3 2 3 2 4 2 6 1 2 6 1
+1 12 123 1234 12345 1234567890 3.14159 1,000,000 2026-10-18 v2.0	1 1 2 1 3 1 3 1 1 3 2 1 3 3 3 1 1 1 1 3 2 1 1 1 3 1 3 1 3 1 1 2 1 2 2 1 1 1
+ 123 abc456def 7th 1st 2nd	1 3 4 3 3 1 1 2 1 1 2 1 1 2
+foo.bar_baz .com _start x.y.z	3 4 4 2 3 2 5 2 2 2
+path/to/file.txt http://example.com/a/b/c ~/models/x	4 3 5 4 5 3 7 4 2 2 2 3 6 2
+x = y + z; if (a && b) { return 1; } // comment	1 2 2 2 2 1 3 2 1 3 2 1 2 7 1 1 1 2 3 8
+foo(bar, baz) [1, 2, 3] {"k": "v"}	3 4 1 4 1 2 1 1 1 1 1 1 1 1 3 1 2 2 1 2
+line one\nline two\r\nline three\n\nparagraph\r\n\r\nend	4 4 1 4 4 2 4 6 2 9 4 3
+trailing spaces   \nleading\n   indented\n\t\ttabbed	8 7 4 7 1 2 9 1 1 7
+   	3
+ 	1
+\n	1
+\n\n\n	3
+a  b   c    d	1 1 2 2 2 3 2
+a \n b\n  c  \n\nd	1 2 2 1 1 2 4 1
+a  !  ?? ...\n!!\n\n	1 1 2 1 3 5 4
+\t!x	1 2
+end with space 	3 5 6 1
+end with digits 123	3 5 7 1 3
+<｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>hi<think:6124c78e></think:6124c78e>	4 2 6 1 3 1 1 2 1 4 4 4 2 7 1 3 1 1 2 1 4 2 6 1 3 1 1 2 1 3 5 1 3 1 1 2 1 1
+你好，世界	6 3 6
+abc你好	3 6
+ 你好	1 6
+a  你	1 2 3
+你好abc 世界 123日本語!カタカナ	6 3 1 6 1 3 9 1 12
+カ・タ	3 3 3
+日本語・テスト	9 3 9
+ひらがな゛カナ	12 3 6
+ー長音ー	12
+x\x01\x02y	1 1 2
+\x01	1
+a\x01\x02	1 2
+\x01a	2
+a\x7fb\x1fc	1 2 2
+a​b	1 4
+a‍b	1 4
+﻿hello	8
+soft­hyphen	4 8
+a b	1 3
+a　b	1 4
+x  y	1 3 4
+a   b	1 4 2
+end 	3 2
+ line 	7 3
+a\x0bb\x0cc	1 2 2
+éx	4
+́abc	5
+ ́	3
+ä̈b	6
+क्ष	9
+मानक हिन्दी	12 19
+。\n	4
+、\r\n\n次	6 3
+—\n\nx	5 1
+a  —b	1 1 4 1
+ “quoted”	4 6 3
+x —y	1 4 1
+Hello—world	5 3 5
+“quoted”	3 6 3
+«guillemets» ¿qué? ¡sí!	2 10 2 3 4 1 3 3 1
+Ⅷ½²3	7 1
+①②③④⑤	9 6
+x²+y³	1 2 2 2
+١٢٣٤٥	6 4
+abc٣d	3 2 1
+２０２６年	9 3 3
+Привет世界hello	12 6 5
+αβγ123δ ΑΒΓ	6 3 2 7
+café naïve résumé Ångström	5 7 9 11
+emoji 😀 and 🚀🚀 and 👍🏽 and ✨	5 5 4 9 4 9 4 4
+👨‍👩‍👧 family	4 3 4 3 4 7
+한국어 텍스트	9 10
+ℌello ﬁligree	7 10
+$100 + 5% = €105 ≈ ¥	1 3 2 1 1 1 2 4 3 4 3
+a —b	1 2 3 1

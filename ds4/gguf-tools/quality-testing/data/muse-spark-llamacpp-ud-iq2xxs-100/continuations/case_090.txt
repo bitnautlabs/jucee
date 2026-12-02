@@ -1,0 +1,1 @@
+ to=self<|message|>We need to describe role of calibration data when quantizing neural network. Likely explain quantization, post-training quantization, calibration dataset used to determine scale factors, zero points, clipping ranges, activation distributions. Need to discuss why needed, how it works, types: PTQ, QAT, static vs dynamic

@@ -1,0 +1,113 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The existing tag to build and publish
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-26
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      NOTARY_PROFILE: jucee-notary
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: A keychain of the run's own, with the Developer ID and the notary key
+        env:
+          APP_P12: ${{ secrets.DEVELOPER_ID_APPLICATION_P12 }}
+          APP_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_PASSWORD }}
+          PKG_P12: ${{ secrets.DEVELOPER_ID_INSTALLER_P12 }}
+          PKG_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_INSTALLER_PASSWORD }}
+          API_KEY_P8: ${{ secrets.NOTARY_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "$APP_P12" ] && [ -n "$API_KEY_P8" ] && [ -n "$API_KEY_ID" ] || {
+            echo "::error::DEVELOPER_ID_APPLICATION_P12, NOTARY_API_KEY_P8 and NOTARY_API_KEY_ID must be set in this repository's secrets"; exit 1; }
+          pass=$(uuidgen)
+          KEYCHAIN="$RUNNER_TEMP/jucee-signing.keychain-db"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          security create-keychain -p "$pass" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$pass" "$KEYCHAIN"
+          umask 077
+          echo "$APP_P12" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          security import "$RUNNER_TEMP/app.p12" -P "$APP_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          if [ -n "$PKG_P12" ]; then
+            echo "$PKG_P12" | base64 --decode > "$RUNNER_TEMP/pkg.p12"
+            security import "$RUNNER_TEMP/pkg.p12" -P "$PKG_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          fi
+          rm -f "$RUNNER_TEMP/app.p12" "$RUNNER_TEMP/pkg.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$pass" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          id=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+          [ -n "$id" ] || { echo "::error::no Developer ID Application identity in DEVELOPER_ID_APPLICATION_P12"; exit 1; }
+          echo "SIGN_ID=$id" >> "$GITHUB_ENV"
+          echo "$API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$API_KEY_ID" ${API_ISSUER_ID:+--issuer "$API_ISSUER_ID"} --keychain "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/notary.p8"
+
+      - name: The iCloud profile, when the repository holds one
+        env:
+          PROFILE_B64: ${{ secrets.DEVELOPER_ID_PROVISION_PROFILE }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PROFILE_B64" ] && [ -n "$TEAM" ]; then
+            umask 077
+            echo "$PROFILE_B64" | base64 --decode > "$RUNNER_TEMP/Jucee.provisionprofile"
+            echo "PROVISION_PROFILE=$RUNNER_TEMP/Jucee.provisionprofile" >> "$GITHUB_ENV"
+            echo "TEAM_ID=$TEAM" >> "$GITHUB_ENV"
+          elif [ -n "$PROFILE_B64" ] || [ -n "$TEAM" ]; then
+            echo "::warning::DEVELOPER_ID_PROVISION_PROFILE and APPLE_TEAM_ID go together: with one of them this release is built without iCloud"
+          fi
+
+      - name: The launcher's checks
+        run: make -C launcher test
+
+      - name: Build, sign, notarize and staple Jucee.dmg
+        run: |
+          make -C launcher dmg SIGN_ID="$SIGN_ID" NOTARY_PROFILE="$NOTARY_PROFILE" \
+            SIGN_KEYCHAIN="$KEYCHAIN" NATIVE_CPU_FLAG=-mcpu=apple-m1 RELEASE_REPO="$GITHUB_REPOSITORY" \
+            APP_VERSION="$TAG"
+          spctl --assess --type execute -vv launcher/Jucee.app
+          codesign --verify --verbose=2 launcher/Jucee.dmg
+          xcrun stapler validate launcher/Jucee.dmg
+          shasum -a 256 launcher/Jucee.dmg | tee launcher/Jucee.dmg.sha256
+
+      - name: The app as the update reads it
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent launcher/Jucee.app launcher/Jucee.app.zip
+          sum=$(shasum -a 256 launcher/Jucee.app.zip | awk '{print $1}')
+          bytes=$(stat -f %z launcher/Jucee.app.zip)
+          printf '{"tag":"%s","git":"%s","epoch":%s,"sha256":"%s","bytes":%s}\n' \
+            "$TAG" "$(git rev-parse --short=9 HEAD)" "$(git log -1 --format=%ct)" "$sum" "$bytes" \
+            | tee launcher/Jucee.app.json
+
+      - name: Publish on the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Jucee $TAG" --notes "" --draft
+          gh release upload "$TAG" launcher/Jucee.dmg launcher/Jucee.dmg.sha256 \
+            launcher/Jucee.app.zip launcher/Jucee.app.json --clobber
+
+      - name: The keychain goes, whatever happened
+        if: ${{ always() }}
+        run: |
+          [ -n "${KEYCHAIN:-}" ] && security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP"/*.p12 "$RUNNER_TEMP"/notary.p8 "$RUNNER_TEMP"/Jucee.provisionprofile

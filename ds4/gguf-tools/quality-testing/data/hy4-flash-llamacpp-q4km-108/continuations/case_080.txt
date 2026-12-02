@@ -1,0 +1,3 @@
+A good benchmark should measure **performance on tasks that are representative of real‑world use, with clear, reproducible metrics and minimal susceptibility to gaming or overfitting**.
+
+If you’d like, I can also tailor the completion to a specific context (e.g., AI/ML, finance, software performance, education).

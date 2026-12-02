@@ -1,0 +1,1 @@
+ to=self<|message|>User asks in Italian: explain difference between mutex and atomic counter. Need to explain in Italian. Provide clear explanation, use cases, performance, etc. Probably include examples in C++, Rust, etc. Explain what mutex is, what atomic counter is, differences, when to use. Also talk about atomic operations

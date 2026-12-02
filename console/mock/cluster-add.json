@@ -1,0 +1,9 @@
+{
+  "active": false,
+  "done": true,
+  "ok": true,
+  "host": "studio.local",
+  "step": "done",
+  "said": "",
+  "thunderbolt": "RDMA over Thunderbolt is off there: it is switched on once, in System Settings > Privacy & Security > Developer Tools on macOS 27 or in macOS Recovery (rdma_ctl enable in its Terminal) on macOS 26, then restart."
+}

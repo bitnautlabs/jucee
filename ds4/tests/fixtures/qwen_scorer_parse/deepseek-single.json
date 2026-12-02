@@ -1,0 +1,5 @@
+{
+  "name": "deepseek-single",
+  "syntax": "auto",
+  "prompt": "<｜begin▁of▁sentence｜><｜User｜>hello there<｜Assistant｜>hi back<｜end▁of▁sentence｜>"
+}

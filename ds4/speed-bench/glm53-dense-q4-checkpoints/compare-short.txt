@@ -1,0 +1,47 @@
+cases	100
+tokens	11559
+old_avg_nll	0.458177271
+new_avg_nll	0.466298151
+delta_new_minus_old	0.008120880
+relative_nll_change	1.772%
+case_wins_new_old_ties	34	66	0
+first_token_matches_old_new	90	87
+avg_greedy_lcp_old_new	7.390	7.000
+old_api_target_tokens	0
+old_api_target_mae	0.000000000
+old_api_target_mean_delta	0.000000000
+old_api_top_coverage	0.000000000
+old_api_top1_rate	0.000000000
+old_api_topn_recall	0.000000000
+old_api_top_mae	0.000000000
+old_api_top_mean_delta	0.000000000
+old_api_pair_rate	0.000000000
+new_api_target_tokens	0
+new_api_target_mae	0.000000000
+new_api_target_mean_delta	0.000000000
+new_api_top_coverage	0.000000000
+new_api_top1_rate	0.000000000
+new_api_topn_recall	0.000000000
+new_api_top_mae	0.000000000
+new_api_top_mean_delta	0.000000000
+new_api_pair_rate	0.000000000
+
+new best cases:
+case_056	delta_nll=-5.751866	tokens=127	old=0.421022	new=0.375731
+case_045	delta_nll=-5.437840	tokens=94	old=0.958238	new=0.900388
+case_047	delta_nll=-4.723953	tokens=127	old=0.609959	new=0.572763
+case_067	delta_nll=-4.001721	tokens=127	old=0.600044	new=0.568534
+case_052	delta_nll=-2.945620	tokens=127	old=0.457767	new=0.434573
+case_062	delta_nll=-2.875879	tokens=127	old=0.287631	new=0.264986
+case_078	delta_nll=-2.768859	tokens=127	old=0.489530	new=0.467728
+case_069	delta_nll=-2.402690	tokens=127	old=0.600517	new=0.581598
+
+old best cases:
+case_055	delta_nll=12.664661	tokens=127	old=0.662781	new=0.762503
+case_012	delta_nll=7.510871	tokens=131	old=0.685049	new=0.742384
+case_001	delta_nll=7.057590	tokens=127	old=0.660766	new=0.716337
+case_080	delta_nll=6.004644	tokens=124	old=0.436996	new=0.485421
+case_082	delta_nll=4.583585	tokens=116	old=0.512692	new=0.552205
+case_059	delta_nll=4.185962	tokens=127	old=0.509702	new=0.542662
+case_008	delta_nll=4.090746	tokens=127	old=0.509237	new=0.541447
+case_066	delta_nll=3.913815	tokens=127	old=0.701340	new=0.732157

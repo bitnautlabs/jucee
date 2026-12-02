@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: What is the role of the router in a layer mixture-of-experts?
+
+We need to answer in Italian presumably. Explain role of router in MoE layer.
+
+We should explain: MoE layer consists of multiple experts (FFNs), router (gating network) decides which experts

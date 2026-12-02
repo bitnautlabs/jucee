@@ -1,0 +1,1 @@
+ to=self<|message|>We need to compare mmaped model weights vs copying all weights into private buffers on macOS. Likely discussing performance, memory, etc. Need to explain mmap, MAP_PRIVATE, MAP_SHARED, copy-on-write, VM pressure, unified memory, Metal, etc. On macOS, mmap behavior, file

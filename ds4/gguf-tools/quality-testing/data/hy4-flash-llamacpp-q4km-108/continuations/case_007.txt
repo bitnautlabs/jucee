@@ -1,0 +1,6 @@
+Speculative decoding preserves **exact greedy output** by using a fast “draft” model to propose tokens, then having the target model verify them in a way that is mathematically equivalent to greedy decoding from the target model alone.
+
+In outline:
+
+1. **Draft proposes a sequence**  
+   A smaller/faster

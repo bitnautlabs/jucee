@@ -1,0 +1,5 @@
+Of course! Here’s a detailed explanation of why sorted arrays make membership tests faster with binary search.
+
+### The Core Idea: Eliminating Half the Possibilities at Every Step
+
+Imagine you're looking for a word in a physical dictionary. You don't start at page 1 and flip through every single page.

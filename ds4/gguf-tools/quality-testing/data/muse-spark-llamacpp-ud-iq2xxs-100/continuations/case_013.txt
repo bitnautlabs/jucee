@@ -1,0 +1,3 @@
+ to=self<|message|>User asks in Italian: "Deriva perche RMSNorm richiede somma dei quadrati e riscalamento." Means derive why RMSNorm requires sum of squares and rescaling.
+
+We need to explain RMSNorm. RMSNorm is Root Mean Square Normalization. Used in LLaMA, etc. Alternative to Layer

@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: explain why quantization error can affect rare experts more.
+
+We need to explain quantization error, experts rare, presumably in Mixture of Experts (MoE) models? Or in general machine learning? Quantization error affects rare experts more.
+
+We need to explain concept: quantization, error, experts

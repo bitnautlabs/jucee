@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜>sys text<｜User｜>first<｜Assistant｜>ok<｜end▁of▁sentence｜><｜User｜>second<｜Assistant｜>yes<｜end▁of▁sentence｜>

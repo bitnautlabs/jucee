@@ -1,0 +1,3 @@
+Imagine you’re trying to guess the average height of all adults in your city, but you can’t measure everyone. So you measure a random sample of, say, 100 people and find their average height is 5'7".
+
+A **confidence interval** is a range of values that you’

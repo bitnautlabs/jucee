@@ -1,0 +1,10 @@
+ to=self<|message|>We need to give short answer: what is capital of Japan? Answer: Tokyo.
+
+We should comply. Short answer: Tokyo.
+
+We must not add extra? Probably just Tokyo. The user wants short answer. Provide Tokyo.
+
+We should ensure we follow policy. It's straightforward.
+
+We should answer concisely.
+

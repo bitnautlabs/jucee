@@ -1,0 +1,15 @@
+ to=self<|message|>User wants a short C function that limits an integer to an interval. Italian. Provide function.
+
+We should provide simple clamp function.
+
+Probably:
+
+int clamp(int x, int min, int max) { ... }
+
+Or using ternary.
+
+Provide example usage.
+
+Maybe also macro? But request function.
+
+Provide brief function

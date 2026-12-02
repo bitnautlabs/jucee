@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why one large Metal buffer can be worse than multiple overlapping views. This is about Metal API, Apple GPU. Likely about memory management, hazard tracking, resource aliasing, CPU-GPU synchronization, cache, etc.
+
+We need to explain concept: Metal buffer is MTLBuffer.

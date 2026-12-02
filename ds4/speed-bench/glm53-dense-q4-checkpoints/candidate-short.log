@@ -1,0 +1,214 @@
+ds4: Metal device Apple M5 Max, 128.00 GiB RAM
+ds4: Metal 4 tensor API enabled for Tensor kernels
+ds4: drift-patch flags hc_stable=on norm_unify=on kv_raw_f32=off rope_exp2_log2=off math_safe=off tensor_matmul=on
+ds4: Metal model views created in 2.157 ms, residency requested in 12736.578 ms, warmup 3.308 ms (mapped 90916.81 MiB from offset 9.07 MiB)
+ds4: Metal mapped mmaped model as 2 overlapping shared buffers
+ds4: metal backend initialized for graph diagnostics
+ds4: memory: KV 0.09 GiB (raw 0.00 + compressed 0.09) + buffers 2.93 GiB + resident model 88.79 GiB = 91.81 GiB planned
+ds4: memory detail: ctx=8192 prefill_cap=2048 raw_kv_rows=0 compressed_kv_rows=8192 backend=metal
+ds4: GLM session ctx=8192 (model max=1048576); prefill/work cap=4096; dense attention limit=2051
+ds4: GLM graph using compact DSA KV only; expanded full-attention KV cache is skipped
+ds4: GLM graph allocating compact DSA cache: rows=8192 logical_ctx=8192 kv_layers=45 indexer_layers=11 f16 0.09 GiB
+ds4: GLM compact indexed prefill chunk=2048 score_rows=2048 score_scratch=16.00 MiB
+case_000 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_000.json
+case_000 cases=1 prompt=20 target=127 avg_nll=0.424641 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_001 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_001.json
+case_001 cases=2 prompt=20 target=127 avg_nll=0.716337 lcp=5 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_002 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_002.json
+case_002 cases=3 prompt=21 target=127 avg_nll=0.601424 lcp=2 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_003 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_003.json
+case_003 cases=4 prompt=21 target=103 avg_nll=0.257088 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_004 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_004.json
+case_004 cases=5 prompt=18 target=127 avg_nll=0.576340 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_005 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_005.json
+case_005 cases=6 prompt=16 target=127 avg_nll=0.258453 lcp=12 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_006 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_006.json
+case_006 cases=7 prompt=20 target=127 avg_nll=0.330002 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_007 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_007.json
+case_007 cases=8 prompt=17 target=127 avg_nll=0.553829 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_008 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_008.json
+case_008 cases=9 prompt=22 target=127 avg_nll=0.541447 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_009 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_009.json
+case_009 cases=10 prompt=17 target=117 avg_nll=0.562995 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_010 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_010.json
+case_010 cases=11 prompt=28 target=127 avg_nll=0.359850 lcp=7 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_011 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_011.json
+case_011 cases=12 prompt=22 target=105 avg_nll=0.428538 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_012 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_012.json
+case_012 cases=13 prompt=23 target=131 avg_nll=0.742384 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_013 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_013.json
+case_013 cases=14 prompt=24 target=107 avg_nll=0.482733 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_014 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_014.json
+case_014 cases=15 prompt=24 target=127 avg_nll=0.467801 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_015 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_015.json
+case_015 cases=16 prompt=23 target=127 avg_nll=0.343482 lcp=10 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_016 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_016.json
+case_016 cases=17 prompt=21 target=127 avg_nll=0.445574 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_017 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_017.json
+case_017 cases=18 prompt=29 target=127 avg_nll=0.433832 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_018 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_018.json
+case_018 cases=19 prompt=27 target=129 avg_nll=0.462593 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_019 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_019.json
+case_019 cases=20 prompt=20 target=112 avg_nll=0.668377 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_020 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_020.json
+case_020 cases=21 prompt=20 target=127 avg_nll=0.463862 lcp=10 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_021 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_021.json
+case_021 cases=22 prompt=20 target=127 avg_nll=0.080557 lcp=42 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_022 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_022.json
+case_022 cases=23 prompt=18 target=127 avg_nll=0.610119 lcp=10 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_023 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_023.json
+case_023 cases=24 prompt=16 target=127 avg_nll=0.456496 lcp=14 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_024 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_024.json
+case_024 cases=25 prompt=17 target=127 avg_nll=0.469809 lcp=2 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_025 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_025.json
+case_025 cases=26 prompt=22 target=127 avg_nll=0.391419 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_026 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_026.json
+case_026 cases=27 prompt=18 target=127 avg_nll=0.500394 lcp=22 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_027 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_027.json
+case_027 cases=28 prompt=17 target=127 avg_nll=0.423343 lcp=17 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_028 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_028.json
+case_028 cases=29 prompt=19 target=127 avg_nll=0.571080 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_029 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_029.json
+case_029 cases=30 prompt=20 target=127 avg_nll=0.690016 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_030 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_030.json
+case_030 cases=31 prompt=24 target=127 avg_nll=0.440626 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_031 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_031.json
+case_031 cases=32 prompt=24 target=127 avg_nll=0.146876 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_032 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_032.json
+case_032 cases=33 prompt=19 target=129 avg_nll=0.450677 lcp=9 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_033 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_033.json
+case_033 cases=34 prompt=17 target=127 avg_nll=0.359922 lcp=9 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_034 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_034.json
+case_034 cases=35 prompt=24 target=127 avg_nll=0.413284 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_035 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_035.json
+case_035 cases=36 prompt=25 target=129 avg_nll=0.497989 lcp=12 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_036 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_036.json
+case_036 cases=37 prompt=22 target=127 avg_nll=0.444459 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_037 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_037.json
+case_037 cases=38 prompt=21 target=127 avg_nll=0.461175 lcp=13 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_038 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_038.json
+case_038 cases=39 prompt=27 target=129 avg_nll=0.533626 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_039 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_039.json
+case_039 cases=40 prompt=24 target=127 avg_nll=0.621927 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_040 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_040.json
+case_040 cases=41 prompt=23 target=112 avg_nll=0.479157 lcp=35 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_041 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_041.json
+case_041 cases=42 prompt=17 target=127 avg_nll=0.548068 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_042 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_042.json
+case_042 cases=43 prompt=16 target=127 avg_nll=0.608132 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_043 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_043.json
+case_043 cases=44 prompt=20 target=119 avg_nll=0.334961 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_044 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_044.json
+case_044 cases=45 prompt=21 target=50 avg_nll=0.682904 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_045 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_045.json
+case_045 cases=46 prompt=21 target=94 avg_nll=0.900388 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_046 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_046.json
+case_046 cases=47 prompt=21 target=127 avg_nll=0.316692 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_047 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_047.json
+case_047 cases=48 prompt=18 target=127 avg_nll=0.572763 lcp=11 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_048 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_048.json
+case_048 cases=49 prompt=20 target=127 avg_nll=0.346605 lcp=18 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_049 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_049.json
+case_049 cases=50 prompt=21 target=127 avg_nll=0.704295 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_050 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_050.json
+case_050 cases=51 prompt=30 target=127 avg_nll=0.663281 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_051 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_051.json
+case_051 cases=52 prompt=23 target=127 avg_nll=0.457664 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_052 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_052.json
+case_052 cases=53 prompt=21 target=127 avg_nll=0.434573 lcp=6 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_053 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_053.json
+case_053 cases=54 prompt=24 target=127 avg_nll=0.135562 lcp=27 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_054 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_054.json
+case_054 cases=55 prompt=24 target=127 avg_nll=0.643473 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_055 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_055.json
+case_055 cases=56 prompt=28 target=127 avg_nll=0.762503 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_056 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_056.json
+case_056 cases=57 prompt=20 target=127 avg_nll=0.375731 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_057 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_057.json
+case_057 cases=58 prompt=24 target=127 avg_nll=0.372023 lcp=5 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_058 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_058.json
+case_058 cases=59 prompt=26 target=127 avg_nll=0.434807 lcp=2 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_059 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_059.json
+case_059 cases=60 prompt=25 target=127 avg_nll=0.542662 lcp=16 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_060 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_060.json
+case_060 cases=61 prompt=19 target=127 avg_nll=0.245668 lcp=5 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_061 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_061.json
+case_061 cases=62 prompt=19 target=127 avg_nll=0.432321 lcp=4 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_062 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_062.json
+case_062 cases=63 prompt=16 target=127 avg_nll=0.264986 lcp=22 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_063 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_063.json
+case_063 cases=64 prompt=17 target=127 avg_nll=0.118338 lcp=7 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_064 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_064.json
+case_064 cases=65 prompt=15 target=127 avg_nll=0.299062 lcp=8 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_065 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_065.json
+case_065 cases=66 prompt=16 target=127 avg_nll=0.506090 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_066 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_066.json
+case_066 cases=67 prompt=18 target=127 avg_nll=0.732157 lcp=10 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_067 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_067.json
+case_067 cases=68 prompt=18 target=127 avg_nll=0.568534 lcp=14 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_068 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_068.json
+case_068 cases=69 prompt=21 target=73 avg_nll=0.720298 lcp=5 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_069 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_069.json
+case_069 cases=70 prompt=21 target=127 avg_nll=0.581598 lcp=12 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_070 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_070.json
+case_070 cases=71 prompt=27 target=127 avg_nll=0.241368 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_071 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_071.json
+case_071 cases=72 prompt=26 target=127 avg_nll=0.333215 lcp=14 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_072 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_072.json
+case_072 cases=73 prompt=19 target=127 avg_nll=0.331360 lcp=39 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_073 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_073.json
+case_073 cases=74 prompt=17 target=127 avg_nll=0.123593 lcp=11 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_074 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_074.json
+case_074 cases=75 prompt=17 target=127 avg_nll=0.369390 lcp=7 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_075 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_075.json
+case_075 cases=76 prompt=16 target=131 avg_nll=0.543628 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_076 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_076.json
+case_076 cases=77 prompt=23 target=127 avg_nll=0.447882 lcp=11 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_077 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_077.json
+case_077 cases=78 prompt=26 target=129 avg_nll=0.505714 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_078 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_078.json
+case_078 cases=79 prompt=29 target=127 avg_nll=0.467728 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_079 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_079.json
+case_079 cases=80 prompt=21 target=127 avg_nll=0.665935 lcp=3 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_080 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_080.json
+case_080 cases=81 prompt=15 target=124 avg_nll=0.485421 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_081 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_081.json
+case_081 cases=82 prompt=15 target=114 avg_nll=0.718252 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_082 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_082.json
+case_082 cases=83 prompt=18 target=116 avg_nll=0.552205 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_083 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_083.json
+case_083 cases=84 prompt=21 target=16 avg_nll=0.017355 lcp=16 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_084 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_084.json
+case_084 cases=85 prompt=25 target=34 avg_nll=0.408470 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_085 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_085.json
+case_085 cases=86 prompt=20 target=127 avg_nll=0.376286 lcp=21 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_086 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_086.json
+case_086 cases=87 prompt=18 target=127 avg_nll=0.702706 lcp=7 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_087 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_087.json
+case_087 cases=88 prompt=14 target=127 avg_nll=0.468879 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_088 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_088.json
+case_088 cases=89 prompt=15 target=127 avg_nll=0.496362 lcp=5 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_089 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_089.json
+case_089 cases=90 prompt=15 target=127 avg_nll=0.411038 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_090 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_090.json
+case_090 cases=91 prompt=19 target=127 avg_nll=0.648323 lcp=10 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_091 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_091.json
+case_091 cases=92 prompt=16 target=127 avg_nll=0.369414 lcp=2 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_092 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_092.json
+case_092 cases=93 prompt=17 target=127 avg_nll=0.199123 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_093 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_093.json
+case_093 cases=94 prompt=20 target=127 avg_nll=0.624093 lcp=1 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_094 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_094.json
+case_094 cases=95 prompt=18 target=2 avg_nll=0.508587 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_095 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_095.json
+case_095 cases=96 prompt=19 target=11 avg_nll=0.120096 lcp=11 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_096 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_096.json
+case_096 cases=97 prompt=17 target=17 avg_nll=0.129906 lcp=17 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_097 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_097.json
+case_097 cases=98 prompt=23 target=12 avg_nll=0.038514 lcp=12 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_098 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_098.json
+case_098 cases=99 prompt=22 target=32 avg_nll=0.289753 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+case_099 warning: no API logprobs parsed from gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100/responses/case_099.json
+case_099 cases=100 prompt=24 target=38 avg_nll=0.239619 lcp=0 api_target_mae=0.000000 api_top_coverage=0/0 api_top1=0.000 api_topn=0.000 api_pair=0.000
+summary cases=100 tokens=11559 avg_nll=0.466298151 first_match=87 avg_lcp=7.000
+api_summary ref_tokens=0 target_tokens=0 target_mae=0.000000000 target_mean_delta=0.000000000 top_items=0 top_mapped=0 top_coverage=0.000000000 top1_match=0/0 top1_rate=0.000000000 topn_hit=0/0 topn_recall=0.000000000 top_logprob_count=0 top_mae=0.000000000 top_mean_delta=0.000000000 pair_agree=0/0 pair_rate=0.000000000

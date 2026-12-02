@@ -1,0 +1,172 @@
+#!/bin/sh
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCRIPT="$HERE/../Sources/Jucee/Resources/installer/jucee-install-update.sh"
+[ -x "$SCRIPT" ] || { echo "no installer script at $SCRIPT" >&2; exit 1; }
+
+plist_field() {
+    /usr/bin/python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get(sys.argv[2], ""))' \
+        "$1" "$2" 2>/dev/null
+}
+
+pass=0
+fail=0
+ok()  { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf '  FAIL  %s  %s\n' "$1" "${2:-}"; fail=$((fail + 1)); }
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ds4-update-seam.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT
+
+make_app() {
+    dir=$1; version=$2; marker=$3
+    mkdir -p "$dir/Contents/MacOS"
+    cat > "$dir/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Jucee</string>
+<key>CFBundleIdentifier</key><string>com.ds4.launcher</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+</dict></plist>
+EOF
+    printf '#!/bin/sh\ntouch "%s"\n' "$marker" > "$dir/Contents/MacOS/Jucee"
+    chmod +x "$dir/Contents/MacOS/Jucee"
+    /usr/bin/codesign -f -s - "$dir" >/dev/null 2>&1
+}
+
+install_root="$WORK/Applications"
+mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "1.0-old" "$WORK/old-ran"
+make_app "$WORK/new/Jucee.app" "2.0-new" "$WORK/new-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+
+manifest() {
+    cat > "$1" <<EOF
+{"zip": "$WORK/Jucee.app.zip", "sha256": "$2", "bytes": 1, "stagedAt": 0,
+ "installRoot": "$install_root"}
+EOF
+}
+
+echo "== a verified archive is installed =="
+manifest "$WORK/Jucee.app.json" "$sha"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true >/dev/null 2>&1
+[ ! -e "$WORK/Jucee.app.zip" ] && [ ! -e "$WORK/Jucee.app.json" ] \
+    && ok "and the staged archive is cleared away" \
+    || bad "and the staged archive is cleared away" "$(ls "$WORK" | tr '\n' ' ')"
+
+echo "== bytes that do not match the manifest are refused =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "3.0-here" "$WORK/here-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+manifest "$WORK/Jucee.app.json" "0000000000000000000000000000000000000000000000000000000000000000"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true >/dev/null 2>&1
+[ "$(plist_field "$install_root/Jucee.app/Contents/Info.plist" CFBundleShortVersionString)" = "3.0-here" ] \
+    && ok "the installed app is left exactly as it was" \
+    || bad "the installed app is left exactly as it was" "$(ls "$install_root")"
+[ -f "$WORK/Jucee.app.json.rejected" ] \
+    && ok "and it is set aside so it is not tried again" \
+    || bad "and it is set aside so it is not tried again" "$(ls "$WORK" | tr '\n' ' ')"
+
+echo "== a build that does not come up is rolled back =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "4.0-good" "$WORK/good-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest "$WORK/Jucee.app.json" "$sha"
+/bin/sh -c "sleep 300 # $install_root/Jucee.app/Contents/MacOS/" &
+DECOY_PID=$!
+sleep 0.3
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd false >/dev/null 2>&1
+kill -0 "$DECOY_PID" 2>/dev/null \
+    && ok "a process that only mentions the path is left alone" \
+    || bad "a process that only mentions the path is left alone" "the decoy was killed"
+kill "$DECOY_PID" 2>/dev/null
+[ "$(plist_field "$install_root/Jucee.app/Contents/Info.plist" CFBundleShortVersionString)" = "4.0-good" ] \
+    && ok "the previous build is back in place" \
+    || bad "the previous build is back in place" "$(ls "$install_root")"
+[ -f "$WORK/Jucee.app.json.rejected" ] \
+    && ok "and the same build will not be tried again" \
+    || bad "and the same build will not be tried again" "$(ls "$WORK" | tr '\n' ' ')"
+
+echo "== a bundle whose seal does not verify is refused, not repaired =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "7.0-here" "$WORK/here3-ran"
+make_app "$WORK/tampered/Jucee.app" "8.0-tampered" "$WORK/tampered-ran"
+printf 'echo tampered\n' >> "$WORK/tampered/Jucee.app/Contents/MacOS/Jucee"
+( cd "$WORK/tampered" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/tampered.zip" )
+mv "$WORK/tampered.zip" "$WORK/Jucee.app.zip"
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest "$WORK/Jucee.app.json" "$sha"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true >/dev/null 2>&1
+[ "$(plist_field "$install_root/Jucee.app/Contents/Info.plist" CFBundleShortVersionString)" = "7.0-here" ] \
+    && ok "a tampered build is refused" \
+    || bad "a tampered build is refused" "$(ls "$install_root")"
+[ -f "$WORK/Jucee.app.json.rejected" ] \
+    && ok "and it is set aside so it is not tried again" \
+    || bad "and it is set aside so it is not tried again" "$(ls "$WORK" | tr '\n' ' ')"
+
+echo "== a link out of the bundle is refused =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "9.0-here" "$WORK/here4-ran"
+make_app "$WORK/linked/Jucee.app" "10.0-linked" "$WORK/linked-ran"
+mkdir -p "$WORK/linked/Jucee.app/Contents/Resources"
+ln -s /etc/passwd "$WORK/linked/Jucee.app/Contents/Resources/escape"
+/usr/bin/codesign -f -s - "$WORK/linked/Jucee.app" >/dev/null 2>&1
+( cd "$WORK/linked" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/linked.zip" )
+mv "$WORK/linked.zip" "$WORK/Jucee.app.zip"
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest "$WORK/Jucee.app.json" "$sha"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true >/dev/null 2>&1
+[ "$(plist_field "$install_root/Jucee.app/Contents/Info.plist" CFBundleShortVersionString)" = "9.0-here" ] \
+    && ok "a build with a link out of it is refused" \
+    || bad "a build with a link out of it is refused" "$(ls "$install_root")"
+
+echo "== the archive this build makes is one that machine will install =="
+recipe=$(/usr/bin/awk '/^app:/{f=1; print; next} f&&/^[^ \t#]/{exit} f' "$HERE/../Makefile")
+first_sign=$(printf '%s\n' "$recipe" | /usr/bin/grep -nE 'codesign|[$][(]CODESIGN[)]' | /usr/bin/head -1 | /usr/bin/cut -d: -f1)
+zip_line=$(printf '%s\n' "$recipe" | /usr/bin/grep -n 'ditto -c -k' | /usr/bin/head -1 | /usr/bin/cut -d: -f1)
+last_sign=$(printf '%s\n' "$recipe" | /usr/bin/grep -nE 'codesign|[$][(]CODESIGN[)]' | /usr/bin/tail -1 | /usr/bin/cut -d: -f1)
+[ -n "$first_sign" ] && [ -n "$zip_line" ] && [ "$first_sign" -lt "$zip_line" ] \
+    && ok "the bundle is sealed before it is archived" \
+    || bad "the bundle is sealed before it is archived" "sign=$first_sign zip=$zip_line"
+[ -n "$last_sign" ] && [ "$last_sign" -gt "$zip_line" ] \
+    && ok "and sealed again once the archive is inside it" \
+    || bad "and sealed again once the archive is inside it" "sign=$last_sign zip=$zip_line"
+if [ -f "$HERE/../Jucee.app/Contents/Resources/app/Jucee.app.zip" ]; then
+    UNPACKED=$(mktemp -d "$WORK/seal.XXXXXX")
+    if /usr/bin/ditto -x -k "$HERE/../Jucee.app/Contents/Resources/app/Jucee.app.zip" "$UNPACKED" 2>/dev/null \
+        && /usr/bin/codesign -v "$UNPACKED/Jucee.app" >/dev/null 2>&1; then
+        ok "and the archive on disk verifies once unpacked"
+    else
+        bad "and the archive on disk verifies once unpacked" "$(/usr/bin/codesign -v "$UNPACKED/Jucee.app" 2>&1 | /usr/bin/head -1)"
+    fi
+    /bin/rm -rf "$UNPACKED"
+fi
+
+echo "== the agent takes its own file with it =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "5.0-here" "$WORK/here2-ran"
+make_app "$WORK/new/Jucee.app" "6.0-next" "$WORK/next-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest "$WORK/Jucee.app.json" "$sha"
+plist="$WORK/Library/LaunchAgents/com.ds4.launcher.update.plist"
+mkdir -p "$(dirname "$plist")"; : > "$plist"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --plist "$plist" >/dev/null 2>&1
+[ ! -e "$plist" ] && ok "the agent's own file is removed after installing" \
+    || bad "the agent's own file is removed after installing" "$(ls "$(dirname "$plist")")"
+: > "$plist"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/nothing-staged.json" \
+    --install-root "$install_root" --health-cmd true --plist "$plist" >/dev/null 2>&1
+[ ! -e "$plist" ] && ok "and one that runs with nothing staged removes itself too" \
+    || bad "and one that runs with nothing staged removes itself too" "$(ls "$(dirname "$plist")")"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" = 0 ]

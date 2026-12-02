@@ -1,0 +1,1 @@
+Ottima domanda! Raggruppare gli esperti (expert grouping) in un modello Mixture-of-Experts (MoE) può accelerare la fase di **prefill** (cioè l’elaborazione del prompt iniziale) per diversi motivi legati all’eff

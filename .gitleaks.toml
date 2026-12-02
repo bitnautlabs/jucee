@@ -1,0 +1,36 @@
+title = "Jucee secret scan: gitleaks' default rules, less three known non-secrets"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "The quality sets' tokenizer checksums, the throwaway API key the supervisor test types, and the GGUF expert-count key lookup in deepseek4-quantize.c"
+regexTarget = "line"
+regexes = [
+  '''"tokenizer_sha256": "[0-9a-f]{64}"''',
+  '''Bearer my-own-key-7''',
+  '''strcmp\(key, "deepseek4\.expert_count"\)''',
+]
+
+[[rules]]
+id = "jucee-anthropic-api-key"
+description = "Anthropic API or admin key"
+regex = '''\b(sk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_\-]{80,})'''
+secretGroup = 1
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "jucee-secret-literal"
+description = "A field named like a secret, set to a long random quoted literal"
+regex = '''(?i)\b[a-z0-9_]*(?:api_?key|secret|token|passw(?:or)?d)["']?\s*[=:]\s*["']([A-Za-z0-9_\-./+=]{24,})["']'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["key", "secret", "token", "passw"]
+
+[[rules]]
+id = "jucee-secret-env"
+description = "A shell or .env variable named like a secret, set to a long random value"
+regex = '''\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD)=([A-Za-z0-9_\-./+=]{24,})'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["KEY=", "SECRET", "TOKEN=", "PASSW"]

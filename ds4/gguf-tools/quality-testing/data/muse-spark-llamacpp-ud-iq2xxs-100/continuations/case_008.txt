@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why GPU prefill path can be faster than single-token decode. Likely in context of LLM inference, transformer. Prefill processes prompt tokens in parallel, decode is autoregressive single token.
+
+We need to explain GPU architecture: parallelism, memory bandwidth, compute utilization, KV cache, attention,

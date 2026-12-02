@@ -1,0 +1,5 @@
+{
+  "name": "glm-single",
+  "syntax": "auto",
+  "prompt": "[gMASK]<sop><|system|>you are helpful<|user|>hi there<|assistant|><think>\nhello</tool_response>"
+}

@@ -1,0 +1,15 @@
+{
+  "active": false,
+  "file": null,
+  "host": null,
+  "port": 0,
+  "totalBytes": 0,
+  "haveBytes": 0,
+  "percent": 0,
+  "stage": null,
+  "error": null,
+  "registered": false,
+  "app": false,
+  "staged": false,
+  "generation": 0
+}

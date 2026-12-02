@@ -1,0 +1,286 @@
+{
+  "service": "_ds4._tcp",
+  "supported": true,
+  "advertised": true,
+  "thisNode": "c3db55a17267f12d",
+  "peers": [
+    {
+      "name": "macbook (8000)",
+      "nodeId": "c3db55a17267f12d",
+      "host": "localhost",
+      "port": 8000,
+      "model": null,
+      "seenSecondsAgo": 0.0,
+      "self": true,
+      "offline": false,
+      "probe": null
+    },
+    {
+      "name": "Mac mini (8000)",
+      "nodeId": "9f1c02e7aa34b8d1",
+      "host": "mac-mini.local",
+      "port": 8000,
+      "model": "ds41f-q4",
+      "seenSecondsAgo": 3.4,
+      "self": false,
+      "offline": false,
+      "probe": {
+        "answered": true,
+        "cors": true,
+        "build": "ds4-supervisor-9f1c02e",
+        "rttMs": 0.4,
+        "pull": null,
+        "supervisor": {
+          "role": "supervisor",
+          "loaded": true,
+          "nodeId": "9f1c02e7aa34b8d1",
+          "node": {
+            "nodeId": "9f1c02e7aa34b8d1",
+            "friendlyName": "Mac mini",
+            "modelId": "Mac16,10",
+            "chipId": "Apple M4",
+            "productName": "Mac mini (M4)",
+            "osVersion": "26.2",
+            "identityPersisted": true
+          },
+          "build": {
+            "git": "ds4-supervisor-9f1c02e",
+            "time": "Sep 20 2026 21:15:00",
+            "epoch": 1790000000
+          },
+          "metrics": {
+            "requestsTotal": 12,
+            "requestsErrors": 0,
+            "requestsActive": 0,
+            "promptTokensTotal": 412,
+            "completionTokensTotal": 8042,
+            "avgTokensPerSecond": 22.4,
+            "lastTokensPerSecond": 23.1,
+            "peakTokensPerSecond": 24.6,
+            "lastLatencySeconds": 12.4,
+            "peakLatencySeconds": 13.0,
+            "samples": [],
+            "recent": []
+          },
+          "host": {
+            "memoryAvailableBytes": 25769803776,
+            "memoryUsedBytes": 12884901888,
+            "memoryPhysicalBytes": 38654705664,
+            "load1m": 0.62,
+            "diskFreeBytes": 517517787136,
+            "diskTotalBytes": 1000204886016,
+            "gpuBudgetBytes": 30064771072,
+            "interfaces": [
+              {
+                "name": "lo0",
+                "ipv4": "127.0.0.1",
+                "ipv6": "::1",
+                "prefix": 8,
+                "up": true,
+                "loopback": true,
+                "speedBps": null
+              },
+              {
+                "name": "en0",
+                "ipv4": "192.168.1.21",
+                "ipv6": "fe80::2",
+                "prefix": 24,
+                "up": true,
+                "loopback": false,
+                "speedBps": 1000000000,
+                "kind": "ethernet"
+              },
+              {
+                "name": "bridge0",
+                "ipv4": "10.99.0.2",
+                "ipv6": null,
+                "prefix": 24,
+                "up": true,
+                "loopback": false,
+                "speedBps": 40000000000,
+                "kind": "ethernet"
+              }
+            ],
+            "cpuUsagePercent": 42.5,
+            "gpuUsagePercent": 61.0,
+            "powerWatts": 31.6,
+            "cpuPowerWatts": 12.4,
+            "gpuPowerWatts": 9.1,
+            "cpuTempC": 52.3,
+            "gpuTempC": 55.8
+          },
+          "instance": {
+            "state": "off",
+            "modelId": null,
+            "port": 0,
+            "uptimeSeconds": 0,
+            "processId": null,
+            "exitCode": null,
+            "lastError": null,
+            "allowControl": true,
+            "role": null,
+            "layers": null
+          },
+          "thunderbolt": {
+            "ready": false
+          }
+        }
+      },
+      "ip": "192.168.1.21"
+    },
+    {
+      "name": "studio-display (8010)",
+      "nodeId": "77ab3c0d19ea5f62",
+      "host": "studio-display.local",
+      "port": 8010,
+      "model": null,
+      "seenSecondsAgo": 41.0,
+      "self": false,
+      "offline": true,
+      "probe": null
+    },
+    {
+      "name": "macbook (42425)",
+      "nodeId": "c3db55a17267f12d",
+      "host": "MacBook-Pro.local",
+      "port": 42425,
+      "model": "glm",
+      "seenSecondsAgo": 1.2,
+      "self": false,
+      "offline": false,
+      "probe": null
+    },
+    {
+      "name": "Mac Studio (8000)",
+      "nodeId": "a41e07c9d5b2803f",
+      "host": "mac-studio.local",
+      "port": 8000,
+      "model": null,
+      "seenSecondsAgo": 1.8,
+      "self": false,
+      "offline": false,
+      "probe": {
+        "answered": true,
+        "cors": true,
+        "build": "ds4-supervisor-9f1c02e",
+        "rttMs": 0.5,
+        "pull": null,
+        "supervisor": {
+          "role": "supervisor",
+          "loaded": false,
+          "nodeId": "a41e07c9d5b2803f",
+          "node": {
+            "nodeId": "a41e07c9d5b2803f",
+            "friendlyName": "Mac Studio",
+            "modelId": "Mac16,9",
+            "chipId": "Apple M4 Max",
+            "productName": "Mac Studio (M4 Max)",
+            "osVersion": "26.2",
+            "identityPersisted": true
+          },
+          "build": {
+            "git": "ds4-supervisor-9f1c02e",
+            "time": "Sep 20 2026 21:15:00",
+            "epoch": 1790000000
+          },
+          "metrics": {
+            "requestsTotal": 12,
+            "requestsErrors": 0,
+            "requestsActive": 0,
+            "promptTokensTotal": 412,
+            "completionTokensTotal": 8042,
+            "avgTokensPerSecond": 22.4,
+            "lastTokensPerSecond": 23.1,
+            "peakTokensPerSecond": 24.6,
+            "lastLatencySeconds": 12.4,
+            "peakLatencySeconds": 13.0,
+            "samples": [],
+            "recent": []
+          },
+          "host": {
+            "memoryAvailableBytes": 104367705088,
+            "memoryUsedBytes": 20375347200,
+            "memoryPhysicalBytes": 137438953472,
+            "load1m": 0.41,
+            "diskFreeBytes": 1181116006400,
+            "diskTotalBytes": 2199023255552,
+            "gpuBudgetBytes": 114532461056,
+            "interfaces": [
+              {
+                "name": "lo0",
+                "ipv4": "127.0.0.1",
+                "ipv6": "::1",
+                "prefix": 8,
+                "up": true,
+                "loopback": true,
+                "speedBps": null
+              },
+              {
+                "name": "bridge0",
+                "ipv4": "10.99.0.3",
+                "ipv6": null,
+                "prefix": 24,
+                "up": true,
+                "loopback": false,
+                "speedBps": 80000000000,
+                "kind": "ethernet"
+              }
+            ],
+            "cpuUsagePercent": 1.8,
+            "gpuUsagePercent": null
+          },
+          "instance": {
+            "state": "off",
+            "modelId": null,
+            "port": 0,
+            "uptimeSeconds": 0,
+            "processId": null,
+            "exitCode": null,
+            "lastError": null,
+            "allowControl": true,
+            "role": null,
+            "layers": null
+          },
+          "thunderbolt": {
+            "ready": false
+          }
+        }
+      },
+      "ip": "10.99.0.3"
+    }
+  ],
+  "links": [
+    {
+      "a": "9f1c02e7aa34b8d1",
+      "b": "8ab1c40f77e21b5d",
+      "answered": true,
+      "offline": false,
+      "rttMs": 0.3,
+      "from": "9f1c02e7aa34b8d1"
+    },
+    {
+      "a": "9f1c02e7aa34b8d1",
+      "b": "a41e07c9d5b2803f",
+      "answered": true,
+      "offline": false,
+      "rttMs": 0.5,
+      "from": "9f1c02e7aa34b8d1"
+    },
+    {
+      "a": "8ab1c40f77e21b5d",
+      "b": "a41e07c9d5b2803f",
+      "answered": true,
+      "offline": false,
+      "rttMs": 0.4,
+      "from": "8ab1c40f77e21b5d"
+    },
+    {
+      "a": "9f1c02e7aa34b8d1",
+      "b": "77ab3c0d19ea5f62",
+      "answered": false,
+      "offline": true,
+      "rttMs": null,
+      "from": "9f1c02e7aa34b8d1"
+    }
+  ]
+}

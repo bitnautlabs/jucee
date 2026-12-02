@@ -1,0 +1,5 @@
+Of course. This is an excellent question that gets to the heart of how we control language model generation. Let's break down the tradeoffs between **top-p (nucleus) sampling** and **temperature zero decoding** (also known as greedy decoding).
+
+First, a quick definition of each:
+
+*   **

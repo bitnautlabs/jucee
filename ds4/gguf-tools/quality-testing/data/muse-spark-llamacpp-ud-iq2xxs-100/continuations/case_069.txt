@@ -1,0 +1,3 @@
+ to=self<|message|>We need to write a short checklist for reviewing a pull request that touches memory lifetimes. Probably concise, bullet points. Should cover Rust? Or C++? Memory lifetimes general. Could be language agnostic but likely Rust lifetimes, C++ RAII, etc.
+
+Provide checklist. Short. Probably 5-

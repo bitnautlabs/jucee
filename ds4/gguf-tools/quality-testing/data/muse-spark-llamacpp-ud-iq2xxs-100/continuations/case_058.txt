@@ -1,0 +1,5 @@
+ to=self<|message|>We need to respond in Italian presumably, as user wrote Italian. Provide checklist for validating that a quantized model still follows instructions.
+
+We should provide checklist. Probably structured, categories: functional correctness, instruction following, safety, performance, etc.
+
+We need to consider quantization: INT8, INT4, GPTQ

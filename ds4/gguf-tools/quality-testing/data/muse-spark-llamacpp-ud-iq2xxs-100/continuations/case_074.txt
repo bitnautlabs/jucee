@@ -1,0 +1,1 @@
+ to=self<|message|>User asks in Italian: explain difference between latency and throughput. Need to explain clearly. Probably give examples, analogies. Use Italian language. Provide definitions, units, relationship, trade-offs, examples in networking, computing, etc. Maybe include table comparison. Provide real-world analogies: highway, water pipe

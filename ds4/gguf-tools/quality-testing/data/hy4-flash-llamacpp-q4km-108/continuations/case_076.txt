@@ -1,0 +1,2 @@
+Testare un parser da riga di comando (CLI) con casi limite è fondamentale per garantire robustezza, sicurezza e prevedibilità. Di seguito descrivo un approccio strutturato, con esempi pratici e categorie di casi limite da considerare.
+

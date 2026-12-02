@@ -1,0 +1,5 @@
+Here are three useful server metrics, along with why they matter:
+
+1. **CPU Utilization**
+   - **What it measures:** The percentage of time the CPU is actively processing tasks (often broken down into user, system, idle, and I/O wait time).
+   - **Why it’s useful:**

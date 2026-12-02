@@ -1,0 +1,5 @@
+ to=self<|message|>We need to describe how binary search finds insertion point. Probably explain algorithm, steps, invariants, example. Provide pseudocode. Discuss lower_bound, upper_bound. Complexity O(log n). Edge cases.
+
+User asks: Given a sorted array, describe how binary search finds the insertion point.
+
+We should answer clearly

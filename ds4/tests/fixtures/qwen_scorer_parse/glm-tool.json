@@ -1,0 +1,5 @@
+{
+  "name": "glm-tool",
+  "syntax": "auto",
+  "prompt": "[gMASK]<sop><|user|>do a thing<|observation|><tool_response>result payload</tool_response><|assistant|><think>\ndone</tool_response>"
+}

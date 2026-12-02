@@ -1,0 +1,5 @@
+Of course! Let's break down the "online softmax" in attention using simple, step-by-step variables.
+
+### The Problem: Why "Online"?
+
+In standard attention, we compute scores for **all** keys at once, then apply softmax to get weights. This requires storing all scores in memory, which is

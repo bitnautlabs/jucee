@@ -1,0 +1,329 @@
+{
+  "summary": {
+    "id": "20261012-214502-3f1a",
+    "startedAt": 1791841502.118,
+    "finishedAt": 1791842301.774,
+    "status": "done",
+    "error": null,
+    "modelId": "deepseek-v4-flash",
+    "blend": null,
+    "strategy": "pipeline",
+    "leader": "Studio-Machine",
+    "machines": [
+      "Studio-Machine",
+      "Mac Studio"
+    ],
+    "ranOn": "Studio-Machine",
+    "ranOnNode": "c3db55a17267f12d",
+    "performance": [
+      {
+        "target": 1024,
+        "trial": 1,
+        "promptTokens": 1031,
+        "completionTokens": 128,
+        "ttftSeconds": 0.412,
+        "prefillTokensPerSecond": 402.6,
+        "tokensPerSecond": 31.8,
+        "seconds": 4.43,
+        "promptRawTokens": 1031,
+        "specPrefill": false
+      },
+      {
+        "target": 4096,
+        "trial": 1,
+        "promptTokens": 4113,
+        "completionTokens": 128,
+        "ttftSeconds": 1.287,
+        "prefillTokensPerSecond": 512.9,
+        "tokensPerSecond": 30.9,
+        "seconds": 5.43,
+        "promptRawTokens": 4113,
+        "specPrefill": false
+      },
+      {
+        "target": 16384,
+        "trial": 1,
+        "promptTokens": 4121,
+        "completionTokens": 128,
+        "ttftSeconds": 4.902,
+        "prefillTokensPerSecond": 538.4,
+        "tokensPerSecond": 28.7,
+        "seconds": 9.36,
+        "promptRawTokens": 16407,
+        "specPrefill": true,
+        "specPrefillTokensPerSecond": 13295.8
+      }
+    ],
+    "atOnce": [
+      {
+        "target": 1024,
+        "text": "prose",
+        "requests": 2,
+        "aloneTokensPerSecond": [31.6, 31.9],
+        "aloneMean": 31.75,
+        "togetherTokensPerSecond": [16.2, 16.0],
+        "togetherTokens": 256,
+        "togetherSeconds": 7.981,
+        "totalTokensPerSecond": 32.08,
+        "ratio": 1.01,
+        "textsEqual": 2,
+        "steps": {
+          "together": 254,
+          "rows": 0,
+          "turns": "a session is distributed, on the CPU or without a valid checkpoint"
+        }
+      },
+      {
+        "target": 4096,
+        "text": "prose",
+        "requests": 2,
+        "aloneTokensPerSecond": [30.4, 30.2],
+        "aloneMean": 30.3,
+        "togetherTokensPerSecond": [15.3, 15.4],
+        "togetherTokens": 256,
+        "togetherSeconds": 8.402,
+        "totalTokensPerSecond": 30.47,
+        "ratio": 1.006,
+        "textsEqual": 1,
+        "steps": {
+          "together": 255,
+          "rows": 0,
+          "turns": "a session is distributed, on the CPU or without a valid checkpoint"
+        }
+      }
+    ],
+    "intelligence": [
+      {
+        "set": "mmlu",
+        "label": "MMLU",
+        "asked": 100,
+        "correct": 81,
+        "unanswered": 0,
+        "seconds": 143.2,
+        "thinking": false
+      },
+      {
+        "set": "gsm8k",
+        "label": "GSM8K",
+        "asked": 50,
+        "correct": 44,
+        "unanswered": 1,
+        "seconds": 611.8,
+        "thinking": false
+      }
+    ]
+  },
+  "tests": {
+    "performance": {
+      "promptLengths": [
+        1024,
+        4096,
+        16384
+      ],
+      "generationTokens": 128,
+      "repeats": 1,
+      "atOnce": 2
+    },
+    "intelligence": {
+      "sets": {
+        "mmlu": 100,
+        "gsm8k": 50
+      },
+      "thinking": false
+    }
+  },
+  "machines": [
+    {
+      "nodeId": "c3db55a17267f12d",
+      "name": "Studio-Machine",
+      "host": "",
+      "port": 8000,
+      "leads": true,
+      "node": {
+        "nodeId": "c3db55a17267f12d",
+        "friendlyName": "Studio-Machine",
+        "modelId": "Mac16,9",
+        "chipId": "Apple M3 Ultra",
+        "osVersion": "26.2",
+        "identityPersisted": true
+      },
+      "instance": {
+        "state": "ready",
+        "modelId": "deepseek-v4-flash",
+        "runId": "5b1e09c2a7d34f10",
+        "role": "coordinator",
+        "layers": "0:21",
+        "tensorParallel": false,
+        "ctx": 32768,
+        "benchmark": "20261012-214502-3f1a",
+        "launch": ["/Applications/Jucee.app/Contents/Resources/ds4-server", "--model", "/Volumes/Models/DeepSeek-V4-Flash-Q4.gguf", "--ctx", "32768", "--layers", "0:21", "--dspark", "--mtp-model", "/Volumes/Models/DeepSeek-V4-Flash-DSpark-support.gguf", "--port", "8080"]
+      },
+      "build": {
+        "git": "jucee-supervisor-2458914",
+        "time": "Oct 12 2026 20:01:11",
+        "epoch": 1791835271
+      },
+      "memoryPhysicalBytes": 274877906944,
+      "gpuBudgetBytes": 257698037760,
+      "peakProcessMemoryBytes": 9663676416,
+      "residentModelBytes": 48318382080,
+      "connections": {
+        "c3db55a17267f12d": {
+          "a41e07c9d5b2803f": [
+            {
+              "transport": "tcp",
+              "pipeline": true,
+              "via": "bridge0",
+              "port": "Thunderbolt Bridge"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "nodeId": "a41e07c9d5b2803f",
+      "name": "Mac Studio",
+      "host": "mac-studio.local",
+      "port": 8000,
+      "leads": false,
+      "node": {
+        "nodeId": "a41e07c9d5b2803f",
+        "friendlyName": "Mac Studio",
+        "modelId": "Mac15,14",
+        "chipId": "Apple M2 Ultra",
+        "osVersion": "26.2",
+        "identityPersisted": true
+      },
+      "instance": {
+        "state": "ready",
+        "modelId": "deepseek-v4-flash",
+        "runId": "5b1e09c2a7d34f10",
+        "role": "worker",
+        "layers": "22:output",
+        "tensorParallel": false,
+        "ctx": 32768,
+        "benchmark": "20261012-214502-3f1a",
+        "launch": ["/Applications/Jucee.app/Contents/Resources/ds4-server", "--model", "/Volumes/Models/DeepSeek-V4-Flash-Q4.gguf", "--ctx", "32768", "--layers", "22:output"]
+      },
+      "build": {
+        "git": "jucee-supervisor-2458914",
+        "time": "Oct 12 2026 20:01:11",
+        "epoch": 1791835271
+      },
+      "memoryPhysicalBytes": 206158430208,
+      "gpuBudgetBytes": 193273528320,
+      "peakProcessMemoryBytes": 7516192768,
+      "residentModelBytes": 42949672960,
+      "tp": {
+        "enabled": true,
+        "failed": false,
+        "transport": "rdma",
+        "rdmaDevice": "rdma_en5",
+        "linkLayer": "Thunderbolt",
+        "linkGbps": 80,
+        "fallback": null,
+        "cables": [
+          {
+            "rank": 1,
+            "peerRank": 0,
+            "cable": 0,
+            "device": "rdma_en5",
+            "mine": "169.254.219.32",
+            "peer": "169.254.53.108",
+            "linkLayer": "Thunderbolt",
+            "linkGbps": 80
+          },
+          {
+            "rank": 1,
+            "peerRank": 0,
+            "cable": 1,
+            "device": "rdma_en6",
+            "mine": "169.254.137.19",
+            "peer": "169.254.68.241",
+            "linkLayer": "Thunderbolt",
+            "linkGbps": 80
+          }
+        ],
+        "cablesUnused": []
+      }
+    }
+  ],
+  "launch": {
+    "modelId": "deepseek-v4-flash",
+    "ssdStreaming": false,
+    "role": "coordinator",
+    "layers": "0:21",
+    "coordinator": "",
+    "listen": "0.0.0.0 9911",
+    "workers": [
+      {
+        "host": "mac-studio.local",
+        "port": 8000,
+        "node": "a41e07c9d5b2803f",
+        "modelId": "deepseek-v4-flash",
+        "role": "worker",
+        "listen": "0.0.0.0 9913",
+        "layers": "22:output"
+      }
+    ]
+  },
+  "plan": {
+    "strategy": "pipeline",
+    "leader": "Studio-Machine",
+    "context": 32768,
+    "layers": 43,
+    "modelBytes": 91268055040,
+    "machines": [
+      {
+        "nodeId": "c3db55a17267f12d",
+        "name": "Studio-Machine",
+        "leads": true,
+        "role": "Leads \u00b7 layers 0\u201321",
+        "detail": "47.1 GiB",
+        "layers": "0:21",
+        "experts": null,
+        "expertTotal": null,
+        "weightsBytes": 50599215104
+      },
+      {
+        "nodeId": "a41e07c9d5b2803f",
+        "name": "Mac Studio",
+        "leads": false,
+        "role": "layers 22\u2013output",
+        "detail": "41.9 GiB",
+        "layers": "22:output",
+        "experts": null,
+        "expertTotal": null,
+        "weightsBytes": 44991266816
+      }
+    ]
+  },
+  "entry": "[deepseek-v4-flash]\nmodel = DeepSeek-V4-Flash-Q4.gguf\nctx = 32768\nrev = 3-c3db55a17267f12d\n",
+  "items": {
+    "mmlu": [
+      {
+        "id": "mmlu-0001",
+        "category": "abstract_algebra",
+        "answer": "B",
+        "got": "B",
+        "ok": true
+      },
+      {
+        "id": "mmlu-0002",
+        "category": "anatomy",
+        "answer": "C",
+        "got": "A",
+        "ok": false,
+        "said": "A. The ulnar nerve"
+      }
+    ],
+    "gsm8k": [
+      {
+        "id": "gsm8k-0001",
+        "answer": "75",
+        "got": "75",
+        "ok": true
+      }
+    ]
+  }
+}

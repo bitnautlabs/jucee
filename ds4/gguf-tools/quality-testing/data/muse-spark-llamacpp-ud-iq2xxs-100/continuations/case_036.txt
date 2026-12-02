@@ -1,0 +1,1 @@
+ to=self<|message|>User wants a short plan to test chunking of long prompts. Italian. Provide brief plan. Probably steps: objective, dataset, metrics, methods, evaluation. Provide concise bullet points. Maybe include types of chunking: fixed-size, semantic, hierarchical, overlapping. Test variables: chunk size, overlap,

@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain B-tree insertion, including splits and root special case. Probably need to define B-tree properties, order/m, minimum degree t, etc. Explain insertion algorithm: search to leaf, insert, if overflow split, propagate up, root special case creates new root increasing height.
+
+Should be clear

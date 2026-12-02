@@ -1,0 +1,5 @@
+Of course! This is a fundamental concept in computer science. Here’s a detailed explanation of how a trie represents a set of strings, broken down from the basic idea to a concrete example.
+
+### The Core Idea: A Tree of Common Prefixes
+
+A **trie** (pronounced "try") is

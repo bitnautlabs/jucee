@@ -1,0 +1,7 @@
+Of course! Let's break down how hash tables handle collisions in a clear, detailed way.
+
+### The Core Problem: What is a Collision?
+
+A hash table uses a **hash function** to map a key (like a string or number) to an index in an array (the "bucket" array).
+
+A

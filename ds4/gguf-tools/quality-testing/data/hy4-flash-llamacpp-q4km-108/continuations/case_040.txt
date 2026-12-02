@@ -1,0 +1,6 @@
+1. **Confirm and quantify the slowdown**
+   - Compare time-to-first-token (TTFT) and inter-token latency at short vs. long context.
+   - Record prompt length, output length, model, and whether streaming is enabled.
+
+2. **Measure prompt/context size actually sent**
+   - Count input tokens

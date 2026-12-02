@@ -1,0 +1,7 @@
+Ecco uno schema JSON minimo e valido per una tool call, con `name` e `arguments` (secondo il formato standard OpenAI / function calling):
+
+```json
+{
+  "name": "get_weather",
+  "arguments": {
+    "city": "Roma"

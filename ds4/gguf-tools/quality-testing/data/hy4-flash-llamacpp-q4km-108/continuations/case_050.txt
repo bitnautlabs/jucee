@@ -1,0 +1,3 @@
+Ecco cinque misure iniziali da adottare quando un utente segnala un decode lento con contesto lungo (es. LLM, transformer, inference autoregressiva):
+
+1. **Verifica la lunghezza effettiva del contesto e il limite del modello**  

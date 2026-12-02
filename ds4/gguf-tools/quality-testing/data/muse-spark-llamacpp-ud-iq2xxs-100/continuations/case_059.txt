@@ -1,0 +1,3 @@
+ to=self<|message|>User asks in Italian: Why evaluating 50 prompts is more useful than a single favorite prompt?
+
+We need to answer in Italian presumably. Explain benefits of evaluating many prompts vs single prompt. Probably discuss robustness, generalization, bias, overfitting, prompt sensitivity, variance, statistical significance, coverage, diversity, etc

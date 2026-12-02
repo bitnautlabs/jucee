@@ -1,0 +1,1 @@
+Nel contesto di un'architettura **Mixture-of-Experts (MoE)**, il **router** (o *gating network*) è un componente fondamentale che decide **quali esperti attivare per ciascun token** in ingresso. Il suo ruolo

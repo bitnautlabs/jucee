@@ -1,0 +1,7 @@
+ to=self<|message|>User asks in Italian: "Scrivi tre invarianti per una tabella di token speciali."
+
+We need to interpret context. Likely software engineering, database, token table. Invariants = conditions that must always hold.
+
+We need to provide three invariants for a table of special tokens.
+
+Probably need to be formal

@@ -1,0 +1,111 @@
+{
+  "results": [
+    {
+      "id": "20261012-214502-3f1a",
+      "startedAt": 1791841502.118,
+      "finishedAt": 1791842301.774,
+      "status": "done",
+      "error": null,
+      "modelId": "deepseek-v4-flash",
+      "blend": null,
+      "strategy": "pipeline",
+      "leader": "Studio-Machine",
+      "machines": [
+        "Studio-Machine",
+        "Mac Studio"
+      ],
+      "ranOn": "Studio-Machine",
+      "ranOnNode": "c3db55a17267f12d",
+      "builds": ["jucee-supervisor-2458914"],
+      "performance": [
+        {
+          "target": 1024,
+          "trial": 1,
+          "promptTokens": 1031,
+          "completionTokens": 128,
+          "ttftSeconds": 0.412,
+          "prefillTokensPerSecond": 402.6,
+          "tokensPerSecond": 31.8,
+          "seconds": 4.43,
+          "promptRawTokens": 1031,
+          "specPrefill": false
+        },
+        {
+          "target": 4096,
+          "trial": 1,
+          "promptTokens": 4113,
+          "completionTokens": 128,
+          "ttftSeconds": 1.287,
+          "prefillTokensPerSecond": 512.9,
+          "tokensPerSecond": 30.9,
+          "seconds": 5.43,
+          "promptRawTokens": 4113,
+          "specPrefill": false
+        },
+        {
+          "target": 16384,
+          "trial": 1,
+          "promptTokens": 4121,
+          "completionTokens": 128,
+          "ttftSeconds": 4.902,
+          "prefillTokensPerSecond": 538.4,
+          "tokensPerSecond": 28.7,
+          "seconds": 9.36,
+          "promptRawTokens": 16407,
+          "specPrefill": true,
+          "specPrefillTokensPerSecond": 13295.8
+        }
+      ],
+      "intelligence": [
+        {
+          "set": "mmlu",
+          "label": "MMLU",
+          "asked": 100,
+          "correct": 81,
+          "unanswered": 0,
+          "seconds": 143.2,
+          "thinking": false
+        },
+        {
+          "set": "gsm8k",
+          "label": "GSM8K",
+          "asked": 50,
+          "correct": 44,
+          "unanswered": 1,
+          "seconds": 611.8,
+          "thinking": false
+        }
+      ]
+    },
+    {
+      "id": "20261011-093011-0b2c",
+      "startedAt": 1791711011.5,
+      "finishedAt": 1791711190.2,
+      "status": "stopped",
+      "error": null,
+      "modelId": "qwen38-27b",
+      "blend": null,
+      "strategy": "single",
+      "leader": "Mac Studio",
+      "machines": [
+        "Mac Studio"
+      ],
+      "ranOn": "Mac Studio",
+      "ranOnNode": "a41e07c9d5b2803f",
+      "builds": ["jucee-supervisor-1f0c2a7"],
+      "performance": [
+        {
+          "target": 1024,
+          "trial": 1,
+          "promptTokens": 1029,
+          "completionTokens": 128,
+          "ttftSeconds": 0.198,
+          "prefillTokensPerSecond": 1210.4,
+          "tokensPerSecond": 48.2,
+          "seconds": 2.85
+        }
+      ],
+      "intelligence": []
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+ to=self<|message|>We need to write concise design for TCP echo server that handles slow clients. Probably need to discuss architecture, non-blocking I/O, buffers, backpressure, timeouts, etc. Provide design doc.
+
+User wants concise design. Should include requirements, architecture, concurrency model, handling slow clients (write buffers,

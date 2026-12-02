@@ -1,0 +1,8 @@
+Here’s clear pseudocode for **push (insert)** in a **binary min-heap** (array-based, 0-indexed).  
+I’ll also note the one-line change for a **max-heap**.
+
+---
+
+### Binary Min-Heap Push (0-indexed)
+
+```text

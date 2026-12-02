@@ -1,0 +1,5 @@
+{
+  "name": "deepseek-tool",
+  "syntax": "auto",
+  "prompt": "<｜begin▁of▁sentence｜><｜User｜>do a thing<tool_result>result payload</tool_result><｜Assistant｜>done<｜end▁of▁sentence｜>"
+}

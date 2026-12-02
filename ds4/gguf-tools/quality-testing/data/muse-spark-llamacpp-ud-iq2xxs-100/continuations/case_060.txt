@@ -1,0 +1,12 @@
+ to=self<|message|>We need to write a tiny Python function that returns median of three numbers. Probably simple.
+
+We should provide code. Possibly with explanation. The user wants tiny Python function.
+
+We should provide function.
+
+We can provide multiple variants: simple, without sorting.
+
+Example:
+
+def median3(a,b,c):
+   

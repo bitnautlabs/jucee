@@ -1,0 +1,7 @@
+Ecco una checklist sintetica per revisionare i lifetime di memoria in una PR (pensata per Rust, ma adattabile anche ad altri linguaggi con ownership esplicito):
+
+---
+
+### ✅ Checklist Revisione Lifetime di Memoria
+
+- [ ] **Nessun lifetime esplicito super

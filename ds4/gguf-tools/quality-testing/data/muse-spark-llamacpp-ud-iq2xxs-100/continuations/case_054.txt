@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: How would you test that an mmap on file is not remapped repeatedly?
+
+We need to answer presumably about testing mmap not being remapped repeatedly. Context: likely Linux, C, testing, maybe unit test, performance, correctness.
+
+We need to explain how to test that mmap is

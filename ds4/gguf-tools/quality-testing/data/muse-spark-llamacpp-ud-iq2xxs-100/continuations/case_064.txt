@@ -1,0 +1,1 @@
+ to=self<|message|>We need to explain difference between latency and throughput. Probably provide definitions, analogies, examples, tradeoffs, metrics, how they relate, maybe in networking, computing, systems. Provide clear explanation. Possibly include examples: highway, pipe, factory. Explain latency = time delay, throughput = rate/volume

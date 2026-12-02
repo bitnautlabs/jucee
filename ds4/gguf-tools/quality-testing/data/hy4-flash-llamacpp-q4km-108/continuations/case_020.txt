@@ -1,0 +1,5 @@
+Of course! Here is a detailed description of how binary search finds the insertion point in a sorted array.
+
+### The Core Concept
+
+The goal is to find the index where a **target value** should be inserted into a **sorted array** to maintain the sorted order. If the target value already exists in the array

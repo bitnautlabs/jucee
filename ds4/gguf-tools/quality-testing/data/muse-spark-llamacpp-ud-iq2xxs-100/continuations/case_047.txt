@@ -1,0 +1,1 @@
+ to=self<|message|>We need to describe difference between raw KV rows and compressed KV rows. Likely in context of databases? Key-Value store? Could be HBase, Cassandra, RocksDB, LevelDB, etc. Or maybe in context of LLM KV cache? Raw KV rows vs compressed KV rows? Could be about KV

@@ -1,0 +1,2 @@
+[gMASK]<sop><|system|>you are helpful<|user|>hi there<|assistant|><think>
+hello</tool_response>

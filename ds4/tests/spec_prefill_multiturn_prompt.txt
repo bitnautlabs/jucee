@@ -1,0 +1,7 @@
+<｜begin▁of▁sentence｜>You are a careful coding agent. Preserve role boundaries and tool syntax.<｜User｜>Review the service report. The first deployment used port 8031, the migration identifier was blue-lantern-47, and the rollback owner was Alice. Explain which details matter before changing the listener.<｜Assistant｜><think>I should preserve the concrete identifiers and distinguish them from background prose.</think>The listener change must account for port 8031, migration blue-lantern-47, and rollback owner Alice.
+
+<｜DSML｜tool_calls>
+<｜DSML｜invoke name="read">
+<｜DSML｜parameter name="path" string="true">config/service.toml</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls><｜end▁of▁sentence｜><｜User｜><tool_result>config/service.toml contains listener_port = 8031, migration = "blue-lantern-47", rollback_owner = "Alice", retry_limit = 6, and a long explanatory comment saying that the listener must remain on the private interface until the migration verification job succeeds. The verification job is named harbor-check-92. The unrelated archive settings refer to port 1944 and owner Mallory and must not be used.</tool_result><｜Assistant｜><think>

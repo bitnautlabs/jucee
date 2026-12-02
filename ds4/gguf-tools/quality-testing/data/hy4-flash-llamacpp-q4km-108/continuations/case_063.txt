@@ -1,0 +1,10 @@
+A classic example is **two threads incrementing the same global counter** without synchronization.
+
+```c
+#include <pthread.h>
+#include <stdio.h>
+
+int counter = 0;   // shared global
+
+void *increment(void *arg) {
+    for (int i = 0; i < 100000

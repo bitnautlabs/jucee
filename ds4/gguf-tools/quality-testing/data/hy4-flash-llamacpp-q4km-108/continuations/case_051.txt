@@ -1,0 +1,7 @@
+Ottima domanda! È un fenomeno sottile ma fondamentale nel comportamento dei modelli linguistici autoregressivi. Vediamo di chiarirlo passo per passo.
+
+---
+
+## 1. Cosa succede nel decoding greedy
+
+Nel **greedy decoding**, a ogni pass

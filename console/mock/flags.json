@@ -1,0 +1,10 @@
+{
+  "instances": false,
+  "placement": false,
+  "downloads": false,
+  "benchmarks": false,
+  "traces": false,
+  "discovery": false,
+  "onboarding": false,
+  "gpuTelemetry": false
+}

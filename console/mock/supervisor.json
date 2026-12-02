@@ -1,0 +1,356 @@
+{
+  "role": "supervisor",
+  "loaded": true,
+  "nodeId": "c3db55a17267f12d",
+  "node": {
+    "nodeId": "c3db55a17267f12d",
+    "friendlyName": "Studio-Machine",
+    "modelId": "Mac16,7",
+    "chipId": "Apple M4 Ultra",
+    "productName": "Mac Studio (M4 Ultra)",
+    "osVersion": "26.2",
+    "identityPersisted": true
+  },
+  "self": "/Users/op/.local/bin/ds4/ds4-server-launch.sh",
+  "registryPath": "/Users/op/.ds4/models.ini",
+  "modelsDir": "/Volumes/Models/gguf",
+  "logPath": "/Users/op/.ds4/log/model.log",
+  "replaced": false,
+  "appBundle": null,
+  "build": {
+    "git": "jucee-supervisor-9f2c41a07",
+    "time": "Feb  6 2026 11:02:44",
+    "epoch": 1769999000,
+    "app": "9f2c41a07"
+  },
+  "metrics": {
+    "requestsTotal": 42,
+    "requestsErrors": 3,
+    "requestsActive": 1,
+    "promptTokensTotal": 182734,
+    "completionTokensTotal": 9123,
+    "avgTokensPerSecond": 38.2,
+    "lastTokensPerSecond": 41.7,
+    "peakTokensPerSecond": 46.9,
+    "avgPrefillTokensPerSecond": 812.4,
+    "lastPrefillTokensPerSecond": 934.7,
+    "avgTtftSeconds": 0.412,
+    "lastTtftSeconds": 0.398,
+    "lastLatencySeconds": 2.19,
+    "peakLatencySeconds": 12.4,
+    "samples": [
+      {
+        "at": 1769999700.1,
+        "tps": 36.4,
+        "tokens": 128,
+        "seconds": 3.51
+      },
+      {
+        "at": 1769999720.4,
+        "tps": 38.1,
+        "tokens": 91,
+        "seconds": 2.39
+      },
+      {
+        "at": 1769999741.0,
+        "tps": 39.6,
+        "tokens": 256,
+        "seconds": 6.46
+      },
+      {
+        "at": 1769999765.2,
+        "tps": 37.2,
+        "tokens": 64,
+        "seconds": 1.72
+      },
+      {
+        "at": 1769999780.9,
+        "tps": 42.3,
+        "tokens": 512,
+        "seconds": 12.1
+      },
+      {
+        "at": 1769999802.5,
+        "tps": 40.8,
+        "tokens": 180,
+        "seconds": 4.41
+      },
+      {
+        "at": 1769999825.1,
+        "tps": 44.1,
+        "tokens": 96,
+        "seconds": 2.18
+      },
+      {
+        "at": 1769999848.7,
+        "tps": 46.9,
+        "tokens": 140,
+        "seconds": 2.99
+      },
+      {
+        "at": 1769999870.3,
+        "tps": 43.5,
+        "tokens": 210,
+        "seconds": 4.83
+      },
+      {
+        "at": 1769999892.8,
+        "tps": 41.2,
+        "tokens": 88,
+        "seconds": 2.14
+      },
+      {
+        "at": 1769999915.4,
+        "tps": 39.9,
+        "tokens": 320,
+        "seconds": 8.02
+      },
+      {
+        "at": 1769999940.6,
+        "tps": 42.7,
+        "tokens": 150,
+        "seconds": 3.51
+      },
+      {
+        "at": 1769999962.2,
+        "tps": 45.3,
+        "tokens": 204,
+        "seconds": 4.5
+      },
+      {
+        "at": 1769999985.9,
+        "tps": 40.4,
+        "tokens": 76,
+        "seconds": 1.88
+      },
+      {
+        "at": 1770000000.1,
+        "tps": 41.7,
+        "tokens": 91,
+        "seconds": 2.19
+      }
+    ],
+    "recent": [
+      {
+        "at": 1769999892.8,
+        "endpoint": "chat",
+        "model": "deepseek-v4-flash",
+        "promptTokens": 1204,
+        "completionTokens": 88,
+        "seconds": 2.14,
+        "stream": true,
+        "ok": true,
+        "tokensPerSecond": 41.1,
+        "prefillTokensPerSecond": 934.7,
+        "ttftSeconds": 0.398
+      },
+      {
+        "at": 1769999915.4,
+        "endpoint": "messages",
+        "model": "deepseek-v4-flash",
+        "promptTokens": 9820,
+        "completionTokens": 320,
+        "seconds": 8.02,
+        "stream": true,
+        "ok": true,
+        "tokensPerSecond": 39.9,
+        "prefillTokensPerSecond": 812.4,
+        "ttftSeconds": 1.204
+      },
+      {
+        "at": 1769999940.6,
+        "endpoint": "chat",
+        "model": "deepseek-v4-flash",
+        "promptTokens": 4310,
+        "completionTokens": 150,
+        "seconds": 3.51,
+        "stream": true,
+        "ok": true,
+        "tokensPerSecond": 43.2,
+        "prefillTokensPerSecond": 880.1,
+        "ttftSeconds": 0.512
+      },
+      {
+        "at": 1769999962.2,
+        "endpoint": "responses",
+        "model": "deepseek-v4-flash",
+        "promptTokens": 15230,
+        "completionTokens": 204,
+        "seconds": 4.5,
+        "stream": false,
+        "ok": false,
+        "tokensPerSecond": 36.6,
+        "prefillTokensPerSecond": 705.3,
+        "ttftSeconds": 1.886
+      },
+      {
+        "at": 1769999985.9,
+        "endpoint": "completions",
+        "model": "deepseek-v4-flash",
+        "promptTokens": 610,
+        "completionTokens": 76,
+        "seconds": 1.88,
+        "stream": false,
+        "ok": true,
+        "tokensPerSecond": 44.8,
+        "prefillTokensPerSecond": 1010.5,
+        "ttftSeconds": 0.284
+      },
+      {
+        "at": 1770000000.1,
+        "endpoint": "chat",
+        "model": "deepseek-v4-flash",
+        "promptTokens": 4310,
+        "completionTokens": 91,
+        "seconds": 2.19,
+        "stream": true,
+        "ok": true,
+        "tokensPerSecond": 40.2,
+        "prefillTokensPerSecond": 760.9,
+        "ttftSeconds": 0.64
+      }
+    ],
+    "processMemoryBytes": 41943040000,
+    "peakProcessMemoryBytes": 66571993088,
+    "peakProcessMemory": {
+      "tokens": 65536,
+      "phase": "decode"
+    },
+    "memorySamples": [
+      {
+        "at": 1769999893.0,
+        "bytes": 24159191040,
+        "tokens": 1204,
+        "phase": "prefill"
+      },
+      {
+        "at": 1769999895.5,
+        "bytes": 32212254720,
+        "tokens": 1204,
+        "phase": "decode"
+      },
+      {
+        "at": 1769999916.0,
+        "bytes": 34359738368,
+        "tokens": 9820,
+        "phase": "prefill"
+      },
+      {
+        "at": 1769999921.0,
+        "bytes": 46170898432,
+        "tokens": 9820,
+        "phase": "decode"
+      },
+      {
+        "at": 1769999941.0,
+        "bytes": 40802189312,
+        "tokens": 4310,
+        "phase": "prefill"
+      },
+      {
+        "at": 1769999944.0,
+        "bytes": 48318382080,
+        "tokens": 4310,
+        "phase": "decode"
+      },
+      {
+        "at": 1769999963.0,
+        "bytes": 53687091200,
+        "tokens": 15230,
+        "phase": "prefill"
+      },
+      {
+        "at": 1769999967.0,
+        "bytes": 66571993088,
+        "tokens": 65536,
+        "phase": "decode"
+      },
+      {
+        "at": 1769999986.0,
+        "bytes": 37666840576,
+        "tokens": 610,
+        "phase": "prefill"
+      }
+    ]
+  },
+  "childArgs": [
+    "--cpu"
+  ],
+  "allowControl": true,
+  "childPort": 0,
+  "readyTimeoutSeconds": 900,
+  "host": {
+    "memoryAvailableBytes": 412316860416,
+    "memoryUsedBytes": 103079215104,
+    "memoryPhysicalBytes": 515396075520,
+    "gpuBudgetBytes": 103079215104,
+    "load1m": 1.42,
+    "interfaces": [
+      {
+        "name": "lo0",
+        "ipv4": "127.0.0.1",
+        "ipv6": "::1",
+        "prefix": 8,
+        "up": true,
+        "loopback": true,
+        "speedBps": null
+      },
+      {
+        "name": "en0",
+        "ipv4": "192.168.1.20",
+        "ipv6": "fe80::1",
+        "prefix": 24,
+        "up": true,
+        "loopback": false,
+        "speedBps": 1000000000,
+        "kind": "wifi"
+      },
+      {
+        "name": "bridge0",
+        "ipv4": "10.99.0.1",
+        "ipv6": null,
+        "prefix": 24,
+        "up": true,
+        "loopback": false,
+        "speedBps": 80000000000,
+        "kind": "ethernet"
+      }
+    ],
+    "cpuUsagePercent": 14.2,
+    "gpuUsagePercent": 3.0,
+    "powerWatts": 97.4,
+    "cpuPowerWatts": 41.2,
+    "gpuPowerWatts": 48.9,
+    "cpuTempC": 71.2,
+    "gpuTempC": 74.6
+  },
+  "instance": {
+    "state": "off",
+    "modelId": null,
+    "port": 0,
+    "uptimeSeconds": 0.0,
+    "lastUptimeSeconds": 0.0,
+    "loading": {
+      "percent": 0,
+      "label": null,
+      "residentBytes": 0,
+      "targetBytes": 0
+    },
+    "role": null,
+    "layers": null,
+    "tensorParallel": false,
+    "processId": 0,
+    "exitCode": null,
+    "exitSignal": null,
+    "lastError": null,
+    "allowControl": true,
+    "log": ""
+  },
+  "thunderbolt": {
+    "ready": true
+  },
+  "account": {
+    "status": "available",
+    "cluster": "same"
+  }
+}

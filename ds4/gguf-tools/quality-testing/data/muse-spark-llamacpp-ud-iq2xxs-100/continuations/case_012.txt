@@ -1,0 +1,3 @@
+ to=self<|message|>User asks to compare mmap of weights and full copy of weights on macOS. Likely in context of ML inference, e.g., loading model weights. Need to explain mmap vs copying weights into memory on macOS.
+
+We should discuss mmap, virtual memory, page faults, unified memory, Metal, etc

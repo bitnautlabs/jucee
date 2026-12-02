@@ -1,0 +1,1 @@
+Nel contesto dei **database distribuiti**, l’**eventual consistency** (consistenza eventuale) è un modello di consistenza in cui, **se non vengono apportate nuove modifiche, tutti i nodi del sistema convergeranno prima o poi allo stesso stato**. In

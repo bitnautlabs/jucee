@@ -1,0 +1,6 @@
+ to=self<|message|>We need to explain how a compiler uses an abstract syntax tree in one paragraph. Probably concise. Should be one paragraph. No extra formatting? Just one paragraph.
+
+We should explain parsing, semantic analysis, optimization, code generation.
+
+Make sure it's one paragraph. Probably not bullet points. Just a single paragraph.
+

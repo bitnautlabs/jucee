@@ -1,0 +1,7 @@
+La differenza fondamentale tra **mutex** e **contatore atomico** sta nel **livello di astrazione** e nel **tipo di garanzia** che offrono nella programmazione concorrente.
+
+Ecco una spiegazione chiara e progressiva.
+
+---
+
+## 1. Cont

@@ -1,0 +1,3 @@
+ to=self<|message|>We need to answer why tokenizer should treat special tags carefully. Likely about LLM tokenization, special tokens like <|im_start|>, <bos>, <eos>, <pad>, <unk>, control tokens, etc. Need to explain.
+
+Probably user asks in context of training LLMs, tokenizers

@@ -1,0 +1,5 @@
+Of course. Let's break down why RMSNorm requires both a sum of squares and a scaling pass, deriving it from first principles and comparing it to other normalization techniques like LayerNorm.
+
+### The Core Idea: What is RMSNorm Trying to Do?
+
+RMSNorm (Root Mean Square Layer Normalization) is a simpler

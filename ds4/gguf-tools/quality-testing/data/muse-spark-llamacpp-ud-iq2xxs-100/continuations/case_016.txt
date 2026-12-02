@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: What are pros and cons of top-p vs temperature zero? Need to explain top-p (nucleus sampling) vs temperature zero (greedy decoding). Probably in context of LLMs.
+
+We should explain what they are, pros and cons, when to use.
+
+Temperature zero =

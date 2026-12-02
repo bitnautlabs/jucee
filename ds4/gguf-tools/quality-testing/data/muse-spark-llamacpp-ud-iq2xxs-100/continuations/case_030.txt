@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: "Data una lista ordinata, descrivi la ricerca binaria del punto di inserimento."
+
+We need to describe binary search for insertion point. Probably explain algorithm, pseudocode, complexity, edge cases, variants (bisect_left, bisect_right), stable insertion, etc.
+
+Provide

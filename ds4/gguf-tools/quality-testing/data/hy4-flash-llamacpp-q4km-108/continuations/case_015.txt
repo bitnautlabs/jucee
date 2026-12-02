@@ -1,0 +1,9 @@
+Ecco lo **pseudocodice** per inserire un elemento in un **heap binario (min-heap)**.  
+Alla fine trovi anche la variante per **max-heap**.
+
+---
+
+## 📌 Inserimento in un Min-Heap
+
+```text
+PROCEDURA

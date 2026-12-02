@@ -1,0 +1,1 @@
+Confrontare due quantizzazioni senza fidarsi di una sola risposta significa adottare un approccio **critico, multi-metodo e riproducibile**, tipico del lavoro scientifico o ingegneristico serio (per esempio in ML, fisica, elaborazione numerica o

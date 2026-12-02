@@ -1,0 +1,1 @@
+Small logit differences can change a greedy continuation because greedy decoding makes a hard, local decision at every step: it picks the token with the highest logit right now. There is no averaging, sampling, or lookahead (unless explicitly added). So if the top two logits are very close, even a tiny

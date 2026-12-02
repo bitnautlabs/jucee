@@ -1,0 +1,1 @@
+Nel contesto di un server di rete, il **backpressure** (letteralmente "pressione all'indietro") è un meccanismo di **controllo del flusso** che serve a evitare che un sistema venga sopraffatto da una quantità di dati o rich

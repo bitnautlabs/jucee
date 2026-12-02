@@ -1,0 +1,5 @@
+Of course! This is a fundamental concept in concurrent programming. Here’s a clear breakdown of the differences between a mutex and an atomic counter, using an analogy to make it intuitive.
+
+### The Core Analogy: A Bank Vault
+
+Think of a shared resource (like a variable in memory) as a **bank vault

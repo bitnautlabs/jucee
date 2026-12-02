@@ -1,0 +1,1 @@
+Ottima domanda — è un classico problema di performance e correttezza quando si usa `mmap()` su file in sistemi operativi tipo Linux/Unix. Vediamo come **testare che un `mmap` non venga rimappato ripetutamente**, cioè che non

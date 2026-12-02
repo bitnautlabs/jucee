@@ -1,0 +1,7 @@
+Of course. Testing a command-line parser with edge cases is crucial for building robust and user-friendly CLI tools. Here is a comprehensive guide on how to approach this, covering strategy, categories of edge cases, and specific examples.
+
+### Core Testing Strategy
+
+Before diving into specific cases, establish a solid testing strategy:
+
+1.

@@ -1,0 +1,7 @@
+ to=self<|message|>User asks in Italian: explain why KV cache on disk helps in agentic sessions.
+
+We need to explain KV cache on disk helps in agentic sessions. Probably need to explain what KV cache is, what agentic sessions are, why disk helps.
+
+We should explain in Italian. Provide technical explanation.
+
+We

@@ -1,0 +1,5 @@
+ to=self<|message|>User asks in Italian: What does eventual consistency mean in a distributed database?
+
+We need to explain in Italian. Provide definition, context, CAP theorem, BASE vs ACID, examples, advantages/disadvantages, when to use, mechanisms, comparison with strong consistency, etc.
+
+Probably give clear explanation, maybe with

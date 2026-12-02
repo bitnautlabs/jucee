@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why evaluating 50 prompts is more informative than one favorite prompt. Likely in context of LLM evaluation, prompt sensitivity, robustness, etc. Need to explain statistical reasons, variance, prompt sensitivity, generalization, avoiding cherry-picking, etc.
+
+Probably user wants explanation for LLM evaluation. Provide

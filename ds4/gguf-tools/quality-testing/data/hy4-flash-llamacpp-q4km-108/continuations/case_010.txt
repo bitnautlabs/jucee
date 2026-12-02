@@ -1,0 +1,5 @@
+Certo! Ti spiego passo passo come funziona l’**inserimento in un B-tree**, con particolare attenzione a **split dei nodi** e **gestione della radice**. Userò una terminologia chiara e un esempio pratico.
+
+---
+
+## 📌 Cos

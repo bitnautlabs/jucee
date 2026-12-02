@@ -1,0 +1,8 @@
+{
+  "name": "jucee-console-tests",
+  "private": true,
+  "description": "Dependencies for tests/console_ui_test.js, the console's jsdom suite.",
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}

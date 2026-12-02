@@ -1,0 +1,2 @@
+[gMASK]<sop><|user|>do a thing<|observation|><tool_response>result payload</tool_response><|assistant|><think>
+done</tool_response>

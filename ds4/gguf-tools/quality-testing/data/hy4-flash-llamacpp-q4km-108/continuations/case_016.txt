@@ -1,0 +1,7 @@
+Ottima domanda! È un confronto classico nel campo dei modelli linguistici (LLM). Ecco un'analisi chiara di **pro e contro del top-p (nucleus sampling) rispetto alla temperatura zero (greedy decoding)**.
+
+---
+
+## In breve
+
+| Asp

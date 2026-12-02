@@ -1,0 +1,7 @@
+ to=self<|message|>We need to complete sentence: "A good benchmark should measure"
+
+We need to consider context. Probably user wants philosophical answer about benchmarks. Could be AI benchmarks, software benchmarks, etc.
+
+We should provide completion. Probably multiple options? Provide thoughtful completion.
+
+We should not assume too much. Provide general answer:

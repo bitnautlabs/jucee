@@ -1,0 +1,120 @@
+{
+  "seq": 3,
+  "updatedAt": 1770000000.0,
+  "nodeId": "aa19c05e27b3f614",
+  "topology": {
+    "nodes": [
+      "aa19c05e27b3f614"
+    ],
+    "connections": {}
+  },
+  "nodeIdentities": {
+    "aa19c05e27b3f614": {
+      "friendlyName": "Mac-mini",
+      "modelId": "Mac16,10",
+      "chipId": "Apple M4 Pro",
+      "osVersion": "26.2",
+      "role": "leader",
+      "identitySource": "persisted"
+    }
+  },
+  "memoryUsage": {
+    "aa19c05e27b3f614": {
+      "used": {
+        "inBytes": 11811160064
+      },
+      "available": {
+        "inBytes": 20760797184
+      }
+    }
+  },
+  "networkInfo": {
+    "aa19c05e27b3f614": {
+      "interfaces": [
+        {
+          "name": "lo0",
+          "ipv4": "127.0.0.1",
+          "ipv6": "::1",
+          "up": true,
+          "loopback": true
+        },
+        {
+          "name": "en1",
+          "ipv4": "192.168.4.31",
+          "ipv6": null,
+          "up": true,
+          "loopback": false
+        }
+      ]
+    }
+  },
+  "systemPerformanceProfile": {
+    "aa19c05e27b3f614": {
+      "cpuLoad1m": 0.42,
+      "gpuUsage": null,
+      "temp": null,
+      "sysPower": null
+    }
+  },
+  "instances": {},
+  "downloads": {},
+  "engine": {
+    "name": "ds4",
+    "build": {
+      "os": "macOS",
+      "arch": "arm64",
+      "time": "Feb  6 2026 11:02:44"
+    },
+    "server": {
+      "host": "192.168.4.31",
+      "port": 8000,
+      "model": "DeepSeek-V4-Flash",
+      "modelPath": "ds4flash.gguf",
+      "modelBytes": 249418581,
+      "backend": "metal",
+      "ctxSize": 32768,
+      "defaultTokens": 393216,
+      "sessions": 1,
+      "batched": false,
+      "cors": false,
+      "dashboard": true,
+      "trace": false,
+      "vision": false,
+      "startedAt": 1769999990.0,
+      "uptimeSeconds": 10.0
+    },
+    "tp": {
+      "enabled": true,
+      "role": "leader",
+      "rank": 0,
+      "transport": "tcp",
+      "rdmaDevice": null,
+      "failed": false,
+      "peerCtx": 0,
+      "listenHost": "192.168.4.31",
+      "listenPort": 9911,
+      "peerAttached": false,
+      "peerHost": null,
+      "peerPort": 0
+    },
+    "metrics": {
+      "requestsTotal": 0,
+      "requestsErrors": 0,
+      "requestsActive": 0,
+      "promptTokensTotal": 0,
+      "completionTokensTotal": 0,
+      "avgTokensPerSecond": null,
+      "lastTokensPerSecond": null,
+      "peakTokensPerSecond": null,
+      "lastLatencySeconds": null,
+      "peakLatencySeconds": null,
+      "samples": [],
+      "recent": [],
+      "processMemoryBytes": null,
+      "peakProcessMemoryBytes": null,
+      "peakProcessMemory": null,
+      "memorySamples": []
+    },
+    "gpuTelemetryAvailable": false
+  }
+}

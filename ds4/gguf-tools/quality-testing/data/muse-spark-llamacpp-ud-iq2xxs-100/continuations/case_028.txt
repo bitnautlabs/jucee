@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain why grouped MoE expert execution can improve prefill. Likely in context of Mixture of Experts, LLM inference, prefill phase vs decode phase. Grouped MoE expert execution.
+
+We need to explain concepts: MoE, routing, expert execution, prefill is compute-bound,

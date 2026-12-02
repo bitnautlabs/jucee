@@ -1,0 +1,18 @@
+{
+  "state": "idle",
+  "active": false,
+  "id": null,
+  "label": null,
+  "directory": "/Volumes/Models/gguf",
+  "percent": null,
+  "stage": null,
+  "error": null,
+  "exitCode": null,
+  "registered": false,
+  "seconds": 0,
+  "paused": false,
+  "bytesPerSecond": null,
+  "have": 0,
+  "total": 0,
+  "interrupted": false
+}

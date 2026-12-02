@@ -1,0 +1,3 @@
+ to=self<|message|>We need to explain difference between mutex and atomic counter. Probably need to explain what they are, use cases, performance, semantics, etc. Provide clear explanation. Possibly include examples. Should be accessible. Maybe talk about mutual exclusion vs atomic operations, lock vs lock-free, contention, etc.
+
+We should

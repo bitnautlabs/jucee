@@ -1,0 +1,3 @@
+ to=self<|message|>User asks in Italian: explain why sorted arrays make membership search faster.
+
+We need to explain. Probably talk about binary search vs linear search, O(n) vs O(log n), branch prediction, cache locality? Also explain why sorted enables binary search, interpolation search, etc. Also mention hardware: branch prediction

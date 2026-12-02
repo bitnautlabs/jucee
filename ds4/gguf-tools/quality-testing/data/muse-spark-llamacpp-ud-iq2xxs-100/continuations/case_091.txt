@@ -1,0 +1,3 @@
+ to=self<|message|>We need to answer what is a confidence interval in plain language. Probably explain concept, analogy, common misconceptions. Provide plain language, maybe examples. Should be accessible. Possibly discuss 95% confidence interval. Explain what it means and what it doesn't mean. Provide intuitive explanation.
+
+We should avoid overly

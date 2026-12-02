@@ -1,0 +1,1 @@
+ to=self<|message|>We need to answer what backpressure means in network server. Explain concept, why needed, examples, mechanisms, TCP, HTTP, etc. Provide clear explanation. Probably include analogies, types: explicit vs implicit, push vs pull, reactive streams, etc. Discuss consequences without backpressure: OOM,

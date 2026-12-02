@@ -1,0 +1,3 @@
+Of course. This is a fundamental concept in natural language processing (NLP), especially with transformer-based models like BERT, GPT, and T5.
+
+A tokenizer must treat special tags with extreme care because they are **not part of the natural language data** but are **critical control signals** for the model. Mish

@@ -1,0 +1,235 @@
+{
+  "canDownload": true,
+  "hfToken": false,
+  "downloader": "/Users/op/.local/bin/ds4/download_model.sh",
+  "directory": "/Volumes/Models/gguf",
+  "error": null,
+  "items": [
+    {
+      "id": "ds4f-q4",
+      "label": "DeepSeek V4 Flash Q4_K_M: one file, the usual pick",
+      "size": "23 GiB",
+      "repo": "antirez/deepseek-v4-gguf",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/DeepSeek-V4-Flash-Q4_K_M.gguf",
+      "present": false,
+      "weightsPresent": true,
+      "bytes": null,
+      "files": [
+        "DeepSeek-V4-Flash-Q4_K_M.gguf"
+      ],
+      "packageName": "DeepSeek V4 Flash",
+      "quant": "Q4",
+      "params": "755B · 16.8B active",
+      "memory": "256 GB or more",
+      "supportFile": "DeepSeek-V4-Flash-DSpark-support-0731.gguf",
+      "supportSize": "5.6 GiB",
+      "supportId": "ds4f-dspark"
+    },
+    {
+      "id": "ds4f-q2",
+      "label": "DeepSeek V4 Flash Q2_K: fits in 16 GB of RAM",
+      "size": "81 GiB",
+      "repo": "antirez/deepseek-v4-gguf",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/DeepSeek-V4-Flash-Q2_K.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "DeepSeek-V4-Flash-Q2_K.gguf",
+        "DeepSeek-V4-Flash-DSpark-support-0731.gguf"
+      ],
+      "packageName": "DeepSeek V4 Flash",
+      "quant": "Q2",
+      "params": "755B · 16.8B active",
+      "memory": "96 / 128 GB",
+      "requirements": "",
+      "context": 0,
+      "extraArgs": "",
+      "supportFile": "DeepSeek-V4-Flash-DSpark-support-0731.gguf",
+      "supportSize": "5.6 GiB",
+      "supportId": "ds4f-dspark"
+    },
+    {
+      "id": "ds4f-q4-split",
+      "label": "DeepSeek V4 Flash Q4_K_M as an 11-shard split",
+      "size": "23 GiB",
+      "repo": "antirez/deepseek-v4-gguf",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/DeepSeek-V4-Flash-Q4_K_M-00001-of-00011.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "DeepSeek-V4-Flash-Q4_K_M-00001-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00002-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00003-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00004-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00005-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00006-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00007-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00008-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-00009-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-000010-of-00011.gguf",
+        "DeepSeek-V4-Flash-Q4_K_M-000011-of-00011.gguf"
+      ],
+      "packageName": "DeepSeek V4 Flash",
+      "quant": "Q4-SPLIT",
+      "memory": ""
+    },
+    {
+      "id": "ds4f-fail",
+      "label": "a target the server refuses to fetch",
+      "size": "8 GiB",
+      "repo": "antirez/private",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/DeepSeek-V4-Private-Q6_K.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "DeepSeek-V4-Private-Q6_K.gguf"
+      ],
+      "packageName": "DeepSeek V4 Flash",
+      "quant": "FAIL"
+    },
+    {
+      "id": "qwen38-vision",
+      "label": "sidecar files only, no model this engine starts",
+      "size": "0.6 GiB",
+      "repo": "antirez/qwen38-vision",
+      "runnable": false,
+      "path": null,
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "preprocessor_config.json"
+      ]
+    },
+    {
+      "id": "ds4f-nosize",
+      "label": "a target whose script states no size",
+      "size": null,
+      "repo": "antirez/undocumented",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/Undocumented-Q3.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "Undocumented-Q3.gguf"
+      ],
+      "packageName": "DeepSeek V4 Flash",
+      "quant": "NOSIZE",
+      "memory": "128 GB"
+    },
+    {
+      "id": "tiny-join",
+      "label": "Model fetched in two silent parts",
+      "size": "2 KB",
+      "repo": "tests/tiny",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/tiny-join.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "tiny-join.gguf"
+      ]
+    },
+    {
+      "id": "glm53-q4",
+      "label": "GLM 5.3 Flash Q4_K with Q8_0 attention GGUF, about 173.2 GiB on disk",
+      "size": "173.2 GiB",
+      "repo": "jucee/GLM-5.3-Flash-GGUF",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/GLM-5.3-Flash-Q4_K-AttnQ8.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "packageName": "GLM 5.3 Flash",
+      "quant": "Q4_K",
+      "memory": "",
+      "requirements": "Intended for two-Mac tensor parallelism or single-Mac SSD streaming.",
+      "context": 32768,
+      "extraArgs": "--prefill-chunk 2048",
+      "visionFile": "GLM-5.3-Flash-Vision-Encoder.gguf",
+      "visionSize": "1.1 GiB",
+      "visionId": "glm53-vision",
+      "files": [
+        "GLM-5.3-Flash-Q4_K-AttnQ8.gguf",
+        "GLM-5.3-Flash-Vision-Encoder.gguf"
+      ]
+    },
+    {
+      "id": "glm53-q2",
+      "label": "GLM 5.3 Flash imatrix Q2 GGUF, about 90 GiB on disk",
+      "size": "90 GiB",
+      "repo": "jucee/GLM-5.3-Flash-GGUF",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/GLM-5.3-Flash-Q2.gguf",
+      "present": true,
+      "weightsPresent": true,
+      "bytes": 96505816384,
+      "packageName": "GLM 5.3 Flash",
+      "quant": "Q2",
+      "memory": "128 GB",
+      "memoryMacs": 2,
+      "memoryGb": 128,
+      "requirements": "",
+      "context": 0,
+      "extraArgs": "",
+      "visionFile": "GLM-5.3-Flash-Vision-Encoder.gguf",
+      "visionSize": "1.1 GiB",
+      "visionId": "glm53-vision",
+      "files": [
+        "GLM-5.3-Flash-Q2.gguf",
+        "GLM-5.3-Flash-Vision-Encoder.gguf"
+      ]
+    },
+    {
+      "id": "ds4f-dspark",
+      "label": "DeepSeek V4 Flash DSpark support head, the speculative draft",
+      "size": "5.6 GiB",
+      "repo": "antirez/deepseek-v4-gguf",
+      "runnable": false,
+      "path": "/Volumes/Models/gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "DeepSeek-V4-Flash-DSpark-support-0731.gguf"
+      ]
+    },
+    {
+      "id": "glm53-vision",
+      "label": "GLM 5.3 Flash vision encoder, the images side of the package",
+      "size": "1.1 GiB",
+      "repo": "mp-glmm/glm53-gguf",
+      "runnable": false,
+      "path": "/Volumes/Models/gguf/GLM-5.3-Flash-Vision-Encoder.gguf",
+      "present": true,
+      "weightsPresent": true,
+      "bytes": 1181116006,
+      "files": [
+        "GLM-5.3-Flash-Vision-Encoder.gguf"
+      ]
+    },
+    {
+      "id": "ds4f-back",
+      "label": "Backward-walking downloader",
+      "size": "23 GiB",
+      "repo": "tests/tiny",
+      "runnable": true,
+      "path": "/Volumes/Models/gguf/ds4f-back.gguf",
+      "present": false,
+      "weightsPresent": false,
+      "bytes": null,
+      "files": [
+        "ds4f-back.gguf"
+      ]
+    }
+  ]
+}

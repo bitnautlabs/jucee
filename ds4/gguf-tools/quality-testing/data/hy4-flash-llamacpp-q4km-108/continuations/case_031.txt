@@ -1,0 +1,8 @@
+Ecco una breve funzione C che limita (clampa) un intero a un intervallo `[min, max]`:
+
+```c
+#include <limits.h>
+
+int clamp(int value, int min, int max) {
+    if (value < min) return min;
+    if (value > max)

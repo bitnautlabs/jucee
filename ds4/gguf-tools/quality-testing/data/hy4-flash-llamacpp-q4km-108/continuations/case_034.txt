@@ -1,0 +1,1 @@
+Un formato sicuro per salvare l’header di un checkpoint di un modello (ad es. per deep learning) deve garantire **integrità**, **autenticità**, **versionabilità** e **resilienza a corruption**, evitando al contempo l’esecuzione

@@ -1,0 +1,5 @@
+ to=self<|message|>We need to complete C comment: /* This lock protects ... */
+
+Probably humorous? Could be various completions. The user wants completion. Could be generic: "This lock protects ..." Common kernel comment: "This lock protects the ... list" etc.
+
+We should provide several possible completions? Probably provide a

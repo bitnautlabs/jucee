@@ -1,0 +1,1 @@
+Ottima domanda — è un tema centrale nel prompt engineering e nella valutazione di modelli linguistici. Valutare **50 prompt (o più)** invece di affidarsi a **un singolo prompt “preferito”** è più utile per diversi motivi, sia statist

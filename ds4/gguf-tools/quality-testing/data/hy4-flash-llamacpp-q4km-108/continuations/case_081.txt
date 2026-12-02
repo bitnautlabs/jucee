@@ -1,0 +1,11 @@
+...the shared data structure from concurrent access by multiple threads.
+
+    /* This lock protects the integrity of the linked list during insertions and deletions. */
+
+Or, more generally:
+
+    /* This lock protects the critical section where shared resources are accessed. */
+
+**Explanation:**
+
+The comment `/* This lock protects` is

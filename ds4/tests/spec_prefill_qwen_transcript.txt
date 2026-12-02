@@ -1,0 +1,27 @@
+<|im_start|>system
+# Tools
+
+<tools>
+<function><name>bash</name><description>Run a shell command.</description><parameters><parameter><name>command</name><type>string</type><description>The command to run.</description></parameter></parameters></function>
+</tools>
+
+IMPORTANT: If you choose to call a function ONLY reply with a tool call.
+<|im_end|>
+<|im_start|>user
+Read the project tree and tell me which files mention speculative prefill, then summarise what each one does.
+<|im_end|>
+<|im_start|>assistant
+<think>
+I should list the files first.
+</think>
+I will look at the tree.
+</think>
+<|im_end|>
+<|im_start|>user<tool_response>
+src/spec_prefill.c
+src/server.c
+README.md
+</tool_response>
+</think>
+<|im_start|>assistant
+<think>

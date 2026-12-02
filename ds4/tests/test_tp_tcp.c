@@ -1,0 +1,628 @@
+#include "../ds4_tp.c"
+#include "core/ds4_core_rows_follow.h"
+#include <assert.h>
+
+typedef struct {
+    ds4_tp tp;
+    unsigned rank;
+    bool nonblocking;
+    int result;
+} tcp_peer;
+
+static void pattern(void *buffer, size_t bytes, unsigned rank) {
+    unsigned char *p = buffer;
+    for (size_t i = 0; i < bytes; i++) p[i] = (unsigned char)(i * 37 + rank);
+}
+
+static void check_pattern(const void *buffer, size_t bytes, unsigned rank) {
+    const unsigned char *p = buffer;
+    for (size_t i = 0; i < bytes; i++) assert(p[i] == (unsigned char)(i * 37 + rank));
+}
+
+static void *exchange(void *arg) {
+    tcp_peer *p = arg;
+    ds4_tp *tp = &p->tp;
+    if (p->rank) usleep(20000);
+    for (unsigned step = 0; step < 160; step++) {
+        const unsigned layer = (step % 80) / 2, gate = step % 2;
+        pattern(tp->slab + ds4_tp_slab_out_offset(tp, layer, gate), tp->vec_bytes, p->rank);
+        if (!ds4_tp_gate_exchange(tp, layer, gate, step + 1)) return NULL;
+        check_pattern(tp->slab + ds4_tp_slab_in_offset(tp, layer, gate), tp->vec_bytes, 1 - p->rank);
+    }
+    for (unsigned rows = 1; rows <= DS4_TP_BATCH_MAX_ROWS; rows++) {
+        const size_t bytes = tp->vec_bytes * rows;
+        pattern(tp->slab + ds4_tp_slab_batch_out_offset(tp, 0), bytes, p->rank);
+        if (!ds4_tp_batch_gate_exchange(tp, 0, rows, rows)) return NULL;
+        check_pattern(tp->slab + ds4_tp_slab_batch_in_offset(tp, 0), bytes, 1 - p->rank);
+    }
+    const size_t capacity = 16 * 1024 * 1024 + 13;
+    void *out = malloc(capacity), *in = malloc(capacity);
+    assert(out && in);
+    const size_t lengths[] = {1, 7, 16385, 2 * 1024 * 1024, capacity};
+    p->result = 1;
+    for (unsigned i = 0; i < sizeof(lengths) / sizeof(*lengths); i++) {
+        pattern(out, lengths[i], p->rank);
+        const int ok = p->nonblocking ?
+            tp_tcp_exchange(tp, NULL, NULL, out, in, lengths[i]) :
+            ds4_tp_big_gate_exchange(tp, 0, i, out, in, lengths[i]);
+        if (!ok) {
+            p->result = 0;
+            break;
+        }
+        check_pattern(in, lengths[i], 1 - p->rank);
+    }
+    free(in); free(out);
+    return NULL;
+}
+
+static void pair(int fd[2], bool tcp) {
+    if (tcp) {
+        int listener = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in addr = {.sin_family = AF_INET,
+            .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t len = sizeof(addr);
+        assert(listener >= 0 && bind(listener, (struct sockaddr *)&addr, len) == 0);
+#ifdef __linux__
+        const int mss = 512;
+        assert(setsockopt(listener, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) == 0);
+#endif
+        assert(getsockname(listener, (struct sockaddr *)&addr, &len) == 0);
+        assert(listen(listener, 1) == 0);
+        fd[0] = socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd[0] >= 0);
+#ifdef __linux__
+        assert(setsockopt(fd[0], IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) == 0);
+#endif
+        assert(connect(fd[0], (struct sockaddr *)&addr, len) == 0);
+        fd[1] = accept(listener, NULL, NULL);
+        assert(fd[1] >= 0);
+        close(listener);
+    } else {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        int small = 1024;
+        assert(setsockopt(fd[i], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+        assert(setsockopt(fd[i], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0);
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        assert(setsockopt(fd[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) == 0);
+#endif
+        assert(tp_socket_set_gate_timeout(fd[i], 1000));
+        if (tcp) {
+            int one = 1;
+            assert(setsockopt(fd[i], IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+        }
+    }
+}
+
+static void check_stall_and_close(bool tcp) {
+    int fd[2];
+    pair(fd, tcp);
+    ds4_tp tp = {.data_fd = fd[0], .gate_timeout_ms = 50};
+    const int flags = fcntl(fd[0], F_GETFL);
+    assert(flags >= 0 && !(flags & O_NONBLOCK));
+    char out[32768] = {0}, in[32768];
+    double start = tp_now_sec();
+    assert(!tp_tcp_exchange(&tp, NULL, NULL, out, in, sizeof(out)));
+    assert(errno == ETIMEDOUT && tp_now_sec() - start < 1.0);
+    assert(fcntl(fd[0], F_GETFL) == flags);
+    close(fd[0]); close(fd[1]);
+    pair(fd, tcp);
+    tp.data_fd = fd[0];
+    assert(shutdown(fd[1], SHUT_WR) == 0);
+    assert(!tp_tcp_exchange(&tp, NULL, NULL, out, in, sizeof(out)));
+    assert(errno == ECONNRESET);
+    assert(fcntl(fd[0], F_GETFL) == flags);
+    close(fd[1]);
+    assert(!tp_tcp_exchange(&tp, NULL, NULL, out, in, sizeof(out)));
+    close(fd[0]);
+    puts("TCP stalled, half-closed and disconnected peers: PASS");
+}
+
+static void check_exchange(bool tcp, bool nonblocking) {
+    int fd[2];
+    pair(fd, tcp);
+    int flags[2];
+    tcp_peer peer[2] = {0};
+    pthread_t threads[2];
+    for (unsigned i = 0; i < 2; i++) {
+        flags[i] = fcntl(fd[i], F_GETFL);
+        assert(flags[i] >= 0);
+        if (nonblocking) {
+            flags[i] |= O_NONBLOCK;
+            assert(fcntl(fd[i], F_SETFL, flags[i]) == 0);
+        }
+        peer[i].rank = i;
+        peer[i].nonblocking = nonblocking;
+        peer[i].tp = (ds4_tp){.data_fd = fd[i], .n_layer = 40, .n_slots = 80,
+            .n_embd = 5120, .vec_bytes = 5120 * 4, .gate_timeout_ms = 1000};
+        tp_slab_layout(&peer[i].tp);
+        peer[i].tp.slab = calloc(1, peer[i].tp.slab_bytes);
+        assert(peer[i].tp.slab);
+        assert(pthread_create(&threads[i], NULL, exchange, &peer[i]) == 0);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        assert(pthread_join(threads[i], NULL) == 0 && peer[i].result);
+        assert(fcntl(fd[i], F_GETFL) == flags[i]);
+        free(peer[i].tp.slab);
+        close(fd[i]);
+    }
+    printf("%s tiny-buffer decode, 1..8-row gates and bulk payloads, nonblocking=%d: PASS\n",
+           tcp ? "TCP" : "Unix", nonblocking);
+}
+
+static ds4_rows_carry carry_of(uint32_t rank, uint32_t world, uint32_t epoch) {
+    ds4_rows_carry c;
+    memset(&c, 0, sizeof(c));
+    c.figures = (ds4_tp_rows_figures){
+        .chunk = 3, .layers = 20, .own_rows = 1000u + rank, .total_rows = 8192,
+        .own_row_layers = 20u * (1000u + rank), .total_row_layers = 20u * 8192u, .experts = 100u + rank,
+        .handoff_us = 30000u + rank, .stages_us = 60000u + rank, .experts_us = 61000u + rank,
+        .handoff_wait_us = 4000u + rank, .mix_wait_us = 26000u + rank, .partial_wait_us = 45000u + rank,
+    };
+    c.plan.epoch = epoch;
+    for (uint32_t r = 0; r < world; r++) {
+        c.plan.weight[r] = (uint8_t)(DS4_ROWS_PLAN_WEIGHTS / world + (r ? 0u : DS4_ROWS_PLAN_WEIGHTS % world));
+        c.plan.experts[r] = (uint16_t)(384u / world);
+    }
+    return c;
+}
+
+typedef struct {
+    ds4_tp tp;
+    uint32_t value;
+    int crossed;
+    bool carried;
+    ds4_rows_carry by_rank[2];
+} frame_peer;
+
+static void *agree(void *arg) {
+    frame_peer *p = arg;
+    const ds4_rows_carry mine = carry_of(0, 2, 5);
+    p->crossed = p->carried
+        ? ds4_tp_agree_min_u32_carry(&p->tp, &p->value, &mine, p->by_rank, sizeof(mine))
+        : ds4_tp_agree_min_u32(&p->tp, &p->value);
+    return NULL;
+}
+
+static void check_agree_frame(bool carried) {
+    int fd[2];
+    pair(fd, false);
+    static frame_peer p;
+    memset(&p, 0, sizeof(p));
+    p.tp.world = 2;
+    p.tp.data_fd = fd[0];
+    p.tp.gate_timeout_ms = 1000;
+    p.value = 4096;
+    p.carried = carried;
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, agree, &p) == 0);
+    const ds4_rows_carry sent = carry_of(0, 2, 5), answer = carry_of(1, 2, 5);
+    const size_t len = 1u + sizeof(uint32_t) + (carried ? sizeof(sent) : 0u);
+    uint8_t frame[1u + sizeof(uint32_t) + sizeof(ds4_rows_carry)], more;
+    uint32_t value = 0;
+    assert(tp_read_full(fd[1], frame, len));
+    memcpy(&value, frame + 1, sizeof(value));
+    assert(frame[0] == 0xC1u && value == 4096u);
+    assert(!carried || !memcmp(frame + 1u + sizeof(value), &sent, sizeof(sent)));
+    assert(recv(fd[1], &more, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    value = 2048;
+    memcpy(frame + 1, &value, sizeof(value));
+    memcpy(frame + 1u + sizeof(value), &answer, sizeof(answer));
+    assert(tp_write_full(fd[1], frame, len));
+    assert(pthread_join(thread, NULL) == 0);
+    assert(p.crossed && p.value == 2048u);
+    assert(!carried || (!memcmp(&p.by_rank[0], &sent, sizeof(sent)) &&
+                        !memcmp(&p.by_rank[1], &answer, sizeof(answer))));
+    close(fd[0]); close(fd[1]);
+    printf("prefill chunk barrier 0xC1 %s: a frame of %zu bytes, the smaller value kept: PASS\n",
+           carried ? "with a rank's figures and plan" : "as before", len);
+}
+
+enum { CARRY_RANKS = DS4_TP_SHARE_SLOTS };
+
+typedef struct {
+    ds4_tp tp;
+    uint32_t world, value, epoch;
+    ds4_rows_carry by_rank[CARRY_RANKS];
+    int crossed, agreed;
+    char said[640];
+} carry_peer;
+
+static void *carry(void *arg) {
+    carry_peer *p = arg;
+    const ds4_rows_carry mine = carry_of((uint32_t)p->tp.rank, p->world, p->epoch);
+    p->crossed = ds4_tp_agree_min_u32_carry(&p->tp, &p->value, &mine, p->by_rank, sizeof(mine));
+    p->agreed = p->crossed &&
+        ds4_rows_carry_agrees(p->by_rank, p->world, (uint32_t)p->tp.rank, p->said, sizeof(p->said));
+    return NULL;
+}
+
+static void check_agree_carry(uint32_t world, bool tcp, int other_plan_rank) {
+    assert(world >= 2u && world <= CARRY_RANKS);
+    static carry_peer peer[CARRY_RANKS];
+    int fd[CARRY_RANKS][CARRY_RANKS];
+    pthread_t threads[CARRY_RANKS];
+    memset(peer, 0, sizeof(peer));
+    for (uint32_t a = 0; a < world; a++) {
+        for (uint32_t b = a + 1u; b < world; b++) {
+            int link[2];
+            pair(link, tcp);
+            fd[a][b] = link[0];
+            fd[b][a] = link[1];
+        }
+    }
+    for (uint32_t r = 0; r < world; r++) {
+        peer[r].tp.rank = (int)r;
+        peer[r].tp.world = world;
+        peer[r].tp.mesh = world > 2u;
+        peer[r].tp.gate_timeout_ms = 1000;
+        peer[r].tp.data_fd = world == 2u ? fd[r][1u - r] : -1;
+        for (uint32_t q = 0; q < 8u; q++)
+            peer[r].tp.mesh_fd[q] = world > 2u && q < world && q != r ? fd[r][q] : -1;
+        peer[r].world = world;
+        peer[r].value = 8192u - 64u * r;
+        peer[r].epoch = (int)r == other_plan_rank ? 6u : 5u;
+        assert(pthread_create(&threads[r], NULL, carry, &peer[r]) == 0);
+    }
+    for (uint32_t r = 0; r < world; r++) assert(pthread_join(threads[r], NULL) == 0);
+    for (uint32_t r = 0; r < world; r++) {
+        assert(peer[r].crossed && peer[r].value == 8192u - 64u * (world - 1u));
+        for (uint32_t q = 0; q < world; q++) {
+            const ds4_rows_carry sent = carry_of(q, world, (int)q == other_plan_rank ? 6u : 5u);
+            assert(!memcmp(&peer[r].by_rank[q], &sent, sizeof(sent)));
+        }
+        assert(peer[r].agreed == (other_plan_rank < 0));
+        assert(other_plan_rank < 0 || (strstr(peer[r].said, "the ranks hold different prefill plans") &&
+                                       strstr(peer[r].said, "epoch 5") && strstr(peer[r].said, "epoch 6")));
+    }
+    for (uint32_t a = 0; a < world; a++)
+        for (uint32_t b = 0; b < world; b++) if (a != b) close(fd[a][b]);
+    printf("%s prefill chunk barrier at %u ranks, every rank's figures and plan on every rank, %s: PASS\n",
+           tcp ? "TCP" : "Unix", world,
+           other_plan_rank < 0 ? "one plan agreed" : "a rank holding another plan refused by every rank");
+}
+
+enum { SPLIT_RANKS = 3, SPLIT_EXPERTS = 384, SPLIT_HEADS = 64, SPLIT_HEAD_BLOCK = 8 };
+
+static ds4_decode_limits split_limits_of(uint32_t world) {
+    ds4_decode_limits limits = {
+        .world = world, .n_expert = SPLIT_EXPERTS, .n_head = SPLIT_HEADS, .head_block = SPLIT_HEAD_BLOCK,
+    };
+    const uint32_t each = SPLIT_EXPERTS / world;
+    for (uint32_t r = 0; r < world; r++) {
+        const uint32_t first = r ? r * each - 8u : 0u;
+        const uint32_t end = r + 1u < world ? (r + 1u) * each + 8u : SPLIT_EXPERTS;
+        limits.window_first[r] = first;
+        limits.window_count[r] = end - first;
+    }
+    return limits;
+}
+
+static ds4_decode_move split_move_of(uint32_t world, uint32_t epoch) {
+    ds4_decode_move move;
+    memset(&move, 0, sizeof(move));
+    move.tables.epoch = epoch;
+    move.passes = 64;
+    move.head_block_us = 4500;
+    for (uint32_t r = 0; r < world; r++) {
+        move.tables.experts[r] = (uint16_t)(SPLIT_EXPERTS / world + (r ? 0u : SPLIT_EXPERTS % world));
+        move.tables.heads[r] = (uint8_t)(r ? 16u : SPLIT_HEADS - 16u * (world - 1u));
+        move.attention_us[r] = 9000u + r;
+        move.ffn_us[r] = 18000u + r;
+    }
+    return move;
+}
+
+static ds4_tp_decode_figure split_figure_of(uint32_t rank, uint64_t passes) {
+    return (ds4_tp_decode_figure){
+        .passes = passes, .rank = rank, .epoch = 3, .window = DS4_TP_DECODE_WINDOW_PASSES, .compute_us = 27000u + rank,
+        .attention_us = 9000u + rank, .ffn_us = 18000u + rank, .rows = 37,
+    };
+}
+
+static void check_split_frames(void) {
+    int fd[2];
+    pair(fd, false);
+    static ds4_tp leader, worker;
+    memset(&leader, 0, sizeof(leader));
+    memset(&worker, 0, sizeof(worker));
+    leader.world = worker.world = 2;
+    leader.control_fd = fd[0];
+    worker.rank = 1;
+    worker.control_fd = fd[1];
+    ds4_tp_frame_header h;
+    ds4_tp_decode_figure by_rank[DS4_TP_SHARE_SLOTS];
+    char err[128] = "";
+    int status = 1;
+    assert(sizeof(ds4_tp_decode_figure) == 40u && sizeof(ds4_decode_tables) == 28u && sizeof(ds4_decode_move) == 104u);
+
+    ds4_tp_decode_figure figure = split_figure_of(1, 128);
+    assert(ds4_tp_send_decode_figure(&worker, &figure) && ds4_tp_send_command_ack(&worker, 77, 0));
+    assert(recv(fd[0], &h, sizeof(h), MSG_PEEK) == (ssize_t)sizeof(h) && h.magic == DS4_TP_MAGIC &&
+           h.type == DS4_TP_FRAME_DECODE_FIGURE && h.bytes == sizeof(figure));
+    assert(ds4_tp_wait_command_status(&leader, 77, &status, "a test", err, sizeof(err)) && status == 0);
+    memset(by_rank, 0, sizeof(by_rank));
+    assert(ds4_tp_leader_decode_figures(&leader, by_rank) && !memcmp(&by_rank[1], &figure, sizeof(figure)));
+
+    assert(ds4_tp_send_command_ack(&worker, 78, 0));
+    assert(ds4_tp_leader_decode_figures(&leader, by_rank) && by_rank[1].passes == 128u);
+    assert(ds4_tp_wait_command_status(&leader, 78, &status, "a test", err, sizeof(err)) && status == 0);
+
+    figure = split_figure_of(1, 160);
+    assert(ds4_tp_send_decode_figure(&worker, &figure) && ds4_tp_send_decode_figure(&worker, &figure));
+    assert(ds4_tp_leader_decode_figures(&leader, by_rank) && !memcmp(&by_rank[1], &figure, sizeof(figure)));
+    assert(recv(fd[0], &h, sizeof(h), MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    const ds4_decode_move move = split_move_of(2, 4);
+    ds4_decode_move wire;
+    assert(ds4_tp_send_split_echo(&worker, 4, 0) && ds4_tp_split_epoch(&worker) == 4u);
+    assert(ds4_tp_leader_send_split(&leader, &move) && ds4_tp_split_epoch(&leader) == 4u);
+    assert(tp_read_full(fd[1], &h, sizeof(h)) && h.magic == DS4_TP_MAGIC && h.type == DS4_TP_FRAME_SPLIT &&
+           h.bytes == sizeof(wire) && tp_read_full(fd[1], &wire, sizeof(wire)) && !memcmp(&wire, &move, sizeof(move)));
+
+    uint32_t echo[2] = { 0, 0 };
+    assert(ds4_tp_send_split_echo(&worker, 5, 1) && ds4_tp_split_epoch(&worker) == 4u);
+    assert(tp_read_full(fd[0], &h, sizeof(h)) && h.type == DS4_TP_FRAME_SPLIT_ECHO && h.bytes == sizeof(echo) &&
+           tp_read_full(fd[0], echo, sizeof(echo)) && echo[0] == 5u && echo[1] == 1u);
+    close(fd[0]); close(fd[1]);
+    printf("decode follow frames: a 40-byte figure stashed ahead of an ack and taken without blocking, a 104-byte "
+           "split and its 8-byte echo: PASS\n");
+}
+
+typedef struct {
+    ds4_tp tp;
+    uint32_t world, echo_skew;
+    int answered, fits;
+    ds4_decode_move got;
+    char why[240];
+} split_worker;
+
+static void *split_work(void *arg) {
+    split_worker *w = arg;
+    ds4_tp_decode_figure figure = split_figure_of((uint32_t)w->tp.rank, 64);
+    ds4_tp_command command;
+    char err[128] = "";
+    if (!ds4_tp_send_decode_figure(&w->tp, &figure) || !ds4_tp_recv_command(&w->tp, &command, err, sizeof(err)))
+        return NULL;
+    if (command.type == DS4_TP_FRAME_SPLIT && command.blob_bytes == sizeof(w->got)) {
+        const ds4_decode_limits limits = split_limits_of(w->world);
+        memcpy(&w->got, command.blob, sizeof(w->got));
+        w->fits = ds4_decode_tables_fit(&w->got.tables, &limits, w->why, sizeof(w->why));
+        figure.passes = 96;
+        w->answered = ds4_tp_send_decode_figure(&w->tp, &figure) &&
+            ds4_tp_send_split_echo(&w->tp, w->fits ? w->got.tables.epoch + w->echo_skew : figure.epoch, !w->fits);
+    }
+    ds4_tp_command_free(&command);
+    return NULL;
+}
+
+static void check_split(uint32_t world, bool tcp, int other_epoch_rank, bool heads_off_the_blocks) {
+    assert(world >= 2u && world <= SPLIT_RANKS);
+    static ds4_tp leader, link[SPLIT_RANKS];
+    static split_worker worker[SPLIT_RANKS];
+    static ds4_tp *peers[SPLIT_RANKS];
+    pthread_t threads[SPLIT_RANKS];
+    int fd[SPLIT_RANKS][2];
+    memset(&leader, 0, sizeof(leader));
+    memset(link, 0, sizeof(link));
+    memset(worker, 0, sizeof(worker));
+    memset(peers, 0, sizeof(peers));
+    leader.world = world;
+    leader.n_peers = world - 2u;
+    leader.peers = peers;
+    for (uint32_t r = 1; r < world; r++) {
+        pair(fd[r], tcp);
+        ds4_tp *end = r == 1u ? &leader : &link[r];
+        end->control_fd = fd[r][0];
+        if (r > 1u) {
+            end->rank = (int)r;
+            peers[r - 2u] = end;
+        }
+        worker[r].tp.rank = (int)r;
+        worker[r].tp.world = world;
+        worker[r].tp.control_fd = fd[r][1];
+        worker[r].world = world;
+        worker[r].echo_skew = (int)r == other_epoch_rank ? 1u : 0u;
+        assert(pthread_create(&threads[r], NULL, split_work, &worker[r]) == 0);
+    }
+    ds4_tp_decode_figure figures[DS4_TP_SHARE_SLOTS];
+    for (unsigned tries = 0; tries < 5000u; tries++) {
+        bool every = true;
+        memset(figures, 0, sizeof(figures));
+        assert(ds4_tp_leader_decode_figures(&leader, figures));
+        for (uint32_t r = 1; r < world; r++) if (figures[r].passes != 64u) every = false;
+        if (every) break;
+        usleep(1000);
+    }
+    for (uint32_t r = 1; r < world; r++) {
+        const ds4_tp_decode_figure sent = split_figure_of(r, 64);
+        assert(!memcmp(&figures[r], &sent, sizeof(sent)));
+    }
+    ds4_decode_move move = split_move_of(world, 4);
+    const ds4_decode_limits limits = split_limits_of(world);
+    char why[240] = "";
+    if (heads_off_the_blocks) {
+        move.tables.heads[0] += 4;
+        move.tables.heads[world - 1u] -= 4;
+    }
+    assert(ds4_decode_tables_fit(&move.tables, &limits, why, sizeof(why)) == !heads_off_the_blocks);
+    assert(!heads_off_the_blocks || strstr(why, "do not tile 0..63 in blocks of 8"));
+    const bool agreed = other_epoch_rank < 0 && !heads_off_the_blocks;
+    const int sent = ds4_tp_leader_send_split(&leader, &move);
+    for (uint32_t r = 1; r < world; r++) assert(pthread_join(threads[r], NULL) == 0);
+    assert((sent != 0) == agreed && ds4_tp_failed(&leader) == !agreed);
+    assert(ds4_tp_split_epoch(&leader) == (agreed ? 4u : 0u));
+    for (uint32_t r = 1; r < world; r++) {
+        assert(worker[r].answered && !memcmp(&worker[r].got, &move, sizeof(move)));
+        assert(worker[r].fits == !heads_off_the_blocks);
+        assert(!heads_off_the_blocks || strstr(worker[r].why, "do not tile 0..63 in blocks of 8"));
+        assert(ds4_tp_split_epoch(&worker[r].tp) == (heads_off_the_blocks ? 0u : 4u + worker[r].echo_skew));
+        if (agreed) assert(ds4_tp_split_epoch(r == 1u ? &leader : &link[r]) == 4u);
+    }
+    if (agreed) {
+        memset(figures, 0, sizeof(figures));
+        assert(ds4_tp_leader_decode_figures(&leader, figures));
+        for (uint32_t r = 1; r < world; r++) assert(figures[r].passes == 96u);
+    }
+    for (uint32_t r = 1; r < world; r++) {
+        close(fd[r][0]);
+        close(fd[r][1]);
+    }
+    printf("%s decode split at %u ranks, every worker's figure taken and the split sent in command order, %s: PASS\n",
+           tcp ? "TCP" : "Unix", world,
+           agreed ? "every rank at epoch 4" :
+           heads_off_the_blocks ? "heads off the blocks of 8 refused by every rank" :
+                                  "a rank answering another epoch stops the world");
+}
+
+static void compact_rows(uint8_t *data, uint32_t rows, uint32_t source, bool verify) {
+    const uint32_t dim = 1536, stride = 13824;
+    for (uint32_t row = 0; row < rows; row++) {
+        uint64_t *low = (uint64_t *)(data + row * stride);
+        uint8_t *hi = (uint8_t *)(low + dim);
+        for (uint32_t i = 0; i < dim; i++) {
+            const uint64_t x = (uint64_t)row * dim + i;
+            const uint64_t l = source == 0 ? UINT64_MAX - x : x + 1u + source;
+            const uint8_t h = source == 1 ? UINT8_MAX : source >= 2 ? 1 : 0;
+            if (verify) {
+                assert(low[i] == l && hi[i] == h);
+            } else {
+                low[i] = l;
+                hi[i] = h;
+            }
+        }
+    }
+}
+
+static void *compact_exchange(void *ud) {
+    ds4_tp *tp = ud;
+    const uint32_t source = tp->mesh ? 3u : 1u - (uint32_t)tp->rank;
+    const uint32_t gate = DS4_TP_GATE_FFN;
+    uint8_t *out = tp->slab + ds4_tp_slab_out_offset(tp, 0, gate);
+    uint8_t *in = tp->slab + ds4_tp_slab_in_offset(tp, 0, gate);
+    compact_rows(out, 1, (uint32_t)tp->rank, false);
+    assert(tp->mesh ? ds4_tp_gate_allreduce(tp, 0, gate, 1) : ds4_tp_gate_exchange(tp, 0, gate, 1));
+    compact_rows(tp->mesh && tp->rank == 0 ? out : in, 1, source, true);
+    out = tp->slab + ds4_tp_slab_batch_out_offset(tp, gate);
+    in = tp->slab + ds4_tp_slab_batch_in_offset(tp, gate);
+    compact_rows(out, DS4_TP_BATCH_MAX_ROWS, (uint32_t)tp->rank, false);
+    if (tp->mesh) {
+        assert(ds4_tp_batch_gate_allreduce(tp, gate, DS4_TP_BATCH_MAX_ROWS, 2));
+        compact_rows(tp->rank == 0 ? out : in, DS4_TP_BATCH_MAX_ROWS, source, true);
+    } else {
+        const uint64_t off = 6u * 13824u;
+        assert(!ds4_tp_batch_gate_exchange_rows(tp, gate, 7, 2, 2));
+        assert(!ds4_tp_batch_gate_exchange_rows(tp, gate, 6, UINT32_MAX, 2));
+        assert(!ds4_tp_batch_gate_exchange_rows(tp, tp->n_slots, 6, 2, 2));
+        memset(in, 0xA5, (size_t)off);
+        compact_rows(out + off, 2, (uint32_t)tp->rank, false);
+        assert(ds4_tp_batch_gate_exchange_rows(tp, gate, 6, 2, 2));
+        compact_rows(in + off, 2, source, true);
+        for (uint64_t i = 0; i < off; i++) assert(in[i] == 0xA5);
+    }
+    const uint32_t select = DS4_TP_GATE_SELECT;
+    out = tp->slab + ds4_tp_slab_out_offset(tp, 0, select);
+    in = tp->slab + ds4_tp_slab_in_offset(tp, 0, select);
+    pattern(out, 12288u, (uint32_t)tp->rank);
+    assert(ds4_tp_gate_select(tp, 0, select, 3));
+    if (tp->mesh && tp->rank) check_pattern(in, 12288u, 0);
+    else if (!tp->mesh) check_pattern(in, 12288u, source);
+
+    for (uint32_t rows = 2; rows <= 3; rows++) {
+        const uint64_t bytes = rows * 13824u;
+        out = malloc((size_t)bytes);
+        in = malloc((size_t)bytes * (tp->world - 1u));
+        assert(out && in);
+        compact_rows(out, rows, (uint32_t)tp->rank, false);
+        assert(ds4_tp_big_gate_route(tp, 0, rows + 2u, out, bytes, in, bytes,
+                                    DS4_TP_BIG_SHAPE_REDUCE | DS4_TP_BIG_SHAPE_HY4_EXACT));
+        compact_rows(tp->mesh && tp->rank == 0 ? out : in, rows, source, true);
+        free(out); free(in);
+    }
+    return NULL;
+}
+
+static void check_compact_tcp(uint32_t world, ds4_tp_sched_kind kind) {
+    static ds4_tp rank[3], links[3][3];
+    ds4_tp *root_peer = &links[0][2];
+    int fd[3][3];
+    pthread_t threads[3];
+    memset(rank, 0, sizeof(rank));
+    memset(links, 0, sizeof(links));
+    for (uint32_t a = 0; a < world; a++) {
+        for (uint32_t b = a + 1u; b < world; b++) {
+            int link[2];
+            pair(link, true);
+            fd[a][b] = link[0];
+            fd[b][a] = link[1];
+        }
+    }
+    for (uint32_t r = 0; r < world; r++) {
+        ds4_tp *tp = &rank[r];
+        tp->rank = (int)r;
+        tp->world = world;
+        tp->mesh = world > 2u;
+        tp->sched_kind = kind;
+        if (tp->mesh) assert(ds4_tp_sched_build(kind, world, r, &tp->sched));
+        tp->gate_timeout_ms = 3000;
+        tp->data_fd = r ? fd[r][0] : fd[0][1];
+        tp->n_layer = 1;
+        tp->n_slots = 3;
+        tp->vec_bytes = 12288;
+        tp->compact_dim = 1536;
+        tp->ffn_bytes = 13824;
+        tp->peers = &root_peer;
+        tp->n_peers = r == 0 ? world - 2u : 0;
+        for (uint32_t q = 0; q < world; q++) {
+            if (q == r) continue;
+            tp->mesh_fd[q] = fd[r][q];
+            links[r][q].data_fd = fd[r][q];
+            if (r != 0 && q != 0) tp->mesh_link[q] = &links[r][q];
+        }
+        tp_slab_layout(tp);
+        assert(tp->slab_bytes == ds4_tp_slab_layout_bytes(1, 3072, 13824, world - 1u));
+        assert(ds4_tp_slab_out_offset(tp, 0, DS4_TP_GATE_SELECT) == 26112);
+        assert(tp->batch_out_off % 8u == 0);
+        assert(ds4_tp_slab_batch_out_offset(tp, DS4_TP_GATE_SELECT) == tp->batch_out_off + 8u * 26112u);
+        tp->slab = calloc(1, tp->slab_bytes);
+        assert(tp->slab);
+    }
+    for (uint32_t r = 0; r < world; r++) assert(pthread_create(&threads[r], NULL, compact_exchange, &rank[r]) == 0);
+    for (uint32_t r = 0; r < world; r++) assert(pthread_join(threads[r], NULL) == 0);
+    for (uint32_t r = 0; r < world; r++) {
+        for (uint32_t q = 0; q < world; q++) if (q != r) close(fd[r][q]);
+        free(rank[r].slab);
+        free(rank[r].sched_buf);
+    }
+}
+
+int main(void) {
+    for (int tcp = 0; tcp < 2; tcp++) {
+        check_exchange(tcp, false);
+        check_exchange(tcp, true);
+        check_stall_and_close(tcp);
+    }
+    check_compact_tcp(2, DS4_TP_SCHED_MESH);
+    check_compact_tcp(3, DS4_TP_SCHED_MESH);
+    check_compact_tcp(3, DS4_TP_SCHED_RING);
+    check_agree_frame(false);
+    check_agree_frame(true);
+    for (int tcp = 0; tcp < 2; tcp++) {
+        const uint32_t worlds[] = {2u, 3u, CARRY_RANKS};
+        for (size_t i = 0; i < sizeof(worlds) / sizeof(*worlds); i++) {
+            check_agree_carry(worlds[i], tcp, -1);
+            check_agree_carry(worlds[i], tcp, (int)worlds[i] - 1);
+        }
+    }
+    check_split_frames();
+    for (int tcp = 0; tcp < 2; tcp++) {
+        for (uint32_t world = 2; world <= SPLIT_RANKS; world++) {
+            check_split(world, tcp, -1, false);
+            check_split(world, tcp, (int)world - 1, false);
+            check_split(world, tcp, -1, true);
+        }
+    }
+    return 0;
+}

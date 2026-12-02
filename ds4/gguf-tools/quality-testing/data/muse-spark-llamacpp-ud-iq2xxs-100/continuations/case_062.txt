@@ -1,0 +1,3 @@
+ to=self<|message|>We need to answer what eventual consistency means in distributed database. Provide explanation. Probably cover definition, contrast with strong consistency, CAP theorem, examples, why used, trade-offs, mechanisms, read/write behavior, conflict resolution, etc. Provide clear explanation for maybe beginner to intermediate. Possibly include analogy.
+
+Should

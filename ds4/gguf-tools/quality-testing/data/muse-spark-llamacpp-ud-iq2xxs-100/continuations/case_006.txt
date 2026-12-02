@@ -1,0 +1,1 @@
+ to=self<|message|>We need to answer about tradeoffs between top-p sampling and temperature zero decoding. Likely explain what each is, tradeoffs: determinism, diversity, quality, coherence, creativity, factuality, etc. Temperature zero decoding = greedy decoding? Actually temperature zero means argmax, deterministic. Top-p =

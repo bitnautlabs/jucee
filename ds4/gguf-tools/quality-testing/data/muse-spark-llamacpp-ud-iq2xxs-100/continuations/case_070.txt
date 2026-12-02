@@ -1,0 +1,13 @@
+ to=self<|message|>User wants small Python function that returns median of three numbers. Italian. Provide code.
+
+We should provide simple function. Probably handle edge cases. Provide example usage.
+
+We should respond in Italian.
+
+We need to write function.
+
+Possibly multiple approaches: sort, or comparisons.
+
+Provide clean code.
+
+Maybe include type

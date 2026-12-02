@@ -1,0 +1,6 @@
+Here’s a short, focused checklist for reviewing PRs that touch memory lifetimes (Rust, C/C++, or any manual/RAII-managed code):
+
+**Memory Lifetime PR Review Checklist**
+
+- [ ] **Ownership is explicit** — Who owns each allocation? Is ownership transferred or borrowed clearly?
+-

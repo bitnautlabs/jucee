@@ -1,0 +1,5 @@
+ to=self<|message|>We need to answer why small logit differences can change greedy continuation. Probably about LLM decoding, greedy decoding, argmax. Small differences in logits can flip top token, leading to different continuation, butterfly effect, etc. Need to explain.
+
+User asks: Why can small logit differences change a greedy continuation?
+
+We

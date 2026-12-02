@@ -1,0 +1,7 @@
+"Quantization reduces memory but can alter the logits."
+
+A few natural alternatives depending on context:
+
+- **Technical/paper style:** "Quantization reduces memory footprint but may perturb the logits."
+- **More conversational:** "Quantization saves memory, but it can shift the logits."
+- **Em

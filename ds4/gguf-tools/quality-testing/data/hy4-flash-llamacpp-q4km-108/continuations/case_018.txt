@@ -1,0 +1,3 @@
+Ottima domanda! È un concetto centrale per capire le prestazioni dei modelli linguistici grandi (LLM) su GPU.
+
+La risposta breve è: **il prefill è un'operazione massivamente parallela (matrice × matrice), mentre il decode token-per-token

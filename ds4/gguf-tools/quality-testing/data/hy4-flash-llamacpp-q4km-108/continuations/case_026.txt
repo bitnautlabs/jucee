@@ -1,0 +1,7 @@
+A brief plan for testing long-context prompt chunking:
+
+1. **Define objectives**
+   - Verify that long prompts are split correctly without losing information.
+   - Measure impact on answer quality, latency, and token usage.
+   - Identify failure modes such as broken references, duplicated content, or lost instructions.
+

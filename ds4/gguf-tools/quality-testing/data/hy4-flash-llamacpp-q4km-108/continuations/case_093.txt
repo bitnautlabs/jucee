@@ -1,0 +1,5 @@
+Of course! Here’s a detailed explanation of why a page cache makes a second file read faster, broken down into simple concepts.
+
+### The Core Idea: RAM is Much Faster Than Disk
+
+At its heart, the reason is simple: **the page cache stores file data in RAM (main memory), which is orders

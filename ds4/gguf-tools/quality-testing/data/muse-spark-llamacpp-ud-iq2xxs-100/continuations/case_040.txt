@@ -1,0 +1,6 @@
+ to=self<|message|>We need to answer: user reports generation slows at long context. List first five measurements to take.
+
+We need to think about LLM inference performance debugging. Generation slows at long context. Likely need to measure:
+
+- TTFT, TBT, throughput, latency, etc.
+- KV cache usage, memory

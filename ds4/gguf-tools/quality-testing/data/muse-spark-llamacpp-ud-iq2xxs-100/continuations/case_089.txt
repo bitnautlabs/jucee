@@ -1,0 +1,1 @@
+ to=self<|message|>We need to explain how hash table handles collisions. Provide explanation. Probably cover definition of collision, why happens, methods: chaining (separate chaining), open addressing (linear probing, quadratic probing, double hashing), plus other techniques like cuckoo hashing, robin hood hashing. Also load factor, resizing/

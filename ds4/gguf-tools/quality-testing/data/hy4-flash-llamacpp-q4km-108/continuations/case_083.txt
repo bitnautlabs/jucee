@@ -1,0 +1,6 @@
+Il modello dovrebbe rispondere solo dopo aver letto l'intero prompt.
+
+**Alternative leggermente diverse per tono/contesto:**
+
+- **Più formale / tecnico:**  
+  *Il modello deve fornire una risposta solo dopo aver analizzato l’

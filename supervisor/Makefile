@@ -1,0 +1,62 @@
+CC ?= cc
+SUP_DIRTY := $(shell git status --porcelain --untracked-files=no 2>/dev/null | head -1)
+SUP_BUILD := $(shell git rev-parse --short=9 HEAD 2>/dev/null || echo unknown)$(if $(SUP_DIRTY),+)
+SUP_BUILD_EPOCH := $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
+CFLAGS ?= -O2 -Wall -Wextra -Werror -fstack-protector-strong -std=c11 -D_GNU_SOURCE \
+          -DSUP_BUILD='"$(SUP_BUILD)"' -DSUP_BUILD_EPOCH=$(SUP_BUILD_EPOCH)
+LDFLAGS ?= -lpthread -framework IOKit -framework CoreFoundation -framework SystemConfiguration \
+           -framework Metal -framework Security -framework Foundation -lobjc
+
+BIN := jucee-supervisor
+
+HEAD_STAMP := .head-$(SUP_BUILD)
+
+ifneq ($(shell strings $(BIN) 2>/dev/null | grep -qx '$(SUP_BUILD)' && echo same),same)
+.PHONY: $(BIN)
+endif
+
+all: $(BIN)
+
+$(HEAD_STAMP):
+	rm -f .head-*
+	touch $@
+
+SRCS := supervisor.c util.c launch.c relay.c cluster.c \
+	tensor.c settings.c status.c plan.c bench.c \
+	console.c setup.c update.c metrics.c access.c \
+	pages.c engine_ds4.c argv.c registry.c gguf.c \
+	json.c planner.c restore.c
+HDRS := common.h shared.h supervisor.h engine.h registry.h \
+	gguf.h json.h planner.h util.h launch.h \
+	relay.h cluster.h tensor.h settings.h status.h \
+	plan.h bench.h console.h setup.h update.h \
+	metrics.h access.h pages.h restore.h ../ds4/ds4.h ../ds4/ds4_tp.h ../ds4/core/ds4_core_moe_exact.h \
+	../ds4/models/hy4/ds4_hy4_gpu.h ../ds4/core/ds4_core_indexer_scratch.h ../ds4/gguf-tools/quants.h
+
+$(BIN): $(SRCS) $(HDRS) $(HEAD_STAMP)
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+
+RECORD := ../tests/out/supervisor-failed.txt
+E2E := node_loss_e2e.sh app_update_e2e.sh
+
+test: $(BIN)
+	@if [ "$${RERUN:-}" = failed ]; then e2e=$$(sed -n 's/^e2e://p' $(RECORD) 2>/dev/null); \
+	elif [ -z "$${SUP_TEST_ONLY:-}" ]; then e2e="$(E2E)"; else e2e=; fi; \
+	sh ../tests/supervisor_c_test.sh ./$(BIN); rc=$$?; \
+	for s in $$e2e; do \
+	  if [ $$rc = 0 ]; then sh ../tests/$$s ./$(BIN) && continue; rc=1; fi; \
+	  mkdir -p $(dir $(RECORD)) && echo "e2e:$$s" >> $(RECORD); \
+	done; exit $$rc
+
+SAN_BIN := jucee-supervisor-san
+SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+test-sanitize: $(HEAD_STAMP)
+	$(CC) $(filter-out -O2,$(CFLAGS)) $(SAN_FLAGS) -o $(SAN_BIN) \
+	  $(SRCS) $(LDFLAGS)
+	@ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 \
+	  sh ../tests/supervisor_c_test.sh ./$(SAN_BIN)
+
+clean:
+	rm -f $(BIN) $(SAN_BIN) .head-* $(SAN_BIN).dSYM -r
+
+.PHONY: all test test-sanitize clean

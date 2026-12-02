@@ -1,0 +1,6 @@
+In distributed databases and storage engines (like RocksDB, TiKV, or Cassandra), **raw KV rows** and **compressed KV rows** represent two different states of data in the storage pipeline. Here’s a breakdown of their differences:
+
+---
+
+### **1. Raw KV Rows**
+- **

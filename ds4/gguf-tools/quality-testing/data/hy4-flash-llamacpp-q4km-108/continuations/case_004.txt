@@ -1,0 +1,5 @@
+Of course. Let's break down why KV cache checkpointing is a game-changer for agentic sessions.
+
+First, a quick primer on the key concepts:
+
+*   **KV Cache:** In a Transformer-based LLM, during text generation, the model computes "keys" (K) and "values" (

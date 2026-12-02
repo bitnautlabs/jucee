@@ -1,0 +1,1 @@
+La **cache KV su disco** (Key-Value cache su storage persistente) aiuta molto nelle **sessioni agentiche** perché riduce il costo computazionale e migliora la continuità del contesto tra più turni o più agenti. Vediamo perché, passo per passo

@@ -1,0 +1,9 @@
+output_identity=NO matched=0/32
+case=code context=0 baseline=26.79 candidate=33.60 delta=+25.40%
+case=code context=2048 baseline=23.50 candidate=28.03 delta=+19.28%
+case=copy context=0 baseline=25.27 candidate=34.26 delta=+35.60%
+case=copy context=2048 baseline=23.85 candidate=27.47 delta=+15.16%
+case=json context=0 baseline=25.52 candidate=32.07 delta=+25.70%
+case=json context=2048 baseline=23.60 candidate=27.83 delta=+17.93%
+case=prose context=0 baseline=22.47 candidate=28.33 delta=+26.09%
+case=prose context=2048 baseline=23.60 candidate=27.83 delta=+17.91%

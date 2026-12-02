@@ -1,0 +1,5 @@
+Of course. Here is a detailed description of the role of calibration data in neural network quantization.
+
+### The Core Problem: Bridging the Gap from Floating-Point to Integers
+
+Neural networks are typically trained using 32-bit floating-point numbers (FP32), which offer a wide dynamic range and high precision. Quant

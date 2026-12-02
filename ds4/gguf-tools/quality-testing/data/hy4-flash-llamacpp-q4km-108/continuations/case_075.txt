@@ -1,0 +1,1 @@
+Un **trie** (dal latino *trivium*, "incrocio di tre strade", pronunciato *try* o *tree*) è una struttura dati ad **albero** che rappresenta un insieme di stringhe in modo molto efficiente, sfruttando i **
