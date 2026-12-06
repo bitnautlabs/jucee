@@ -288,11 +288,9 @@ jobs:
             --manifest "$WORK/no-manifest.json" --install-root "$WORK/apps" --open-cmd true
 
           STAGE="$WORK/stage"
-          mkdir -p "$STAGE" "$WORK/apps"
-          /usr/bin/ditto "$APP" "$WORK/apps/Jucee.app"
-          /bin/rm -f "$WORK/apps/Jucee.app/Contents/MacOS/Jucee"
-          /bin/cp /bin/sleep "$WORK/apps/Jucee.app/Contents/MacOS/Jucee"
-          /usr/bin/codesign -f -s - "$WORK/apps/Jucee.app/Contents/MacOS/Jucee" >/dev/null
+          mkdir -p "$STAGE" "$WORK/apps/Jucee.app/Contents/MacOS"
+          printf '#include <unistd.h>\nint main(void){sleep(60);return 0;}\n' \
+            | /usr/bin/cc -arch arm64 -x c - -o "$WORK/apps/Jucee.app/Contents/MacOS/Jucee"
           /usr/bin/touch "$WORK/apps/Jucee.app/Contents/previous-build"
           /usr/bin/ditto -c -k --keepParent "$APP" "$STAGE/Jucee.app.zip"
           TEAM=$(/usr/bin/codesign -dv "$APP" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p')
@@ -301,7 +299,7 @@ jobs:
           printf '{\n  "zip": "%s",\n  "sha256": "%s",\n  "bytes": %s,\n  "stagedAt": %s,\n  "installRoot": "%s",\n  "release": "%s",\n  "requirement": "anchor apple generic and certificate leaf[subject.OU] = \\"%s\\""\n}\n' \
             "$STAGE/Jucee.app.zip" "$STAGE_SHA" "$(/usr/bin/stat -f %z "$STAGE/Jucee.app.zip")" "$(/bin/date +%s)" \
             "$WORK/apps" "$TAG" "$TEAM" >"$STAGE/Jucee.app.json"
-          "$WORK/apps/Jucee.app/Contents/MacOS/Jucee" 60 &
+          "$WORK/apps/Jucee.app/Contents/MacOS/Jucee" &
           DUMMY_PID=$!
           sleep 0.2
           kill -0 "$DUMMY_PID"
