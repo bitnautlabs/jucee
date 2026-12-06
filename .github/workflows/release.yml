@@ -171,6 +171,7 @@ jobs:
           [ "$(cat "$DEVTOOLS_LOG" 2>/dev/null)" = "git status" ] || { echo "the developer-tool recorder does not see /usr/bin/git"; exit 1; }
           rm -f "$DEVTOOLS_LOG"
 
+          echo "==> Checking notarized DMG and mounted Jucee.app"
           xcrun stapler validate release-artifacts/Jucee.dmg
           DMG_MOUNT="$WORK/dmg-mount"
           mkdir -p "$DMG_MOUNT"
@@ -217,12 +218,14 @@ jobs:
           /usr/bin/hdiutil detach "$DMG_MOUNT" >/dev/null
           DMG_MOUNT=""
 
+          echo "==> Checking outer Jucee.app (from Jucee.app.zip)"
           /usr/bin/ditto -x -k release-artifacts/Jucee.app.zip "$WORK"
           APP="$WORK/Jucee.app"
           xcrun stapler validate "$APP"
           /usr/sbin/spctl --assess --type execute -vv "$APP"
           /usr/bin/codesign --verify --deep --strict "$APP"
 
+          echo "==> Checking inner AirDrop Jucee.app"
           INNER="$WORK/inner"
           mkdir -p "$INNER"
           /usr/bin/ditto -x -k "$APP/Contents/Resources/app/Jucee.app.zip" "$INNER"
@@ -235,6 +238,7 @@ jobs:
           mkdir -p "$HOME_DIR/models" "$HOME_DIR/.jucee/omp" "$TMP_DIR"
           STOCK_USER=$(id -un)
 
+          echo "==> Checking bundled binaries under hidden developer tools"
           ver=$(env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             "$APP/Contents/MacOS/Jucee" --version)
           [ "$ver" = "$TAG" ] || { echo "Jucee --version returned '$ver', expected '$TAG'"; exit 1; }
@@ -248,16 +252,19 @@ jobs:
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             "$APP/Contents/Resources/omp/omp" --version >/dev/null
 
+          echo "==> Checking omp RPC mode under hidden developer tools"
           printf '{"id":"1","type":"get_state"}\n' | env -i DEVELOPER_DIR="$DEVTOOLS" PI_PY=0 \
+            OPENAI_API_KEY=smoke-test-unused \
             HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             PI_CONFIG_DIR=.jucee/omp PI_CODING_AGENT_DIR="$HOME_DIR/.jucee/omp" \
             PI_NATIVES_DIR="$HOME_DIR/.jucee/omp/natives" OMP_PROFILE="" \
             "$APP/Contents/Resources/omp/omp" --mode rpc --no-session --offline --no-extensions --no-lsp \
             --extension "$APP/Contents/Resources/clients/jucee-models.ts" \
-            >"$WORK/omp.out" 2>"$WORK/omp.err"
+            >"$WORK/omp.out" 2>"$WORK/omp.err" || { cat "$WORK/omp.out" "$WORK/omp.err"; exit 1; }
           /usr/bin/grep -q '"success":true' "$WORK/omp.out" || { cat "$WORK/omp.out" "$WORK/omp.err"; exit 1; }
           devtools_unused "omp's RPC mode"
 
+          echo "==> Checking omp coding terminal in a git checkout"
           omp_rc=0
           { sleep 25 | /usr/bin/script -q /dev/null /usr/bin/perl -e 'alarm 20; exec @ARGV' \
             /usr/bin/env -i DEVELOPER_DIR="$DEVTOOLS" PI_PY=0 HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
@@ -275,6 +282,7 @@ jobs:
           }
           devtools_unused "omp's coding terminal in a git checkout"
 
+          echo "==> Checking jucee-install-update.sh (no-manifest, running-app guard, staged install)"
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             /bin/sh "$APP/Contents/Resources/installer/jucee-install-update.sh" \
             --manifest "$WORK/no-manifest.json" --install-root "$WORK/apps" --open-cmd true
@@ -329,6 +337,7 @@ jobs:
             /usr/bin/plutil -extract tag raw release-artifacts/Jucee.app.json)
           [ "$pl_tag" = "$TAG" ] || { echo "plutil returned '$pl_tag', expected '$TAG'"; exit 1; }
 
+          echo "==> Launching Jucee --background and checking supervisor + catalog"
           PORT=47399
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" \
             USER="$STOCK_USER" LOGNAME="$STOCK_USER" TMPDIR="$TMP_DIR" \
@@ -345,7 +354,9 @@ jobs:
           done
           [ "$up" -eq 1 ] || {
             cat "$WORK/app.out" || true
-            cat "$HOME_DIR/Library/Logs/Jucee/ds4-server.log" 2>/dev/null || true
+            for lf in "$HOME_DIR/Library/Logs/Jucee"/*.log; do
+              [ -f "$lf" ] && { echo "--- $lf ---"; cat "$lf"; } || true
+            done
             exit 1
           }
           kill -0 "$APP_PID"
@@ -357,6 +368,7 @@ jobs:
           pkill -f "$WORK/Jucee.app/Contents/Resources/supervisor/jucee-supervisor" 2>/dev/null || true
           devtools_unused "the app and its supervisor"
 
+          echo "==> Checking all catalog download targets (--check)"
           CATALOG_IDS=$(python3 - "$WORK/catalog.json" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1]))
@@ -376,6 +388,7 @@ jobs:
               /bin/sh "$APP/Contents/Resources/download_model.sh" "$t" --dir "$HOME_DIR/models" --check
           done
 
+          echo "==> Testing real hy4-dfly2 curl resume download and SHA-256"
           /usr/bin/curl -fsSL -r 0-1048575 \
             -o "$HOME_DIR/models/Hy4-flash-DFly2-Q8_0.gguf.part" \
             "https://huggingface.co/jucee/Hy4-flash-DFly2/resolve/main/Hy4-flash-DFly2-Q8_0.gguf"
@@ -390,6 +403,7 @@ jobs:
             | /usr/bin/grep -q 'Already downloaded'
           devtools_unused "the downloader"
 
+          echo "==> Compiling bundled Metal shaders for macOS 15.0 (metal3.2)"
           python3 - "$APP/Contents/Resources/metal" "$WORK/ds4_all.metal" <<'PY'
           import ast, pathlib, re, sys
           app_metal = pathlib.Path(sys.argv[1])
