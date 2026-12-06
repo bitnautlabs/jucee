@@ -358,7 +358,8 @@ jobs:
             exit 1
           }
           kill -0 "$APP_PID"
-          /usr/bin/curl -fsS "http://127.0.0.1:$PORT/supervisor" | /usr/bin/grep -q '"role":"supervisor"'
+          /usr/bin/curl -fsS "http://127.0.0.1:$PORT/supervisor" >"$WORK/supervisor.json"
+          /usr/bin/grep -q '"role":"supervisor"' "$WORK/supervisor.json" || { cat "$WORK/supervisor.json"; exit 1; }
           /usr/bin/curl -fsS "http://127.0.0.1:$PORT/models/catalog" >"$WORK/catalog.json"
           kill -TERM "$APP_PID" 2>/dev/null || true
           wait "$APP_PID" 2>/dev/null || true
@@ -395,10 +396,13 @@ jobs:
             /bin/sh "$APP/Contents/Resources/download_model.sh" hy4-dfly2 --dir "$HOME_DIR/models"
           [ -s "$HOME_DIR/models/Hy4-flash-DFly2-Q8_0.gguf" ]
           [ ! -e "$HOME_DIR/models/Hy4-flash-DFly2-Q8_0.gguf.part" ]
-          env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+          dl_out=$(env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             DS4_HF_CMD=/nonexistent DS4_PYTHON=/nonexistent \
-            /bin/sh "$APP/Contents/Resources/download_model.sh" hy4-dfly2 --dir "$HOME_DIR/models" \
-            | /usr/bin/grep -q 'Already downloaded'
+            /bin/sh "$APP/Contents/Resources/download_model.sh" hy4-dfly2 --dir "$HOME_DIR/models")
+          case "$dl_out" in
+            *'Already downloaded'*) ;;
+            *) printf '%s\n' "$dl_out"; exit 1 ;;
+          esac
           devtools_unused "the downloader"
 
           echo "==> Compiling bundled Metal shaders for macOS 15.0 (metal3.2)"
