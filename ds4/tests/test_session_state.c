@@ -582,6 +582,29 @@ static void test_image_cache_load_rejection(ds4_session *from, ds4_session *to) 
     engine->weights.layer[0].ffn_gate_exps = NULL;
 }
 
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} nonseekable_mem_stream;
+
+static int nonseekable_mem_read(void *cookie, char *buf, int size) {
+    nonseekable_mem_stream *s = cookie;
+    if (size <= 0 || s->pos >= s->len) return 0;
+    size_t n = s->len - s->pos;
+    if (n > (size_t)size) n = (size_t)size;
+    memcpy(buf, s->data + s->pos, n);
+    s->pos += n;
+    return (int)n;
+}
+
+static FILE *open_nonseekable_stream(nonseekable_mem_stream *s, const uint8_t *data, size_t len) {
+    s->data = data;
+    s->len = len;
+    s->pos = 0;
+    return funopen(s, nonseekable_mem_read, NULL, NULL, NULL);
+}
+
 static void test_payload_keeps_images(void) {
     const ds4_shape saved_shape = g_ds4_shape;
     const uint32_t saved_ratio = g_ds4_compress_ratios[0];
@@ -605,8 +628,26 @@ static void test_payload_keeps_images(void) {
     assert(!memcmp(&to->checkpoint_images[0], &from->checkpoint_images[0], sizeof(ds4_vision_identity)));
     ds4_vision_span same = {.token_start = 1, .embedding = {.token_count = 2, .fingerprint = {9, 8}}};
     assert(ds4_session_vision_state_matches(to, &same, 1));
+    uint8_t *img_buf = malloc((size_t)with_image_bytes);
+    assert(img_buf);
+    rewind(with_image);
+    assert(fread(img_buf, 1, (size_t)with_image_bytes, with_image) == (size_t)with_image_bytes);
     fclose(with_image);
     test_image_cache_load_rejection(from, to);
+
+    nonseekable_mem_stream ns = {0};
+    bool target_only = false;
+    FILE *ns_trunc = open_nonseekable_stream(&ns, img_buf, sizeof(uint32_t));
+    assert(ns_trunc);
+    assert(ds4_session_tp_load_state_stream(to, ns_trunc, sizeof(uint32_t), &target_only, err, sizeof(err)) != 0);
+    fclose(ns_trunc);
+    FILE *ns_img = open_nonseekable_stream(&ns, img_buf, (size_t)with_image_bytes);
+    assert(ns_img);
+    assert(ds4_session_tp_load_state_stream(to, ns_img, (uint64_t)with_image_bytes, &target_only, err, sizeof(err)) == 0);
+    assert(!target_only && to->checkpoint_image_count == 1);
+    assert(!memcmp(&to->checkpoint_images[0], &from->checkpoint_images[0], sizeof(ds4_vision_identity)));
+    fclose(ns_img);
+    free(img_buf);
 
     from->checkpoint_images[0].token_count = 3;
     FILE *cut = tmpfile();
@@ -620,6 +661,18 @@ static void test_payload_keeps_images(void) {
     assert(ds4_session_save_payload(from, text_only, err, sizeof(err)) == 0);
     const long text_only_bytes = ftell(text_only);
     assert(text_only_bytes < with_image_bytes);
+    uint8_t *txt_buf = malloc((size_t)text_only_bytes);
+    assert(txt_buf);
+    rewind(text_only);
+    assert(fread(txt_buf, 1, (size_t)text_only_bytes, text_only) == (size_t)text_only_bytes);
+    FILE *ns_txt = open_nonseekable_stream(&ns, txt_buf, (size_t)text_only_bytes);
+    assert(ns_txt);
+    assert(to->checkpoint_image_count == 1);
+    assert(ds4_session_tp_load_state_stream(to, ns_txt, (uint64_t)text_only_bytes, &target_only, err, sizeof(err)) == 0);
+    assert(!target_only && to->checkpoint_image_count == 0);
+    fclose(ns_txt);
+    free(txt_buf);
+
     rewind(text_only);
     assert(ds4_session_load_payload(to, text_only, (uint64_t)text_only_bytes, err, sizeof(err)) == 0);
     assert(to->checkpoint_image_count == 0);
@@ -631,6 +684,54 @@ static void test_payload_keeps_images(void) {
     g_ds4_family = ds4_family_for_shape(&g_ds4_shape);
     g_ds4_compress_ratios[0] = saved_ratio;
 }
+
+#ifndef DS4_NO_GPU
+static void test_ergo_tp_window_and_fence(void) {
+    const ds4_shape saved_shape = g_ds4_shape;
+    g_ds4_shape.n_layer = 4;
+    g_ds4_shape.n_leading_dense = 1;
+    struct ds4_ergo_graph g = {0};
+    uint32_t slots[DS4_TP_GATES_PER_LAYER * 4];
+
+    g.tp_attn = true;
+    g.tp_ffn = true;
+    uint32_t n = ergo_tp_window_slots(&g, 0u, 3u, slots);
+    assert(n == 8u);
+    for (uint32_t il = 0; il < 4u; il++) {
+        assert(slots[2u * il] == ds4_tp_batch_slot(il, DS4_TP_GATE_ATTN));
+        assert(slots[2u * il + 1u] == ds4_tp_batch_slot(il, DS4_TP_GATE_FFN));
+    }
+
+    g.tp_attn = true;
+    g.tp_ffn = false;
+    n = ergo_tp_window_slots(&g, 0u, 3u, slots);
+    assert(n == 7u && slots[0] == ds4_tp_batch_slot(0u, DS4_TP_GATE_ATTN));
+    assert(slots[1] == ds4_tp_batch_slot(1u, DS4_TP_GATE_ATTN));
+    assert(slots[2] == ds4_tp_batch_slot(1u, DS4_TP_GATE_FFN));
+
+    g.tp_attn = false;
+    g.tp_ffn = false;
+    n = ergo_tp_window_slots(&g, 0u, 3u, slots);
+    assert(n == 3u && slots[0] == ds4_tp_batch_slot(1u, DS4_TP_GATE_FFN));
+    assert(slots[2] == ds4_tp_batch_slot(3u, DS4_TP_GATE_FFN));
+    assert(ergo_tp_window_slots(&g, 0u, 0u, slots) == 0u);
+
+    if (ds4_gpu_init()) {
+        ds4_engine e = {0};
+        e.tp.active = true;
+        assert(ds4_gpu_begin_commands() != 0);
+        assert(ergo_fence(&e));
+        ds4_gpu_tp_world_fail();
+        assert(ds4_gpu_begin_commands() != 0);
+        assert(!ergo_fence(&e));
+        assert(ds4_gpu_tp_init(0, 2, NULL, 0, 0, 0, NULL, NULL) != 0);
+        assert(!ds4_gpu_tp_failed());
+        ds4_gpu_tp_shutdown();
+        ds4_gpu_cleanup();
+    }
+    g_ds4_shape = saved_shape;
+}
+#endif
 
 static void test_snapshot_bytes(void) {
     const ds4_shape saved_shape = g_ds4_shape;
@@ -1623,6 +1724,46 @@ static void test_pipeline_workspace_sharing(void) {
     assert(ds41_engine_sessions_bytes(e, ctx, 2u) == 2u * one);
     e->share_session_prefill_workspace = true;
     assert(ds41_engine_sessions_bytes(e, ctx, 2u) == one + (one - ws));
+    {
+        ds4_context_memory slice_mem = {0};
+        assert(ds41_family_slice_context(e, (int)ctx, &slice_mem));
+        assert(slice_mem.total_bytes == one && slice_mem.shared_scratch_bytes == ws);
+        ds4_tensor out_t = {.type = DS4_TENSOR_Q8_0, .ndim = 2, .dim = {DS4_N_EMBD, DS4_N_VOCAB}};
+        ds4_tensor gate_t = {.type = DS4_TENSOR_F32, .ndim = 2, .dim = {DS4_N_EMBD, DS4_N_EXPERT}};
+        e->distributed.role = DS4_DISTRIBUTED_WORKER;
+        e->distributed.layers.has_output = true;
+        e->dflash = true;
+        e->support_kind = DS4_SUPPORT_DFLASH;
+        e->ds41_dfly.ready = true;
+        e->ds41_dfly.block_size = 6u;
+        e->weights.output = &out_t;
+        e->weights.layer[20].ffn_gate_inp = &gate_t;
+        e->share_session_prefill_workspace = false;
+        const uint64_t q4_want = (uint64_t)DS4_N_VOCAB * (DS4_N_EMBD / 32u) * 18u;
+        const uint64_t spec_tail = ds41_dspark_state_bytes(true) +
+            ds41_dfly_state_bytes(&e->ds41_dfly) +
+            6u * sizeof(ds41_gpu_graph) + sizeof(ds41_prefill_row);
+        assert(ds41_dfly_q4_bytes(e) == q4_want);
+        assert(ds41_session_spec_bytes(e) == spec_tail);
+        assert(ds41_engine_sessions_bytes(e, ctx, 2u) ==
+               (one + spec_tail) + ((one - ws) + spec_tail));
+        assert(ds4_session_admit_bytes(e, (int)ctx, 1u, one) == (one - ws) + spec_tail);
+        e->placement_session_count_hint = 1;
+        const uint64_t p1 = ds4_engine_planned_bytes(e, (int)ctx);
+        e->placement_session_count_hint = 2;
+        const uint64_t p2 = ds4_engine_planned_bytes(e, (int)ctx);
+        assert(p1 == one + spec_tail + q4_want + ds4_gpu_narrow_bytes(1, DS4_N_EMBD, DS4_N_EXPERT));
+        assert(p2 - p1 == (one - ws) + spec_tail);
+        e->distributed.layers.has_output = false;
+        assert(ds41_dfly_q4_bytes(e) == 0u);
+        assert(ds41_session_spec_bytes(e) == ds41_dspark_state_bytes(true));
+        e->weights.output = NULL;
+        e->weights.layer[20].ffn_gate_inp = NULL;
+        e->dflash = false;
+        e->support_kind = DS4_SUPPORT_NONE;
+        e->ds41_dfly.ready = false;
+        e->placement_session_count_hint = 0;
+    }
 
     if (ds4_gpu_init()) {
         const ds4_shape muse_shape = {
@@ -1733,6 +1874,107 @@ static void test_pipeline_workspace_sharing(void) {
     g_ds4_family = family_before;
 }
 
+static void test_ergo_ring_rewind_bounds(void) {
+    assert(ergo_ring_min_after_write(0u, 6144u, 5000u) == 0u);
+    assert(ergo_ring_rewind_allowed(5000u, 0u, 4096u, 0u));
+    assert(ergo_ring_rewind_allowed(5000u, 0u, 4096u, 1u));
+    assert(ergo_ring_rewind_allowed(5000u, 0u, 4096u, 2500u));
+    assert(ergo_ring_rewind_allowed(5000u, 0u, 4096u, 4999u));
+    assert(!ergo_ring_rewind_allowed(5000u, 0u, 4096u, 5001u));
+
+    uint32_t ring_min = ergo_ring_min_after_write(0u, 6144u, 68361u);
+    assert(ring_min == 62217u);
+    assert(ergo_ring_rewind_allowed(68361u, ring_min, 4096u, 67754u));
+    assert(ergo_ring_rewind_allowed(68361u, ring_min, 4096u, 66313u));
+    assert(!ergo_ring_rewind_allowed(68361u, ring_min, 4096u, 66312u));
+    assert(!ergo_ring_rewind_allowed(68361u, ring_min, 4096u, 4096u));
+
+    assert(ergo_ring_rewind_allowed(67754u, ring_min, 4096u, 66313u));
+    assert(!ergo_ring_rewind_allowed(67754u, ring_min, 4096u, 66312u));
+    assert(!ergo_ring_rewind_allowed(67754u, ring_min, 4096u, 66000u));
+
+    const uint32_t after_verify = ergo_ring_min_after_write(0u, 6144u, 68361u);
+    assert(ergo_ring_rewind_allowed(68354u, after_verify, 4096u, 66313u));
+    assert(!ergo_ring_rewind_allowed(68354u, after_verify, 4096u, 66312u));
+
+    uint32_t restored = ergo_ring_min_for_restore(50000u, 4096u);
+    assert(restored == 45904u);
+    assert(!ergo_ring_rewind_allowed(50000u, restored, 4096u, 49999u));
+    assert(!ergo_ring_rewind_allowed(50000u, restored, 4096u, 49500u));
+    restored = ergo_ring_min_after_write(restored, 6144u, 50500u);
+    assert(restored == 45904u);
+    assert(ergo_ring_rewind_allowed(50500u, restored, 4096u, 50000u));
+    assert(!ergo_ring_rewind_allowed(50500u, restored, 4096u, 49999u));
+
+    assert(ergo_ring_min_for_restore(2000u, 4096u) == 0u);
+    assert(ergo_ring_rewind_allowed(2000u, 0u, 4096u, 1000u));
+}
+
+#ifndef DS4_NO_GPU
+static void test_ergo_session_rewind_in_place(void) {
+    const ds4_shape shape_before = g_ds4_shape;
+    const ds4_family_ops *family_before = g_ds4_family;
+    g_ds4_shape = (ds4_shape){
+        .family = DS4_MODEL_FAMILY_ERGO,
+        .n_swa = 4096u,
+    };
+    g_ds4_family = &ds4_family_ergo;
+
+    ds4_engine *e = calloc(1, sizeof(*e));
+    ds4_session *s = calloc(1, sizeof(*s));
+    struct ds4_ergo_graph *g = calloc(1, sizeof(*g));
+    assert(e && s && g);
+    e->backend = DS4_BACKEND_METAL;
+    s->engine = e;
+    s->ctx_size = 131072;
+    s->ergo_graph = g;
+    s->checkpoint_valid = true;
+    for (int i = 0; i < 68361; i++) token_vec_push(&s->checkpoint, i & 127);
+    g->ctx = 131072u;
+    g->prefill_cap = 2048u;
+    g->ring_cap = 6144u;
+    g->pos = 68361u;
+    g->full_pos = 68361u;
+    g->ring_min_pos = ergo_ring_min_after_write(0u, g->ring_cap, g->pos);
+    g->valid = true;
+
+    const ds4_vision_span imgs[2] = {
+        { .token_start = 100u, .embedding = { .token_count = 10u, .fingerprint = { 1 } } },
+        { .token_start = 68000u, .embedding = { .token_count = 10u, .fingerprint = { 2 } } },
+    };
+    ds4_session_set_test_images(s, imgs, 2);
+
+    assert(!ds4_session_can_rewind_to(s, 0));
+    assert(!ds4_session_can_rewind_to(s, 68361));
+    assert(ds4_session_can_rewind_to(s, 67754));
+    assert(ds4_session_can_rewind_to(s, 66313));
+    assert(!ds4_session_can_rewind_to(s, 66312));
+
+    assert(ds4_session_rewind(s, 67754) == DS4_REWIND_KEPT);
+    assert(s->checkpoint_valid);
+    assert(s->checkpoint.len == 67754);
+    assert(g->pos == 67754u);
+    assert(g->ring_min_pos == 62217u);
+    assert(s->logits_behind);
+    assert(s->checkpoint_image_count == 1u);
+    assert(s->checkpoint_images && s->checkpoint_images[0].token_start == 100u);
+
+    assert(ds4_session_can_rewind_to(s, 66313));
+    assert(!ds4_session_can_rewind_to(s, 66312));
+    assert(ds4_session_rewind(s, 66312) == DS4_REWIND_FROM_ZERO);
+    assert(!s->checkpoint_valid);
+    assert(!ds4_session_can_rewind_to(s, 66311));
+
+    token_vec_free(&s->checkpoint);
+    free(s->checkpoint_images);
+    free(g);
+    free(s);
+    free(e);
+    g_ds4_shape = shape_before;
+    g_ds4_family = family_before;
+}
+#endif
+
 int main(void) {
     test_leader_alone_refusal();
     test_tp_exact_logits_replay();
@@ -1741,6 +1983,7 @@ int main(void) {
     test_vision_prefix();
     test_vision_fingerprint_prefix();
     test_rewind();
+    test_ergo_ring_rewind_bounds();
     test_session_memory();
     test_pipeline_workspace_sharing();
     test_streamed_drafter_admission();
@@ -1752,6 +1995,8 @@ int main(void) {
     test_glm_attention_budget();
     test_glm_spec_rollback();
     test_muse_checkpoint_replacement();
+    test_ergo_tp_window_and_fence();
+    test_ergo_session_rewind_in_place();
 #endif
     puts("session state tests: ok");
     return 0;

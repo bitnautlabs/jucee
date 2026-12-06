@@ -68,6 +68,8 @@
 
 #include "launch.h"
 
+#include "supervisor.h"
+
 #include "update.h"
 
 #include "util.h"
@@ -370,6 +372,15 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
         log_line("transfer: %s:%d answered with Content-Length: %s", host, port, cl + 15);
         close(fd);
         return -7;
+    }
+    const long long before_free = disk_free_bytes(dest);
+    if (before_free >= 0 && path_under(dest, g_cfg.models_dir) &&
+        (before_free < length || length >= (64ll << 20))) {
+        char target[MAX_PATH_LEN];
+        snprintf(target, sizeof(target), "%s", dest);
+        const size_t dlen = strlen(target);
+        if (dlen > 5 && strcmp(target + dlen - 5, ".part") == 0) target[dlen - 5] = '\0';
+        slice_make_room((unsigned long long)length, target, NULL, 0);
     }
     const long long free_bytes = disk_free_bytes(dest);
     *total = length;

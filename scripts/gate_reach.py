@@ -3,7 +3,8 @@ import json, os, re, subprocess, time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASSES = os.path.expanduser("~/.jucee/gate-passes.json")
 FAMILY_OF_ARCH = {"deepseek41": "dsv41", "deepseek4": "dsv4", "glm5-next": "glm53", "glm-dsa": "glm53",
-                  "qwen4exp": "qwen4", "muse-spark": "muse", "hy_v4_flash": "hy4", "hy4": "hy4"}
+                  "qwen4exp": "qwen4", "muse-spark": "muse", "hy_v4_flash": "hy4", "hy4": "hy4",
+                  "ergo": "ergo"}
 REACH_NOTHING = ("docs/", "recipes/", "tests/", "clients/", "console/", "scripts/", "ds4/docs/", "ds4/tests/",
                  ".github/")
 RUNS_IN_NO_GATE = ()

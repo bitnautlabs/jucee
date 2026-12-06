@@ -217,7 +217,8 @@ watch=$(inst "$W" | python3 -c 'import json,sys
 try: w = json.load(sys.stdin).get("watches") or {}
 except Exception: w = {}
 hosts = [h for h in (w.get("hosts") or "").split(",") if h]
-print("%s:%s" % ("127.0.0.1" if "127.0.0.1" in hosts else ",".join(hosts), w.get("port","")))' 2>/dev/null)
+uniq = len(hosts) == len(set(hosts))
+print("%s:%s" % ("127.0.0.1" if ("127.0.0.1" in hosts and uniq) else ",".join(hosts), w.get("port","")))' 2>/dev/null)
 [ "$watch" = "127.0.0.1:$L" ] \
   && ok "the worker watches its leader" \
   || bad "the worker watches its leader" "$(inst "$W" | head -c 300)"
@@ -683,6 +684,31 @@ else
   bad "its record says why the run stopped" "$said10"
   row "an engine dies of its world failing" "the record says why the run stopped" "$said10" "-" FAILED
 fi
+stop_all
+
+echo
+echo "-- failover routes through viaHost when the surviving leader needs a surviving holder --"
+H=$((PORT + 2))
+start Lead "$L" && start Work "$W" && start Hold "$H" \
+  || bad "three machines start" "no health"
+fo_via=$(printf '[{"lost":"node-Work","node":"node-Lead","host":"127.0.0.1","port":%s,"viaHost":"127.0.0.1","viaPort":%s,"body":{"modelId":"flash"}}]' "$L" "$H")
+launch "$L" "$(pipeline_body Lead "$L" Work "$W" "$fo_via")" > /dev/null
+wait_for 20 "$L" 'i["state"] == "ready"' && wait_for 20 "$W" 'i["state"] == "ready"' \
+  || bad "the 3-node viaHost failover run is ready" "$(inst "$L") / $(inst "$W")"
+gone=$(now)
+freeze "$PID_Work"
+wait_for $((LOST_AFTER + 20)) "$L" 'i.get("failover") is not None and i["state"] == "ready"'; noticed=$(since "$gone")
+now_via=$(inst "$L")
+if printf '%s' "$(field "$now_via" failover)" | grep -q 'stopped answering' \
+  && grep -q "launch: 127.0.0.1:$L was asked to lead" "$WORK/Hold/sup.log"; then
+  ok "failover with viaHost launches through the surviving holder"
+  rvia=ok
+else
+  bad "failover with viaHost launches through the surviving holder" "$now_via | $(tail -5 "$WORK/Hold/sup.log")"
+  rvia=FAILED
+fi
+row "failover with viaHost" "routed through surviving holder /cluster/launch" \
+  "failover $(field "$now_via" failover | cut -c1-60)" "$noticed" "$rvia"
 stop_all
 
 mkdir -p "$(dirname "$REPORT")"

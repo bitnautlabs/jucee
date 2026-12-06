@@ -3,6 +3,8 @@
 /ds4-bench
 /ds4-eval
 /ds4-agent
+/ds4-gguf-join
+/.build-flags
 /ds4_native
 /ds4_agent_test
 /ds4_server_test
@@ -106,6 +108,10 @@
 /tests/family_graph_bytes
 /tests/muse_graph_bytes
 /tests/hy4_graph_bytes
+/tests/ergo_graph_bytes
+/tests/test_ergo_gpu
+/tests/test_ergo_cli
+/tests/test_ergo_session
 /tests/test_hy4_chat
 /tests/test_hy4_dfly2_gguf
 /tests/test_hy4_dfly2

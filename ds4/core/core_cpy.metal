@@ -73,6 +73,21 @@ kernel void kernel_core_high_half_f32(
     if (gid < n) dst[gid] = uint(src[gid]) << 16;
 }
 
+kernel void kernel_core_f32_to_bf16_rne(
+        constant uint & n,
+        device const uint * src,
+        device ushort * dst,
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= n) return;
+    const uint x = src[gid];
+    if ((x & 0x7FFFFFFFu) > 0x7F800000u) {
+        dst[gid] = ushort((x >> 16) | 0x0040u);
+        return;
+    }
+    const uint lsb = (x >> 16) & 1u;
+    dst[gid] = ushort((x + 0x7FFFu + lsb) >> 16);
+}
+
 kernel void kernel_cpy_contig_f32_f16_4(
         constant uint & n,
         device const float * src,

@@ -228,6 +228,10 @@ typedef struct {
     uint64_t block_current_base;
     uint32_t *block_slots;
     uint32_t block_slots_cap;
+    uint32_t *block_slot_rows;
+    uint32_t block_slot_rows_cap;
+    bool block_has_slot_rows;
+    uint32_t block_current_rows;
     uint32_t block_layers;
     uint32_t block_posted;
     uint32_t block_current;
@@ -263,6 +267,7 @@ struct ds4_tp {
     int pending_reconnect_ctrl[8];
     int pending_reconnect_data[8];
     struct ds4_tp *root;
+    int stop_requested;
     uint32_t side_port;
     bool side_serving;
     bool rdma_active;
@@ -718,16 +723,35 @@ static int tp_listen(const char *host, int port, char *err, size_t errlen) {
     return fd;
 }
 
-static int tp_accept_within(int listener, uint32_t timeout_sec) {
-    if (timeout_sec) {
+static int tp_accept_within_ms(int listener, int timeout_ms) {
+    if (timeout_ms > 0) {
         struct pollfd pfd = { .fd = listener, .events = POLLIN };
-        const int ready = poll(&pfd, 1, (int)(timeout_sec * 1000u));
+        const int ready = poll(&pfd, 1, timeout_ms);
         if (ready <= 0) {
             if (ready == 0) errno = ETIMEDOUT;
             return -1;
         }
     }
     return accept(listener, NULL, NULL);
+}
+
+static int tp_accept_within(int listener, uint32_t timeout_sec) {
+    return tp_accept_within_ms(listener, timeout_sec ? (int)(timeout_sec * 1000u) : 0);
+}
+
+static bool tp_stop_requested(const ds4_tp *tp) {
+    if (!tp) return false;
+    if (__atomic_load_n(&tp->stop_requested, __ATOMIC_ACQUIRE) != 0) return true;
+    return tp->root && __atomic_load_n(&tp->root->stop_requested, __ATOMIC_ACQUIRE) != 0;
+}
+
+void ds4_tp_request_stop(ds4_tp *tp) {
+    if (!tp) return;
+    __atomic_store_n(&tp->stop_requested, 1, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < tp->n_peers; i++) {
+        if (tp->peers && tp->peers[i])
+            __atomic_store_n(&tp->peers[i]->stop_requested, 1, __ATOMIC_RELEASE);
+    }
 }
 
 #define DS4_TP_DIAL_ADDRESS_MS 3000
@@ -815,6 +839,45 @@ static int tp_connect_within(int fd, const struct sockaddr *addr, socklen_t len,
     return ok;
 }
 
+static void tp_dial_log(const char *said_as, const char *host, unsigned if_idx, sa_family_t family) {
+    if (if_idx != 0u && family == AF_INET) {
+        char name[IF_NAMESIZE] = "";
+        TP_SAY(said_as, "control channel to the leader at %s from %s\n",
+               host, if_indextoname(if_idx, name) ? name : "?");
+    } else {
+        TP_SAY(said_as, "control channel to the leader at %s\n", host);
+    }
+}
+
+static int tp_dial_one(const struct sockaddr *addr, socklen_t len, unsigned if_idx,
+                       int timeout_ms, int *err_out) {
+    int fd = socket(addr->sa_family, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err_out) *err_out = errno;
+        return -1;
+    }
+#ifdef IP_BOUND_IF
+    if (if_idx != 0u && addr->sa_family == AF_INET) {
+        if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &if_idx, sizeof(if_idx)) != 0) {
+            if (err_out) *err_out = errno;
+            close(fd);
+            return -1;
+        }
+    }
+#else
+    (void)if_idx;
+#endif
+    if (tp_connect_within(fd, addr, len, timeout_ms)) return fd;
+    if (err_out) *err_out = errno;
+    close(fd);
+    return -1;
+}
+
+static bool tp_dial_same_target(const struct sockaddr_storage *a, socklen_t alen, unsigned aif,
+                                const struct sockaddr *b, socklen_t blen, unsigned bif) {
+    return aif == bif && alen == blen && memcmp(a, b, (size_t)alen) == 0;
+}
+
 static int tp_dial(const char *hosts, int port, double timeout_sec, const char *prefer,
                    const char *said_as, char *err, size_t errlen) {
     char portbuf[16];
@@ -824,76 +887,154 @@ static int tp_dial(const char *hosts, int port, double timeout_sec, const char *
     double deadline = tp_now_sec() + timeout_sec;
     int last_errno = 0;
     uint32_t attempts = 0;
+    bool has_refused = false;
+    bool refused_is_prefer = false;
+    struct sockaddr_storage refused_addr;
+    memset(&refused_addr, 0, sizeof(refused_addr));
+    socklen_t refused_len = 0;
+    unsigned refused_if = 0;
+    char refused_host[128] = "";
     do {
         int gai = EAI_NONAME;
-        bool resolved = false;
-        char pass[512];
-        memcpy(pass, list, sizeof(pass));
-        char *save = NULL;
-        for (char *host = strtok_r(pass, ",", &save); host;
-             host = strtok_r(NULL, ",", &save)) {
-            while (*host == ' ') host++;
-            if (!*host) continue;
-            struct addrinfo hints = {0}, *res = NULL;
-            hints.ai_family = AF_UNSPEC;
-            hints.ai_socktype = SOCK_STREAM;
-            gai = getaddrinfo(host, portbuf, &hints, &res);
-            if (gai != 0) continue;
-            resolved = true;
-            for (int v4 = 1; v4 >= 0; v4--) {
-                for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-                    if ((ai->ai_family == AF_INET) != (v4 == 1)) continue;
-                    if (ai->ai_family == AF_INET) {
-                        unsigned idx[16];
-                        const int n_if = ds4_net_subnet_interfaces(
-                                ((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr,
-                                idx, 16);
-                        if (prefer && prefer[0]) {
-                            unsigned ordered[16];
-                            int m = 0;
-                            for (int pass = 0; pass < 2; pass++) {
-                                for (int k = 0; k < n_if; k++) {
-                                    char name[IF_NAMESIZE] = "";
-                                    const bool listed = if_indextoname(idx[k], name) &&
-                                                        tp_name_listed(prefer, name);
-                                    if (listed == (pass == 0)) ordered[m++] = idx[k];
+        bool resolved = has_refused;
+        const bool allow_fallback = refused_is_prefer
+            ? (tp_now_sec() + 10.0 >= deadline)
+            : ((attempts % 10u) == 9u);
+        bool probed_refused = false;
+        if (has_refused) {
+            int rerr = 0;
+            int rfd = tp_dial_one((const struct sockaddr *)&refused_addr, refused_len,
+                                  refused_if, DS4_TP_DIAL_ADDRESS_MS, &rerr);
+            if (rfd >= 0) {
+                tp_dial_log(said_as, refused_host, refused_if, refused_addr.ss_family);
+                return rfd;
+            }
+            last_errno = rerr;
+            probed_refused = true;
+            if (rerr != ECONNREFUSED) {
+                has_refused = false;
+                refused_is_prefer = false;
+            } else if (!allow_fallback) {
+                goto next_attempt;
+            }
+        }
+        {
+            char pass[512];
+            memcpy(pass, list, sizeof(pass));
+            char *save = NULL;
+            bool short_circuit = false;
+            for (char *host = strtok_r(pass, ",", &save); host && !short_circuit;
+                 host = strtok_r(NULL, ",", &save)) {
+                while (*host == ' ') host++;
+                if (!*host) continue;
+                if (has_refused && !probed_refused) {
+                    int rerr = 0;
+                    int rfd = tp_dial_one((const struct sockaddr *)&refused_addr, refused_len,
+                                          refused_if, 500, &rerr);
+                    if (rfd >= 0) {
+                        tp_dial_log(said_as, refused_host, refused_if, refused_addr.ss_family);
+                        return rfd;
+                    }
+                    if (rerr != ECONNREFUSED) {
+                        has_refused = false;
+                        refused_is_prefer = false;
+                    }
+                    probed_refused = true;
+                }
+                struct addrinfo hints = {0}, *res = NULL;
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                gai = getaddrinfo(host, portbuf, &hints, &res);
+                if (gai != 0) continue;
+                resolved = true;
+                for (int v4 = 1; v4 >= 0 && !short_circuit; v4--) {
+                    for (struct addrinfo *ai = res; ai && !short_circuit; ai = ai->ai_next) {
+                        if ((ai->ai_family == AF_INET) != (v4 == 1)) continue;
+                        bool ai_refused = false;
+                        if (ai->ai_family == AF_INET) {
+                            unsigned idx[16];
+                            const int n_if = ds4_net_subnet_interfaces(
+                                    ((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr,
+                                    idx, 16);
+                            if (prefer && prefer[0]) {
+                                unsigned ordered[16];
+                                int m = 0;
+                                for (int p = 0; p < 2; p++) {
+                                    for (int k = 0; k < n_if; k++) {
+                                        char name[IF_NAMESIZE] = "";
+                                        const bool listed = if_indextoname(idx[k], name) &&
+                                                            tp_name_listed(prefer, name);
+                                        if (listed == (p == 0)) ordered[m++] = idx[k];
+                                    }
+                                }
+                                memcpy(idx, ordered, (size_t)m * sizeof(idx[0]));
+                            }
+                            for (int k = 0; k < n_if; k++) {
+                                if (has_refused && probed_refused &&
+                                    tp_dial_same_target(&refused_addr, refused_len, refused_if,
+                                                        ai->ai_addr, ai->ai_addrlen, idx[k])) {
+                                    ai_refused = true;
+                                    break;
+                                }
+                                int bfd = tp_dial_one(ai->ai_addr, ai->ai_addrlen, idx[k],
+                                                      DS4_TP_DIAL_ADDRESS_MS, &last_errno);
+                                probed_refused = false;
+                                if (bfd >= 0) {
+                                    freeaddrinfo(res);
+                                    tp_dial_log(said_as, host, idx[k], AF_INET);
+                                    return bfd;
+                                }
+                                if (last_errno == ECONNREFUSED) {
+                                    ai_refused = true;
+                                    if (!has_refused && ai->ai_addrlen <= sizeof(refused_addr)) {
+                                        char rname[IF_NAMESIZE] = "";
+                                        memcpy(&refused_addr, ai->ai_addr, ai->ai_addrlen);
+                                        refused_len = ai->ai_addrlen;
+                                        refused_if = idx[k];
+                                        snprintf(refused_host, sizeof(refused_host), "%s", host);
+                                        has_refused = true;
+                                        refused_is_prefer = prefer && prefer[0] &&
+                                                            if_indextoname(idx[k], rname) &&
+                                                            tp_name_listed(prefer, rname);
+                                        probed_refused = true;
+                                        if (!allow_fallback || (refused_is_prefer && tp_now_sec() + 10.0 < deadline))
+                                            short_circuit = true;
+                                    }
+                                    break;
                                 }
                             }
-                            memcpy(idx, ordered, (size_t)m * sizeof(idx[0]));
                         }
-                        for (int k = 0; k < n_if; k++) {
-                            int bfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-                            if (bfd < 0) continue;
-#ifdef IP_BOUND_IF
-                            if (setsockopt(bfd, IPPROTO_IP, IP_BOUND_IF, &idx[k],
-                                           sizeof(idx[k])) == 0 &&
-                                tp_connect_within(bfd, ai->ai_addr, ai->ai_addrlen,
-                                                  DS4_TP_DIAL_ADDRESS_MS)) {
-                                char name[IF_NAMESIZE] = "";
-                                freeaddrinfo(res);
-                                TP_SAY(said_as, "control channel to the leader at %s from %s\n",
-                                       host, if_indextoname(idx[k], name) ? name : "?");
-                                return bfd;
-                            }
-#endif
-                            last_errno = errno;
-                            close(bfd);
+                        if (ai_refused || short_circuit) continue;
+                        if (has_refused && probed_refused &&
+                            tp_dial_same_target(&refused_addr, refused_len, refused_if,
+                                                ai->ai_addr, ai->ai_addrlen, 0u)) {
+                            continue;
+                        }
+                        int fd = tp_dial_one(ai->ai_addr, ai->ai_addrlen, 0u,
+                                             DS4_TP_DIAL_ADDRESS_MS, &last_errno);
+                        probed_refused = false;
+                        if (fd >= 0) {
+                            freeaddrinfo(res);
+                            tp_dial_log(said_as, host, 0u, ai->ai_family);
+                            return fd;
+                        }
+                        if (last_errno == ECONNREFUSED && !has_refused &&
+                            ai->ai_addrlen <= sizeof(refused_addr)) {
+                            memcpy(&refused_addr, ai->ai_addr, ai->ai_addrlen);
+                            refused_len = ai->ai_addrlen;
+                            refused_if = 0u;
+                            snprintf(refused_host, sizeof(refused_host), "%s", host);
+                            has_refused = true;
+                            refused_is_prefer = false;
+                            probed_refused = true;
+                            if (!allow_fallback) short_circuit = true;
                         }
                     }
-                    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-                    if (fd < 0) continue;
-                    if (tp_connect_within(fd, ai->ai_addr, ai->ai_addrlen,
-                                          DS4_TP_DIAL_ADDRESS_MS)) {
-                        freeaddrinfo(res);
-                        TP_SAY(said_as, "control channel to the leader at %s\n", host);
-                        return fd;
-                    }
-                    last_errno = errno;
-                    close(fd);
                 }
+                freeaddrinfo(res);
             }
-            freeaddrinfo(res);
         }
+next_attempt:
         if (attempts++ % 50 == 0) {
             TP_SAY(said_as, "connecting to %s:%d ... (%s)\n", list, port,
                    !resolved ? gai_strerror(gai) :
@@ -1010,6 +1151,12 @@ static const char *const tp_split_switches[] = {
     "DS4_HY4_GATE_RIDE=0",
     "DS4_HY4_TOPK_RADIX=0",
     [47] = NULL,
+    "DS4_ERGO_TP_ATTN_SPLIT=0",
+    "DS4_ERGO_TP_FFN_SPLIT=0",
+    "DS4_ERGO_TP_VOCAB_SPLIT",
+    "DS4_ERGO_TP_BIG_GATE_BF16=0",
+    "DS4_ERGO_TP_PREFILL_HALVES=0",
+    "DS4_ERGO_TP_PREFILL_HALVES_SMALL",
 };
 
 _Static_assert(sizeof(tp_split_switches) / sizeof(*tp_split_switches) <= 62,
@@ -1107,46 +1254,10 @@ int ds4_tp_prefill_rows_shares(uint32_t shares[DS4_TP_SHARE_SLOTS]) {
     return tp_parse_shares(getenv("DS4_TP_PREFILL_ROWS_SHARES"), shares, false);
 }
 
-static uint64_t tp_dense_cut(uint64_t blocks, uint64_t sum, uint64_t total, uint32_t k,
-                             uint32_t world, uint64_t previous) {
-    if (k == 0) return 0;
-    const uint64_t bias = (total - 1u) / 2u;
-    uint64_t c = total <= UINT32_MAX ? (blocks * sum + bias) / total :
-        (uint64_t)(((__uint128_t)blocks * sum + bias) / total);
-    if (blocks >= world) {
-        if (c <= previous) c = previous + 1u;
-        if (c > blocks - (world - k)) c = blocks - (world - k);
-    }
-    return c;
-}
-
 void ds4_tp_dense_range(const uint32_t shares[DS4_TP_SHARE_SLOTS], uint32_t rank,
                         uint32_t world, uint32_t units, uint32_t align,
                         uint32_t *first, uint32_t *count) {
-    if (align == 0) align = 1;
-    if (world == 0 || world > DS4_TP_SHARE_SLOTS || rank >= world) { *first = 0; *count = 0; return; }
-    const uint64_t blocks = units / align;
-    uint64_t total = 0;
-    for (uint32_t r = 0; shares && r < world; r++) total += shares[r];
-    uint64_t lo, hi;
-    if (total == 0) {
-        const uint64_t per = blocks / world * align;
-        lo = (uint64_t)rank * per;
-        hi = rank + 1u == world ? units : lo + per;
-    } else {
-        uint64_t before = 0, previous = 0;
-        for (uint32_t r = 0; r < rank; r++) {
-            before += shares[r];
-            if (blocks >= world)
-                previous = tp_dense_cut(blocks, before, total, r + 1u, world, previous);
-        }
-        if (blocks < world) previous = tp_dense_cut(blocks, before, total, rank, world, 0);
-        lo = previous * align;
-        hi = rank + 1u == world ? units :
-             tp_dense_cut(blocks, before + shares[rank], total, rank + 1u, world, previous) * align;
-    }
-    *first = (uint32_t)lo;
-    *count = (uint32_t)(hi - lo);
+    ds4_tp_dense_range_inline(shares, rank, world, units, align, first, count);
 }
 
 static int tp_parse_shares(const char *s, uint32_t shares[DS4_TP_SHARE_SLOTS], bool zero_ok) {
@@ -2632,9 +2743,9 @@ static int tp_rdma_register_and_exchange(ds4_tp *tp, ds4_tp_rdma *r, char *err, 
         tp_set_err(err, errlen, "tp rdma: modify RTS: %s", strerror(errno));
         return 0;
     }
-    if (tp_gate_max_bytes(tp) > 2ull * DS4_TP_RDMA_MAX_MSG) {
+    if (tp_gate_max_bytes(tp) > 4ull * DS4_TP_RDMA_MAX_MSG) {
         tp_set_err(err, errlen,
-                   "tp rdma: gate vector %llu bytes exceeds twice the driver's "
+                   "tp rdma: gate vector %llu bytes exceeds four times the driver's "
                    "%u message limit",
                    (unsigned long long)tp_gate_max_bytes(tp), DS4_TP_RDMA_MAX_MSG);
         return 0;
@@ -2695,6 +2806,24 @@ static bool tp_layout_has_select(const ds4_tp *tp) {
     return false;
 }
 
+static bool tp_slot_in_decode_schedule(const ds4_tp *tp, uint32_t slot) {
+    if (slot >= tp->n_slots) return false;
+    bool masked = false;
+    for (uint32_t word = 0; word < DS4_TP_GATE_MASK_WORDS; word++)
+        if (tp->gate_slot_mask[word]) masked = true;
+    if (masked) {
+        const uint32_t word = slot / 64u;
+        return word < DS4_TP_GATE_MASK_WORDS &&
+               ((tp->gate_slot_mask[word] >> (slot % 64u)) & 1ull) != 0ull;
+    }
+    if (tp->gates_per_token == 0) return true;
+    if (tp->gate_slot_step == 0) return slot == tp->gate_slot_start;
+    if (slot < tp->gate_slot_start) return false;
+    const uint32_t delta = slot - tp->gate_slot_start;
+    return (delta % tp->gate_slot_step) == 0u &&
+           (delta / tp->gate_slot_step) < tp->gates_per_token;
+}
+
 static bool tp_link_carries(const ds4_tp *link, uint32_t gate) {
     if (gate != DS4_TP_GATE_SELECT) return true;
     return link->self_rank == 0 || link->peer_rank == 0;
@@ -2712,6 +2841,7 @@ static uint64_t tp_next_carried(const ds4_tp *link, uint64_t seq) {
 
 static int tp_rdma_drain_cq(ds4_tp *tp) {
     ds4_tp_rdma *r = &tp->rdma;
+    if (!r->cq) return 0;
     struct ibv_wc wc[16];
     int n = ibv_poll_cq(r->cq, 16, wc);
     if (n < 0) return 0;
@@ -2773,12 +2903,20 @@ typedef struct {
     uint64_t row, unit, msg;
 } tp_block_wire;
 
-static tp_block_wire tp_rdma_block_wire(const ds4_tp *tp, uint32_t slot) {
+static uint32_t tp_rdma_block_rows_at(const ds4_tp_rdma *r, uint32_t index) {
+    return r->block_has_slot_rows ? r->block_slot_rows[index] : r->block_rows;
+}
+
+static tp_block_wire tp_rdma_block_wire_for(const ds4_tp *tp, uint32_t slot, uint32_t slot_rows) {
     const uint64_t row = ds4_tp_gate_row_bytes(tp, slot);
-    const uint64_t whole = tp->rdma.block_rows * row;
+    const uint64_t whole = slot_rows * row;
     if (tp->rdma.block_rows_form == DS4_TP_BLOCK_WHOLE_ROWS && whole <= tp_gate_msg(tp))
         return (tp_block_wire){row, whole, whole};
     return (tp_block_wire){row, row, DS4_TP_RDMA_MAX_MSG};
+}
+
+static tp_block_wire __attribute__((unused)) tp_rdma_block_wire(const ds4_tp *tp, uint32_t slot) {
+    return tp_rdma_block_wire_for(tp, slot, tp->rdma.block_rows);
 }
 
 static uint32_t tp_rdma_block_messages(tp_block_wire wire, uint32_t rows) {
@@ -2800,10 +2938,11 @@ static int tp_rdma_block_is_next(ds4_tp_rdma *r, uint32_t bslot) {
 static int tp_rdma_block_post_index(ds4_tp *tp, uint32_t index) {
     ds4_tp_rdma *r = &tp->rdma;
     const uint32_t layer = r->block_slots[index];
-    const tp_block_wire wire = tp_rdma_block_wire(tp, layer);
-    const uint64_t bytes = r->block_rows * wire.row;
-    const uint32_t n = tp_rdma_block_messages(wire, r->block_rows);
-    if (n == 0 || tp_rdma_block_frames(wire, r->block_rows) > r->recv_depth ||
+    const uint32_t srows = tp_rdma_block_rows_at(r, index);
+    const tp_block_wire wire = tp_rdma_block_wire_for(tp, layer, srows);
+    const uint64_t bytes = srows * wire.row;
+    const uint32_t n = tp_rdma_block_messages(wire, srows);
+    if (n == 0 || tp_rdma_block_frames(wire, srows) > r->recv_depth ||
         !tp_rdma_ensure_work_requests(r)) return 0;
     struct ibv_sge *sge = r->win_sge;
     struct ibv_recv_wr *wr = r->win_rwr;
@@ -2863,26 +3002,41 @@ static int tp_rdma_block_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t
                                             uint32_t rows) {
     ds4_tp_rdma *r = &tp->rdma;
     if (!r->block_active) return 0;
-    const tp_block_wire wire = tp_rdma_block_wire(tp, layer);
-    if (rows != 0 && rows * wire.row % wire.unit != 0) {
-        fprintf(stderr, "ds4-tp: verify-block gate carries rows %u..%u of slot %u in a window armed "
-                        "for whole rows (%u a gate): a block that sends row ranges says so where it begins\n",
-                row0, row0 + rows, layer, r->block_rows);
-        return 0;
-    }
     const bool first = row0 == 0;
-    const bool in_order = r->block_active && rows != 0 && row0 + rows <= r->block_rows &&
-        (first ? (r->block_range_sent == r->block_rows && tp_rdma_block_is_next(r, layer))
-               : (r->block_posted != 0 && r->block_slots[r->block_current] == layer &&
-                  r->block_range_sent == row0));
+    uint32_t target_rows = r->block_current_rows;
+    bool in_order = false;
+    if (rows != 0) {
+        if (first) {
+            if (r->block_range_sent == r->block_current_rows &&
+                r->block_posted != 0 && r->block_posted <= r->block_layers &&
+                r->block_slots[r->block_posted - 1u] == layer) {
+                target_rows = tp_rdma_block_rows_at(r, r->block_posted - 1u);
+                in_order = row0 + rows <= target_rows;
+            }
+        } else {
+            in_order = r->block_posted != 0 && r->block_slots[r->block_current] == layer &&
+                       r->block_range_sent == row0 && row0 + rows <= target_rows;
+        }
+    }
     if (!in_order) {
         fprintf(stderr, "ds4-tp: verify-block gate out of order (slot %u rows %u..%u, posted %u/%u rows %u, sent %u)\n",
-                layer, row0, row0 + rows, r->block_posted, r->block_layers, r->block_rows,
+                layer, row0, row0 + rows, r->block_posted, r->block_layers, target_rows ? target_rows : r->block_rows,
                 r->block_range_sent);
         return 0;
     }
+    const tp_block_wire wire = tp_rdma_block_wire_for(tp, layer, target_rows);
+    if (rows * wire.row % wire.unit != 0) {
+        fprintf(stderr, "ds4-tp: verify-block gate carries rows %u..%u of slot %u in a window armed "
+                        "for whole rows (%u a gate): a block that sends row ranges says so where it begins\n",
+                row0, row0 + rows, layer, target_rows);
+        return 0;
+    }
+    if (first) {
+        (void)tp_rdma_block_is_next(r, layer);
+        r->block_current_rows = target_rows;
+        r->block_range_sent = 0;
+    }
     const uint32_t index = r->block_current;
-    if (first) r->block_range_sent = 0;
     const bool prof = ds4_tp_profile_enabled() != 0;
     const double tp0 = prof ? tp_now_ms() : 0.0;
     pthread_mutex_lock(&r->post_lock);
@@ -2926,7 +3080,7 @@ static int tp_rdma_block_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t
         }
     }
     if (ok) r->block_range_sent = row0 + rows;
-    if (ok && row0 + rows == r->block_rows) r->block_sent++;
+    if (ok && row0 + rows == r->block_current_rows) r->block_sent++;
     pthread_mutex_unlock(&r->post_lock);
     const double tp2 = prof ? tp_now_ms() : 0.0;
     const uint64_t want = r->block_current_base + tp_rdma_block_messages(wire, row0 + rows);
@@ -2952,7 +3106,7 @@ static int tp_rdma_block_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t
         ds4_tp_profile_note(DS4_TP_PROF_BLOCK_POST_RECV, tp1 - tp0);
         ds4_tp_profile_note(DS4_TP_PROF_BLOCK_POST_SEND, tp2 - tp1);
         ds4_tp_profile_note(DS4_TP_PROF_BLOCK_PEER_WAIT, wait);
-        if (row0 + rows == r->block_rows) tp_slot_wait_note(layer, index, r->block_layers, 1u, wait);
+        if (row0 + rows == r->block_current_rows) tp_slot_wait_note(layer, index, r->block_layers, 1u, wait);
     }
     return ok;
 }
@@ -2961,19 +3115,22 @@ static ds4_tp *tp_leader_link(ds4_tp *tp, uint32_t k);
 
 static int tp_rdma_link_batch_send_rows(ds4_tp *tp, uint32_t layer, uint32_t rows) {
     ds4_tp_rdma *r = &tp->rdma;
-    if (!r->block_active || rows != r->block_rows || !tp_rdma_block_is_next(r, layer)) {
+    const uint32_t want_rows = r->block_posted && r->block_posted <= r->block_layers
+        ? tp_rdma_block_rows_at(r, r->block_posted - 1u) : r->block_rows;
+    if (!r->block_active || rows != want_rows || !tp_rdma_block_is_next(r, layer)) {
         fprintf(stderr, "ds4-tp: verify-block gate out of order (slot %u rows %u, posted %u/%u rows %u)\n",
-                layer, rows, r->block_posted, r->block_layers, r->block_rows);
+                layer, rows, r->block_posted, r->block_layers, want_rows);
         return 0;
     }
     const uint32_t index = r->block_current;
+    r->block_current_rows = want_rows;
     const bool prof = ds4_tp_profile_enabled() != 0;
     const double tp0 = prof ? tp_now_ms() : 0.0;
     pthread_mutex_lock(&r->post_lock);
     int ok = 1;
     if (index + 1u < r->block_layers) ok = tp_rdma_block_post_index(tp, index + 1u);
     const double tp1 = prof ? tp_now_ms() : 0.0;
-    const tp_block_wire wire = tp_rdma_block_wire(tp, layer);
+    const tp_block_wire wire = tp_rdma_block_wire_for(tp, layer, rows);
     const uint32_t n = tp_rdma_block_messages(wire, rows);
     if (ok) {
         struct ibv_sge *sge = r->win_sge + r->recv_depth / 2u;
@@ -3020,9 +3177,12 @@ static int tp_rdma_link_batch_send_rows(ds4_tp *tp, uint32_t layer, uint32_t row
 
 static int tp_rdma_link_batch_wait_rows(ds4_tp *tp, uint32_t layer, uint32_t rows) {
     ds4_tp_rdma *r = &tp->rdma;
-    if (!r->block_active || rows != r->block_rows ||
+    const uint32_t want_rows = r->block_current < r->block_layers
+        ? tp_rdma_block_rows_at(r, r->block_current) : r->block_rows;
+    if (!r->block_active || rows != want_rows ||
         r->block_current >= r->block_layers || r->block_slots[r->block_current] != layer) return 0;
-    const uint64_t want = r->block_current_base + tp_rdma_block_messages(tp_rdma_block_wire(tp, layer), rows);
+    const uint64_t want = r->block_current_base +
+        tp_rdma_block_messages(tp_rdma_block_wire_for(tp, layer, rows), rows);
     const double tw0 = ds4_tp_profile_enabled() ? tp_now_ms() : 0.0;
     double deadline = 0.0;
     uint32_t peer_poll = 0;
@@ -3056,12 +3216,12 @@ static int tp_rdma_post_gate_recv(ds4_tp *tp, uint64_t seq) {
     const uint32_t slot = tp_gate_slot(tp, seq);
     const uint64_t bytes = ds4_tp_gate_row_bytes(tp, slot);
     const uintptr_t base = (uintptr_t)(tp->slab + tp->in_off + tp_data_slot_offset(tp, slot));
-    struct ibv_sge sge[2];
-    struct ibv_recv_wr wr[2];
+    struct ibv_sge sge[4];
+    struct ibv_recv_wr wr[4];
     memset(wr, 0, sizeof(wr));
     const uint64_t msg = tp_gate_msg(tp);
     uint32_t count = 0;
-    for (uint64_t off = 0; off < bytes; count++) {
+    for (uint64_t off = 0; off < bytes && count < 4u; count++) {
         const uint64_t len = bytes - off > msg ? msg : bytes - off;
         const int last = off + len == bytes;
         sge[count].addr = base + off;
@@ -3072,6 +3232,11 @@ static int tp_rdma_post_gate_recv(ds4_tp *tp, uint64_t seq) {
         wr[count].num_sge = 1;
         if (count != 0) wr[count - 1u].next = &wr[count];
         off += len;
+    }
+    if (count == 0u || (uint64_t)count * msg < bytes) {
+        fprintf(stderr, "ds4-tp: rdma post_recv(seq %llu): gate %llu exceeds 4 messages of %llu\n",
+                (unsigned long long)seq, (unsigned long long)bytes, (unsigned long long)msg);
+        return 0;
     }
     struct ibv_recv_wr *bad = NULL;
     if (ibv_post_recv(r->qp, wr, &bad) != 0) {
@@ -3119,12 +3284,12 @@ static int tp_rdma_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint
         if (ok) ok = tp_rdma_decode_window_barrier(tp);
         if (ok) r->recv_window_active = true;
     }
-    struct ibv_sge send_sge[2];
-    struct ibv_send_wr send_wr[2];
+    struct ibv_sge send_sge[4];
+    struct ibv_send_wr send_wr[4];
     memset(send_wr, 0, sizeof(send_wr));
     const uint64_t msg = tp_gate_msg(tp);
     uint32_t send_count = 0;
-    for (uint64_t off = 0; ok && off < bytes; send_count++) {
+    for (uint64_t off = 0; ok && off < bytes && send_count < 4u; send_count++) {
         const uint64_t len = bytes - off > msg ? msg : bytes - off;
         send_sge[send_count].addr = send_base + off;
         send_sge[send_count].length = (uint32_t)len;
@@ -3137,6 +3302,7 @@ static int tp_rdma_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint
         if (send_count != 0) send_wr[send_count - 1u].next = &send_wr[send_count];
         off += len;
     }
+    if (ok && (send_count == 0u || (uint64_t)send_count * msg < bytes)) ok = 0;
     if (ok) {
         struct ibv_send_wr *bad = NULL;
         ok = ibv_post_send(r->qp, send_wr, &bad) == 0;
@@ -3223,13 +3389,13 @@ static int tp_rdma_link_send_vec(ds4_tp *p, uint32_t layer, uint32_t gate, uint6
     const uint64_t bytes = ds4_tp_gate_row_bytes(p, slot);
     const uintptr_t send_base = (uintptr_t)(p->slab + p->out_off + tp_data_slot_offset(p, slot));
     pthread_mutex_lock(&r->post_lock);
-    struct ibv_sge send_sge[2];
-    struct ibv_send_wr send_wr[2];
+    struct ibv_sge send_sge[4];
+    struct ibv_send_wr send_wr[4];
     memset(send_wr, 0, sizeof(send_wr));
     const uint64_t msg = tp_gate_msg(p);
     uint32_t send_count = 0;
     int ok = 1;
-    for (uint64_t off = 0; off < bytes; send_count++) {
+    for (uint64_t off = 0; off < bytes && send_count < 4u; send_count++) {
         const uint64_t len = bytes - off > msg ? msg : bytes - off;
         send_sge[send_count].addr = send_base + off;
         send_sge[send_count].length = (uint32_t)len;
@@ -3242,7 +3408,7 @@ static int tp_rdma_link_send_vec(ds4_tp *p, uint32_t layer, uint32_t gate, uint6
         if (send_count != 0) send_wr[send_count - 1u].next = &send_wr[send_count];
         off += len;
     }
-    if (send_count > 2u) ok = 0;
+    if (send_count == 0u || (uint64_t)send_count * msg < bytes) ok = 0;
     if (ok) {
         struct ibv_send_wr *bad = NULL;
         ok = ibv_post_send(r->qp, send_wr, &bad) == 0;
@@ -3306,8 +3472,8 @@ static int tp_rdma_drain_decode_window(ds4_tp *tp) {
     if (!r->recv_window_active) return 1;
 
     const uint64_t msg = tp_gate_msg(tp);
-    struct ibv_sge sge[DS4_TP_RDMA_RECV_WINDOW * 2u];
-    struct ibv_send_wr wr[DS4_TP_RDMA_RECV_WINDOW * 2u];
+    struct ibv_sge sge[DS4_TP_RDMA_RECV_WINDOW * 4u];
+    struct ibv_send_wr wr[DS4_TP_RDMA_RECV_WINDOW * 4u];
     memset(wr, 0, sizeof(wr));
     uint8_t *scratch = tp->slab + tp->batch_out_off;
     uint32_t wi = 0;
@@ -3319,6 +3485,7 @@ static int tp_rdma_drain_decode_window(ds4_tp *tp) {
             bytes = ds4_tp_gate_row_bytes(tp, tp_gate_slot(tp, seq));
         }
         for (uint64_t off = 0; off < bytes; ) {
+            if (wi >= DS4_TP_RDMA_RECV_WINDOW * 4u) return 0;
             const uint64_t len = bytes - off > msg ? msg : bytes - off;
             sge[wi] = (struct ibv_sge) {
                 .addr = (uintptr_t)(scratch + off),
@@ -3352,9 +3519,9 @@ static int tp_rdma_drain_decode_window(ds4_tp *tp) {
     const double deadline = tp_now_sec() + (double)wait_ms / 1000.0;
     uint32_t peer_poll = 0;
     while (recv_done < nwr || send_done < nwr || r->send_outstanding) {
-        struct ibv_wc wc[DS4_TP_RDMA_RECV_WINDOW * 2u + 1u];
+        struct ibv_wc wc[DS4_TP_RDMA_RECV_WINDOW * 4u + 1u];
         int n = ibv_poll_cq(r->cq,
-                           (int)(DS4_TP_RDMA_RECV_WINDOW * 2u + 1u), wc);
+                           (int)(DS4_TP_RDMA_RECV_WINDOW * 4u + 1u), wc);
         if (n < 0) {
             pthread_mutex_unlock(&r->post_lock);
             return 0;
@@ -3495,11 +3662,16 @@ int ds4_tp_agree_min_u32(ds4_tp *tp, uint32_t *value) {
 
 static int tp_rdma_verify_window_barrier(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
                                          uint32_t n_slots) {
-    uint32_t framing = tp_rdma_block_messages(tp_rdma_block_wire(tp, slots[0]), rows);
-    if (tp->ffn_bytes) {
+    const ds4_tp_rdma *r = &tp->rdma;
+    const uint32_t srows0 = tp_rdma_block_rows_at(r, 0);
+    uint32_t framing = tp_rdma_block_messages(tp_rdma_block_wire_for(tp, slots[0], srows0), srows0);
+    if (tp->ffn_bytes || r->block_has_slot_rows) {
         for (uint32_t i = 0; i < n_slots; i++) {
-            const tp_block_wire wire = tp_rdma_block_wire(tp, slots[i]);
+            const uint32_t sr = tp_rdma_block_rows_at(r, i);
+            const tp_block_wire wire = tp_rdma_block_wire_for(tp, slots[i], sr);
             framing = (framing ^ slots[i]) * UINT32_C(16777619);
+            if (r->block_has_slot_rows)
+                framing = (framing ^ sr) * UINT32_C(16777619);
             framing = (framing ^ (uint32_t)wire.unit) * UINT32_C(16777619);
             framing = (framing ^ (uint32_t)wire.msg) * UINT32_C(16777619);
         }
@@ -4043,6 +4215,10 @@ static void tp_rdma_close_cable(ds4_tp_rdma *r) {
     free(r->block_slots);
     r->block_slots = NULL;
     r->block_slots_cap = 0;
+    free(r->block_slot_rows);
+    r->block_slot_rows = NULL;
+    r->block_slot_rows_cap = 0;
+    r->block_has_slot_rows = false;
     if (r->qp) r->api.destroy_qp(r->qp);
     if (r->mr) r->api.dereg_mr(r->mr);
     if (r->cq) r->api.destroy_cq(r->cq);
@@ -4360,7 +4536,8 @@ static int tp_hello_exchange(ds4_tp *tp, const ds4_tp_identity *id,
     tp->n_embd = id->n_embd;
     tp->vec_bytes = (uint64_t)id->n_embd * sizeof(float);
     tp->compact_dim = ds4_hy4_tp_exact_dim(id->model_id);
-    tp->ffn_bytes = tp->compact_dim ? ds4_moe_exact_compact_row_bytes(tp->compact_dim) : 0;
+    tp->ffn_bytes = tp->compact_dim ? ds4_moe_exact_compact_row_bytes(tp->compact_dim)
+                  : ds4_ergo_tp_ffn_row_bytes(id->model_id, id->n_embd, tp->world);
     tp->n_slots = n_slots;
     tp->gate_slot_start = id->gate_slot_start;
     tp->gate_slot_step = id->gate_slot_step;
@@ -4454,8 +4631,8 @@ int ds4_tp_big_gate_exchange_sizes(ds4_tp *tp, uint32_t layer, uint64_t seq,
                                    const void *out, uint64_t bytes,
                                    void *in, uint64_t in_bytes);
 #ifdef DS4_TP_HAVE_VERBS
-static int tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
-                                     uint32_t n_slots, uint32_t rows_form);
+static int __attribute__((unused)) tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
+                                                             uint32_t n_slots, uint32_t rows_form);
 #endif
 
 static bool tp_mesh_wanted(const ds4_tp *tp) {
@@ -5078,7 +5255,22 @@ static int tp_mesh_xfer(ds4_tp *tp, const ds4_tp_gate_header hs[8], const void *
     return ok;
 }
 
-typedef enum { TP_PAYLOAD_F32, TP_PAYLOAD_I64, TP_PAYLOAD_HY4_EXACT } tp_payload;
+typedef enum { TP_PAYLOAD_F32, TP_PAYLOAD_I64, TP_PAYLOAD_HY4_EXACT, TP_PAYLOAD_BF16 } tp_payload;
+
+static float tp_bf16_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static uint16_t tp_f32_to_bf16_rne(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    if ((x & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((x >> 16) | 0x0040u);
+    const uint32_t lsb = (x >> 16) & 1u;
+    return (uint16_t)((x + 0x7FFFu + lsb) >> 16);
+}
 
 static tp_payload tp_gate_payload(const ds4_tp *tp, uint32_t gate) {
     if (tp->compact_dim && gate == DS4_TP_GATE_FFN) return TP_PAYLOAD_HY4_EXACT;
@@ -5106,6 +5298,11 @@ static void tp_payload_add(const ds4_tp *tp, void *dst, const void *a, const voi
         int64_t *d = dst;
         const int64_t *x = a, *y = b;
         for (uint64_t i = 0; i < bytes / sizeof(*d); i++) d[i] = x[i] + y[i];
+    } else if (payload == TP_PAYLOAD_BF16) {
+        uint16_t *d = dst;
+        const uint16_t *x = a, *y = b;
+        for (uint64_t i = 0; i < bytes / sizeof(*d); i++)
+            d[i] = tp_f32_to_bf16_rne(tp_bf16_to_f32(x[i]) + tp_bf16_to_f32(y[i]));
     } else {
         float *d = dst;
         const float *x = a, *y = b;
@@ -5115,6 +5312,16 @@ static void tp_payload_add(const ds4_tp *tp, void *dst, const void *a, const voi
 
 static void tp_mesh_ordered_add(const ds4_tp *tp, void *dst, const void *const parts[8], uint32_t W,
                                  uint64_t bytes, tp_payload payload) {
+    if (payload == TP_PAYLOAD_BF16) {
+        uint16_t *d = dst;
+        const uint64_t n = bytes / sizeof(*d);
+        for (uint64_t i = 0; i < n; i++) {
+            float acc = tp_bf16_to_f32(((const uint16_t *)parts[0])[i]);
+            for (uint32_t r = 1; r < W; r++) acc += tp_bf16_to_f32(((const uint16_t *)parts[r])[i]);
+            d[i] = tp_f32_to_bf16_rne(acc);
+        }
+        return;
+    }
     if (dst != parts[0]) memcpy(dst, parts[0], (size_t)bytes);
     for (uint32_t r = 1; r < W; r++) tp_payload_add(tp, dst, dst, parts[r], bytes, payload);
 }
@@ -5553,7 +5760,8 @@ int ds4_tp_big_gate_route(ds4_tp *tp, uint32_t layer, uint64_t seq, const void *
         ok = ds4_tp_big_gate_select(tp, layer, seq, out, in, bytes);
     } else if (ds4_tp_mesh(tp) && (shape & 0x0fu) == DS4_TP_BIG_SHAPE_REDUCE) {
         const tp_payload payload = compact ? TP_PAYLOAD_HY4_EXACT :
-            (shape & DS4_TP_BIG_SHAPE_I64) ? TP_PAYLOAD_I64 : TP_PAYLOAD_F32;
+            (shape & DS4_TP_BIG_SHAPE_I64) ? TP_PAYLOAD_I64 :
+            (shape & DS4_TP_BIG_SHAPE_BF16) ? TP_PAYLOAD_BF16 : TP_PAYLOAD_F32;
         ok = tp_big_gate_allreduce(tp, layer, seq, (void *)out, in, bytes, payload);
     } else if (ds4_tp_mesh(tp)) {
         ok = ds4_tp_big_gate_allgather(tp, layer, seq, out, in, bytes / (uint32_t)ds4_tp_world(tp));
@@ -5828,7 +6036,7 @@ int ds4_tp_create(
     int rdma_ok = 0;
 #ifdef DS4_TP_HAVE_VERBS
     if (opt->transport != DS4_TP_TRANSPORT_TCP &&
-        (uint64_t)id->n_embd * sizeof(float) <= 2ull * DS4_TP_RDMA_MAX_MSG)
+        (uint64_t)id->n_embd * sizeof(float) <= 4ull * DS4_TP_RDMA_MAX_MSG)
         rdma_ok = tp_rdma_probe(&tp->rdma.api);
 #ifndef __linux__
     if (rdma_ok) {
@@ -6497,6 +6705,7 @@ static bool tp_link_can_rehome(const ds4_tp *link) {
 static int tp_link_rehome_leader(ds4_tp *root, ds4_tp *link) {
     const int lfd = root ? root->reconnect_lfd : -1;
     if (lfd < 0 || !link || link->peer_rank < 1 || link->peer_rank >= 8) return 0;
+    if (tp_stop_requested(root) || tp_stop_requested(link)) return 0;
     const uint32_t world = root->world ? root->world : 2u;
     int new_ctrl = root->pending_reconnect_ctrl[link->peer_rank];
     int new_data = root->pending_reconnect_data[link->peer_rank];
@@ -6507,8 +6716,9 @@ static int tp_link_rehome_leader(ds4_tp *root, ds4_tp *link) {
     memset(tok, 0, sizeof(tok));
     const double deadline = tp_now_sec() + 16.0;
     char err[256] = "";
-    while ((new_ctrl < 0 || new_data < 0) && tp_now_sec() < deadline) {
-        const int fd = tp_accept_within(lfd, 1);
+    while ((new_ctrl < 0 || new_data < 0) && tp_now_sec() < deadline &&
+           !tp_stop_requested(root) && !tp_stop_requested(link)) {
+        const int fd = tp_accept_within_ms(lfd, 200);
         if (fd < 0) continue;
         tp_socket_set_io_timeout(fd, 3000);
         ds4_tp_reconnect_hello theirs;
@@ -6711,8 +6921,9 @@ int ds4_tp_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint64_t seq
 }
 
 #ifdef DS4_TP_HAVE_VERBS
-static int tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
-                                     uint32_t n_slots, uint32_t rows_form) {
+static int tp_batch_block_begin_rdma_rows(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
+                                          const uint32_t *slot_rows, uint32_t n_slots,
+                                          uint32_t rows_form) {
     ds4_tp_rdma *r = &tp->rdma;
     if (rows == 0 || rows > DS4_TP_BATCH_MAX_ROWS || n_slots == 0 || r->block_active ||
         n_slots > tp->n_slots) {
@@ -6728,6 +6939,11 @@ static int tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *
                     slots[i], tp->n_slots);
             return 0;
         }
+        if (slot_rows && (slot_rows[i] == 0 || slot_rows[i] > DS4_TP_BATCH_MAX_ROWS)) {
+            fprintf(stderr, "ds4-tp: a verify window's gate %u asks for %u rows\n",
+                    slots[i], slot_rows[i]);
+            return 0;
+        }
     }
     if (r->block_slots_cap < n_slots) {
         uint32_t *grown = realloc(r->block_slots, (size_t)n_slots * sizeof(*grown));
@@ -6735,19 +6951,28 @@ static int tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *
         r->block_slots = grown;
         r->block_slots_cap = n_slots;
     }
+    if (slot_rows && r->block_slot_rows_cap < n_slots) {
+        uint32_t *grown = realloc(r->block_slot_rows, (size_t)n_slots * sizeof(*grown));
+        if (!grown) return 0;
+        r->block_slot_rows = grown;
+        r->block_slot_rows_cap = n_slots;
+    }
     if (!tp_rdma_drain_decode_window(tp)) {
         fprintf(stderr, "ds4-tp: a verify window cannot arm: the decode window did not drain\n");
         return 0;
     }
     pthread_mutex_lock(&r->post_lock);
     memcpy(r->block_slots, slots, (size_t)n_slots * sizeof(*slots));
+    r->block_has_slot_rows = slot_rows != NULL;
+    if (slot_rows) memcpy(r->block_slot_rows, slot_rows, (size_t)n_slots * sizeof(*slot_rows));
     r->block_active = true;
     r->block_rows = rows;
     r->block_rows_form = rows_form;
     r->block_last_messages = 0;
     r->block_posted_messages = 0;
     r->block_current_base = 0;
-    r->block_range_sent = rows;
+    r->block_current_rows = 0;
+    r->block_range_sent = 0;
     r->block_layers = n_slots;
     r->block_posted = 0;
     r->block_sent = 0;
@@ -6765,10 +6990,13 @@ static int tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *
         r->block_active = false;
         return 0;
     }
-    if (getenv("DS4_TP_BIG_GATE_DEBUG"))
+    if (getenv("DS4_TP_BIG_GATE_DEBUG")) {
+        const uint32_t srows0 = tp_rdma_block_rows_at(r, 0);
         fprintf(stderr, "ds4-tp: verify window armed: %u rows x %u gates from slot %u, "
                         "%u messages for the first gate\n",
-                rows, n_slots, slots[0], tp_rdma_block_messages(tp_rdma_block_wire(tp, slots[0]), rows));
+                rows, n_slots, slots[0],
+                tp_rdma_block_messages(tp_rdma_block_wire_for(tp, slots[0], srows0), srows0));
+    }
     {
         static int said;
         if (!said) {
@@ -6780,31 +7008,45 @@ static int tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *
     }
     return 1;
 }
+
+static int __attribute__((unused)) tp_batch_block_begin_rdma(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
+                                                             uint32_t n_slots, uint32_t rows_form) {
+    return tp_batch_block_begin_rdma_rows(tp, rows, slots, NULL, n_slots, rows_form);
+}
 #endif
 
 static int tp_batch_block_begin_links(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
-                                      uint32_t n_slots, uint32_t rows_form);
+                                      const uint32_t *slot_rows, uint32_t n_slots,
+                                      uint32_t rows_form);
 
-int ds4_tp_batch_block_begin(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
-                             uint32_t n_slots, uint32_t rows_form) {
+int ds4_tp_batch_block_begin_slot_rows(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
+                                       const uint32_t *slot_rows, uint32_t n_slots,
+                                       uint32_t rows_form) {
     if (!tp) return 0;
     if (ds4_tp_failed(tp)) {
         fprintf(stderr, "ds4-tp: a verify window cannot arm: the tensor-parallel world "
                         "has already failed\n");
         return 0;
     }
-    if (tp_batch_block_begin_links(tp, rows, slots, n_slots, rows_form)) return 1;
+    if (tp_batch_block_begin_links(tp, rows, slots, slot_rows, n_slots, rows_form)) return 1;
     ds4_tp_mark_failed(tp);
     return 0;
 }
 
+int ds4_tp_batch_block_begin(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
+                             uint32_t n_slots, uint32_t rows_form) {
+    return ds4_tp_batch_block_begin_slot_rows(tp, rows, slots, NULL, n_slots, rows_form);
+}
+
 static int tp_batch_block_begin_links(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
-                                      uint32_t n_slots, uint32_t rows_form) {
+                                      const uint32_t *slot_rows, uint32_t n_slots,
+                                      uint32_t rows_form) {
 #ifdef DS4_TP_HAVE_VERBS
     const uint32_t world = ds4_tp_world(tp);
     if (tp->mesh) {
         if (getenv("DS4_TP_DISABLE_VERIFY_WINDOW")) return 1;
         uint32_t kept[DS4_TP_GATE_MASK_WORDS * 64u];
+        uint32_t kept_rows[DS4_TP_GATE_MASK_WORDS * 64u];
         if (n_slots > DS4_TP_GATE_MASK_WORDS * 64u) return 0;
         int ok = 1;
         for (uint32_t p = 0; p < world && ok; p++) {
@@ -6813,10 +7055,14 @@ static int tp_batch_block_begin_links(ds4_tp *tp, uint32_t rows, const uint32_t 
             if (!link || !link->rdma_active || !tp_rdma_big_gate_capable(link)) continue;
             uint32_t nk = 0;
             for (uint32_t i = 0; i < n_slots; i++)
-                if (tp_link_carries(link, slots[i] % DS4_TP_GATES_PER_LAYER))
-                    kept[nk++] = slots[i];
+                if (tp_link_carries(link, slots[i] % DS4_TP_GATES_PER_LAYER)) {
+                    kept[nk] = slots[i];
+                    if (slot_rows) kept_rows[nk] = slot_rows[i];
+                    nk++;
+                }
             if (nk == 0) continue;
-            if (!tp_batch_block_begin_rdma(link, rows, kept, nk, rows_form)) {
+            if (!tp_batch_block_begin_rdma_rows(link, rows, kept, slot_rows ? kept_rows : NULL,
+                                                nk, rows_form)) {
                 fprintf(stderr, "ds4-tp: mesh verify window cannot arm the link from rank %d to rank %u\n",
                         tp->rank, p);
                 ok = 0;
@@ -6826,9 +7072,9 @@ static int tp_batch_block_begin_links(ds4_tp *tp, uint32_t rows, const uint32_t 
     }
     if (!tp->rdma_active || !tp_rdma_big_gate_capable(tp)) return 1;
     if (getenv("DS4_TP_DISABLE_VERIFY_WINDOW")) return 1;
-    return tp_batch_block_begin_rdma(tp, rows, slots, n_slots, rows_form);
+    return tp_batch_block_begin_rdma_rows(tp, rows, slots, slot_rows, n_slots, rows_form);
 #else
-    (void)tp; (void)rows; (void)slots; (void)n_slots; (void)rows_form;
+    (void)tp; (void)rows; (void)slots; (void)slot_rows; (void)n_slots; (void)rows_form;
     return 1;
 #endif
 }
@@ -6918,6 +7164,13 @@ int ds4_tp_batch_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t row0,
     ds4_tp_gate_header h = { DS4_TP_BATCH_MAGIC, (uint16_t)layer, field, lseq };
 #ifdef DS4_TP_HAVE_VERBS
     if (tp->rdma_active && tp_rdma_big_gate_capable(tp)) {
+        static bool warned_unblocked;
+        if (rows > 1u && tp_slot_in_decode_schedule(tp, layer) &&
+            !warned_unblocked && !getenv("DS4_TP_DISABLE_VERIFY_WINDOW")) {
+            warned_unblocked = true;
+            fprintf(stderr, "ds4-tp: rank %d ran a multi-row RDMA gate (%u rows, slot %u) without an armed verify window\n",
+                    tp->rank, rows, layer);
+        }
         if (!tp_write_full(tp->data_fd, &h, sizeof(h))) return 0;
         ds4_tp_gate_header ph;
         if (!tp_read_full(tp->data_fd, &ph, sizeof(ph))) return 0;
@@ -7645,9 +7898,13 @@ int ds4_tp_wait_command_status(ds4_tp *tp, uint64_t session_id, int *status,
                                const char *operation, char *err, size_t errlen) {
     uint32_t type = 0, bytes = 0;
     ds4_tp_command_ack ack;
-    if (!tp_read_frame_header(tp->control_fd, &type, &bytes) ||
-        type != DS4_TP_FRAME_COMMAND_ACK || bytes != sizeof(ack) ||
-        !tp_read_full(tp->control_fd, &ack, sizeof(ack))) {
+    const bool stopping = tp_stop_requested(tp);
+    if (stopping) tp_socket_set_io_timeout(tp->control_fd, 500);
+    const bool got = tp_read_frame_header(tp->control_fd, &type, &bytes) &&
+                     type == DS4_TP_FRAME_COMMAND_ACK && bytes == sizeof(ack) &&
+                     tp_read_full(tp->control_fd, &ack, sizeof(ack));
+    if (stopping) tp_socket_set_io_timeout(tp->control_fd, 0);
+    if (!got) {
         ds4_tp_mark_failed(tp);
         tp_set_err(err, errlen, "tp: worker failed during %s",
                    operation ? operation : "command");
@@ -7877,7 +8134,7 @@ static int tp_worker_read_header(ds4_tp *tp, uint32_t *type, uint32_t *bytes) {
 }
 
 static int tp_recv_command(ds4_tp *tp, ds4_tp_command *command, uint32_t max_native_items,
-                            ds4_tp_batch_item **wide_items, uint32_t *wide_cap,
+                            ds4_tp_batch_item **wide_items, uint32_t *wide_cap, bool stream_state,
                             char *err, size_t errlen) {
     memset(command, 0, sizeof(*command));
     command->type = DS4_TP_FRAME_ERROR;
@@ -7964,6 +8221,7 @@ static int tp_recv_command(ds4_tp *tp, ds4_tp_command *command, uint32_t max_nat
         memcpy(&command->session_id, payload, sizeof(command->session_id));
         memcpy(&n, payload + sizeof(command->session_id), sizeof(n));
         command->blob_bytes = n;
+        if (stream_state) break;
         command->blob = n ? malloc(n) : NULL;
         if (command->blob) ok = tp_read_state_bytes(tp->control_fd, command->blob, n);
         else ok = tp_skip_state_bytes(tp->control_fd, n);
@@ -8084,7 +8342,70 @@ static int tp_recv_command(ds4_tp *tp, ds4_tp_command *command, uint32_t max_nat
 
 int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
                         char *err, size_t errlen) {
-    return tp_recv_command(tp, command, DS4_TP_NATIVE_BATCH_MAX_ITEMS, NULL, NULL, err, errlen);
+    return tp_recv_command(tp, command, DS4_TP_NATIVE_BATCH_MAX_ITEMS, NULL, NULL, false, err, errlen);
+}
+
+typedef struct {
+    int fd;
+    uint64_t remaining;
+    bool io_error;
+} tp_state_stream;
+
+static int tp_state_stream_read(void *cookie, char *buf, int size) {
+    tp_state_stream *st = cookie;
+    if (size <= 0 || st->remaining == 0) return 0;
+    if (st->io_error) {
+        errno = EIO;
+        return -1;
+    }
+    const size_t want = st->remaining < (uint64_t)size ? (size_t)st->remaining : (size_t)size;
+    if (!tp_read_full(st->fd, buf, want)) {
+        st->io_error = true;
+        errno = EIO;
+        return -1;
+    }
+    st->remaining -= want;
+    return (int)want;
+}
+
+static int tp_worker_recv_state_push_stream(
+        int fd, uint64_t bytes,
+        int (*load_fn)(void *ctx, FILE *fp, uint64_t bytes, char *err, size_t errlen),
+        void *ctx, int *load_rc_out, char *err, size_t errlen) {
+    tp_state_stream st = { .fd = fd, .remaining = bytes, .io_error = false };
+    FILE *fp = funopen(&st, tp_state_stream_read, NULL, NULL, NULL);
+    if (!fp) {
+        tp_set_err(err, errlen, "cannot open checkpoint stream");
+        *load_rc_out = 1;
+        return tp_skip_state_bytes(fd, bytes);
+    }
+    const size_t buf_bytes = 256u * 1024u;
+    char *io_buf = malloc(buf_bytes);
+    if (io_buf) (void)setvbuf(fp, io_buf, _IOFBF, buf_bytes);
+    *load_rc_out = load_fn(ctx, fp, bytes, err, errlen);
+    (void)fclose(fp);
+    free(io_buf);
+    if (st.io_error) {
+        tp_set_err(err, errlen, "tp: truncated checkpoint");
+        *load_rc_out = 1;
+        return 0;
+    }
+    if (st.remaining > 0 && !tp_skip_state_bytes(fd, st.remaining)) {
+        tp_set_err(err, errlen, "tp: truncated checkpoint");
+        *load_rc_out = 1;
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    ds4_session *session;
+    bool target_only;
+} tp_worker_state_load_ctx;
+
+static int tp_worker_state_load_cb(void *vctx, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
+    tp_worker_state_load_ctx *ctx = vctx;
+    return ds4_session_tp_load_state_stream(ctx->session, fp, bytes, &ctx->target_only, err, errlen);
 }
 
 int ds4_tp_send_logits_slice(ds4_tp *tp, const float *slice, uint32_t count) {
@@ -8355,7 +8676,7 @@ int ds4_tp_leader_ping(ds4_tp *tp, int count) {
 }
 
 int ds4_tp_leader_health_check(ds4_tp *tp) {
-    if (!tp || tp->rank != 0 || ds4_tp_failed(tp)) return 0;
+    if (!tp || tp->rank != 0 || ds4_tp_failed(tp) || tp_stop_requested(tp)) return 0;
     static bool test_drop_done = false;
     const char *drop_env = !test_drop_done ? getenv("DS4_TEST_TP_DROP_CTRL") : NULL;
     if (drop_env && drop_env[0]) {
@@ -8394,11 +8715,12 @@ int ds4_tp_leader_health_check(ds4_tp *tp) {
             }
             tp_socket_set_io_timeout(p->control_fd, 0);
             if (!exchanged && attempt == 0) {
-                if (!tp_link_can_rehome(p) || !tp_link_rehome_leader(tp, p)) break;
+                if (tp_stop_requested(tp) || !tp_link_can_rehome(p) || !tp_link_rehome_leader(tp, p)) break;
             }
         }
         if (!exchanged) {
-            fprintf(stderr, "ds4-tp: idle health check to link %u failed\n", k);
+            if (!tp_stop_requested(tp))
+                fprintf(stderr, "ds4-tp: idle health check to link %u failed\n", k);
             ds4_tp_mark_failed(tp);
             return 0;
         }
@@ -8672,9 +8994,11 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
     ds4_tp_batch_item *wide_items = NULL;
     uint32_t wide_prepared_cap = 0, wide_cap = 0;
     bool checked_execution = false;
+    uint64_t status_work = 0, status_prefill_rows = 0, status_decode_tokens = 0, status_decode_pending = 0;
+    double status_last_t = tp_now_sec();
     while (1) {
         ds4_tp_command command;
-        if (!tp_recv_command(tp, &command, sessions.len, &wide_items, &wide_cap, err, sizeof(err))) {
+        if (!tp_recv_command(tp, &command, sessions.len, &wide_items, &wide_cap, true, err, sizeof(err))) {
             ds4_log(stderr, DS4_LOG_ERROR, "tp worker: %s\n", err);
             if (checked_execution || batch->count || command.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH ||
                 command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS) ds4_tp_abort_native_batch(tp);
@@ -8828,17 +9152,24 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             break;
         }
 
+        uint64_t step_prefill_rows = 0;
+        uint64_t step_decode_tokens = 0;
         if (command.type == DS4_TP_FRAME_SYNC ||
             command.type == DS4_TP_FRAME_SYNC_MULTIMODAL) {
             prompt.len = 0;
             for (uint32_t i = 0; i < command.n_tokens; i++) {
                 ds4_tokens_push(&prompt, command.tokens[i]);
             }
+            const int common = ds4_session_common_prefix(session, &prompt);
             int sync_rc = command.type == DS4_TP_FRAME_SYNC_MULTIMODAL ?
                 ds4_session_sync_multimodal(session, &prompt,
                                             command.images, command.n_images,
                                             err, sizeof(err)) :
                 ds4_session_sync(session, &prompt, err, sizeof(err));
+            if (sync_rc == 0 || sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
+                const int after = ds4_session_pos(session);
+                if (after > common) step_prefill_rows = (uint64_t)(after - common);
+            }
             if (!tp_worker_ack(tp, command.session_id, sync_rc, "prefill sync")) {
                 rc = 1;
             } else if (sync_rc != 0 && sync_rc != DS4_SESSION_SYNC_INTERRUPTED &&
@@ -8854,6 +9185,8 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             if (ds4_session_eval(session, command.value, err, sizeof(err)) != 0) {
                 ds4_log(stderr, DS4_LOG_ERROR, "tp worker eval: %s\n", err);
                 rc = 1;
+            } else {
+                step_decode_tokens = 1u;
             }
         } else if (command.type == DS4_TP_FRAME_GLM_MTP) {
             ds4_session_tp_cycle_ack_id(session, command.session_id);
@@ -8871,28 +9204,40 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                                                        err, sizeof(err)) != 1) {
                 ds4_log(stderr, DS4_LOG_ERROR, "tp worker GLM MTP: %s\n", err);
                 rc = 1;
+            } else {
+                step_decode_tokens = (uint64_t)(spec_rc > 0 ? spec_rc : 1);
             }
         } else if (command.type == DS4_TP_FRAME_VERIFY) {
+            const int before = ds4_session_pos(session);
             int spec_rc = ds4_session_tp_spec_cycle(session, command.tokens,
                                                     (int)command.n_tokens,
                                                     err, sizeof(err));
             if (spec_rc != 0) {
                 ds4_log(stderr, DS4_LOG_ERROR, "tp worker verify: %s\n", err);
                 rc = 1;
+            } else {
+                const int after = ds4_session_pos(session);
+                step_decode_tokens = after > before ? (uint64_t)(after - before) :
+                    (command.n_tokens ? 1u : 0u);
             }
         } else if (command.type == DS4_TP_FRAME_REWIND) {
             ds4_session_rewind(session, command.value);
         } else if (command.type == DS4_TP_FRAME_INVALIDATE) {
             ds4_session_invalidate(session);
         } else if (command.type == DS4_TP_FRAME_STATE_PUSH) {
-            bool target_only = false;
-            const int load_rc = !command.blob ?
-                (snprintf(err, sizeof(err), "no memory for a %llu-byte checkpoint",
-                          (unsigned long long)command.blob_bytes), 1) :
-                ds4_session_tp_load_state(session, command.blob, command.blob_bytes, &target_only, err, sizeof(err));
-            if (load_rc != 0) ds4_log(stderr, DS4_LOG_ERROR, "tp worker checkpoint restore: %s\n", err);
-            const int status = load_rc != 0 ? 1 : target_only ? DS4_TP_STATE_TARGET_ONLY : 0;
-            if (!tp_worker_ack(tp, command.session_id, status, "checkpoint restore")) rc = 1;
+            tp_worker_state_load_ctx load_ctx = { .session = session, .target_only = false };
+            int load_rc = 1;
+            const int wire_ok = tp_worker_recv_state_push_stream(
+                tp->control_fd, command.blob_bytes, tp_worker_state_load_cb, &load_ctx,
+                &load_rc, err, sizeof(err));
+            if (!wire_ok) {
+                ds4_log(stderr, DS4_LOG_ERROR, "tp worker checkpoint restore: %s\n", err);
+                rc = 1;
+            } else {
+                if (load_rc != 0) ds4_log(stderr, DS4_LOG_ERROR, "tp worker checkpoint restore: %s\n", err);
+                const int status = load_rc != 0 ? 1 : load_ctx.target_only ? DS4_TP_STATE_TARGET_ONLY : 0;
+                if (!tp_worker_ack(tp, command.session_id, status, "checkpoint restore")) rc = 1;
+            }
         } else if (command.type == DS4_TP_FRAME_STATE_TARGET_ONLY) {
             ds4_session_tp_set_restore_target_only(session);
             if (!tp_worker_ack(tp, command.session_id, 0, "target-only checkpoint")) rc = 1;
@@ -8936,6 +9281,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 ds4_tp_abort_native_batch(tp);
             } else {
                 tp_native_batch_advance(batch, count);
+                step_decode_tokens = (uint64_t)count;
             }
         } else if (command.type == DS4_TP_FRAME_EVAL_BATCH ||
                    command.type == DS4_TP_FRAME_MIXED_BATCH) {
@@ -8949,6 +9295,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 mapped = items[i].session != NULL;
             }
             ds4_session *prefill = NULL;
+            int prefill_common = 0;
             if (mapped && command.type == DS4_TP_FRAME_MIXED_BATCH) {
                 prefill = tp_worker_session_find(&sessions,
                                                  command.session_id);
@@ -8957,6 +9304,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 for (uint32_t i = 0; mapped && i < command.n_tokens; i++) {
                     ds4_tokens_push(&prompt, command.tokens[i]);
                 }
+                if (mapped) prefill_common = ds4_session_common_prefix(prefill, &prompt);
             }
             int batch_rc = 1;
             if (mapped && command.type == DS4_TP_FRAME_EVAL_BATCH) {
@@ -8973,14 +9321,21 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 ds4_log(stderr, DS4_LOG_ERROR,
                         "tp worker batch: %s\n", err[0] ? err : "failed");
                 rc = 1;
-            } else if (ds4_engine_tp_vocab_split(engine)) {
-                if (prefill &&
-                    !tp_worker_send_logits(tp, prefill, logits, vocab)) {
-                    rc = 1;
+            } else {
+                if (prefill) {
+                    const int after = ds4_session_pos(prefill);
+                    if (after > prefill_common) step_prefill_rows = (uint64_t)(after - prefill_common);
                 }
-                for (uint32_t i = 0; rc == 0 && i < command.n_items; i++) {
-                    if (!tp_worker_send_logits(tp, items[i].session,
-                                               logits, vocab)) rc = 1;
+                step_decode_tokens = (uint64_t)command.n_items;
+                if (ds4_engine_tp_vocab_split(engine)) {
+                    if (prefill &&
+                        !tp_worker_send_logits(tp, prefill, logits, vocab)) {
+                        rc = 1;
+                    }
+                    for (uint32_t i = 0; rc == 0 && i < command.n_items; i++) {
+                        if (!tp_worker_send_logits(tp, items[i].session,
+                                                   logits, vocab)) rc = 1;
+                    }
                 }
             }
             free(items);
@@ -8991,6 +9346,19 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
         }
         ds4_tp_command_free(&command);
         if (rc != 0) break;
+        if (step_prefill_rows || step_decode_tokens) {
+            status_prefill_rows += step_prefill_rows;
+            status_decode_tokens += step_decode_tokens;
+            status_decode_pending += step_decode_tokens;
+            const double now = tp_now_sec();
+            if (step_prefill_rows > 0 || status_decode_pending >= 16u ||
+                (status_decode_pending > 0 && now - status_last_t >= 1.0)) {
+                status_work++;
+                status_decode_pending = 0;
+                status_last_t = now;
+                ds4_status_progress(status_work, status_prefill_rows, status_decode_tokens);
+            }
+        }
         ds4_tp_decode_figure figure;
         if (ds4_engine_tp_decode_figure_due(engine, &figure) && !ds4_tp_send_decode_figure(tp, &figure)) {
             ds4_log(stderr, DS4_LOG_ERROR, "tp worker: its decode figure did not reach the leader\n");

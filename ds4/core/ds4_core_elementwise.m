@@ -663,6 +663,13 @@ int ds4_gpu_tensor_copy_high_half_f32(ds4_gpu_tensor *dst, uint64_t dst_offset,
                                       count, g_cpy_bf16_f32_pipeline, "tensor high-half f32 copy");
 }
 
+int ds4_gpu_tensor_copy_f32_bf16_rne(ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                     const ds4_gpu_tensor *src, uint64_t src_offset,
+                                     uint64_t count) {
+    return ds4_gpu_tensor_copy_halves(dst, dst_offset, sizeof(uint16_t), src, src_offset, sizeof(float),
+                                      count, g_cpy_f32_bf16_rne_pipeline, "tensor f32 to bf16 rne copy");
+}
+
 int ds4_gpu_pack_slot_rows_f32_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *slots,
@@ -2896,6 +2903,56 @@ int ds4_gpu_add_tensor(
         ds4_gpu_end_compute_encoder(cb, enc);
 
         if (!ds4_gpu_finish_command_buffer(cb, owned, "tensor add")) return 0;
+    }
+
+    return 1;
+}
+
+int ds4_gpu_add_bf16_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *a,
+        const ds4_gpu_tensor *b,
+        uint32_t              n) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!out || !a || !b || n == 0 || !g_add2_bf16_f32_pipeline) return 0;
+
+    @autoreleasepool {
+        id<MTLBuffer> abuf = ds4_gpu_tensor_buffer(a);
+        id<MTLBuffer> bbuf = ds4_gpu_tensor_buffer(b);
+        id<MTLBuffer> outbuf = ds4_gpu_tensor_buffer(out);
+        const uint64_t in_bytes = (uint64_t)n * sizeof(uint16_t);
+        const uint64_t out_bytes = (uint64_t)n * sizeof(float);
+        if (!abuf || !bbuf || !outbuf ||
+            ds4_gpu_tensor_bytes(a) < in_bytes ||
+            ds4_gpu_tensor_bytes(b) < in_bytes ||
+            ds4_gpu_tensor_bytes(out) < out_bytes) {
+            fprintf(stderr, "ds4: Metal bf16 tensor add received undersized buffers\n");
+            return 0;
+        }
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_add_flat_args args = { .n = n };
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        id<MTLComputePipelineState> pipeline = g_add2_bf16_f32_pipeline;
+        NSUInteger nth = pipeline.maxTotalThreadsPerThreadgroup;
+        if (nth > 256u) nth = 256u;
+        if (nth > (NSUInteger)n) nth = (NSUInteger)n;
+        if (nth == 0u) nth = 1u;
+        const NSUInteger groups = ((NSUInteger)n + nth - 1u) / nth;
+
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:abuf offset:ds4_gpu_tensor_offset(a) atIndex:1];
+        [enc setBuffer:bbuf offset:ds4_gpu_tensor_offset(b) atIndex:2];
+        [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(nth, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "bf16 tensor add")) return 0;
     }
 
     return 1;

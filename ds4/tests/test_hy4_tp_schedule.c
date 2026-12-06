@@ -26,6 +26,10 @@ static uint64_t g_tensor_off[POOL];
 static uint32_t g_pool_used;
 static bool g_commands_active, g_agree_fail, g_native_leader;
 static uint32_t g_begins, g_ends, g_waits, g_agreements, g_local_cap, g_peer_cap;
+ds4_tp *g_tp_block_ctx;
+static uint32_t g_win_begins, g_win_ends, g_win_rows, g_win_form, g_win_n_slots;
+static uint32_t g_win_slots[MAX_GATES], g_win_slot_rows[MAX_GATES];
+static bool g_win_open, g_win_fail_begin, g_win_commands_active_at_end;
 
 static ds4_gpu_tensor *pool_take(const ds4_gpu_tensor *base, uint64_t off, uint64_t bytes) {
     assert(g_pool_used < POOL);
@@ -169,6 +173,27 @@ int ds4_gpu_end_commands(void) {
     assert(g_commands_active);
     g_commands_active = false;
     g_ends++;
+    return 1;
+}
+int ds4_gpu_commands_active(void) { return g_commands_active ? 1 : 0; }
+int ds4_tp_batch_block_begin_slot_rows(ds4_tp *tp, uint32_t rows, const uint32_t *slots, const uint32_t *slot_rows,
+                                       uint32_t n_slots, uint32_t rows_form) {
+    assert(tp && tp == g_tp_block_ctx && !g_win_open && n_slots > 0u && n_slots <= MAX_GATES);
+    g_win_begins++;
+    if (g_win_fail_begin) return 0;
+    g_win_open = true;
+    g_win_rows = rows;
+    g_win_form = rows_form;
+    g_win_n_slots = n_slots;
+    memcpy(g_win_slots, slots, (size_t)n_slots * sizeof(*slots));
+    for (uint32_t i = 0; i < n_slots; i++) g_win_slot_rows[i] = slot_rows ? slot_rows[i] : rows;
+    return 1;
+}
+int ds4_tp_batch_block_end(ds4_tp *tp) {
+    assert(tp && tp == g_tp_block_ctx && g_win_open);
+    g_win_commands_active_at_end = g_commands_active;
+    g_win_open = false;
+    g_win_ends++;
     return 1;
 }
 int ds4_gpu_wait_committed(void) {
@@ -1178,6 +1203,106 @@ static void check_hello_chunk_normalization(void) {
     hy4_set_prefill_chunk(0);
 }
 
+static void check_verify_window(void) {
+    const uint32_t verify_rows[3] = { 2u, 4u, 8u };
+    for (size_t i = 0; i < 3; i++) {
+        const uint32_t rows = verify_rows[i];
+        engine_setup(2, 0, HY4_TP_EXPERTS);
+        g_tp_block_ctx = g_engine.tp.ctx;
+        struct ds4_hy4_graph *g = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
+        assert(g);
+        g_n_fired = g_win_begins = g_win_ends = 0;
+        g_win_open = g_win_fail_begin = g_win_commands_active_at_end = false;
+        assert(hy4_tp_window_wanted(g, rows, 0, TRUNK - 1u));
+        assert(hy4_tp_window_begin(g, rows, 0, TRUNK - 1u));
+        assert(ds4_gpu_begin_commands());
+        for (uint32_t il = 0; il < TRUNK; il++)
+            assert(hy4_layer_ffn_body(g, &g_engine.model, &g_engine.weights.layer[il], il, rows, NULL));
+        assert(ds4_gpu_end_commands());
+        assert(hy4_tp_window_end());
+        assert(g_win_begins == 1u && g_win_ends == 1u && !g_win_open && !g_win_commands_active_at_end);
+        assert(g_win_rows == rows && g_win_form == DS4_TP_BLOCK_WHOLE_ROWS && g_win_n_slots == g_n_fired);
+        assert(g_n_fired == 2u * (TRUNK - DENSE));
+        for (uint32_t k = 0; k < g_n_fired; k++) {
+            assert(g_fired[k].kind == 1u);
+            assert(ds4_tp_batch_slot(g_fired[k].layer, g_fired[k].gate) == g_win_slots[k]);
+            assert(g_fired[k].rows == g_win_slot_rows[k]);
+        }
+        hy4_graph_free(g);
+
+        engine_setup(2, 1, HY4_TP_EXPERTS);
+        g_tp_block_ctx = g_engine.tp.ctx;
+        g = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
+        assert(g && g->tp_experts_only);
+        g_n_fired = g_win_begins = g_win_ends = 0;
+        g_win_open = g_win_fail_begin = g_win_commands_active_at_end = false;
+        assert(hy4_forward_experts(g, &g_engine, rows, 0, 0, TRUNK - 1u));
+        assert(g_win_begins == 1u && g_win_ends == 1u && !g_win_open && !g_win_commands_active_at_end);
+        assert(g_win_n_slots == g_n_fired && g_n_fired == 2u * (TRUNK - DENSE));
+        for (uint32_t k = 0; k < g_n_fired; k++) {
+            assert(g_fired[k].kind == 1u);
+            assert(ds4_tp_batch_slot(g_fired[k].layer, g_fired[k].gate) == g_win_slots[k]);
+            assert(g_fired[k].rows == g_win_slot_rows[k]);
+        }
+        assert(!hy4_tp_window_wanted(g, 1u, 0, TRUNK - 1u));
+        assert(!hy4_tp_window_wanted(g, 64u, 0, TRUNK - 1u));
+        g_win_begins = g_win_ends = 0;
+        assert(hy4_forward_experts(g, &g_engine, 1u, rows, 0, TRUNK - 1u));
+        assert(g_win_begins == 0u && g_win_ends == 0u);
+        g_win_fail_begin = true;
+        assert(!hy4_forward_experts(g, &g_engine, rows, rows + 1u, 0, TRUNK - 1u));
+        assert(!g_commands_active && !g_win_open && g_win_begins == 1u && g_win_ends == 0u);
+        g_win_fail_begin = false;
+        hy4_graph_free(g);
+    }
+
+    engine_setup(2, 0, HY4_TP_HEADS);
+    g_tp_block_ctx = g_engine.tp.ctx;
+    struct ds4_hy4_graph *gh = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
+    assert(gh);
+    g_n_fired = g_win_begins = g_win_ends = 0;
+    g_win_open = g_win_fail_begin = g_win_commands_active_at_end = false;
+    assert(hy4_tp_window_wanted(gh, 4u, 0, TRUNK - 1u));
+    assert(hy4_tp_window_begin(gh, 4u, 0, TRUNK - 1u));
+    assert(ds4_gpu_begin_commands());
+    for (uint32_t il = 0; il < TRUNK; il++) {
+        assert(hy4_tp_attn_gate(gh, il, 4u));
+        assert(hy4_layer_ffn_body(gh, &g_engine.model, &g_engine.weights.layer[il], il, 4u, NULL));
+    }
+    assert(ds4_gpu_end_commands());
+    assert(hy4_tp_window_end());
+    assert(g_win_begins == 1u && g_win_ends == 1u && !g_win_open && !g_win_commands_active_at_end);
+    assert(g_win_n_slots == g_n_fired && g_n_fired == TRUNK + (TRUNK - DENSE));
+    for (uint32_t k = 0; k < g_n_fired; k++) {
+        assert(ds4_tp_batch_slot(g_fired[k].layer, g_fired[k].gate) == g_win_slots[k]);
+        assert(g_fired[k].rows == 4u && g_win_slot_rows[k] == 4u);
+    }
+    hy4_graph_free(gh);
+
+    engine_setup(2, 1, HY4_TP_EXPERTS);
+    g_tp_block_ctx = g_engine.tp.ctx;
+    ds4_session sessions[10];
+    ds4_decode_item items[10];
+    for (uint32_t r = 0; r < 10u; r++) {
+        struct ds4_hy4_graph *sg = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
+        assert(sg);
+        sg->cap = 6u;
+        sg->pos = 1u;
+        sg->valid = true;
+        sessions[r] = (ds4_session){.engine = &g_engine, .hy4_graph = sg};
+        items[r] = (ds4_decode_item){&sessions[r], (int)r};
+    }
+    g_n_fired = g_begins = g_ends = g_waits = g_win_begins = g_win_ends = 0;
+    g_win_open = g_win_commands_active_at_end = false;
+    assert(ds4_gpu_begin_commands());
+    assert(hy4_batch_encode_groups(items, 10, &g_engine, hy4_rows_experts));
+    assert(g_commands_active && !g_win_open && g_win_begins == 2u && g_win_ends == 2u && !g_win_commands_active_at_end);
+    assert(ds4_gpu_end_commands());
+    for (uint32_t r = 0; r < 10u; r++) hy4_graph_free(sessions[r].hy4_graph);
+    g_tp_block_ctx = NULL;
+    puts("HY4 TP verify windows (EXPERTS leader/worker, HEADS, rows 2/4/8, 1-row bypass, begin failure, native batch): ok");
+}
+
 int main(void) {
     check_kv_record_type();
     check_layer_gates();
@@ -1206,5 +1331,6 @@ int main(void) {
     check_hello_chunk_normalization();
     check_dead_world();
     check_decode_fusion();
+    check_verify_window();
     return 0;
 }

@@ -96,12 +96,63 @@ class JoinTests(unittest.TestCase):
         shutil.copy(os.path.join(other_dir, os.path.basename(self.paths[1])), self.paths[2])
         self.assertIn("says it is shard", run(JOIN, self.paths[0], self.out, ok=False))
 
-    def test_refuses_an_existing_output_and_a_stray_partial(self):
+    def test_refuses_an_existing_output(self):
         open(self.out, "wb").close()
         self.assertIn("exists; move it aside", run(JOIN, self.paths[0], self.out, ok=False))
-        os.unlink(self.out)
-        open(self.out + ".partial", "wb").close()
-        self.assertIn("with no", run(JOIN, self.paths[0], self.out, ok=False))
+
+    def test_a_stray_partial_with_no_record_starts_over(self):
+        want = tensor_payloads(self.paths)
+        with open(self.out + ".partial", "wb") as f:
+            f.write(b"left by a join cancelled before its first record")
+        out = run(JOIN, self.paths[0], self.out, "--delete-shards")
+        self.assertIn("copying block 1 of 4", out)
+        self.assertEqual(tensor_payloads([self.out]), want)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["joined.gguf"])
+
+    def _start_join_then_move(self, done):
+        import gguf_join_split as j
+        before = os.path.join(self.dir, "before")
+        after = os.path.join(self.dir, "after")
+        os.mkdir(before)
+        paths = []
+        for p in self.paths:
+            dst = os.path.join(before, os.path.basename(p))
+            os.rename(p, dst)
+            paths.append(dst)
+        out = os.path.join(before, "joined.gguf")
+        plan = j.make_plan(paths)
+        with open(out + ".partial", "wb") as f:
+            f.write(plan["header"])
+            g.pad_to(f, plan["alignment"])
+        with open(out + ".partial", "r+b") as f:
+            for i in range(done):
+                j.copy_block(plan, i, f)
+        rec = j.plan_record(plan, paths, out)
+        rec["done"] = done
+        with open(out + ".partial.json", "w") as fp:
+            json.dump(rec, fp)
+        for p in paths[:done]:
+            os.unlink(p)
+        os.rename(before, after)
+        return after, [os.path.join(after, os.path.basename(p)) for p in paths], rec
+
+    def test_resumes_after_the_folder_moved(self):
+        want = tensor_payloads(self.paths)
+        after, paths, _ = self._start_join_then_move(2)
+        out_path = os.path.join(after, "joined.gguf")
+        out = run(JOIN, paths[0], out_path, "--delete-shards")
+        self.assertIn("copying block 3 of 4", out)
+        self.assertNotIn("copying block 2 of 4", out)
+        self.assertEqual(tensor_payloads([out_path]), want)
+        self.assertEqual(os.listdir(after), ["joined.gguf"])
+
+    def test_refuses_a_record_of_another_join(self):
+        after, paths, rec = self._start_join_then_move(1)
+        sidecar = os.path.join(after, "joined.gguf.partial.json")
+        rec["shards"][1]["path"] = "/elsewhere/another-00002-of-00004.gguf"
+        with open(sidecar, "w") as fp:
+            json.dump(rec, fp)
+        self.assertIn("another join", run(JOIN, paths[0], os.path.join(after, "joined.gguf"), ok=False))
 
     def test_no_space_keeps_the_shards(self):
         site = os.path.join(self.dir, "site")
@@ -156,6 +207,37 @@ class JoinTests(unittest.TestCase):
             json.dump(rec, fp)
         self.assertIn("complete blocks", run(JOIN, self.paths[0], self.out, ok=False))
         self.assertTrue(os.path.exists(partial))
+        with open(partial, "r+b") as f:
+            f.truncate(plan["data_start"] - 1)
+        rec["done"] = 1
+        with open(self.out + ".partial.json", "w") as fp:
+            json.dump(rec, fp)
+        self.assertIn("complete blocks", run(JOIN, self.paths[0], self.out, ok=False))
+        self.assertTrue(os.path.exists(partial))
+
+    def test_resume_truncates_mid_block_partial_and_cleans_leftover_shards(self):
+        want = tensor_payloads(self.paths)
+        import gguf_join_split as j
+        plan = j.make_plan(self.paths)
+        partial = self.out + ".partial"
+        with open(partial, "wb") as f:
+            f.write(plan["header"])
+            g.pad_to(f, plan["alignment"])
+        with open(partial, "r+b") as f:
+            j.copy_block(plan, 0, f)
+            f.write(b"\xaa" * 13)
+        rec = j.plan_record(plan, self.paths, self.out)
+        rec["done"] = 1
+        with open(self.out + ".partial.json", "w") as fp:
+            json.dump(rec, fp)
+        self.assertTrue(os.path.exists(self.paths[0]))
+        out = run(JOIN, self.paths[0], self.out, "--delete-shards")
+        self.assertIn("truncating partial", out)
+        self.assertIn("copying block 2 of 4", out)
+        for p in self.paths:
+            self.assertFalse(os.path.exists(p))
+        self.assertEqual(tensor_payloads([self.out]), want)
+        run(VALIDATE, self.out, "--quiet")
 
 
 if __name__ == "__main__":

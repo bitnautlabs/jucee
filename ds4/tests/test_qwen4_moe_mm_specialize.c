@@ -198,7 +198,9 @@ static int check_routed(const void *map, uint64_t bytes, const format *f, uint32
          ds4_gpu_tensor_write(ids, 0, host_ids, (uint64_t)T * S * sizeof(int32_t)) &&
          ds4_gpu_core_moe_build_lists_tensor(lists, counts, ids, T, S, E, T);
     for (int run = 0; run < 4 && ok; run++) {
-        ok = setenv("DS4_QWEN4_MOE_DOWN_ROUTED", run & 1 ? "1" : "0", 1) == 0 &&
+        const bool iq2 = f->type == 16u || f->type == 10u;
+        ok = setenv("DS4_CORE_MOE_ROUTED_IQ2", (iq2 && run != 0) ? "1" : "0", 1) == 0 &&
+             setenv("DS4_QWEN4_MOE_DOWN_ROUTED", run & 1 ? "1" : "0", 1) == 0 &&
              setenv("DS4_QWEN4_MOE_MID_ROUTED", run & 2 ? "1" : "0", 1) == 0 &&
              setenv("DS4_QWEN4_MOE_MID_PAIR", "0", 1) == 0;
         ok = ok && ds4_gpu_tensor_fill_f32(mid, NAN, mid_n) &&
@@ -226,6 +228,7 @@ static int check_routed(const void *map, uint64_t bytes, const format *f, uint32
     }
     if (ok) printf("PASS Qwen MoE routed tiles type=%u T=%u: dev2's down and gate/up tiles exact against the engine's, padding intact\n", f->type, T);
 done:
+    unsetenv("DS4_CORE_MOE_ROUTED_IQ2");
     unsetenv("DS4_QWEN4_MOE_DOWN_ROUTED");
     unsetenv("DS4_QWEN4_MOE_MID_ROUTED");
     unsetenv("DS4_QWEN4_MOE_MID_PAIR");
@@ -387,7 +390,8 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
     format formats[] = {{12,144,256,256,0,0,0}, {16,66,256,256,0,0,0}, {10,84,256,640,0,0,0},
-                        {8,34,32,256,0,0,0}, {39,17,32,256,0,0,0}, {2,18,32,256,0,0,0}};
+                        {8,34,32,256,0,0,0}, {39,17,32,256,0,0,0}, {2,18,32,256,0,0,0},
+                        {10,84,256,256,0,0,0}};
     const uint32_t sizes[] = {8, 9, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 95, 96, 97, 127, 128, 129, 257, 8191, 8192, 8193};
     const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
     uint64_t bytes = 0;
@@ -420,7 +424,11 @@ int main(int argc, char **argv) {
         for (unsigned n = 0; n < sizeof(nax_sizes) / sizeof(*nax_sizes) && ok; n++)
             ok = check_routed(map, bytes, &formats[0], nax_sizes[n]);
         for (unsigned n = 0; n < sizeof(nax_sizes) / sizeof(*nax_sizes) && ok; n++)
+            ok = check_routed(map, bytes, &formats[1], nax_sizes[n]);
+        for (unsigned n = 0; n < sizeof(nax_sizes) / sizeof(*nax_sizes) && ok; n++)
             ok = check_routed(map, bytes, &formats[4], nax_sizes[n]);
+        for (unsigned n = 0; n < sizeof(nax_sizes) / sizeof(*nax_sizes) && ok; n++)
+            ok = check_routed(map, bytes, &formats[6], nax_sizes[n]);
     }
     ds4_gpu_cleanup(); free(map);
     return ok ? 0 : 1;

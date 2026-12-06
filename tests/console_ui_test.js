@@ -549,6 +549,8 @@ function fixtureFetch(url, opts) {
       }, fixture.pull || {}));
     }
     if (p === 'models/download' || p === 'download.json') {
+      fixture.dlPolls = (fixture.dlPolls || 0) + 1;
+      if (fixture.dlHold) return send(200, fixture.dl);
       if (fixture.dl.active) {
         if (fixture.dl.paused === true) return send(200, fixture.dl);
         if (fixture.dlStep < 0) {
@@ -1312,17 +1314,25 @@ async function supervisorSuite() {
         gguf: { readable: true, arch: 'glm-dsa', name: 'GLM-5.3', blockCount: 78, fileBytes: 276000000000, ds4Family: true } },
       { id: 'ds41f-q2', model: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-Q2_K.gguf', ctx: 65536, onDisk: true,
         gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Flash', blockCount: 60, fileBytes: 366145961984, ds4Family: true } },
+      { id: 'ergo-mxfp4', model: '/Volumes/Models/gguf/Ergo-MXFP4.gguf', ctx: 65536, onDisk: true,
+        gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 626012045312, ds4Family: true } },
+      { id: 'ergo-q2', model: '/Volumes/Models/gguf/Ergo-IQ2_XXS-Q2_K.gguf', ctx: 65536, onDisk: true,
+        gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 368112467968, ds4Family: true } },
       { id: 'local-custom', model: '/Volumes/Models/gguf/custom-weights.gguf', ctx: 32768, onDisk: true,
         gguf: { readable: true, arch: 'deepseek4', name: 'Custom Local', blockCount: 30, fileBytes: 10737418240, ds4Family: true } },
     ]) });
     await sleep(1600);
     const pureRow = rowWith('ds41f-mxfp4');
+    const ergoPureRow = rowWith('ergo-mxfp4');
+    const ergoSqueezedRow = rowWith('ergo-q2');
     const catalogByFileRow = rowWith('ds4f-renamed-q4');
     const parkedGlmRow = rowWith('GLM-5.3-Q2K-Q4K');
     const squeezedRow = rowWith('ds41f-q2');
     const localRow = rowWith('local-custom');
     const freshRow = rowWith('deepseek-v4-flash');
     const rowTiersOk = pureRow?.querySelector('.model-tier-col')?.dataset.tier === 'pure'
+      && ergoPureRow?.querySelector('.model-tier-col')?.dataset.tier === 'pure'
+      && ergoSqueezedRow?.querySelector('.model-tier-col')?.dataset.tier === 'squeezed'
       && catalogByFileRow?.querySelector('.model-tier-col')?.dataset.tier === 'fresh'
       && parkedGlmRow?.querySelector('.model-tier-col')?.dataset.tier === 'local'
       && squeezedRow?.querySelector('.model-tier-col')?.dataset.tier === 'squeezed'
@@ -6078,8 +6088,61 @@ async function setupSuite() {
   const q4 = fixture.catalog.items.find((i) => i.id === 'glm53-q4');
   const q4Was = { present: q4.present, weightsPresent: q4.weightsPresent };
   Object.assign(q4, { present: false, weightsPresent: false });
+  fixture.dlHold = true;
+  try {
+    fixture.dl = { state: 'idle', active: false, id: null, percent: null, stage: null };
+    pressNamed('Download GLM 5.3 Flash').click();
+    await sleep(300);
+    fixture.dl = { state: 'running', active: true, id: 'glm53-q4', queue: [], percent: null,
+                   stage: '\x1b[32mDownloading GLM-5.3-Flash-Q4_K-AttnQ8.gguf\x1b[0m',
+                   error: null, have: 40 * GiB, total: 173.2 * GiB, bytesPerSecond: 100 * 1024 * 1024 };
+    for (let i = 0; i < 40 && !/Downloading GLM-5\.3-Flash-Q4_K-AttnQ8\.gguf/.test(body()); i++) await sleep(100);
+    const stageShown = ($('#setup-body .setup-stage') || {}).textContent || '';
+    const cancelBtn = pressNamed('Cancel');
+    if (cancelBtn) cancelBtn.click();
+    for (let i = 0; i < 40 && $('#setup-dialog').dataset.step !== 'model'; i++) await sleep(100);
+    const returnedToModel = $('#setup-dialog').dataset.step === 'model';
+    ok('the wizard shows verbatim download stage and Cancel stops the fetch and returns to the model step',
+      stageShown === 'Downloading GLM-5.3-Flash-Q4_K-AttnQ8.gguf' && !!cancelBtn && returnedToModel,
+      stageShown + ' | cancel=' + !!cancelBtn + ' | step=' + $('#setup-dialog').dataset.step);
+
+    fixture.dl = { state: 'idle', active: false, id: null, percent: null, stage: null };
+    pressNamed('Download GLM 5.3 Flash').click();
+    await sleep(300);
+    fixture.dl = { state: 'idle', active: false, id: 'glm53-q4', queue: [], percent: null,
+                   stage: 'cancelled', error: null, have: 0, total: 173.2 * GiB };
+    for (let i = 0; i < 40 && !/cancelled/.test(body()); i++) await sleep(100);
+    const extCancelled = /The download was cancelled\./.test(body()) && !!pressNamed('Back') && !!pressNamed('Try again');
+    ok('an externally cancelled download exits the 0 B progress bar with Back and Try again',
+      extCancelled, body().slice(0, 160));
+    if (pressNamed('Back')) pressNamed('Back').click();
+    await sleep(150);
+
+    fixture.dl = { state: 'running', active: true, id: 'ds4f-q2', queue: [], percent: 50,
+                   stage: 'Downloading other', error: null, have: 40 * GiB, total: 81 * GiB };
+    pressNamed('Download GLM 5.3 Flash').click();
+    await sleep(300);
+    const pollsBefore = fixture.dlPolls || 0;
+    fixture.dl = { state: 'queued', active: false, id: 'glm53-q4', queue: ['glm53-q4'],
+                   percent: null, stage: 'queued', error: null, have: 0, total: 173.2 * GiB };
+    await sleep(700);
+    const pollsWhileQueued = (fixture.dlPolls || 0) - pollsBefore;
+    Object.assign(q4, { present: true, weightsPresent: true });
+    fixture.dl = { state: 'complete', active: false, id: 'glm53-q4', queue: [],
+                   percent: 100, stage: 'complete', error: null, have: 173.2 * GiB, total: 173.2 * GiB };
+    for (let i = 0; i < 40 && !/^Starting GLM 5\.3 Flash/.test(body()); i++) await sleep(100);
+    ok('a queued wizard download keeps polling and advances to starting once complete',
+      pollsWhileQueued > 0 && /^Starting GLM 5\.3 Flash/.test(body()),
+      'polls=' + pollsWhileQueued + ' | ' + body().slice(0, 120));
+    $('#setup-close').click();
+    await sleep(200);
+  } finally {
+    fixture.dlHold = false;
+  }
+  Object.assign(q4, { present: false, weightsPresent: false });
   fixture.dl = { state: 'idle', active: false, id: null, percent: null, stage: null };
   fixture.lastDownloadBody = null;
+  await walkToModel();
   pressNamed('Download GLM 5.3 Flash').click();
   await sleep(600);
   for (let i = 0; i < 60 && !/^Starting GLM 5\.3 Flash/.test(body()); i++) await sleep(100);
@@ -7859,7 +7922,8 @@ async function topologySuite() {
           }
           for (const [file, arch, name, windowed] of [
             ['muse_graph_bytes.json', 'muse-spark', 'a Muse Spark', (dims) => dims.SLIDING.map((f) => !!f)],
-            ['hy4_graph_bytes.json', 'hy4', 'an HY4-Flash', (dims) => dims.SPARSE.map((f) => !f)]]) {
+            ['hy4_graph_bytes.json', 'hy4', 'an HY4-Flash', (dims) => dims.SPARSE.map((f) => !f)],
+            ['ergo_graph_bytes.json', 'ergo', 'an Amazon Ergo', (dims) => dims.SLIDING.map((f) => !!f)]]) {
             const grid = JSON.parse(fs.readFileSync(path.join(__dirname, file), 'utf8'));
             const answer = JSON.parse((await plannerPost('/plan/stage-bytes', {
               arch, shape: grid.shape, points: grid.grid.map(([ctx, a, b]) => [ctx, a, b]) })).text);
@@ -7998,8 +8062,9 @@ async function topologySuite() {
             setPlacement('pipeline');
             await sleep(1400);
             const sent = $('#topo-plan').textContent.replace(/\s+/g, ' ');
-            ok('a split only a machine without the file can lead is led from it, and the plan says who sends it',
-              !!thereRow && /Bravo sends this machine the model, 483 GiB/.test(sent)
+            ok('a split only a machine without the file can lead is led from it, and the plan says who sends its layers',
+              !!thereRow && /Bravo sends this machine its layers, \d+(\.\d+)? GiB/.test(sent)
+              && !/483 GiB/.test(sent)
               && /Splits 40 layers into 2 stages \(14 \/ 26\)/.test(sent)
               && $('#model-launch').disabled === false,
               (thereRow ? '' : 'no row | ') + sent.slice(0, 360) + ' | ' + $('#model-launch').title);
@@ -8007,14 +8072,16 @@ async function topologySuite() {
             fixture.lastClusterLaunch = null;
             $('#model-launch').click();
             await sleep(600);
+            const sliceNote = ($('#pull-weights-note') || {}).textContent || '';
             if ($('#pull-weights-dialog').open) $('#pull-weights-go').click();
             await sleep(900);
             const via = fixture.lastClusterLaunch || {};
-            ok('and the launch goes through the machine that holds it, this machine leading 0-13',
-              !!via.viaHost && via.viaPort === 8000 && via.host === '' && via.layers === '0:13'
+            ok('and the launch asks about its layers and goes through the machine that holds them, this machine leading 0-13',
+              /layers/.test(sliceNote) && !/483/.test(sliceNote)
+              && !!via.viaHost && via.viaPort === 8000 && via.host === '' && via.layers === '0:13'
               && Array.isArray(via.workers) && via.workers.length === 1 && via.workers[0].layers === '14:output'
               && fixture.lastInstanceBody === null,
-              JSON.stringify(via).slice(0, 300));
+              sliceNote + ' | ' + JSON.stringify(via).slice(0, 300));
             fixture.instance = Object.assign({}, fixture.instance,
               { state: 'off', modelId: null, port: 0, processId: null });
             fixture.models = withThere;
@@ -8122,15 +8189,36 @@ async function topologySuite() {
           await sleep(1200);
           await leadHere();
           fixture.tensorShares = { measured: false, unmeasured: 'this machine',
-            short: { rank: 1, every: false, needBytes: 9.5 * GiB, roomBytes: 3 * GiB } };
+            short: { rank: 1, every: false, needBytes: 9.5 * GiB, roomBytes: 3 * GiB, split: [250, 200, 62] } };
           await askAgain();
           await sleep(1400);
           const shortPlan = $('#topo-plan').textContent.replace(/\s+/g, ' ');
-          ok('when no split fits, the plan refuses in the supervisor\u2019s figures, the button off',
+          const shortRoles = $$('#topo-graph .topo-role').map((x) => x.textContent.replace(/\s+/g, ' '));
+          ok('when no split fits, the plan refuses in the supervisor\u2019s figures while showing the attempted split, the button off',
             /Tensor needs 9\.5 GiB on (Alpha|this machine)\. (Alpha|This machine) can hold 3 GiB\./.test(shortPlan)
+            && /250 of 512 experts/.test(shortPlan) && /200 of 512 experts/.test(shortPlan)
+            && /62 of 512 experts/.test(shortPlan)
+            && shortRoles.includes('200/512 experts')
+            && !shortRoles.some((r) => /1\/3 layers/.test(r))
             && $('#model-launch').disabled === true,
-            shortPlan.slice(0, 300));
+            shortPlan.slice(0, 320) + ' || roles=' + JSON.stringify(shortRoles));
           fixture.tensorShares = null;
+          const tightBal = { memoryAvailableBytes: 72 * GiB, memoryPhysicalBytes: 96 * GiB,
+                             memoryUsableBytes: 87 * GiB, workingSetBytes: 88 * GiB,
+                             gpuBudgetBytes: 88 * GiB, memoryCeilingBytes: 70 * GiB,
+                             systemWiredBytes: 6 * GiB, systemAppBytes: 10 * GiB,
+                             memoryGuard: 'balanced' };
+          fixture.host = tightBal;
+          fixture.peers = planPeers(tightBal, tightBal);
+          setPlacement('single');
+          await sleep(1400);
+          const aggPlan = $('#topo-plan').textContent.replace(/\s+/g, ' ');
+          ok('when Aggressive memory guard would bridge a balanced shortfall, the plan notes it beside the refusal',
+            /Single needs/.test(aggPlan)
+            && /Turning on Aggressive memory guard in Engine settings on (this machine|Alpha|Bravo) would free enough memory to fit in RAM\./.test(aggPlan),
+            aggPlan.slice(0, 340));
+          fixture.host = roomy;
+          fixture.peers = planPeers(roomy, roomy);
           await askAgain();
           await sleep(1400);
         }

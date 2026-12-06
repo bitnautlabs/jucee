@@ -9,7 +9,7 @@ OFF = {"spec_prefill": ["specPrefill"], "batched_session": ["batchedSession"], "
        "extra_args, extra_env": ["extraArgs", "extraEnv"], "mtp_draft": ["mtpDraft"], "prefill_chunk": ["prefillChunk"],
        "threads": ["threads"]}
 SWITCH = {"glm5-next": "mtp", "glm-dsa": "dflash", "deepseek4": "dspark", "deepseek41": "dspark", "qwen4exp": "mtp",
-          "hy_v4_flash": "dflash"}
+          "hy_v4_flash": "dflash", "ergo": "dspark"}
 off, drafts = [], {}
 for l in open(TSV):
     if l.startswith("#") or not l.strip(): continue

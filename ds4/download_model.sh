@@ -77,7 +77,13 @@ HY4_Q8_SHARDS=2
 HY4_VISION_FILE="mmproj-Hy4-flash-bf16.gguf"
 HY4_DFLY2_REPO="jucee/Hy4-flash-DFly2"
 HY4_DFLY2_FILE="Hy4-flash-DFly2-Q8_0.gguf"
-HY4_DFLY2_SHARD="model-00148-of-00148.safetensors"
+ERGO_REPO="jucee/Amazon-Ergo-GGUF"
+ERGO_Q2_FILE="Ergo-IQ2_XXS-Q2_K.gguf"
+ERGO_MXFP4_BASE="Ergo-MXFP4"
+ERGO_MXFP4_FILE="$ERGO_MXFP4_BASE.gguf"
+ERGO_MXFP4_SHARDS=15
+ERGO_DSPARK_REPO="jucee/Amazon-Ergo-DSpark"
+ERGO_DSPARK_FILE="Ergo-DSpark-Q8.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -118,6 +124,9 @@ Usage:
   ./download_model.sh muse-spark-iq2xxs [--token TOKEN]
   ./download_model.sh muse-spark-q8-split [--token TOKEN]
   ./download_model.sh muse-spark-dflash2 [--token TOKEN]
+  ./download_model.sh ergo-q2 [--token TOKEN]
+  ./download_model.sh ergo-mxfp4 [--token TOKEN]
+  ./download_model.sh ergo-dspark [--token TOKEN]
 
 Targets:
 
@@ -210,11 +219,10 @@ Targets:
        update ./ds4flash.gguf.
 
   hy4-dfly2
-       HY4-Flash DFly2 drafter, about 0.8 GiB on disk. Built here from the
-       BF16 tensors in jucee/Hy4-flash-DFly2 (1.6 GiB, from tencent/Hy4-flash
-       under the Tencent Hy License) with gguf-tools/dfly2_convert.py. Use it
-       with --dflash --mtp-model beside an HY4-Flash GGUF. This target does
-       not update ./ds4flash.gguf.
+       HY4-Flash DFly2 drafter (Q8_0), about 0.8 GiB on disk, converted from
+       tencent/Hy4-flash under the Tencent Hy License and published in
+       jucee/Hy4-flash-DFly2. Use it with --dflash --mtp-model beside an
+       HY4-Flash GGUF. This target does not update ./ds4flash.gguf.
 
   muse-spark-iq2xxs
        Muse Spark Open 816B-A42B, Unsloth UD-IQ2_XXS routed experts. Six
@@ -231,12 +239,30 @@ Targets:
        house's 2- and 4-bit files.
 
   muse-spark-dflash2
-       Muse Spark Open DFlash 2 drafter, about 4.4 GiB on disk. Built here
-       from the published BF16 checkpoint (jucee/Muse-Spark-Open-DFlash2,
-       from nvidia/Muse-Spark-Open-816B-A42B-DFlash2 under the NVIDIA Open
-       Model Agreement) with gguf-tools/dflash2_convert.py --q8. Use it with
-       --dflash --mtp-model beside a Muse Spark GGUF. This target does not
-       update ./ds4flash.gguf.
+       Muse Spark Open DFlash 2 drafter (Q8_0), about 4.4 GiB on disk,
+       converted from nvidia/Muse-Spark-Open-816B-A42B-DFlash2 under the
+       NVIDIA Open Model Agreement and published in jucee/Muse-Spark-Open-DFlash2.
+       Use it with --dflash --mtp-model beside a Muse Spark GGUF. This target
+       does not update ./ds4flash.gguf.
+
+  ergo-q2 (alias: ergo)
+       Amazon Ergo with IQ2_XXS up and Q2_K down routed experts, about 342.83 GiB
+       on disk. Token embeddings (8 GiB) stay on disk. Keep the file on a local
+       SSD and run with --ssd-streaming, across Macs with tensor parallelism or
+       as a pipeline, or resident on a 512 GB Mac.
+
+  ergo-mxfp4
+       Amazon Ergo native MXFP4 routed experts losslessly repacked from
+       Amazon-FMR/Ergo, about 583.00 GiB joined on disk. Fifteen shards, joined
+       into one GGUF here; allow another 43 GiB of free disk space while joining.
+       Token embeddings (8 GiB) stay on disk. Runs resident across 768 GB+ of Macs
+       with tensor parallelism or as a pipeline, or on 128 GB+ Macs with SSD
+       streaming.
+
+  ergo-dspark
+       Amazon Ergo DSpark speculative drafter (Q8_0), about 3.32 GiB on disk.
+       Use it with --dspark --mtp-model beside an Amazon Ergo GGUF. This target
+       does not update ./ds4flash.gguf.
 
 Not offered in the app this release: DeepSeek V4 Flash and its Vision Experimental (V4.1
 Flash is the release's DeepSeek), the full GLM 5.3 (a fast follow), DeepSeek V4 PRO and
@@ -369,6 +395,11 @@ Environment:
   DS4_HF_CMD     The Hugging Face CLI to run, and the only one tried.
                  Default: the first hf that runs in /opt/homebrew/bin,
                  /usr/local/bin, ~/Library/Python/*/bin, ~/.local/bin, then PATH.
+  DS4_CURL_CMD   The curl binary to run when hf is absent or resuming a .part file.
+                 Default: curl on PATH or /usr/bin/curl.
+  DS4_JOINER     The native GGUF shard joiner binary to run for split models.
+                 Default: ./ds4-gguf-join beside this script (falling back to
+                 Python gguf_join_split.py when absent).
 
 After main-model downloads the script updates:
   ./ds4flash.gguf -> <download directory>/<selected model>
@@ -383,9 +414,8 @@ Qwen3.8 includes its n-grams and MTP; add --mtp to enable speculation:
 After downloading DSpark support, enable it explicitly:
   ./ds4 --dspark --mtp-model <download directory>/$DS4F_DSPARK_FILE
 
-PRO, V4.1, GLM and Qwen files use the official Hugging Face downloader
-because they are too large, sharded, or nested for the curl path used by the
-smaller DeepSeek Flash GGUF files.
+Large and sharded files use the official Hugging Face CLI (hf) when installed
+and fall back to curl automatically.
 EOF
 }
 
@@ -641,10 +671,7 @@ case "$MODEL" in
     hy4-dfly2)
         REPO=$HY4_DFLY2_REPO
         MODEL_FILE=$HY4_DFLY2_FILE
-        DFLASH2_SNAPSHOT_DIR=${HY4_DFLY2_SNAPSHOT_DIR:-}
-        DFLASH2_WEIGHTS=$HY4_DFLY2_SHARD
-        DFLASH2_NAME=DFly2
-        DFLASH2_BUILD=1
+        FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
     muse-spark-iq2xxs)
@@ -656,8 +683,7 @@ case "$MODEL" in
     muse-spark-dflash2)
         REPO=$MUSE_SPARK_DFLASH2_REPO
         MODEL_FILE=$MUSE_SPARK_DFLASH2_FILE
-        DFLASH2_SNAPSHOT_DIR=${MUSE_SPARK_DFLASH2_SNAPSHOT_DIR:-}
-        DFLASH2_BUILD=1
+        FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
     muse-spark-q8-split)
@@ -669,6 +695,22 @@ case "$MODEL" in
             MODEL_FILES="$MODEL_FILES $MUSE_SPARK_Q8_BASE-$(printf '%05d' "$i")-of-00010.gguf"
             i=$((i + 1))
         done
+        FORCE_HF_DOWNLOAD=1
+        LINK_MODEL=0
+        ;;
+    ergo-q2|ergo)
+        REPO=$ERGO_REPO
+        MODEL_FILE=$ERGO_Q2_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
+    ergo-mxfp4)
+        REPO=$ERGO_REPO
+        MODEL_FILE=$ERGO_MXFP4_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
+    ergo-dspark)
+        REPO=$ERGO_DSPARK_REPO
+        MODEL_FILE=$ERGO_DSPARK_FILE
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
@@ -739,6 +781,10 @@ source_dir() {
     esac
 }
 
+is_apple_python_stub() {
+    [ "$(/bin/realpath "$1" 2>/dev/null || printf '%s' "$1")" = /usr/bin/python3 ]
+}
+
 python_that_imports() {
     if [ -n "${DS4_PYTHON:-}" ]; then
         if "$DS4_PYTHON" -c "import $1" >/dev/null 2>&1; then
@@ -749,10 +795,11 @@ python_that_imports() {
         return 1
     fi
     apple_tools=0
-    xcode-select -p >/dev/null 2>&1 && apple_tools=1
+    dev_dir=$(xcode-select -p 2>/dev/null || true)
+    [ -n "$dev_dir" ] && [ -x "$dev_dir/usr/bin/python3" ] && apple_tools=1
     for py in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)" /usr/bin/python3; do
         [ -n "$py" ] || continue
-        [ "$py" = /usr/bin/python3 ] && [ "$apple_tools" -eq 0 ] && continue
+        [ "$apple_tools" -eq 0 ] && is_apple_python_stub "$py" && continue
         if "$py" -c "import $1" >/dev/null 2>&1; then
             printf '%s\n' "$py"
             return 0
@@ -818,6 +865,53 @@ find_hf_command() {
     return 1
 }
 
+curl_runs() {
+    "$1" --version >/dev/null 2>&1
+}
+
+find_curl_command() {
+    if [ -n "${DS4_CURL_CMD:-}" ]; then
+        if curl_runs "$DS4_CURL_CMD"; then
+            printf '%s\n' "$DS4_CURL_CMD"
+            return 0
+        fi
+        echo "DS4_CURL_CMD=$DS4_CURL_CMD does not run." >&2
+        return 1
+    fi
+    if command -v curl >/dev/null 2>&1 && curl_runs curl; then
+        printf '%s\n' curl
+        return 0
+    fi
+    if [ -x /usr/bin/curl ] && curl_runs /usr/bin/curl; then
+        printf '%s\n' /usr/bin/curl
+        return 0
+    fi
+    return 1
+}
+
+find_joiner() {
+    if [ -n "${DS4_JOINER:-}" ]; then
+        if [ -f "$DS4_JOINER" ] && [ -x "$DS4_JOINER" ]; then
+            printf '%s\n' "$DS4_JOINER"
+            return 0
+        fi
+        return 1
+    fi
+    for cand in "$ROOT/ds4-gguf-join" "$ROOT/gguf-tools/ds4-gguf-join"; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+joiner_setting_refused() {
+    [ -n "${DS4_JOINER:-}" ] || return 1
+    [ -f "$DS4_JOINER" ] && [ -x "$DS4_JOINER" ] && return 1
+    printf 'DS4_JOINER names %s, which is not an executable file; point it at ds4-gguf-join or unset it.\n' "$DS4_JOINER"
+}
+
 cannot_fetch() {
     echo "$1"
     exit 3
@@ -826,20 +920,37 @@ cannot_fetch() {
 hf_fetch_possible() {
     out="$OUT_DIR/$(local_download_name "$1")"
     [ -s "$out" ] && return 0
-    [ -e "$out.part" ] && cannot_fetch "$out.part is a curl partial download, which the Hugging Face downloader cannot resume: move or remove it, then fetch again."
-    find_hf_command >/dev/null 2>&1 ||
-        cannot_fetch "Fetching $1 needs the official Hugging Face CLI. Install it with: python3 -m pip install -U huggingface_hub hf_xet"
+    if [ -e "$out.part" ]; then
+        find_curl_command >/dev/null 2>&1 && return 0
+        cannot_fetch "Resuming $out.part needs curl, and none was found."
+    fi
+    find_hf_command >/dev/null 2>&1 && return 0
+    find_curl_command >/dev/null 2>&1 && return 0
+    cannot_fetch "Fetching $1 needs curl or the Hugging Face CLI (hf), and neither was found."
 }
 
 check_joined() {
     [ -s "$OUT_DIR/$3" ] && return 0
-    joiner=$(python_that_imports sys) ||
-        cannot_fetch "Joining the shards of $3 needs Python 3. Install Apple's command line tools with: xcode-select --install"
+    if refusal=$(joiner_setting_refused); then
+        cannot_fetch "$refusal"
+    fi
+    native_joiner=$(find_joiner 2>/dev/null || true)
+    py_joiner=
+    if [ -z "$native_joiner" ]; then
+        py_joiner=$(python_that_imports sys 2>/dev/null || true)
+    fi
+    if [ -z "$native_joiner" ] && [ -z "$py_joiner" ]; then
+        cannot_fetch "Joining the shards of $3 needs ds4-gguf-join or Python 3."
+    fi
     of=$(printf '%05d' "$2")
     consumed=0
     if [ -e "$OUT_DIR/$3.partial.json" ]; then
-        consumed=$("$joiner" -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("done", 0)))' \
-            "$OUT_DIR/$3.partial.json" 2>/dev/null || echo 0)
+        if [ -n "$native_joiner" ]; then
+            consumed=$("$native_joiner" --done "$OUT_DIR/$3.partial.json" "$OUT_DIR/$3" 2>/dev/null || echo 0)
+        else
+            consumed=$("$py_joiner" -c 'import json, os, sys; d=json.load(open(sys.argv[1])); print(int(d.get("done", 0)) if os.path.basename(d.get("out") or "") == os.path.basename(sys.argv[2]) else 0)' \
+                "$OUT_DIR/$3.partial.json" "$OUT_DIR/$3" 2>/dev/null || echo 0)
+        fi
     fi
     i=1
     while [ "$i" -le "$2" ]; do
@@ -877,6 +988,10 @@ check_target() {
     case "$MODEL" in
         ds41f-mxfp4)
             check_joined "$DS41_MXFP4_BASE" "$DS41_MXFP4_SHARDS" "$DS41_MXFP4_FILE"
+            return 0
+            ;;
+        ergo-mxfp4)
+            check_joined "$ERGO_MXFP4_BASE" "$ERGO_MXFP4_SHARDS" "$ERGO_MXFP4_FILE"
             return 0
             ;;
         hy4-flash-q4km)
@@ -918,6 +1033,46 @@ artifact_identity() {
         "$QWEN38_Q4_FILE")
             expected_bytes=177280286720
             expected_sha=680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a
+            ;;
+        "$QWEN38_VISION_FILE")
+            expected_bytes=616703104
+            expected_sha=b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad
+            ;;
+        "$GLM53_Q2_FILE")
+            expected_bytes=96505816384
+            expected_sha=e81fd6241c6e55a64e1e14e47a3eab61a173fa8d7e4b5c1d1848827119705b32
+            ;;
+        "$GLM53_Q4_FILE")
+            expected_bytes=186002597184
+            expected_sha=5d4fbd9d633497e1de5557496081bb28c727e1f104353a27ca87d23c12646fce
+            ;;
+        "$GLM53_FP8_FILE")
+            expected_bytes=327209059584
+            expected_sha=59275e79a5246835226230616b3865fb599c661f242c38316b1cf82869bd14c9
+            ;;
+        "$GLM53_VISION_FILE")
+            expected_bytes=1127280960
+            expected_sha=ae23e14c6979e889051b2e4a39351abcdafb161e18e606fae4d8c40095a4bf3a
+            ;;
+        "$HY4_Q4KM_REMOTE_BASE-00001-of-00002.gguf")
+            expected_bytes=104986517504
+            expected_sha=d6f76e5620f949bb50b23d0104786a4d091c487b6bee331facbeb996445ebe14
+            ;;
+        "$HY4_Q4KM_REMOTE_BASE-00002-of-00002.gguf")
+            expected_bytes=63360616128
+            expected_sha=ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839
+            ;;
+        "$HY4_Q8_REMOTE_BASE-00001-of-00002.gguf")
+            expected_bytes=165498607232
+            expected_sha=3877d75cf739dd9ae4b99850711ab0a67a600809f4f5a624495ae3df4a21c4de
+            ;;
+        "$HY4_Q8_REMOTE_BASE-00002-of-00002.gguf")
+            expected_bytes=63360616128
+            expected_sha=c3589e8789026f7de689a5bd2258daf018deddcbd903a443713051a6d84351a9
+            ;;
+        "$HY4_VISION_FILE")
+            expected_bytes=1044397440
+            expected_sha=8c33a48ef57480abf4854126964058a2015b5da3b773b14c847c995cf8899bda
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528
@@ -970,6 +1125,14 @@ artifact_identity() {
         "$GLM53_DFLY2_FILE")
             expected_bytes=5875173568
             expected_sha=996cd15615e832e1bd2aa647e10c3369851a5b9d45bb6916904d7e8829686673
+            ;;
+        "$HY4_DFLY2_FILE")
+            expected_bytes=898757760
+            expected_sha=561f56fb1d4349be4f3eda8956597ad349314f09c9471267b24bc5ca9d1f9ff2
+            ;;
+        "$MUSE_SPARK_DFLASH2_FILE")
+            expected_bytes=4756414848
+            expected_sha=3c48c7cb13fed916f9276cb9564dbc53018d629c26e6241eee0d15b468b17d29
             ;;
         "$MUSE_SPARK_IQ2XXS_REMOTE_BASE-00001-of-00006.gguf")
             expected_bytes=13079896
@@ -1039,15 +1202,96 @@ artifact_identity() {
             expected_bytes=795674144
             expected_sha=b0cfec2311a7455f7411a328894eedc78b72d2595bbaadfae430e7850d72376e
             ;;
+        "$ERGO_Q2_FILE")
+            expected_bytes=368112467968
+            expected_sha=5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72
+            ;;
+        "$ERGO_MXFP4_BASE-00001-of-00015.gguf")
+            expected_bytes=25941704704
+            expected_sha=447e47caee342fd89c7b2b4f7be05be2a277da23abba3b8401b364c3038b9d9b
+            ;;
+        "$ERGO_MXFP4_BASE-00002-of-00015.gguf")
+            expected_bytes=25081380864
+            expected_sha=6bf7868c7e331900642d08fbd8717ff4f6ed5f5365ebb27ed19a2722d566521d
+            ;;
+        "$ERGO_MXFP4_BASE-00003-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=bb08affcc7ef7fa111e95f06aea99bb379edd57af21ad31770026486c69d9284
+            ;;
+        "$ERGO_MXFP4_BASE-00004-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=be298b26cb8885f5a54bd82b473283d3120f96ee19152b65399775b967c889a1
+            ;;
+        "$ERGO_MXFP4_BASE-00005-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=42f7b1e9f02a5622f79124980daad2915c43945f4c3f2c4494fcc744166f5f41
+            ;;
+        "$ERGO_MXFP4_BASE-00006-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=25e15543b8da6da033eaf633198c548d8b21cf2481a3ec9c82315302a00217c5
+            ;;
+        "$ERGO_MXFP4_BASE-00007-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=b4dd5e9e3b39f2900814e777bfe7a4de14e297872be20284f323d037d3cd7c4f
+            ;;
+        "$ERGO_MXFP4_BASE-00008-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=0a0decedbacd80047c6066580a27ec5b2efe897d61b52f03bde0b7aa6f95e200
+            ;;
+        "$ERGO_MXFP4_BASE-00009-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=e244f2fc349cf431a8089e8e654da3984f0b65e1948c0905490293b81b158024
+            ;;
+        "$ERGO_MXFP4_BASE-00010-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=c81d89437569f0ee024c1603f9410a66a5b9693cd485890d241aea025cfa151f
+            ;;
+        "$ERGO_MXFP4_BASE-00011-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=94e3a857903ba650918f36fdc00bfc8064209a52dd950f3ab5ab66f582681217
+            ;;
+        "$ERGO_MXFP4_BASE-00012-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=6f0e0764e373e63df2ca9ef41138729323f16bb6661eeb439a346ccee52150e3
+            ;;
+        "$ERGO_MXFP4_BASE-00013-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=6f001dd9c55ce019ddfafad5fb015c992c37ee4fbb27ec201046425ad63a9612
+            ;;
+        "$ERGO_MXFP4_BASE-00014-of-00015.gguf")
+            expected_bytes=45634043904
+            expected_sha=34aa948630e36bf233c2aa3c280ff7ef9fd667a916e64ae656c4ed76c9a2a858
+            ;;
+        "$ERGO_MXFP4_BASE-00015-of-00015.gguf")
+            expected_bytes=27380432896
+            expected_sha=0d40c988952dead2a7eb081ef006d61f12eee5e92263007636e81bc06b787b28
+            ;;
+        "$ERGO_DSPARK_FILE")
+            expected_bytes=3566643808
+            expected_sha=c4873ba87d13feb5145b7f487e9bd4371da17bd676c853656c70461c4d630619
+            ;;
         *) return 1 ;;
     esac
+}
+
+reject_download() {
+    echo "$1" >&2
+    case "$2" in
+        *.part)
+            rm -f "$2"
+            echo "It can never match, so it was removed; run the same command again to download it afresh." >&2
+            ;;
+        *)
+            echo "Move it aside and run the same command again." >&2
+            ;;
+    esac
+    exit 1
 }
 
 verify_download() {
     artifact_identity "$1" || return 0
     if [ "$(wc -c < "$2")" -ne "$expected_bytes" ]; then
-        echo "Incorrect file size: $2. Move the incomplete file aside and retry." >&2
-        exit 1
+        reject_download "Incorrect file size: $2." "$2"
     fi
     echo "Verifying SHA-256: $2"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -1057,9 +1301,109 @@ verify_download() {
     fi
     actual_sha=${actual_sha%% *}
     if [ "$actual_sha" != "$expected_sha" ]; then
-        echo "Checksum mismatch: $2. The file was not accepted." >&2
+        reject_download "Checksum mismatch: $2. The file was not accepted." "$2"
+    fi
+}
+
+free_disk_bytes() {
+    if [ -n "${DS4_DOWNLOAD_FREE_BYTES:-}" ]; then
+        printf '%s\n' "$DS4_DOWNLOAD_FREE_BYTES"
+        return 0
+    fi
+    probe=$1
+    while [ ! -d "$probe" ]; do
+        parent=$(dirname "$probe")
+        [ "$parent" = "$probe" ] && break
+        probe=$parent
+    done
+    df -Pk "$probe" 2>/dev/null | awk 'NR==2 { printf "%.0f\n", $4 * 1024 }'
+}
+
+format_bytes() {
+    awk -v b="$1" 'BEGIN {
+        if (b >= 1073741824) printf "%.1f GiB\n", b / 1073741824
+        else if (b >= 1048576) printf "%.1f MiB\n", b / 1048576
+        else printf "%.0f B\n", b
+    }'
+}
+
+require_disk_space() {
+    req_label=$1
+    req_bytes=$2
+    [ "$req_bytes" -gt 0 ] 2>/dev/null || return 0
+    avail_bytes=$(free_disk_bytes "$OUT_DIR")
+    case "$avail_bytes" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$avail_bytes" -lt "$req_bytes" ]; then
+        echo "Not enough free disk space in $OUT_DIR for $req_label: need $(format_bytes "$req_bytes"), have $(format_bytes "$avail_bytes"). Free disk space and try again." >&2
         exit 1
     fi
+}
+
+download_one_curl() {
+    file=$1
+    out=$2
+    part="$out.part"
+    url="https://huggingface.co/$REPO/resolve/main/$file"
+
+    part_bytes=0
+    if [ -e "$part" ] && [ ! -s "$part" ]; then
+        rm -f "$part"
+    fi
+    if [ -s "$part" ] && artifact_identity "$file"; then
+        part_bytes=$(wc -c < "$part" | tr -d ' ')
+        if [ "$part_bytes" -eq "$expected_bytes" ]; then
+            verify_download "$file" "$part"
+            mv "$part" "$out"
+            return
+        elif [ "$part_bytes" -gt "$expected_bytes" ]; then
+            reject_download "Incorrect file size: $part." "$part"
+        fi
+    fi
+
+    if artifact_identity "$file"; then
+        need_bytes=$((expected_bytes - part_bytes))
+        require_disk_space "$file" "$need_bytes"
+    fi
+
+    CURL_CMD=$(find_curl_command) || {
+        echo "Downloading $file needs curl or the Hugging Face CLI (hf), and neither was found." >&2
+        exit 1
+    }
+
+    if [ -t 2 ]; then
+        curl_progress=--progress-meter
+    else
+        curl_progress=-sS
+    fi
+
+    echo "from https://huggingface.co/$REPO"
+    echo "using $CURL_CMD"
+    echo "If the download stops, run the same command again to resume it."
+    echo "Downloading $file"
+
+    curl_rc=0
+    if [ -n "$TOKEN" ]; then
+        clean_token=$(printf '%s' "$TOKEN" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')
+        printf 'header = "Authorization: Bearer %s"\n' "$clean_token" | \
+            "$CURL_CMD" -K - -fL "$curl_progress" --retry 3 --retry-all-errors --retry-delay 2 -C - -o "$part" "$url" || curl_rc=$?
+    else
+        "$CURL_CMD" -fL "$curl_progress" --retry 3 --retry-all-errors --retry-delay 2 -C - -o "$part" "$url" || curl_rc=$?
+    fi
+    if [ "$curl_rc" -ne 0 ]; then
+        if [ "$curl_rc" -eq 23 ]; then
+            echo "The disk filled while writing $file (curl exit 23). Free disk space and retry to resume." >&2
+        fi
+        exit "$curl_rc"
+    fi
+
+    if [ ! -s "$part" ]; then
+        echo "Download finished but expected file is missing: $part" >&2
+        exit 1
+    fi
+    verify_download "$file" "$part"
+    mv "$part" "$out"
 }
 
 download_one_hf() {
@@ -1078,19 +1422,18 @@ download_one_hf() {
     fi
 
     if [ -e "$part" ]; then
-        echo "Found curl partial download: $part" >&2
-        echo "The Hugging Face downloader cannot resume curl .part files." >&2
-        echo "Move or remove that partial download before retrying this target." >&2
-        exit 1
+        download_one_curl "$file" "$out"
+        return
     fi
 
     HF_CMD=$(find_hf_command || true)
     if [ -z "$HF_CMD" ]; then
-        echo "Large GGUF downloads require the official Hugging Face CLI." >&2
-        echo "Install it with:" >&2
-        echo "  python3 -m pip install -U huggingface_hub hf_xet" >&2
-        echo "  or: brew install hf" >&2
-        exit 1
+        download_one_curl "$file" "$out"
+        return
+    fi
+
+    if artifact_identity "$file"; then
+        require_disk_space "$file" "$expected_bytes"
     fi
 
     echo "from https://huggingface.co/$REPO"
@@ -1120,9 +1463,7 @@ download_one() {
     file=$1
     local_file=$(local_download_name "$file")
     out="$OUT_DIR/$local_file"
-    part="$out.part"
     aria2_part="$out.aria2"
-    url="https://huggingface.co/$REPO/resolve/main/$file"
 
     if needs_hf_download "$file"; then
         download_one_hf "$file"
@@ -1142,17 +1483,7 @@ download_one() {
         return
     fi
 
-    echo "Downloading $file"
-    echo "from https://huggingface.co/$REPO"
-    echo "If the download stops, run the same command again to resume it."
-
-    if [ -n "$TOKEN" ]; then
-        curl -fL --progress-meter -C - -H "Authorization: Bearer $TOKEN" -o "$part" "$url"
-    else
-        curl -fL --progress-meter -C - -o "$part" "$url"
-    fi
-
-    mv "$part" "$out"
+    download_one_curl "$file" "$out"
 }
 
 qwen35_snapshot_files_present() {
@@ -1283,12 +1614,7 @@ build_dflash2() {
         own_source=1
     fi
     download_dflash2_snapshot
-    if [ "$MODEL" = hy4-dfly2 ]; then
-        "$PY" "$ROOT/gguf-tools/dfly2_convert.py" "$DFLASH2_SNAPSHOT_DIR/config.json" \
-            "$DFLASH2_SNAPSHOT_DIR/$DFLASH2_WEIGHTS" "$out" || exit 1
-    else
-        "$PY" "$ROOT/gguf-tools/dflash2_convert.py" "$DFLASH2_SNAPSHOT_DIR" "$out" --q8 --name "${REPO##*/}" || exit 1
-    fi
+    "$PY" "$ROOT/gguf-tools/dflash2_convert.py" "$DFLASH2_SNAPSHOT_DIR" "$out" --q8 --name "${REPO##*/}" || exit 1
     if [ "$own_source" -eq 1 ]; then
         case "$ROOT" in
             *.app/Contents/*)
@@ -1314,15 +1640,48 @@ download_joined_split() {
     split_out="$OUT_DIR/$4"
     split_check=${5:-}
     if [ -s "$split_out" ]; then
+        [ ! -e "$split_out.partial" ] && rm -f "$split_out.partial.json"
         echo "Already downloaded: $split_out"
         return
     fi
-    need_python sys "Joining the shards of $4"
+    if refusal=$(joiner_setting_refused); then
+        echo "$refusal" >&2
+        exit 1
+    fi
+    NATIVE_JOINER=$(find_joiner || true)
+    if [ -z "$NATIVE_JOINER" ]; then
+        need_python sys "Joining the shards of $4"
+    fi
     split_of=$(printf '%05d' "$split_count")
     consumed=0
     if [ -e "$split_out.partial.json" ]; then
-        consumed=$("$PY" -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("done", 0)))' \
-            "$split_out.partial.json" 2>/dev/null || echo 0)
+        if [ -n "$NATIVE_JOINER" ]; then
+            consumed=$("$NATIVE_JOINER" --done "$split_out.partial.json" "$split_out" 2>/dev/null || echo 0)
+        else
+            consumed=$("$PY" -c 'import json, os, sys; d=json.load(open(sys.argv[1])); print(int(d.get("done", 0)) if os.path.basename(d.get("out") or "") == os.path.basename(sys.argv[2]) else 0)' \
+                "$split_out.partial.json" "$split_out" 2>/dev/null || echo 0)
+        fi
+    fi
+    total_need=0
+    i=1
+    while [ "$i" -le "$split_count" ]; do
+        if [ "$i" -gt "$consumed" ]; then
+            shard_remote="$split_remote-$(printf '%05d' "$i")-of-$split_of.gguf"
+            shard_out="$OUT_DIR/$(local_download_name "$shard_remote")"
+            if [ ! -s "$shard_out" ] && artifact_identity "$shard_remote"; then
+                shard_have=0
+                if [ -s "$shard_out.part" ]; then
+                    shard_have=$(wc -c < "$shard_out.part" | tr -d ' ')
+                fi
+                if [ "$shard_have" -lt "$expected_bytes" ]; then
+                    total_need=$((total_need + expected_bytes - shard_have))
+                fi
+            fi
+        fi
+        i=$((i + 1))
+    done
+    if [ "$total_need" -gt 0 ]; then
+        require_disk_space "$4" "$total_need"
     fi
     i=1
     while [ "$i" -le "$split_count" ]; do
@@ -1332,10 +1691,19 @@ download_joined_split() {
         i=$((i + 1))
     done
     echo "Joining $split_count shards into $split_out"
-    "$PY" "$ROOT/gguf-tools/gguf_join_split.py" \
-        "$OUT_DIR/$split_local-00001-of-$split_of.gguf" "$split_out" --delete-shards || exit 1
+    if [ -n "$NATIVE_JOINER" ]; then
+        "$NATIVE_JOINER" "$OUT_DIR/$split_local-00001-of-$split_of.gguf" "$split_out" --delete-shards || exit 1
+    else
+        "$PY" "$ROOT/gguf-tools/gguf_join_split.py" \
+            "$OUT_DIR/$split_local-00001-of-$split_of.gguf" "$split_out" --delete-shards || exit 1
+    fi
     if [ -n "$split_check" ]; then
-        "$PY" "$ROOT/gguf-tools/$split_check" "$split_out" || exit 1
+        CHECK_PY=$(python_that_imports sys 2>/dev/null || true)
+        if [ -n "$CHECK_PY" ]; then
+            "$CHECK_PY" "$ROOT/gguf-tools/$split_check" "$split_out" || exit 1
+        else
+            echo "Every shard of $4 matched its SHA-256; the deeper check of the joined file ($split_check) needs Python 3 and was skipped."
+        fi
     fi
 }
 
@@ -1351,6 +1719,8 @@ download_muse_spark_q8_split() {
 
 if [ "$MODEL" = "ds41f-mxfp4" ]; then
     download_joined_split "$DS41_MXFP4_BASE" "$DS41_MXFP4_BASE" "$DS41_MXFP4_SHARDS" "$DS41_MXFP4_FILE"
+elif [ "$MODEL" = "ergo-mxfp4" ]; then
+    download_joined_split "$ERGO_MXFP4_BASE" "$ERGO_MXFP4_BASE" "$ERGO_MXFP4_SHARDS" "$ERGO_MXFP4_FILE"
 elif [ "$MODEL" = "muse-spark-iq2xxs" ]; then
     download_joined_split "$MUSE_SPARK_IQ2XXS_REMOTE_BASE" "$MUSE_SPARK_IQ2XXS_LOCAL_BASE" \
         "$MUSE_SPARK_IQ2XXS_SHARDS" "$MUSE_SPARK_IQ2XXS_FILE" muse_spark_validate_gguf.py
@@ -1378,6 +1748,10 @@ elif [ "$MODEL" = "ds4f-vision-dspark" ]; then
     echo
     echo "Vision Experimental DSpark support downloaded. Use it only with the matching checkpoint:"
     echo "  ./ds4 --dspark -m ./ds4flash.gguf --mtp-model $OUT_DIR/$DS4F_VISION_DSPARK_FILE"
+elif [ "$MODEL" = "ergo-dspark" ]; then
+    echo
+    echo "Ergo DSpark support downloaded. Enable it explicitly:"
+    echo "  ./ds4 --dspark -m ./ds4flash.gguf --mtp-model $OUT_DIR/$ERGO_DSPARK_FILE"
 elif [ "$MODEL" = "pro-q4-layers00-30" ] || [ "$MODEL" = "pro-q4-layers31-output" ] || [ "$MODEL" = "pro-q4-split" ]; then
     echo
     echo "Downloaded PRO Q4 distributed split file(s). Use them with --layers,"
@@ -1407,6 +1781,8 @@ if [ "$MODEL" = qwen38-q2 ] || [ "$MODEL" = qwen38-iq2 ]; then
     echo "Add --mtp to enable speculation."
 elif [ "$MODEL" = qwen38-q4k ]; then
     echo "Run ./ds4. Add --mtp to enable speculation."
+elif [ "$MODEL_FILE" = "$ERGO_Q2_FILE" ] || [ "$MODEL_FILE" = "$ERGO_MXFP4_FILE" ]; then
+    echo "Run ./ds4 --ssd-streaming --ctx 8192"
 fi
 if [ "$MODEL" = qwen38-vision ]; then
     echo

@@ -53,6 +53,7 @@ static struct {
     NSUInteger xoff;
     uint64_t   span;
     const ds4_gpu_tensor *xh;
+    bool       is_bf16;
 } g_core_mm_x_half_holds;
 
 void ds4_gpu_core_mm_same_input(int on) {
@@ -75,11 +76,12 @@ int ds4_gpu_core_mm_rows_have_half(const ds4_gpu_tensor *x, const ds4_gpu_tensor
     g_core_mm_x_half_holds.xoff = (NSUInteger)ds4_gpu_tensor_offset(x);
     g_core_mm_x_half_holds.span = n;
     g_core_mm_x_half_holds.xh = xh;
+    g_core_mm_x_half_holds.is_bf16 = false;
     return 1;
 }
 
 static const ds4_gpu_tensor *ds4_core_mm_half_rows_of(const ds4_gpu_tensor *x, uint64_t n) {
-    if (!g_core_mm_same_input || !g_core_mm_x_half_holds.xh || !x) return NULL;
+    if (!g_core_mm_same_input || g_core_mm_x_half_holds.is_bf16 || !g_core_mm_x_half_holds.xh || !x) return NULL;
     id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
     if (!xbuf || g_core_mm_x_half_holds.xbuf != (__bridge void *)xbuf ||
         g_core_mm_x_half_holds.xoff != (NSUInteger)ds4_gpu_tensor_offset(x) ||
@@ -197,7 +199,7 @@ static int ds4_core_mm_encode_impl(
     }
 
     const bool external = g_core_mm_x_half_holds.xh != NULL;
-    const bool held = g_core_mm_same_input &&
+    const bool held = g_core_mm_same_input && !g_core_mm_x_half_holds.is_bf16 &&
         (external || (g_core_mm_x_half_holds.cb == (__bridge void *)cb &&
                       g_core_mm_x_half_holds.half == (__bridge void *)g_core_mm_x_half)) &&
         g_core_mm_x_half_holds.xbuf == (__bridge void *)xbuf &&
@@ -262,6 +264,9 @@ static int ds4_core_mm_encode_impl(
             g_core_mm_x_half_holds.xoff = xoff;
             g_core_mm_x_half_holds.span = span;
             g_core_mm_x_half_holds.xh = NULL;
+            g_core_mm_x_half_holds.is_bf16 = false;
+        } else {
+            memset(&g_core_mm_x_half_holds, 0, sizeof(g_core_mm_x_half_holds));
         }
     }
 
@@ -310,6 +315,141 @@ static int ds4_core_mm_encode_impl(
         ds4_gpu_end_compute_encoder(cb, enc);
     }
     if (rbf16) *rbf16 = rounds;
+    return 1;
+}
+
+static id<MTLBuffer> ds4_core_mm_ensure_bf16_x(
+        id<MTLCommandBuffer> cb,
+        id<MTLBuffer>        xbuf,
+        NSUInteger           xoff,
+        uint64_t             span) {
+    if (!cb || !xbuf || span == 0 || (xoff & 15u) != 0u) return nil;
+    const NSUInteger x_bytes = [xbuf length];
+    if (xoff > x_bytes || span > (x_bytes - xoff) / sizeof(float)) return nil;
+    if (!ds4_gpu_ensure_scratch_buffer(&g_core_mm_x_half, &g_core_mm_x_half_bytes,
+                                       (NSUInteger)(span * sizeof(uint16_t)),
+                                       "core matmul bf16 activations")) {
+        return nil;
+    }
+    const bool held = g_core_mm_same_input && g_core_mm_x_half_holds.is_bf16 &&
+        g_core_mm_x_half_holds.xh == NULL &&
+        g_core_mm_x_half_holds.cb == (__bridge void *)cb &&
+        g_core_mm_x_half_holds.half == (__bridge void *)g_core_mm_x_half &&
+        g_core_mm_x_half_holds.xbuf == (__bridge void *)xbuf &&
+        g_core_mm_x_half_holds.xoff == xoff &&
+        span <= g_core_mm_x_half_holds.span;
+    if (!held) {
+        id<MTLComputePipelineState> convert = ds4_gpu_get_pipeline("kernel_core_f32_to_bf16");
+        if (!convert) return nil;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:convert];
+        [enc setBuffer:xbuf offset:xoff atIndex:0];
+        [enc setBuffer:g_core_mm_x_half offset:0 atIndex:1];
+        [enc setBytes:&span length:sizeof(span) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((span + 1023u) / 1024u), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        if (g_core_mm_same_input) {
+            g_core_mm_x_half_holds.cb = (__bridge void *)cb;
+            g_core_mm_x_half_holds.xbuf = (__bridge void *)xbuf;
+            g_core_mm_x_half_holds.half = (__bridge void *)g_core_mm_x_half;
+            g_core_mm_x_half_holds.xoff = xoff;
+            g_core_mm_x_half_holds.span = span;
+            g_core_mm_x_half_holds.xh = NULL;
+            g_core_mm_x_half_holds.is_bf16 = true;
+        } else {
+            memset(&g_core_mm_x_half_holds, 0, sizeof(g_core_mm_x_half_holds));
+        }
+    }
+    return g_core_mm_x_half;
+}
+
+static int ds4_core_mm_encode_bf16_act(
+        id<MTLCommandBuffer> cb,
+        id<MTLBuffer>        wbuf,
+        NSUInteger           woff,
+        uint32_t             full_in_dim,
+        uint32_t             k_off,
+        uint32_t             width,
+        uint32_t             rows,
+        id<MTLBuffer>        xbuf,
+        NSUInteger           xoff,
+        id<MTLBuffer>        outbuf,
+        NSUInteger           outoff,
+        uint32_t             out_stride,
+        uint32_t             out_col0,
+        uint32_t             batch) {
+    if (!cb || !wbuf || !xbuf || !outbuf || g_quality_mode ||
+        batch == 0 || width == 0 || (width % 64u) != 0 ||
+        rows == 0 || (rows % 64u) != 0 || (full_in_dim % 8u) != 0 ||
+        k_off > full_in_dim || width > full_in_dim - k_off ||
+        out_stride < out_col0 + rows || (xoff & 15u) != 0u || (outoff & 3u) != 0u) {
+        return 0;
+    }
+    const NSUInteger w_bytes = [wbuf length];
+    const uint64_t k_off_bytes = (uint64_t)k_off * sizeof(uint16_t);
+    if (woff > w_bytes || k_off_bytes > (uint64_t)(w_bytes - woff)) return 0;
+    const NSUInteger w_slice_off = woff + (NSUInteger)k_off_bytes;
+    const uint64_t w_need = ((uint64_t)(rows - 1u) * full_in_dim + width) * sizeof(uint16_t);
+    if ((w_slice_off & 15u) != 0u || w_need > (uint64_t)(w_bytes - w_slice_off)) return 0;
+    const NSUInteger out_bytes = [outbuf length];
+    if (outoff > out_bytes || (uint64_t)batch * out_stride * sizeof(float) > (uint64_t)(out_bytes - outoff)) {
+        return 0;
+    }
+    const uint64_t span = (uint64_t)batch * width;
+    ds4_gpu_mul_mm_args args = ds4_gpu_make_mm_args(width, rows, batch, (uint64_t)full_in_dim * sizeof(uint16_t));
+    args.dst_nb1 = out_stride;
+    args.nb10 = sizeof(uint16_t);
+    args.nb11 = (uint64_t)width * sizeof(uint16_t);
+    args.nb12 = span * sizeof(uint16_t);
+    args.nb13 = args.nb12;
+    const uint32_t split = ds4_core_mm_k_partitions(&args, 1u);
+    const bool mpp = ds4_gpu_mpp_available() != 0;
+    const uint32_t bm = mpp ? 64u : (batch <= 32u ? 32u : 64u);
+    const char *kname = mpp
+        ? (split > 1u ? "kernel_core_mm_staged_split_bf16_bf16" : "kernel_core_mm_staged_bf16_bf16")
+        : (bm == 32u
+            ? (split > 1u ? "kernel_core_mm_split_bf16_bf16_m3_bm32" : "kernel_core_mm_bf16_bf16_m3_bm32")
+            : (split > 1u ? "kernel_core_mm_split_bf16_bf16_m3_bm64" : "kernel_core_mm_bf16_bf16_m3_bm64"));
+    id<MTLComputePipelineState> pipeline = mpp
+        ? ds4_gpu_get_mul_mm_pipeline(kname, false, false)
+        : ds4_gpu_get_pipeline(kname);
+    id<MTLComputePipelineState> sum = split > 1u ? ds4_gpu_get_pipeline("kernel_core_mm_splitk_sum") : nil;
+    if (!pipeline || (split > 1u && !sum)) return 0;
+    const uint64_t part_floats = (uint64_t)split * (uint64_t)batch * (uint64_t)rows;
+    if (split > 1u &&
+        !ds4_gpu_ensure_scratch_buffer(&g_core_mm_split_part, &g_core_mm_split_part_bytes,
+                                       (NSUInteger)(part_floats * sizeof(float)), "core matmul K partials")) {
+        return 0;
+    }
+    id<MTLBuffer> bfbuf = ds4_core_mm_ensure_bf16_x(cb, xbuf, xoff, span);
+    if (!bfbuf) return 0;
+    const NSUInteger dst_off = outoff + (NSUInteger)((uint64_t)out_col0 * sizeof(float));
+    const int32_t k_part = (int32_t)(width / split);
+    id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+    [enc setComputePipelineState:pipeline];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:wbuf offset:w_slice_off atIndex:1];
+    [enc setBuffer:bfbuf offset:0 atIndex:2];
+    if (split > 1u) [enc setBuffer:g_core_mm_split_part offset:0 atIndex:3];
+    else            [enc setBuffer:outbuf offset:dst_off atIndex:3];
+    [enc setBytes:&k_part length:sizeof(k_part) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(((uint64_t)batch + (uint64_t)bm - 1u) / (uint64_t)bm),
+                                          (NSUInteger)(rows / 64u),
+                                          split)
+         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    ds4_gpu_end_compute_encoder(cb, enc);
+    if (split > 1u) {
+        const uint32_t p[4] = { rows, batch, split, out_stride };
+        enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:sum];
+        [enc setBuffer:g_core_mm_split_part offset:0 atIndex:0];
+        [enc setBuffer:outbuf offset:dst_off atIndex:1];
+        [enc setBytes:p length:sizeof(p) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rows + 63u) / 64u, (NSUInteger)batch, 1)
+             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+    }
     return 1;
 }
 

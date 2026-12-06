@@ -7,7 +7,8 @@ holds no check of which family is loaded; everything a family does differently
 is an entry or a property of its table. The families today are DeepSeek V4
 (any architecture not registered, and Qwen3.5's draft files, take its table),
 DeepSeek V4.1 (`deepseek41`), GLM-5.2 (`glm-dsa`), GLM-5.3 (`glm5-next`),
-Qwen3.8 (`qwen4exp`) and Muse Spark Open (`muse-spark`).
+Qwen3.8 (`qwen4exp`), Muse Spark Open (`muse-spark`), HY4-Flash (`hy_v4_flash`),
+and Amazon Ergo (`ergo`).
 
 This document is the authority on what a new family has to provide. The
 engine's other rules hold for every change here (`ds4/AGENT.md`): Apple
@@ -213,6 +214,8 @@ Where a NULL entry has a meaning, it is this, by group:
     such count. NULL: the family drafts nothing.
   - `sync_images`: the images of a multimodal sync handed to the family's
     graph; it is called with NULL images when the sync ends.
+  - `can_rewind_to`: whether `rewind_state` can roll this session back to
+    `pos` without rebuilding from 0. NULL: never.
   - `rewind_state`: the state at a position restored by a rewind (true), with
     the checkpoint valid. NULL: never.
   - `drafts_rewind_in_place`: whether this session's drafted blocks rewind in
@@ -506,6 +509,157 @@ A family that runs on the core's verify window (`ds4_spec_window_ops`,
 
 A new path ships opt-in; its default flips in a landing of its own that
 carries the score.
+
+## New-family quality baseline
+
+While a new family is being ported and brought up, map its `general.architecture`
+in `scripts/gate_reach.py` (`FAMILY_OF_ARCH`) and keep the family in
+`NONRELEASE_DIRS` in `scripts/quality-gate.py`. In that pre-release state,
+performance-only `clients/jw.py` `arms` runs (where `intelligence` is `null` and
+`performance` is set) skip the `~/.jucee/quality-gate.json` baseline requirement,
+while release families and any intelligence/score arms stay strictly gated.
+
+Before promoting the family to a release family and gating kernel optimizations:
+
+1. **Build and register an independent-teacher official score set.** Collect
+   prompts and reference continuations from an independent teacher or reference
+   runtime into `bench/data/score-<family>-official.jsonl`, wire it into
+   `bench/make-data.py`, and register a `score` row (`<family>-official`,
+   `kind = score`, `file = data/score-<family>-official.jsonl`, `arch`, and
+   `context`) in `bench/sets.tsv`.
+2. **Pin a pre-optimization control build and record its anchor.** On a
+   reviewed, pre-optimization commit built on top of `main` (before kernel
+   optimizations land), create the control tag `refs/tags/quality-base/<model>`.
+   Run a standalone Benchmark of that build on the leader (single session, full
+   `<family>-official` score set, no performance tests), then register the
+   completed run as the immutable anchor:
+   `python3 scripts/quality-gate.py record MODEL BENCHMARK_ID`.
+3. **Promote the family into `RELEASE_FAMILIES`.** Once both the official score
+   set and the recorded anchor exist, move the family from `NONRELEASE_DIRS`
+   into `RELEASE_FAMILIES` in `scripts/quality-gate.py` (see `scripts/README.md`
+   for `quality-gate.py check` and `arms` usage).
+
+## Pre-landing live pair gate for a new family
+
+Synthetic loopback tests (`rdma_active == 0`) and Benchmarks (`prompt_cache: false`)
+do not exercise real RDMA verify windows (`ds4_tp_batch_block_begin`), live gate
+waits, or multi-turn TP checkpoint eviction and restore (`DS4_TP_FRAME_STATE_PUSH`).
+Because a newly added family has no standing entry in `~/.jucee/long-path-gate.json`
+yet, run `scripts/long-path-gate.py` once on real weights before landing the new
+family onto `main`:
+
+- If a single Mac holds the model alone, seed it with `python3 scripts/long-path-gate.py refs MODEL --leader <studio>` and then run `python3 scripts/long-path-gate.py check MODEL --leader <studio>`.
+- If the model only fits across the pair, register it with `python3 scripts/long-path-gate.py pair-only MODEL --leader <studio>` and then run `python3 scripts/long-path-gate.py check MODEL --leader <studio>`.
+
+The pair check automatically inspects both ranks' new logs for unblocked multi-row
+RDMA verify fallbacks (`without an armed verify window`), TP barrier or gate
+exchange failures, multi-second GPU command-batch stalls (`> 5000 ms`), and slow
+multi-turn TP checkpoint restores (`> 10000 ms` total `sent + loaded`) at zero
+extra runtime cost on normal kernel changes.
+
+## Engine Optimization Parity checklist
+
+A new architecture is **not** ready to ship once it merely loads, passes exactness,
+and has basic single-GPU kernels. Before declaring a new family done, audit and
+implement **every optimization already shipped on existing release families**
+below (for **every** quant the family ships — e.g. both `IQ2_XXS`/`Q2_K` and
+`MXFP4`, `Q4_K`, or `BF16`). Do not silently skip an item because bring-up speed
+already jumped; an item may be omitted only when the architecture's math genuinely
+cannot run that path, with a written justification approved by the operator before
+landing (see `AGENTS.md`):
+
+1. **M5 NAX & Metal 3 prefill across all shipped quants (`ds4/core/`):**
+   Wire dense projections, grouped MoE / FFN, and FlashAttention onto the shared
+   `ds4/core/` M5 NAX (`_nax` / `naxsg_db`) kernels and Metal 3
+   `simdgroup_float8x8` fallbacks for non-M5 Macs (`DS4_METAL_DISABLE_METAL4=1`),
+   verified on every quant format the family ships (not just one quant).
+2. **Distributed `TP_ROWS` prefill (`ds4/core/ds4_core_tp.m`, `supervisor/tensor.c`):**
+   Wire row-split prefill (`tpPrefillRowsShares` / `DS4_*_TP_ROWS`) with BF16
+   gathers/partials and RDMA/compute overlap (as in DeepSeek V4.1, GLM-5.3, and
+   Qwen3.8; see [DISTRIBUTED.md](DISTRIBUTED.md)) plus BF16 big-gate compression
+   on any head-split fallback path, and prove prefill gate-wait share with
+   `DS4_TP_BIG_GATE_DEBUG=1` + `jw.py profile`. Never stop at synchronous FP32
+   big gates if they burn a large fraction of pair prefill wall time.
+3. **RDMA verify windows & TP lockstep safety (`ds4/ds4_tp.c`):**
+   Arm `ds4_tp_batch_block_begin` / `end` (or `ds4_tp_batch_block_begin_slot_rows`
+   for per-slot schedules) for all multi-row verify/batched decode passes on both
+   `N = 2` and `N >= 3` meshes, guard mid-layer cancellation so rank 0 never breaks
+   lockstep, and fail fences immediately on dead TP.
+4. **Long-context decode & drafter attention (`ds4/core/`):**
+   Use fused GQA/MLA Split-K FlashDecoding (`b=1` decode and `b=2..8` NAX verify)
+   and BF16 head-major drafter KV rings so long-context decode (32K–128K+) does
+   not amplify KV bandwidth or overflow VRAM ceilings.
+5. **Decode-on-leader & dynamic expert rebalancing (`supervisor/tensor.c`, `ds4/`):**
+   Implement `.tp.lockstep_min_rows` (`DS4_TP_DECODE_LEADER` /
+   `tp_arch_decodes_on_leader()`) and dynamic prefill/decode expert balancing
+   (`tp_arch_moves_experts()` / `tpPrefillShares`) unless the architecture cannot
+   support them and the operator has approved omitting them.
+6. **Multi-turn session resilience & batching (`ds4/`):**
+   Support native concurrent batching, streaming worker `DS4_TP_FRAME_STATE_PUSH`
+   (bounded buffer, no multi-GB worker `malloc` spikes), `F_NOCACHE` weight
+   packing, partial live prefix rewind (`thinking_live` / ring window bounds),
+   and clean `N = 2` + `N = 3` exactness tests.
+7. **Server protocol, tool-call, and reasoning parity (`ds4/ds4_server.c`):**
+   Cover OpenAI Chat, OpenAI Responses, and Anthropic Messages endpoints,
+   enforced `tool_choice: "none"` suppression, unclosed-thinking tool-call
+   recovery, prose/sentinel tracking, and non-RFC-8259 JSON escape/control-char
+   sanitization with unit tests covering every failure mode.
+
+## App, Wizard, Downloads, Gates & Docs checklist
+
+Adding the engine under `ds4/models/<family>/` is only half the integration.
+Before declaring a new architecture shipped, check every cross-component table
+below (skip a bullet only if the architecture genuinely does not use that path):
+
+1. **GGUF allowlist & header parsing (`supervisor/gguf.h`, `supervisor/gguf.c`):**
+   Add the `general.architecture` string to `gguf_arch_supported()` (otherwise
+   Add model and `POST /models` reject it with `400 unsupported_model`), and
+   read every shape key the planner needs.
+2. **Engine argv, sampling, and drafter detection (`supervisor/engine_ds4.c`):**
+   Add maker sampling defaults in `g_maker_sampling[]`, drafter filename/tag
+   matching (`engine_names_dspark_file` / `engine_names_dflash_file` /
+   `engine_dflash_tag`), and streamed-drafter / worker-split rules.
+3. **Planner, memory fixtures, and tensor options (`supervisor/planner.c`, `supervisor/tensor.c`, `tests/<family>_graph_bytes.json`):**
+   Add shape/context/graph memory formulas, Co-Prefill eligibility, SSD
+   streaming support, `tpPrefillRowsShares` / `tp_arch_decodes_on_leader()` /
+   `tp_arch_moves_experts()` (per the Engine Optimization Parity checklist above
+   — only omit a tensor mode with operator approval if the engine cannot support
+   it), and `tests/<family>_graph_bytes.json`.
+4. **Shipped defaults & defaults audit (`supervisor/defaults.tsv`, `scripts/defaults-check.py`):**
+   Record the shipped drafter rows (`alone`, `tensor`, `pipeline`) in
+   `supervisor/defaults.tsv` AND add the arch's drafter switch to `SWITCH`
+   (and `VISION`, if applicable) in `scripts/defaults-check.py`.
+5. **Downloads catalog & Setup Wizard (`ds4/download_model.sh`, `supervisor/settings.c`, `ds4/tests/test_model_download.py`, `tests/supervisor_c_test.sh`):**
+   - Add runnable main target(s) and companion/drafter target(s) to
+     `ds4/download_model.sh` (`--list-tsv`, `--help`, exact `expected_bytes`
+     and `expected_sha`, using `download_joined_split` for multi-shard GGUFs).
+   - Add each package to `package_metadata[]` in `supervisor/settings.c` with
+     its per-package Setup Wizard `rank` (ranked by effective intelligence per
+     quant variant, e.g. lossless Pure ahead of Squeezed), `resident_gib`,
+     `file_gib`, `join_gib`, `support` / `companion`, `dspark` / `mtp`, and
+     exact `"<N> GB + SSD streaming"` wording in `memory` so
+     `catalog_stream_gb()` parses it. Wire `dspark_beside()` / `dflash_beside()`
+     if the drafter uses a non-default filename tag.
+   - Add download/join/checksum tests in `ds4/tests/test_model_download.py` and
+     `/setup/pick` ranking + SSD-streaming coverage in
+     `tests/supervisor_c_test.sh`.
+6. **Console UI (`console/app.js`, `tests/console_ui_test.js`):**
+   Add every runnable catalog ID to `PACKAGE_TIERS` (`pure` / `fresh` /
+   `squeezed`), map the arch in `modelArchFamily()` / `tpSwitchFamily()` /
+   `TP_SWITCHES`, verify `dflashFamilyFor()` / `dsparkDraftFor()` and
+   `componentArchKind()` for any new drafter/vision arch, and add assertions
+   in `tests/console_ui_test.js`.
+7. **Gates & benchmarks (`scripts/gate_reach.py`, `scripts/long-path-gate.py`, `scripts/quality-gate.py`, `bench/sets.tsv`):**
+   Add the arch to `FAMILY_OF_ARCH` in `scripts/gate_reach.py`, add it to
+   `COPREFILL_ARCHES` in `scripts/long-path-gate.py` if Co-Prefill is
+   supported, and keep it in `NONRELEASE_DIRS` in `scripts/quality-gate.py`
+   until its official score set (`bench/sets.tsv`) and anchor exist.
+8. **Recipes & public docs (`recipes/`, `SUPPORT_MATRIX.md`, `AGENTS.md`):**
+   Add reproducible conversion recipes under `recipes/` (no broken index URLs
+   for single-file checkpoints), update every table in `SUPPORT_MATRIX.md`
+   (tensor types, release targets, companions, tools, sizes, machine starting
+   points, and distributed/Co-Prefill/drafter notes), and update the active
+   release families list in `AGENTS.md`. Run `python3 scripts/doc-lint.py`.
 
 ## What the last families got wrong
 
@@ -977,23 +1131,29 @@ the table's own. Where and how to measure is in
   IQ2_XXS, MXFP4 down) and keeps the matrix kernels only where they decline;
   `DS4_METAL_TILE_EXPERTS` reads the two apart through the app.
 - **A disk table read past the page cache on every pass.** V4.1's two Engram
-  tables (188.8 GiB) and Qwen3.8's n-grams (95.4 GiB) are over the
-  70%-of-memory budget beside their weights on the Studio and the MacBook Pro,
-  and a table over it was opened `F_NOCACHE`, so every prompt read its rows
-  from the SSD again. The 70% rule was written for the background warm, which
-  reads the whole table once; it says nothing against the page cache. Over the
-  budget a table now goes through the page cache without the warm, so the rows
-  prompts touch stay cached for the next pass, the same bytes read either way
-  (`DS4_DISK_TABLE_CACHE=0` reads uncached, `1` forces the warm, `touched` forces
-the page cache without the warm, which the app passes for a model's `N-grams`
-set to SSD). On the Studio
-  alone (2026-10-31, V4.1 Q2, three passes each) prefill went 976 / 1,244 /
-  1,450 -> 1,085 / 1,402 / 1,654 t/s at 2K / 4K / 8K, texts and every layer
-  hash equal; Qwen3.8 on the MacBook Pro moved inside its noise, its n-gram
-  reads running behind layer 0. An uncached read still takes a page already
-  cached, so a run measured after a cached one reads fast: a family tells
-  whether it has this cost from a prompt's passes with the table cached against
-  uncached, the uncached arm measured first.
+  tables (188.8 GiB), Qwen3.8's n-grams (95.4 GiB), and HY4-Flash's Engram
+  table (59.0 GiB) share `ds4_disk_table_mode_for()`. When the rank or stage's
+  mapped weights plus the table stay within 70% of physical RAM, the table
+  warms into the page cache in the background (`DS4_DISK_TABLE_WARMED`). Over
+  70%, it stays cached without a background warm (`DS4_DISK_TABLE_TOUCHED`)
+  only while the rank's admitted `planned_total` (`ds4_disk_table_note_planned`)
+  stays within 80% of physical RAM and leaves at least 16 GiB of headroom; when
+  memory is tighter than that (e.g. a 240+ GiB rank on 256 GiB or a 110+ GiB
+  rank on 128 GiB), random 16 KiB UBC page faults across 16 parallel readers
+  would thrash swap and starve macOS's free-page pool, so the engine opens the
+  table with `F_NOCACHE` (`DS4_DISK_TABLE_UNCACHED`). Qwen3.8 and HY4-Flash
+  defer `ds4_disk_table_mode_for()` and `F_NOCACHE`/`m->ngram_map` setup until
+  `ds4_engine_memory_admit()` has sized the rank's actual spans and sessions.
+  `DS4_DISK_TABLE_CACHE=0` forces uncached, `1` forces the warm, and `touched`
+  forces the page cache without the warm (which the app passes for a model's
+  `N-grams` set to SSD). On the Studio alone (2026-10-31, V4.1 Q2 at 59% of
+  RAM, three passes each) prefill went 976 / 1,244 / 1,450 -> 1,085 / 1,402 /
+  1,654 t/s at 2K / 4K / 8K, texts and every layer hash equal; Qwen3.8 on the
+  MacBook Pro moved inside its noise, its n-gram reads running behind layer 0.
+  An uncached read still takes a page already cached, so a run measured after a
+  cached one reads fast: a family tells whether it has this cost from a
+  prompt's passes with the table cached against uncached, the uncached arm
+  measured first.
 - **A table read that waits for its pass to start.** V4.1 reads table 0 for a
   pass at the pass's start and table 1 from layer 2, both behind the GPU, so
   inside one pass the reads overlap; between passes (prompts longer than the

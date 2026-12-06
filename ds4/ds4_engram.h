@@ -64,6 +64,7 @@ bool ds4_engram_table_open_remote(ds4_engram_table *table, ds4_disk_rows_client 
                                   uint32_t remote_table, uint32_t rows);
 
 void ds4_disk_table_note_resident(uint64_t bytes);
+void ds4_disk_table_note_planned(uint64_t mapped_weights, uint64_t planned_total);
 typedef enum {
     DS4_DISK_TABLE_UNCACHED,
     DS4_DISK_TABLE_WARMED,

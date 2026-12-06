@@ -577,8 +577,9 @@ and the pick is the first, in rank order and the largest file of a model
 first, that this Mac holds with a quarter of its memory spare, or else every
 joined Mac together does; whose file fits the free disk of this Mac's models
 folder with its joining room (none when the file is already there); and whose
-share of the file fits each other Mac's (`modelsDiskFreeBytes` in each
-`/supervisor`, the startup disk's figure where a machine does not send it). A
+share of the file fits each other Mac's (`modelsDiskFreeBytes` plus reclaimable
+`modelsSliceCacheBytes` in each `/supervisor`, falling back to `diskFreeBytes`
+where a machine does not send `modelsDiskFreeBytes`). A
 package with no rank, a model outside the release, is never picked. The answer
 lists the Macs, every ranked candidate with how many Macs it takes (0 where it
 fits none) and what stopped it (`memory`, or `disk` and the Mac), and the pick
@@ -1217,9 +1218,10 @@ everybody tests.
 fetched.** Before it queues or starts a fetch, the supervisor asks the download
 program about each step of the package (the model, the encoder, the drafter)
 with `TARGET --dir MODELS --check`. The program answers from this machine and
-its disk: a file already present needs nothing; a file still to fetch needs the
-Hugging Face CLI where the script uses it; a drafter still to build needs a
-Python with numpy as well; a shard join needs Python; an app bundle cannot build
+its disk: a file already present needs nothing; a file still to fetch needs curl,
+or the Hugging Face CLI for the checkpoints only it fetches; a drafter still to
+build needs a Python with numpy as well; a shard join needs `ds4-gguf-join` or,
+without it, Python; an app bundle cannot build
 the Qwen3.5 draft. When a step cannot finish, the program exits 3 with the reason
 as its last line, and the fetch is refused with `422` and that reason. Nothing is
 downloaded, because a package that failed at its drafter after its weights had
@@ -1562,12 +1564,13 @@ without cancelling outbound workers for a different run. A cancelled worker
 download or a refusal after an accepted transfer reports `failed` for that
 run, so the coordinator can see why its worker did not join.
 `GET /models/file/meta?name=<base>` is an authenticated, exact lookup of a
-readable whole GGUF in the models folder, not a download or a scan. A source
-check also names `id`, `main` and `companion` to require the registry attachment
-to match the exported file. It returns an opaque `identity` that the actual
-file request presents again. A different file opened at the source after the
-check is not sent. If no matching copy or source exists, the launch is
-refused rather than retried.
+readable whole GGUF in the models folder, not a download or a scan. It returns
+`fileBytes` and (for readable GGUFs) `headerBytes`. A source check also names
+`id`, `main` and `companion` to require the registry attachment to match the
+exported file, returning an opaque `identity` that the actual file request
+presents again. A different file opened at the source after the check is not
+sent. If no matching copy or source exists, the launch is refused rather than
+retried.
 An asynchronous companion-only pull returns a `ticket`, which can be checked
 with `GET /models/pull?ticket=<ticket>`. Its JSON `status` reports pending
 (`202`), attached (`200`), failed (`409`), or unknown (`404`) independently
@@ -1619,11 +1622,18 @@ rewritten as each range lands, so a cut-off pull resumes from the next range.
   and may request its missing ranges once, within the original retry window.
 - A launch whose ranges a slice here lacks is answered `404` naming the layers
   (`This machine's part of <id> is missing layers 6, 7.`), the
-  answer a leader reads as "send the weights", and it sends what is missing. A
-  slice is never a model to lead or to run alone: asked to, the machine answers
-  that the model is not here (`This machine holds only part of <id>.`), and a
-  console that asked it to lead is sent the whole file
-  (`cluster_launch_send`), which replaces the slice and its list.
+  answer a sender reads as "send the missing layers", and it sends only what is
+  missing. A resident partial-layer pipeline coordinator (`role: "coordinator"`,
+  not tensor-parallel, partial `--layers`, not SSD-streaming) can lead directly
+  from a slice (including unioning spans across any local extra stages on the
+  same machine), and when a remote pipeline worker in an N >= 3 cluster needs a
+  slice that the sliced leader cannot export, the leader directs the worker to
+  pull its slice from a whole-file holder peer via `/models/file/meta`. Single,
+  Co-Prefill leader, Tensor leader, full-range `0:output` coordinator, and
+  SSD-streaming placements still refuse a slice (`This machine holds only part
+  of <id>.`, carrying `wholeMain: true`), and a launch routed through the holder
+  sends the whole file (`cluster_launch_send`), which replaces the slice and its
+  list.
 - APFS writes out a hole under about 16 MiB between two written ranges
   (measured 2026-10-17: a 15 MiB hole allocated 15.9 MB, a 17 MiB one 229 KB), so what
   the disk holds is the ranges plus any such gap; a model's gaps are layers
@@ -1636,20 +1646,19 @@ rewritten as each range lands, so a cut-off pull resumes from the next range.
   when it can safely replace the sparse copy. A span probe has 60 s.
 - A machine holding a slice hands none of it on (`/models/file` answers `404`):
   its holes would reach the machine asking as zeros.
-- A slice is not the model on disk, so the registry row says `onDisk: false`
-  with `sliced: true`. The page asks that question to decide where a launch
-  goes: counted as here, the MacBook Pro led a V4.1 Q2 tensor run from a slice
-  it could not read while the Studio held the whole file (2026-10-24). With the
-  slice not counted, the plan routes the launch through the machine that has
-  the whole file, which sends it (`cluster_launch_send`), and the whole pull
-  replaces the slice and clears its list.
-- When a pull needs the disk, the layers used longest ago of every slice here
-  are given back first (`F_PUNCHHOLE`, on 4 KiB block boundaries, fcntl(2);
-  measured on APFS before slices were written: a sparse file of 500 GiB
-  allocates nothing, an mmap across a hole reads zeros, and a punch off the
-  block boundaries is `EINVAL`),
-  never a range the pull needs and never the model something is running on; a
-  slice left with only its header goes, with its list.
+- A slice is not the model on disk, so both the registry row (`onDisk: false`,
+  `sliced: true`) and `GET /registry/here` exclude slices. Peers therefore never
+  list a sliced machine in `holders`, and the plan routes launches through a
+  whole-file holder (`weightsSender`), which sends either the missing slice
+  ranges (for a resident pipeline leader) or the whole file (for whole-file
+  leader modes, replacing the slice and clearing its list).
+- When any model pull (slice or whole-file) needs disk space, the layers used
+  longest ago of unpinned slices here are given back first (`F_PUNCHHOLE`, on
+  4 KiB block boundaries, fcntl(2); measured on APFS before slices were written:
+  a sparse file of 500 GiB allocates nothing, an mmap across a hole reads zeros,
+  and a punch off the block boundaries is `EINVAL`) down to the free-disk floor,
+  never touching ranges the pull needs, a running model's slice, or user whole
+  files; a slice left with only its header goes, with its list.
 - The engine checks the list itself: started on a copy whose `<file>.slice`
   lacks any range it reads, it exits naming the layers, because a hole reads
   as zeros, not as a fault (`docs/ENGINE.md`).
@@ -2576,24 +2585,7 @@ where the plan prices a stage's session as the engine does (DeepSeek V4.1 and Mu
 Spark from their measured graphs, Qwen3.8 from its own buffer law); GLM-5.3 Flash
 and DeepSeek V4 pipelines run one session, because the plan's general buffer law
 priced a GLM stage's second session at 3.6 GiB where the engine needs 13 GiB (the
-MacBook Pro's stage refused it mid-request in the long-path gate, 2026-11-11). DeepSeek V4.1 alone or as a
-tensor pair is held to the engine's own law on every rank: the weights the rank maps (a tensor rank's
-expert window), its vision file, the DSpark file on the machine that leads (a tensor worker gets no
-`--mtp-model`), its e4m3 rows and a 2 GiB reserve, plus the first session's graph and each further
-session's graph less the prefill workspace the first holds for all of them (`ds41_shared_bytes`), kept
-under the engine's
-budget: the wired limit (`iogpu.wired_limit_mb`), or where none is set the smaller of 7/8 of the RAM and
-`workingSetBytes`; a peer on an older build that publishes neither is not held to the law, only to the
-ceiling. The rank that leads is given every session at once and checks them all at load, so the plan
-takes the law's count there beside the ceiling's, or refuses when one session does not fit. A tensor
-worker is given no `--batched-session`: its engine checks one session at load, which the law refuses
-by name when it does not fit, and admits each later one at run time only while what the GPU holds plus
-that session stays under the smaller of its `--memory-ceiling-mb` and Metal's working set
-(`ds4_session_room`), which is the ceiling's count, so the worker's sessions are the ceiling's. The
-ceiling's count alone missed the drafter, the e4m3 rows and the reserve on a tensor leader: the
-MXFP4-experts pair asked 4 sessions on the Studio, and the engine refused 4 (254.41 GiB of a 248 GiB
-budget) and would refuse 3 once the drafter is loaded (252.56 GiB), where a ceiling of 245 GiB gave 3
-(2026-11-16). Each engine then admits as many as fit on its own machine and says so (docs/ENGINE.md).
+MacBook Pro's stage refused it mid-request in the long-path gate, 2026-11-11). DeepSeek V4.1 alone, as a tensor pair, or as a pipeline is held to the engine's own law on every rank and stage (`plan_v41_fit`): the weights the rank or stage maps (a tensor rank's expert window or a pipeline stage's layers), its vision file (single, every tensor rank, or pipeline layer 0), the DFly2 file and its one-time Q4 output-head and AC copies (`ds41_dfly_q4_bytes`) on the drafting rank or tail stage, its slice's E4M3 copies and a 2 GiB reserve, plus the first session's graph and verify/DFly2 state (`ds41_spec_session_bytes`) and each further session's graph less the prefill workspace the first holds for all of them (`ds41_shared_bytes`) plus its verify/DFly2 state, kept under the engine's budget: the wired limit (`iogpu.wired_limit_mb`), or where none is set the smaller of 7/8 of the RAM and `workingSetBytes`, capped by the machine's memory guard ceiling (`memoryCeilingBytes`, matching `ds4_gpu_memory_ceiling()` in `ds41_memory_law_for_host`); a peer on an older build that publishes neither is not held to the law, only to the ceiling. Every rank and stage runs `ds41_memory_admit` as each session is created, so the plan takes the law's count beside the ceiling's on every rank and stage (and refuses when one session does not fit on any rank or stage). The ceiling's count alone missed the drafter, the e4m3 rows and the reserve on a tensor leader: the MXFP4-experts pair asked 4 sessions on the Studio, and the engine refused 4 (254.41 GiB of a 248 GiB budget) and would refuse 3 once the drafter is loaded (252.56 GiB), where a ceiling of 245 GiB gave 3 (2026-11-16). Each engine then admits as many as fit on its own machine and says so (docs/ENGINE.md).
 
 **The memory guard is the machine's, and the engine hears its ceiling, not its
 tier.** `memory_guard_aggressive = true` in `engine.ini` (the console's
@@ -3425,8 +3417,9 @@ though it were, the product was worse for it:
   cache was 2.92 GiB at 262,144 tokens, as the engine planned it (2026-10-27), where the KV law
   beside it had priced about 18, and its buffers 5.93 where the 8 KiB-a-token
   law said 2.00 (Qwen3.8's 11.24). A V4 or Qwen3.8 stage is priced at the whole
-  model's cache and buffers, because the engine admits it so: only GLM gives
-  the engine a stage's own slice (`slice_context`). `POST /plan/stage-bytes`
+  model's cache and buffers, because the engine admits it so; GLM, Muse Spark,
+  HY4-Flash, Ergo, and DeepSeek V4.1 give the engine each stage's own slice
+  (`slice_context`). `POST /plan/stage-bytes`
   answers every family's for a grid the engine prints for itself from a header
   copy (`ds4/tests/family_graph_bytes`, `deepseek41_graph_bytes`,
   `muse_graph_bytes`, each printing the same `shape`), and the console's suite
@@ -3452,7 +3445,10 @@ though it were, the product was worse for it:
   and HY4-Flash share across single-machine, tensor, and pipeline stages
   (`stage_shared_workspace`, `muse_shared_bytes`, `ds41_shared_bytes`, and
   HY4's workspace law; Co-Prefill helpers stay single-session); a V4 stage's buffers
-  already leave its shared workspace out. Each GLM session, the first too,
+  already leave its shared workspace out. DeepSeek V4.1 with DFly2 also counts its
+  one-time Q4 draft-head and attentive-correction copies (`ds41_dfly_q4_bytes`) on
+  the drafting rank or tail stage and its per-session verify and DFly2 state
+  (`ds41_spec_session_bytes`) on every stage and session. Each GLM session, the first too,
   adds what the engine allocates for it beyond the grid
   (`stage_session_extra_bytes`): on a tensor world its rows' exchange
   buffers, the prefill rows' hidden state once for each rank, and where the

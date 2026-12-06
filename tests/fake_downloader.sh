@@ -11,6 +11,7 @@ list() {
     printf 'tiny-slow\tModel that takes its time\t0.5 KB\ttests/tiny\ttiny-slow.gguf\t\t1\n'
     printf 'tiny-heavy\tLarge model scheduling fixture\t16 GiB\ttests/tiny\ttiny-heavy.gguf\t\t1\n'
     printf 'tiny-join\tModel fetched in two silent parts\t2 KB\ttests/tiny\ttiny-join.gguf\t\t1\n'
+    printf 'tiny-shards\tModel fetched in two silent shards\t2 KB\ttests/tiny\ttiny-shards.gguf\t\t1\n'
     printf 'tiny-deep\tModel whose writer is a grandchild\t2 KB\ttests/tiny\ttiny-deep.gguf\t\t1\n'
     printf 'ds4f-q2\tDeepSeek V4 Flash Q2_K\t81 GiB\tantirez/deepseek-v4-gguf\tdeepseek-q2.gguf\t\t1\n'
     printf 'ds4f-dspark\tDeepSeek V4 Flash DSpark support\t5.6 GiB\tantirez/deepseek-v4-gguf\tdspark-support.gguf\t\t0\n'
@@ -165,6 +166,20 @@ case "$target" in
         echo "Verifying SHA-256: $OUT_DIR/tiny-join.gguf.assembling"
         sleep "${DS4_TEST_STEP:-0.1}"
         mv "$OUT_DIR/tiny-join.gguf.assembling" "$OUT_DIR/tiny-join.gguf"
+        echo "Done."
+        ;;
+    tiny-shards)
+        echo "Downloading tiny-shards-00001-of-00002.gguf"
+        grow_file tiny-shards-00001-of-00002.gguf.part 4 256
+        mv "$OUT_DIR/tiny-shards-00001-of-00002.gguf.part" "$OUT_DIR/tiny-shards-00001-of-00002.gguf"
+        echo "Downloading tiny-shards-00002-of-00002.gguf"
+        grow_file tiny-shards-00002-of-00002.gguf.part 4 256
+        mv "$OUT_DIR/tiny-shards-00002-of-00002.gguf.part" "$OUT_DIR/tiny-shards-00002-of-00002.gguf"
+        echo "Joining 2 shards into $OUT_DIR/tiny-shards.gguf"
+        cat "$OUT_DIR/tiny-shards-00001-of-00002.gguf" "$OUT_DIR/tiny-shards-00002-of-00002.gguf" > "$OUT_DIR/tiny-shards.gguf.partial"
+        rm -f "$OUT_DIR/tiny-shards-00001-of-00002.gguf" "$OUT_DIR/tiny-shards-00002-of-00002.gguf"
+        sleep "${DS4_TEST_STEP:-0.1}"
+        mv "$OUT_DIR/tiny-shards.gguf.partial" "$OUT_DIR/tiny-shards.gguf"
         echo "Done."
         ;;
     tiny-deep)

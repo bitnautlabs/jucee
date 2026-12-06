@@ -162,12 +162,12 @@ static const package_meta package_metadata[] = {
      "ds4f-vision-dspark", "Intended for two 128 GB Macs using tensor parallelism, or a larger Mac.", 0, 0, 1, "", 0, 0, 0, 0, "", ""},
     {"ds41f-q2", "DeepSeek V4.1 Flash", "Q2", "256 GB, or 128 GB + SSD streaming", "ds41f-vision", "ds41f-dfly2",
      "Use SSD streaming on one 128 GB Mac, tensor parallelism on two, "
-     "or a larger resident Mac.", 0, 0, 0, "", 1, 151.76, 340.60, 0, "N-grams on SSD", "755B \u00b7 16.8B active"},
+     "or a larger resident Mac.", 0, 0, 0, "", 4, 151.76, 340.60, 0, "N-grams on SSD", "755B \u00b7 16.8B active"},
     {"ds41f-mxfp4", "DeepSeek V4.1 Flash", "MXFP4", "384 GB+ total, or 512 GB Mac", "ds41f-vision", "ds41f-dfly2",
      "The released MXFP4 experts are kept as they are, not requantized. Runs on a 256 GB + 128 GB "
      "pair with tensor parallelism or as a pipeline, or resident on a 512 GB Mac. Downloads nine "
      "shards and joins them into one GGUF; "
-     "allow another 95 GiB of free disk space while joining.", 0, 0, 0, "", 1, 278.32, 467.15, 95, "N-grams on SSD", "755B \u00b7 16.8B active"},
+     "allow another 95 GiB of free disk space while joining.", 0, 0, 0, "", 2, 278.32, 467.15, 95, "N-grams on SSD", "755B \u00b7 16.8B active"},
     {"pro-q2-imatrix", "DeepSeek V4 Pro", "Q2 imatrix", "512 GB", "", "", "", 0, 0, 0, "", 0, 0, 0, 0, "", ""},
     {"glm-unsloth-q4", "GLM 5.2", "UD-Q4_K_XL", "", "", "", "", 0, 1, 0, "", 0, 0, 0, 0, "", ""},
     {"glm-antirez-iq2xxs", "GLM 5.2", "IQ2_XXS", "", "", "",
@@ -178,32 +178,43 @@ static const package_meta package_metadata[] = {
     {"glm53-full-q2-q4", "GLM 5.3", "Q2_K / Q4_K", "", "", "glm53full-dflash2",
      "Intended for a resident two-machine pipeline, for example 256 GB + 128 GB Macs; "
      "too large for one machine to hold resident.", 0, 1, 0, "", 0, 0, 0, 0, "", ""},
-    {"glm53-q2", "GLM 5.3 Flash", "Q2", "128 GB", "glm53-vision", "glm53-dfly2", "", 0, 1, 0, "", 2, 89.88, 89.88, 0, "", "313B \u00b7 17.4B active"},
+    {"glm53-q2", "GLM 5.3 Flash", "Q2", "128 GB", "glm53-vision", "glm53-dfly2", "", 0, 1, 0, "", 5, 89.88, 89.88, 0, "", "313B \u00b7 17.4B active"},
     {"glm53-q4", "GLM 5.3 Flash", "Q4_K", "256 GB, or 128 GB + SSD streaming", "glm53-vision", "glm53-dfly2",
-     "Intended for two-Mac tensor parallelism or single-Mac SSD streaming.", 0, 1, 0, "", 2, 173.2, 173.2, 0, "", "313B \u00b7 17.4B active"},
+     "Intended for two-Mac tensor parallelism or single-Mac SSD streaming.", 0, 1, 0, "", 5, 173.2, 173.2, 0, "", "313B \u00b7 17.4B active"},
     {"qwen38-q2", "Qwen3.8 Flash Next", "Q2", "64 GB + n-grams on SSD", "qwen38-vision", "",
      "Smaller option for 64 GB Macs: start with --ctx 8192 and --prefill-chunk 1024. "
      "Context buffers need additional RAM. Keep the file on a local SSD. "
      "Main/MTP weights occupy 41.73 GiB; original BF16 n-grams stay on disk.",
-     8192, 1, 0, "--prefill-chunk 1024", 4, 41.73, 137.10, 0, "", "177B \u00b7 7.3B active"},
+     8192, 1, 0, "--prefill-chunk 1024", 7, 41.73, 137.10, 0, "", "177B \u00b7 7.3B active"},
     {"qwen38-q4k", "Qwen3.8 Flash Next", "Q4", "128 GB + n-grams on SSD", "qwen38-vision", "",
      "Fits 128 GB Macs with room for context buffers. "
-     "Main/MTP weights occupy 69.74 GiB; original BF16 n-grams stay on disk.", 0, 1, 0, "", 4, 69.74, 165.11, 0, "", "177B \u00b7 7.3B active"},
+     "Main/MTP weights occupy 69.74 GiB; original BF16 n-grams stay on disk.", 0, 1, 0, "", 7, 69.74, 165.11, 0, "", "177B \u00b7 7.3B active"},
     {"muse-spark-iq2xxs", "Muse Spark Open", "UD-IQ2_XXS", "256 GB", "", "muse-spark-dflash2",
      "Fits a 256 GB Mac resident with room for its caches, runs on 128 GB with SSD "
      "streaming, or runs across two Macs as a pipeline or tensor world. Downloads six "
      "shards and joins them into one GGUF; "
-     "allow another 47 GiB of free disk space while joining.", 0, 0, 0, "", 5, 210.08, 210.08, 47, "", "816B \u00b7 42B active"},
+     "allow another 47 GiB of free disk space while joining.", 0, 0, 0, "", 8, 210.08, 210.08, 47, "", "816B \u00b7 42B active"},
     {"hy4-flash-q4km", "HY4-Flash", "Q4_K_M", "128 / 256 GB", "hy4-vision", "hy4-dfly2",
      "Fits a 256 GB Mac resident. On a 128 GB Mac, check whether the model and caches fit "
      "before choosing one machine, a pipeline or tensor parallelism. Its Engram tables stay "
      "on disk. Downloads two shards and joins them; allow another 98 GiB of free disk space.",
-     0, 0, 0, "", 3, 97.78, 156.8, 98, "Engram tables on SSD", "219B \u00b7 11.6B active"},
+     0, 0, 0, "", 6, 97.78, 156.8, 98, "Engram tables on SSD", "219B \u00b7 11.6B active"},
     {"hy4-flash-q8", "HY4-Flash", "Q8_0", "256 GB", "hy4-vision", "hy4-dfly2",
      "Fits a 256 GB Mac resident or two 128 GB Macs as a pipeline or tensor world. "
      "Its Engram tables stay on disk. Downloads two shards and joins them; allow "
      "another 155 GiB of free disk space.",
-     0, 0, 0, "", 3, 154.13, 213.14, 155, "Engram tables on SSD", "219B \u00b7 11.6B active"}
+     0, 0, 0, "", 6, 154.13, 213.14, 155, "Engram tables on SSD", "219B \u00b7 11.6B active"},
+    {"ergo-q2", "Amazon Ergo", "IQ2_XXS / Q2_K", "512 GB, or 64 GB + SSD streaming", "", "ergo-dspark",
+     "Amazon Ergo with IQ2_XXS up and Q2_K down routed experts. Token embeddings stay on disk. "
+     "Runs resident on a 512 GB Mac, across Macs with tensor parallelism or as a pipeline, "
+     "or on 64 GB+ Macs with SSD streaming.",
+     0, 0, 1, "", 3, 334.83, 342.83, 0, "Token embeddings on SSD", "1.1T \u00b7 55B active"},
+    {"ergo-mxfp4", "Amazon Ergo", "MXFP4", "768 GB+ total, or 128 GB + SSD streaming", "", "ergo-dspark",
+     "Amazon Ergo native MXFP4 experts losslessly repacked from Amazon-FMR/Ergo. Token embeddings stay on disk. "
+     "Runs resident across 768 GB+ of Macs with tensor parallelism or as a pipeline, "
+     "or on 128 GB+ Macs with SSD streaming. Downloads fifteen shards and joins them into one GGUF; "
+     "allow another 43 GiB of free disk space while joining.",
+     0, 0, 1, "", 1, 575.00, 583.00, 43, "Token embeddings on SSD", "1.1T \u00b7 55B active"}
 };
 
 typedef struct { const char *id; int macs; int gb; } sup_package_memory;
@@ -223,6 +234,7 @@ static const sup_package_memory package_memory[] = {
     {"muse-spark-iq2xxs", 1, 256},
     {"hy4-flash-q4km", 1, 128},
     {"hy4-flash-q8", 1, 256},
+    {"ergo-q2", 1, 512},
 };
 
 #define CATALOG_LIMIT 256
@@ -680,9 +692,9 @@ static char *support_beside_tagged(const char *model_path, const char *tag_word)
         path_join(path, sizeof(path), dir, name);
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        const bool quantized = strstr(name, "Q8_0") != NULL || strstr(name, "Q4_K") != NULL;
+        const bool quantized = strstr(name, "Q8") != NULL || strstr(name, "Q4_K") != NULL;
         if (!found || fam > found_fam ||
-            (fam == found_fam && quantized && !strstr(found, "Q8_0") && !strstr(found, "Q4_K"))) {
+            (fam == found_fam && quantized && !strstr(found, "Q8") && !strstr(found, "Q4_K"))) {
             free(found);
             found = strdup(path);
             found_fam = fam;
@@ -694,6 +706,12 @@ static char *support_beside_tagged(const char *model_path, const char *tag_word)
 
 char *support_beside(const char *model_path) {
     return support_beside_tagged(model_path, "DSpark-support");
+}
+
+char *dspark_beside(const char *model_path, const char *arch) {
+    if (arch && strcmp(arch, "ergo") == 0)
+        return support_beside_tagged(model_path, "DSpark");
+    return support_beside(model_path);
 }
 
 char *dflash_beside(const char *model_path, const char *arch) {

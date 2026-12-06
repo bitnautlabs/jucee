@@ -21,7 +21,7 @@ REFS = (STORE.with_name("speed-gate.json"), STORE.with_name("long-path-gate.json
 MAIN = "refs/heads/main"
 RELEASE_FAMILIES = {"dsv41", "glm53", "qwen4", "muse", "hy4"}
 KNOWN_FAMILIES = set(gate_reach.FAMILY_OF_ARCH.values())
-NONRELEASE_DIRS = {"dsv4", "qwen35"}
+NONRELEASE_DIRS = {"dsv4", "qwen35", "ergo"}
 KERNEL_SOURCE_EXTENSIONS = {".c", ".h", ".inc", ".m", ".metal"}
 SHARED_KERNEL_SOURCES = {
     "ds4/ds4.c", "ds4/ds4.h", "ds4/ds4_internal.h", "ds4/ds4_unity.c",
@@ -40,7 +40,20 @@ NONKERNEL_SOURCES = {
     "ds4/core/ds4_core_dspark.m",
     "ds4/models/muse/ds4_muse_unicode.inc",
 }
-KERNEL_BUILD_FLAGS = re.compile(r"^(?:override[ \t]+)?(?:CC|CFLAGS|OBJCFLAGS|NATIVE_CPU_FLAG|DEBUG_FLAGS)[ \t]*[:+?!]*=.*", re.M)
+KERNEL_FLAG_NAMES = r"CC|CFLAGS|OBJCFLAGS|NATIVE_CPU_FLAG|DEBUG_FLAGS"
+KERNEL_BUILD_FLAGS = re.compile(rf"^(?:override[ \t]+)?(?:{KERNEL_FLAG_NAMES})[ \t]*[:+?!]*=.*", re.M)
+MAKE_VALUE = r"(?:'[^']*'|\"[^\"]*\"|\$[({](?:[^(){}]|[({][^(){}]*[)}])*[)}]|[^\s'\"$]|\$)*"
+PASSED_KERNEL_FLAG = re.compile(rf"(?<![\w$(])(?:{KERNEL_FLAG_NAMES})[:+?!]*={MAKE_VALUE}")
+SHELL_SEGMENT = re.compile(r"[^;|&\n]+")
+MAKE_CALL = re.compile(r"\$[({]MAKE[)}]")
+ENGINE_DIRECTORY = re.compile(r"-C[ \t]*[\"']?\$[({]DS4_ENGINE[)}]")
+ENGINE_REFERENCE = re.compile(r"\$[({]DS4_ENGINE[)}]")
+OTHER_DIRECTORY = re.compile(r"-C[ \t]*[\"']?(?!\$[({]DS4_ENGINE[)}])[^\s\"']")
+MAKE_DEFINITION = re.compile(r"^(?:[^\t\n:=#]+:[ \t]*)?(?:(?:override|export)[ \t]+)*([A-Za-z_][A-Za-z0-9_]*)[ \t]*[:+?!]*=(.*)", re.M)
+EXPORT_STATEMENT = re.compile(r"^(?:[^\t\n:=#]+:[ \t]*)?(?:override[ \t]+)?export[ \t]+([^\n=#]*)", re.M)
+EXPORT_ALL = re.compile(r"^(?:export[ \t]*(?:#.*)?|\.EXPORT_ALL_VARIABLES[ \t]*:.*)$", re.M)
+MAKE_CONDITIONAL = re.compile(r"^[ \t]*(ifeq|ifneq|ifdef|ifndef|else|endif)\b.*", re.M)
+MAKE_REFERENCE = re.compile(r"\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]")
 KERNEL_OBJECT_RULES = re.compile(r"^([^:\s]+)\.o:[^\n]*((?:\n\t[^\n]*)+)", re.M)
 PARKED_ARCHES = {"deepseek4", "glm-dsa"}
 SHA = re.compile(r"[0-9a-f]{9,64}")
@@ -81,11 +94,70 @@ def kernel_source(path):
     return parts[:2] == ["ds4", "core"] or (parts[:2] == ["ds4", "models"] and len(parts) >= 4)
 
 
-def kernel_build_inputs(repo, rev):
-    path = "ds4/Makefile"
+def makefile_text(repo, rev, path):
     if not git(repo, "ls-tree", "--name-only", rev, "--", path):
+        return None
+    return git(repo, "show", f"{rev}:{path}").replace("\\\n", " ")
+
+
+def make_references(texts, definitions):
+    seen, pending = set(), [name for text in texts for name in MAKE_REFERENCE.findall(text)]
+    while pending:
+        name = pending.pop()
+        if name not in seen:
+            seen.add(name)
+            pending.extend(n for _, value, _ in definitions.get(name, ()) for n in MAKE_REFERENCE.findall(value))
+    return seen
+
+
+def engine_calls(text):
+    calls = []
+    for line in text.split("\n"):
+        makes = [segment for segment in SHELL_SEGMENT.findall(line) if MAKE_CALL.search(segment)]
+        engine = [segment for segment in makes if ENGINE_DIRECTORY.search(segment)]
+        unread = [segment for segment in makes if segment not in engine and not OTHER_DIRECTORY.search(segment)]
+        if ENGINE_REFERENCE.search(line) and unread:
+            return None
+        calls.extend(engine)
+    return calls or None
+
+
+def launcher_engine_flags(repo, rev):
+    text = makefile_text(repo, rev, "launcher/Makefile")
+    if text is None:
+        return [[], [], [], []]
+    calls = engine_calls(text)
+    if calls is None:
+        return None
+    depth, depth_after, directives = 0, [], []
+    for match in MAKE_CONDITIONAL.finditer(text):
+        depth += {"endif": -1, "else": 0}.get(match.group(1), 1)
+        depth_after.append((match.start(), depth))
+        directives.append(match.group(0))
+    ordered, definitions = [], {}
+    for match in MAKE_DEFINITION.finditer(text):
+        guarded = next((d for at, d in reversed(depth_after) if at < match.start()), 0) > 0
+        tokens = match.group(0).partition("#")[0].split()
+        ordered.append((match.group(1), tokens))
+        definitions.setdefault(match.group(1), []).append((tokens, match.group(2), guarded))
+    carriers = calls + [value for name in make_references(calls, definitions) for _, value, _ in definitions.get(name, ())]
+    passed = sorted(flag for carrier in carriers for flag in PASSED_KERNEL_FLAG.findall(carrier))
+    exported = {name for names in EXPORT_STATEMENT.findall(text) for name in names.split()
+                if re.fullmatch(KERNEL_FLAG_NAMES, name)}
+    if EXPORT_ALL.search(text):
+        exported |= {name for name in definitions if re.fullmatch(KERNEL_FLAG_NAMES, name)}
+    read = make_references(passed, definitions) | make_references([f"$({name})" for name in exported], definitions)
+    conditional = any(guarded for name in read for _, _, guarded in definitions.get(name, ()))
+    if conditional:
+        read |= make_references(directives, definitions)
+    defined = [tokens for name, tokens in ordered if name in read]
+    return [passed, sorted(exported), defined, [d.split() for d in directives] if conditional else []]
+
+
+def kernel_build_inputs(repo, rev):
+    text = makefile_text(repo, rev, "ds4/Makefile")
+    if text is None:
         return [], {}
-    text = git(repo, "show", f"{rev}:{path}").replace("\\\n", " ")
     flags = [line.partition("#")[0].split() for line in KERNEL_BUILD_FLAGS.findall(text)]
     recipes = {}
     for stem, recipe in KERNEL_OBJECT_RULES.findall(text):
@@ -106,6 +178,10 @@ def kernel_paths(repo, old, new):
         else:
             reached.extend(p for p in sorted(old_recipes.keys() | new_recipes.keys())
                            if old_recipes.get(p) != new_recipes.get(p))
+    if "launcher/Makefile" in paths:
+        old_launcher, new_launcher = launcher_engine_flags(repo, old), launcher_engine_flags(repo, new)
+        if old_launcher is None or new_launcher is None or old_launcher != new_launcher:
+            reached.append("launcher/Makefile")
     return reached
 
 

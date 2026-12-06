@@ -40,6 +40,7 @@ The ways it can be wrong, each checked before the tool reports success:
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -58,6 +59,32 @@ SPLIT_KEYS = ("split.no", "split.count", "split.tensors.count")
 
 def fail(msg):
     sys.exit("gguf_join_split: " + msg)
+
+
+def full_sync(fd):
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def sync_folder_of(path):
+    folder = os.path.dirname(path) or "."
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            full_sync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print(f"gguf_join_split: could not sync {folder}: {e}", file=sys.stderr, flush=True)
+
+
+def same_names(a, b):
+    return [os.path.basename(p) for p in a] == [os.path.basename(p) for p in b]
 
 
 def read_shard(path):
@@ -213,7 +240,7 @@ def copy_block(plan, block_index, out_f):
     if pad:
         out_f.write(b"\0" * pad)
     out_f.flush()
-    os.fsync(out_f.fileno())
+    full_sync(out_f.fileno())
 
 
 def verify_output(path, plan):
@@ -240,6 +267,15 @@ def verify_output(path, plan):
         fail(f"{path}: {os.path.getsize(path)} bytes, planned {plan['total']}")
 
 
+def write_sidecar(sidecar, rec):
+    tmp = sidecar + ".tmp"
+    with open(tmp, "w") as fp:
+        json.dump(rec, fp)
+        fp.flush()
+        full_sync(fp.fileno())
+    os.replace(tmp, sidecar)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("first", help="the split's first shard, NAME-00001-of-0000N.gguf")
@@ -258,8 +294,14 @@ def main():
     if os.path.exists(sidecar):
         with open(sidecar) as fp:
             rec = json.load(fp)
-        if rec.get("out") != out or [s["path"] for s in rec["shards"]] != paths:
+        rec_paths = [s["path"] for s in rec["shards"]]
+        if not same_names([rec.get("out") or ""] + rec_paths, [out] + paths):
             fail(f"{sidecar} is for another join; move {partial} and it aside")
+        if rec["out"] != out or rec_paths != paths:
+            print(f"the folder moved since this join started; carrying on at {out}", flush=True)
+            rec["out"] = out
+            for s, p in zip(rec["shards"], paths):
+                s["path"] = p
         done = int(rec.get("done", 0))
         present = [p for p in paths[done:] if not os.path.exists(p)]
         if present:
@@ -268,16 +310,29 @@ def main():
             fail(f"{sidecar} without {partial}; remove it to start over")
         plan = resume_plan(rec, paths, done)
         expect = plan["data_start"] + (plan["blocks"][done]["base"] if done < len(paths) else plan["total"] - plan["data_start"])
-        if os.path.getsize(partial) != expect:
-            fail(f"{partial} is {os.path.getsize(partial)} bytes; {expect} would be {done} complete blocks. "
+        max_expect = plan["data_start"] + (plan["blocks"][done + 1]["base"] if done + 1 < len(paths) else plan["total"] - plan["data_start"])
+        psize = os.path.getsize(partial)
+        if psize < expect or psize > max_expect:
+            fail(f"{partial} is {psize} bytes; {expect} would be {done} complete blocks. "
                  "Move it and its .json aside to start over")
+        if psize > expect:
+            print(f"truncating partial from {psize} to {expect} bytes to resume from block {done + 1}", flush=True)
+            with open(partial, "r+b") as tf:
+                tf.truncate(expect)
+                tf.flush()
+                full_sync(tf.fileno())
+        if args.delete_shards:
+            for p in paths[:done]:
+                if os.path.exists(p):
+                    os.unlink(p)
     else:
         missing = [p for p in paths if not os.path.exists(p)]
         if missing:
             fail(f"missing shard {missing[0]}")
         plan = make_plan(paths)
         if os.path.exists(partial):
-            fail(f"{partial} exists with no {sidecar}; move it aside")
+            print(f"removing {partial}: a join stopped before it recorded any progress", flush=True)
+            os.unlink(partial)
         need = (max(b["block_bytes"] for b in plan["blocks"]) if args.delete_shards else plan["total"]) + (1 << 30)
         if shutil.disk_usage(os.path.dirname(out) or ".").free < need:
             fail(f"not enough free space for the join ({need >> 30} GiB needed); the shards are kept")
@@ -285,11 +340,10 @@ def main():
             f.write(plan["header"])
             g.pad_to(f, plan["alignment"])
             f.flush()
-            os.fsync(f.fileno())
+            full_sync(f.fileno())
         rec = plan_record(plan, paths, out)
         rec["done"] = 0
-        with open(sidecar, "w") as fp:
-            json.dump(rec, fp)
+        write_sidecar(sidecar, rec)
 
     with open(partial, "r+b") as f:
         for i in range(done, len(paths)):
@@ -299,13 +353,13 @@ def main():
             copy_block(plan, i, f)
             check_block(plan, i, f)
             rec["done"] = i + 1
-            with open(sidecar, "w") as fp:
-                json.dump(rec, fp)
+            write_sidecar(sidecar, rec)
             if args.delete_shards:
                 os.unlink(b["path"])
     verify_output(partial, plan)
     os.rename(partial, out)
     os.unlink(sidecar)
+    sync_folder_of(out)
     print(f"joined {len(paths)} shards into {out}: {len(plan['tensors'])} tensors, "
           f"{plan['total'] / 2**30:.2f} GiB", flush=True)
 

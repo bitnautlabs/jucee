@@ -9,6 +9,7 @@ static id<MTLComputePipelineState> g_cpy_f32_f32_pipeline;
 static id<MTLComputePipelineState> g_cpy_f32_f16_pipeline;
 static id<MTLComputePipelineState> g_cpy_f32_bf16_pipeline;
 static id<MTLComputePipelineState> g_cpy_bf16_f32_pipeline;
+static id<MTLComputePipelineState> g_cpy_f32_bf16_rne_pipeline;
 static id<MTLComputePipelineState> g_cpy_contig_f32_f16_pipeline;
 static id<MTLComputePipelineState> g_cpy_f16_f32_pipeline;
 static id<MTLComputePipelineState> g_cpy_f16_f16_pipeline;
@@ -18,6 +19,7 @@ static id<MTLComputePipelineState> g_flash_kv_stage_f16_pipeline;
 static id<MTLComputePipelineState> g_flash_kv_stage_gather_f16_pipeline;
 static id<MTLComputePipelineState> g_flash_kv_stage_gather_f16_rows_pipeline;
 static id<MTLComputePipelineState> g_add2_pipeline;
+static id<MTLComputePipelineState> g_add2_bf16_f32_pipeline;
 static id<MTLComputePipelineState> g_add3_pipeline;
 static id<MTLComputePipelineState> g_unary_sigmoid_pipeline;
 static id<MTLComputePipelineState> g_unary_silu_pipeline;
@@ -199,6 +201,8 @@ static int ds4_core_elementwise_pipelines_init(id<MTLLibrary> library) {
     struct { NSString *name; id<MTLComputePipelineState> __strong *out; } bf16_copies[] = {
         { @"kernel_core_f32_high_half", &g_cpy_f32_bf16_pipeline },
         { @"kernel_core_high_half_f32", &g_cpy_bf16_f32_pipeline },
+        { @"kernel_core_f32_to_bf16_rne", &g_cpy_f32_bf16_rne_pipeline },
+        { @"kernel_add2_bf16_f32", &g_add2_bf16_f32_pipeline },
     };
     for (size_t i = 0; i < sizeof(bf16_copies) / sizeof(bf16_copies[0]); i++) {
         fn = [library newFunctionWithName:bf16_copies[i].name];
@@ -828,6 +832,7 @@ static void ds4_core_elementwise_pipelines_cleanup(void) {
     g_cpy_f32_f16_pipeline = nil;
     g_cpy_f32_bf16_pipeline = nil;
     g_cpy_bf16_f32_pipeline = nil;
+    g_cpy_f32_bf16_rne_pipeline = nil;
     g_cpy_contig_f32_f16_pipeline = nil;
     g_cpy_f16_f32_pipeline = nil;
     g_cpy_f16_f16_pipeline = nil;
@@ -837,6 +842,7 @@ static void ds4_core_elementwise_pipelines_cleanup(void) {
     g_flash_kv_stage_gather_f16_pipeline = nil;
     g_flash_kv_stage_gather_f16_rows_pipeline = nil;
     g_add2_pipeline = nil;
+    g_add2_bf16_f32_pipeline = nil;
     g_add3_pipeline = nil;
     g_unary_sigmoid_pipeline = nil;
     g_unary_silu_pipeline = nil;

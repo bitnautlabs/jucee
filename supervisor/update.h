@@ -15,7 +15,7 @@ void app_token_write(void);
 bool json_download_override(const char *body);
 void pull_staged_follow_disk(void);
 void *autoupdate_loop(void *arg);
-long long download_bytes_written(pid_t pid);
+long long download_bytes_written(pid_t pid, long long *cache_out);
 bool download_is_paused(pid_t pid);
 void *download_queue_worker(void *unused);
 void adopt_running_download(void);

@@ -1050,7 +1050,19 @@ static void *client_thread(void *arg) {
                     snprintf(ip, sizeof(ip), "%s", host);
                 buf reply = {0};
                 buf sent = {0};
-                body_with_self_worker(&sent, body, ip, peer_port);
+                const bool via_relayed = json_top_bool(body, "viaRelayed") == 1;
+                char *clean = strdup(body ? body : "");
+                static const char *const drop_keys[] = { "viaRelayed", "viaHost", "viaPort" };
+                for (size_t dk = 0; clean && dk < sizeof(drop_keys) / sizeof(drop_keys[0]); dk++) {
+                    while (clean && json_top_value(clean, drop_keys[dk], NULL)) {
+                        char *next = json_without(clean, drop_keys[dk]);
+                        free(clean);
+                        clean = next;
+                    }
+                }
+                if (via_relayed) buf_puts(&sent, clean ? clean : "");
+                else body_with_self_worker(&sent, clean ? clean : "", ip, peer_port);
+                free(clean);
                 const int status = peer_post(ip, peer_port, "/instance", sent.ptr, &reply);
                 if (status == 202) {
                     log_line("launch: %s:%d was asked to lead", host, peer_port);
@@ -2496,7 +2508,12 @@ int main(int argc, char **argv) {
         }
         ca->fd = cfd;
         pthread_t th;
-        if (pthread_create(&th, NULL, client_entry, ca) != 0) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+        const int created = pthread_create(&th, &attr, client_entry, ca);
+        pthread_attr_destroy(&attr);
+        if (created != 0) {
             clients_leave();
             close(cfd);
             free(ca);

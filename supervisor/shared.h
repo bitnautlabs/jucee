@@ -401,6 +401,7 @@ typedef struct {
     char id[128];
     char label[256];
     char stage[64];
+    char last_line[512];
     char error[512];
     int percent;
     bool have_percent;
@@ -432,6 +433,7 @@ typedef struct {
     bool running;
     bool seen;
     bool served_once;
+    bool leader_finished;
     double at;
     char kind[24];
     char state[32];
@@ -836,9 +838,11 @@ typedef struct {
     int short_rank;
     double short_need, short_room;
     char short_name[160];
+    char short_shares[96];
+    char short_dense[96];
     bool sized;
     int world;
-    double cap[8], room[8], per_expert, rest_bytes;
+    double cap[8], room[8], rank_rest[8], per_expert, rest_bytes;
     char name[8][160];
     char windows[128];
     bool windowed;

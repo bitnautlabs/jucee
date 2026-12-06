@@ -73,6 +73,11 @@ int ds4_gpu_tensor_copy_f32_high_half(ds4_gpu_tensor *dst, uint64_t dst_offset,
 int ds4_gpu_tensor_copy_high_half_f32(ds4_gpu_tensor *dst, uint64_t dst_offset,
                                       const ds4_gpu_tensor *src, uint64_t src_offset,
                                       uint64_t count);
+int ds4_gpu_tensor_copy_f32_bf16_rne(ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                     const ds4_gpu_tensor *src, uint64_t src_offset,
+                                     uint64_t count);
+int ds4_gpu_add_bf16_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a,
+                            const ds4_gpu_tensor *b, uint32_t n);
 int ds4_gpu_tensor_copy_f32_to_f16(ds4_gpu_tensor *dst, uint64_t dst_offset,
                                    const ds4_gpu_tensor *src, uint64_t src_offset,
                                    uint64_t count);
@@ -131,6 +136,7 @@ int ds4_gpu_core_bf16_store_fold(void);
 #include "models/dsv41/ds4_deepseek41_gpu.h"
 #include "models/muse/ds4_muse_gpu.h"
 #include "models/hy4/ds4_hy4_gpu.h"
+#include "models/ergo/ds4_ergo_gpu.h"
 #ifdef __APPLE__
 int ds4_gpu_parallel_ffn_finish(void);
 void ds4_gpu_parallel_ffn_abort(void);
@@ -402,6 +408,7 @@ int ds4_gpu_qwen4_batch_mm_q8_tensor(
 uint64_t ds4_gpu_recommended_working_set_size(void);
 uint64_t ds4_gpu_current_allocated_size(void);
 void ds4_gpu_set_memory_ceiling(uint64_t bytes);
+uint64_t ds4_gpu_memory_ceiling(void);
 uint64_t ds4_gpu_memory_limit(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
@@ -767,6 +774,7 @@ uint64_t ds4_gpu_held_commits(const ds4_gpu_held *held);
 int ds4_gpu_held_commit(ds4_gpu_held *held);
 void ds4_gpu_held_drop(ds4_gpu_held *held);
 void ds4_gpu_dspark_draft_set_rule(float cal_a, float cal_b, float cal_tau);
+void ds4_gpu_dspark_draft_set_bias(float bias);
 int ds4_gpu_dspark_draft_markov_tensor(ds4_gpu_tensor *state,
                                        ds4_gpu_tensor *partials,
                                        const ds4_gpu_tensor *hidden,
@@ -5391,6 +5399,16 @@ int ds4_gpu_core_moe_mm_tensor(
         const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
         uint32_t n_total_expert, uint32_t n_expert, float swiglu_clamp,
         const ds4_gpu_tensor *x, uint32_t n_tokens);
+bool ds4_gpu_core_moe_mm_relu2_bf16_available(void);
+int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
+        ds4_gpu_tensor *part, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
+        ds4_gpu_tensor *owned_out, ds4_gpu_tensor *scratch_xs, ds4_gpu_tensor *scratch_mids,
+        const void *model_map, uint64_t model_size,
+        uint64_t up_offset, uint64_t down_offset,
+        uint32_t up_type, uint32_t down_type,
+        uint32_t n_total_expert, uint32_t own_first, uint32_t own_count,
+        uint32_t n_tokens, uint32_t n_slots,
+        uint32_t in_dim, uint32_t ff_dim, uint32_t out_dim);
 int ds4_gpu_qwen4_gdn_front_tensor(
         ds4_gpu_tensor *qkv, ds4_gpu_tensor *state, const ds4_gpu_tensor *mixed,
         ds4_gpu_tensor *ga, ds4_gpu_tensor *gb,
@@ -5483,6 +5501,10 @@ int ds4_gpu_dflash_store_kv_tensor(
         ds4_gpu_tensor *ring_k, ds4_gpu_tensor *ring_v,
         const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
         uint32_t rows, uint32_t kv_dim, uint32_t pos0, uint32_t cap);
+int ds4_gpu_dflash_store_kv_bf16_tensor(
+        ds4_gpu_tensor *ring_k, ds4_gpu_tensor *ring_v,
+        const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        uint32_t rows, uint32_t n_kv_heads, uint32_t head_dim, uint32_t pos0, uint32_t cap);
 int ds4_gpu_dflash_attention_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *scores, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *block_k, const ds4_gpu_tensor *block_v,
@@ -5490,6 +5512,20 @@ int ds4_gpu_dflash_attention_tensor(
         uint32_t rows, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
         uint32_t cap, uint32_t block_pos, uint32_t ctx_lo, uint32_t n_ctx,
         uint32_t window);
+int ds4_gpu_dflash_attention_causal_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *scores, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *block_k, const ds4_gpu_tensor *block_v,
+        const ds4_gpu_tensor *ring_k, const ds4_gpu_tensor *ring_v,
+        uint32_t rows, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+        uint32_t cap, uint32_t block_pos, uint32_t ctx_lo, uint32_t n_ctx,
+        uint32_t window, bool causal);
+int ds4_gpu_dflash_attention_flash_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *block_k, const ds4_gpu_tensor *block_v,
+        const ds4_gpu_tensor *ring_k, const ds4_gpu_tensor *ring_v,
+        uint32_t rows, uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+        uint32_t cap, uint32_t block_pos, uint32_t ctx_lo, uint32_t n_ctx,
+        uint32_t window, bool causal, bool kv_bf16);
 int ds4_gpu_dflash_topk_tensor(
         ds4_gpu_tensor *values, ds4_gpu_tensor *indices, const ds4_gpu_tensor *x,
         uint32_t n, uint32_t rows, uint32_t k);

@@ -756,6 +756,62 @@ static void load_started_clear(const char *model, const char *run) {
     pthread_mutex_unlock(&g_loads_mu);
 }
 
+static char *strip_top_keys(const char *json, const char *const *keys, size_t nkeys) {
+    char *cur = strdup(json ? json : "");
+    for (size_t i = 0; cur && i < nkeys; i++) {
+        while (cur && json_top_value(cur, keys[i], NULL)) {
+            char *next = json_without(cur, keys[i]);
+            free(cur);
+            cur = next;
+        }
+    }
+    return cur;
+}
+
+static bool reload_wait_restored(const char *model, const char *prior_run, int prior_pull,
+                                 char *why, size_t cap) {
+    time_t start_wait = time(NULL);
+    time_t until = start_wait + g_cfg.ready_timeout;
+    bool seen = false, pull_seen = false, ok = false;
+    machine_inst mi;
+    memset(&mi, 0, sizeof(mi));
+    for (;;) {
+        bool pulling = false, pull_failed = false;
+        char pull_err[512] = "";
+        pthread_mutex_lock(&g_pull.mu);
+        pulling = g_pull.active && !g_pull.app;
+        if (pulling) pull_seen = true;
+        if ((pull_seen || g_pull.generation != prior_pull) && !g_pull.active && strcmp(g_pull.stage, "failed") == 0) {
+            pull_failed = true;
+            snprintf(pull_err, sizeof(pull_err), "%s", g_pull.error);
+        }
+        pthread_mutex_unlock(&g_pull.mu);
+        if (pulling) {
+            start_wait = time(NULL);
+            until = start_wait + g_cfg.ready_timeout;
+        } else if (pull_failed) {
+            snprintf(why, cap, "%s", pull_err[0] ? pull_err : "The model layers could not be restored.");
+            return false;
+        }
+        if (machine_instance(g_node.node_id, &mi)) {
+            const bool same = !strcmp(mi.model, model);
+            const run_state theirs = run_state_from_name(mi.state);
+            const bool stale_failed = theirs == RUN_FAILED && prior_run[0] && strcmp(mi.run_id, prior_run) == 0;
+            if (theirs == RUN_READY && same) { ok = true; break; }
+            if (theirs == RUN_STARTING && same) seen = true;
+            if (!stale_failed && (theirs == RUN_FAILED || (seen && theirs == RUN_OFF))) break;
+            if (seen && state_serving(mi.state) && !same) break;
+        }
+        const time_t now = time(NULL);
+        if (!pulling && (now >= until || (!seen && now - start_wait > 120))) break;
+        usleep(250000);
+    }
+    if (ok) return true;
+    if (mi.last_error[0]) snprintf(why, cap, "%s", mi.last_error);
+    else snprintf(why, cap, "%s did not start on this machine.", model);
+    return false;
+}
+
 static bool load_wait_ready(const load_result *result, char *why, size_t cap) {
     const char *node = result->node, *model = result->model, *run = result->run;
     const time_t began = time(NULL), until = began + g_cfg.ready_timeout;
@@ -1262,12 +1318,99 @@ void relay_or_reload(int cfd, const char *method, const char *path,
         }
         buf reply = {0};
         const int status = instance_launch_automatic(replay, replay_owner, &reply, why, sizeof(why));
-        free(replay);
-        replay = NULL;
+        const bool missing_main = status == 404 && json_top_bool(reply.ptr, "missingMain") == 1;
+        const bool whole_main = json_top_bool(reply.ptr, "wholeMain") == 1;
         if (status == 202) json_top_field(reply.ptr, "runId", run, sizeof(run));
         const bool deferred = status == 202 && run[0] &&
             json_top_bool(json_top_value(reply.ptr, "leader", NULL), "downloading") == 1;
         buf_free(&reply);
+        if (missing_main && !whole_main) {
+            placement *pl = calloc(1, sizeof(*pl));
+            bool can_slice = false;
+            if (pl) {
+                placement_read(replay, pl);
+                can_slice = placement_can_slice(pl) && !(pl->stream_set && pl->stream);
+                free(pl);
+            }
+            if (can_slice) {
+                char via_host[256] = "";
+                int via_port = 0;
+                buf pq = {0};
+                buf_puts(&pq, "{\"model\":");
+                json_escape(&pq, model);
+                buf_puts(&pq, ",\"placement\":\"single\",\"node\":");
+                json_escape(&pq, g_node.node_id);
+                buf_puts(&pq, ",\"leaderPicked\":true}");
+                jv *pa = load_plan(pq.ptr);
+                buf_free(&pq);
+                const jv *sender = jv_get(pa, "weightsSender");
+                if (jv_is_obj(sender)) {
+                    bool vs = false;
+                    if (!machine_address(jv_s(jv_get(sender, "id")), via_host, sizeof(via_host), &via_port, &vs)) {
+                        snprintf(via_host, sizeof(via_host), "%s", jv_s(jv_get(sender, "host")));
+                        via_port = (int)jv_num(jv_get(sender, "port"), 0);
+                    }
+                }
+                jv_free(pa);
+                static const char *const drop[] = { "host", "port", "viaHost", "viaPort", "viaRelayed" };
+                char *clean = via_host[0] && via_port > 0 ? strip_top_keys(replay, drop, sizeof(drop) / sizeof(drop[0])) : NULL;
+                const char *rest = clean;
+                while (rest && isspace((unsigned char)*rest)) rest++;
+                if (rest && *rest == '{') {
+                    rest++;
+                    while (isspace((unsigned char)*rest)) rest++;
+                    char prior_run[sizeof(g_instance.run_id)] = "";
+                    pthread_mutex_lock(&g_instance_mu);
+                    snprintf(prior_run, sizeof(prior_run), "%s", g_instance.run_id);
+                    pthread_mutex_unlock(&g_instance_mu);
+                    int prior_pull = 0;
+                    pthread_mutex_lock(&g_pull.mu);
+                    prior_pull = g_pull.generation;
+                    pthread_mutex_unlock(&g_pull.mu);
+                    buf via = {0};
+                    buf_puts(&via, "{\"host\":\"\",\"port\":0,\"viaHost\":");
+                    json_escape(&via, via_host);
+                    buf_printf(&via, ",\"viaPort\":%d%s%s", via_port, *rest == '}' ? "" : ",", rest);
+                    buf vreply = {0};
+                    const int vst = peer_post(bench_self_ip(), g_cfg.port, "/cluster/launch", via.ptr, &vreply);
+                    buf_free(&via);
+                    buf_free(&vreply);
+                    if (vst == 202) {
+                        free(clean);
+                        free(replay);
+                        replay = NULL;
+                        log_line("reload: %s is restoring its layers via %s:%d because a request asked for it",
+                                 model, via_host, via_port);
+                        char wait_why[512] = "";
+                        const bool ok = reload_wait_restored(model, prior_run, prior_pull, wait_why, sizeof(wait_why));
+                        reload_finish(replay_owner, !ok);
+                        if (!ok) {
+                            bool rearm = false;
+                            pthread_mutex_lock(&g_instance_mu);
+                            const bool down = !run_state_up(g_instance.state);
+                            pthread_mutex_unlock(&g_instance_mu);
+                            if (down) {
+                                pthread_mutex_lock(&g_reload_mu);
+                                if (!g_reload_armed && !g_reload_owner && strcmp(g_reload_model, model) == 0) {
+                                    g_reload_armed = true;
+                                    rearm = true;
+                                }
+                                pthread_mutex_unlock(&g_reload_mu);
+                            }
+                            if (rearm) reload_record_write();
+                            respond_error(cfd, 502, "reload_failed", wait_why);
+                            close(cfd);
+                            return;
+                        }
+                        relay(cfd, method, path, ctype, body, blen, 502);
+                        return;
+                    }
+                }
+                free(clean);
+            }
+        }
+        free(replay);
+        replay = NULL;
         if (!deferred) reload_finish(replay_owner, status != 202);
         if (status != 202) {
             log_line("reload: %s did not start again: %s", model, why);
@@ -1278,7 +1421,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
         log_line("reload: %s is loading again because a request asked for it", model);
     }
 
-    const time_t deadline = time(NULL) + g_cfg.ready_timeout;
+    time_t deadline = time(NULL) + g_cfg.ready_timeout;
     for (;;) {
         pthread_mutex_lock(&g_instance_mu);
         state = g_instance.state;
@@ -1291,6 +1434,14 @@ void relay_or_reload(int cfd, const char *method, const char *path,
         pthread_mutex_unlock(&g_instance_mu);
         if (same_run && state == RUN_READY) break;
         bool coming = same_run && state == RUN_STARTING;
+        bool pulling = false;
+        pthread_mutex_lock(&g_pull.mu);
+        pulling = g_pull.active && !g_pull.app;
+        pthread_mutex_unlock(&g_pull.mu);
+        if (pulling) {
+            coming = true;
+            deadline = time(NULL) + g_cfg.ready_timeout;
+        }
         bool rearmed = false;
         if (!coming && replay_owner) {
             pthread_mutex_lock(&g_reload_mu);
@@ -1641,7 +1792,7 @@ bool v1_component_arch(const char *arch) {
     snprintf(a, sizeof(a), "%s", arch ? arch : "");
     for (char *c = a; *c; c++) *c = (char)tolower((unsigned char)*c);
     return !strcmp(a, "clip") || strstr(a, "vision") || !strcmp(a, "dflash2") || !strcmp(a, "dfly2") ||
-           !strcmp(a, "deepseek4-dspark");
+           !strcmp(a, "deepseek4-dspark") || !strcmp(a, "dspark");
 }
 
 bool v1_running_model(const char *model, char *mode, size_t mode_cap) {

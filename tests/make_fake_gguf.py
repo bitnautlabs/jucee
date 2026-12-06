@@ -4,7 +4,7 @@ import json
 import os
 import struct
 
-STR, U32, U8, BOOL, U64 = 8, 4, 0, 7, 10
+STR, U32, U8, F32, BOOL, U64 = 8, 4, 0, 6, 7, 10
 PAD_CAP = 2 * 1024 * 1024
 
 
@@ -25,6 +25,8 @@ def kv(key, kind, value):
         out += struct.pack("<I", value)
     elif kind == U64:
         out += struct.pack("<Q", value)
+    elif kind == F32:
+        out += struct.pack("<f", value)
     elif kind in (U8, BOOL):
         out += struct.pack("<B", 1 if value else 0) if kind == BOOL \
             else struct.pack("<B", value)
@@ -214,6 +216,151 @@ def hy4(path, *, arch="hy_v4_flash", namespace="hy_v4_flash", conflicting=False)
         f.write(data)
         f.truncate(start + HY4_DATA_BYTES)
     return path
+
+def ergo(path, up_qt=16, down_qt=10):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ergo_graph_bytes.json")) as f:
+        shape = json.load(f)["shape"]
+    vocab_n = shape["tokens"]
+    fields = [("ergo." + k, v) for k, v in shape.items() if k != "tokens"]
+    body = kv("general.architecture", STR, "ergo")
+    body += kv("general.name", STR, "Amazon Ergo")
+    body += kv("general.alignment", U32, 16384)
+    for key, v in fields:
+        body += kv(key, U32 if v < 1 << 32 else U64, v)
+    tok_key = "tokenizer.ggml.tokens"
+    body += struct.pack("<Q", len(tok_key)) + tok_key.encode() + struct.pack("<IIQ", ARR, STR, vocab_n)
+    body += (struct.pack("<Q", 1) + b"a") * vocab_n
+    dim, head, nq, nkv = shape["embedding_length"], shape["attention.key_length"], shape["attention.head_count"], shape["attention.head_count_kv"]
+    dense, shared, mid, nexp = shape["feed_forward_length"], shape["expert_shared_feed_forward_length"], shape["expert_feed_forward_length"], shape["expert_count"]
+    align = 16384
+    def qbytes(qtype, dims):
+        if qtype == 0:
+            n = 1
+            for d in dims: n *= d
+            return n * 4
+        if qtype == 30:
+            n = 1
+            for d in dims: n *= d
+            return n * 2
+        if qtype == 16:
+            return (dims[0] // 256) * 66 * dims[1] * (dims[2] if len(dims) > 2 else 1)
+        if qtype == 10:
+            return (dims[0] // 256) * 84 * dims[1] * (dims[2] if len(dims) > 2 else 1)
+        if qtype == 39:
+            return (dims[0] // 32) * 17 * dims[1] * (dims[2] if len(dims) > 2 else 1)
+        raise ValueError(qtype)
+    entries = []
+    entries.append(("token_embd.weight", [dim, vocab_n], 0))
+    entries.append(("output_norm.weight", [dim], 0))
+    entries.append(("output.weight", [dim, vocab_n], 30))
+    routed = []
+    for i in range(shape["block_count"]):
+        for nm in ("attn_norm", "post_attn_norm", "attn_residual", "ffn_norm", "post_ffn_norm", "ffn_residual"):
+            entries.append((f"blk.{i}.{nm}.weight", [dim], 0))
+        entries.append((f"blk.{i}.attn_qkv.weight", [dim, (nq + 2 * nkv) * head], 30))
+        entries.append((f"blk.{i}.attn_output.weight", [nq * head, dim], 30))
+        entries.append((f"blk.{i}.attn_q_norm.weight", [head], 0))
+        entries.append((f"blk.{i}.attn_k_norm.weight", [head], 0))
+        if i < shape["leading_dense_block_count"]:
+            entries.append((f"blk.{i}.ffn_up.weight", [dim, dense], 30))
+            entries.append((f"blk.{i}.ffn_down.weight", [dense, dim], 30))
+        else:
+            entries.append((f"blk.{i}.ffn_gate_inp.weight", [dim, nexp], 30))
+            entries.append((f"blk.{i}.exp_probs_b.weight", [nexp], 0))
+            entries.append((f"blk.{i}.ffn_exp_norm.weight", [dim, nexp], 0))
+            entries.append((f"blk.{i}.ffn_shexp_norm.weight", [dim], 0))
+            entries.append((f"blk.{i}.ffn_up_shexp.weight", [dim, shared], 30))
+            entries.append((f"blk.{i}.ffn_down_shexp.weight", [shared, dim], 30))
+            routed.append((f"blk.{i}.ffn_up_exps.weight", [dim, mid, nexp], up_qt))
+            routed.append((f"blk.{i}.ffn_down_exps.weight", [mid, dim, nexp], down_qt))
+    all_t = entries + routed
+    off = 0
+    table = b""
+    for nm, dims, qt in all_t:
+        table += tensor(nm, dims, qt, off)
+        off += (qbytes(qt, dims) + align - 1) // align * align
+    head_bytes = b"GGUF" + struct.pack("<IQQ", 3, len(all_t), 4 + len(fields))
+    data = head_bytes + body + table
+    start = (len(data) + align - 1) // align * align
+    with open(path, "wb") as f:
+        f.write(data)
+        f.truncate(start + off)
+    return path
+
+
+def ergo_dspark(path, q8=True):
+    dim, ff, nh, nkv, hd, vocab, rank, layers = 8192, 16384, 64, 8, 128, 262144, 256, 5
+    targets = [1, 16, 31, 46, 61]
+    align = 32
+    kvs = [
+        kv("general.architecture", STR, "dspark"),
+        kv("general.name", STR, "Ergo-DSpark"),
+        kv("general.alignment", U32, align),
+        kv("dspark.block_count", U32, layers),
+        kv("dspark.embedding_length", U32, dim),
+        kv("dspark.feed_forward_length", U32, ff),
+        kv("dspark.attention.head_count", U32, nh),
+        kv("dspark.attention.head_count_kv", U32, nkv),
+        kv("dspark.attention.key_length", U32, hd),
+        kv("dspark.attention.layer_norm_rms_epsilon", F32, 1e-12),
+        kv("dspark.attention.sliding_window", U32, 32768),
+        kv("dspark.attention.causal", BOOL, True),
+        kv("dspark.rope.freq_base", F32, 1000000.0),
+        kv("dspark.vocab_size", U32, vocab),
+        kv("dspark.block_size", U32, 8),
+        kv("dspark.mask_token_id", U32, 4),
+        kv_u32s("dspark.target_layer_ids", targets),
+        kv("dspark.target_layer_count", U32, 64),
+        kv("dspark.target_embedding_length", U32, dim),
+        kv("dspark.markov.rank", U32, rank),
+        kv("dspark.confidence.with_markov", BOOL, True),
+        kv("dspark.sample_from_anchor", BOOL, True),
+    ]
+    qt_m = 8 if q8 else 30
+    def qbytes(qt, dims):
+        n = 1
+        for d in dims: n *= d
+        if qt == 0: return n * 4
+        if qt == 30: return n * 2
+        if qt == 8: return (n // 32) * 34
+        raise ValueError(qt)
+    entries = [
+        ("dflash.fc.weight", [len(targets) * dim, dim], qt_m),
+        ("dflash.hidden_norm.weight", [dim], 0),
+        ("dflash.output_norm.weight", [dim], 0),
+        ("dspark.markov.w1.weight", [rank, vocab], 30),
+        ("dspark.markov.w2.weight", [rank, vocab], 30),
+        ("dspark.confidence.proj.weight", [dim + rank], 0),
+        ("dspark.confidence.proj.bias", [1], 0),
+    ]
+    for i in range(layers):
+        entries += [
+            (f"blk.{i}.attn_norm.weight", [dim], 0),
+            (f"blk.{i}.ffn_norm.weight", [dim], 0),
+            (f"blk.{i}.attn_q.weight", [dim, nh * hd], qt_m),
+            (f"blk.{i}.attn_k.weight", [dim, nkv * hd], qt_m),
+            (f"blk.{i}.attn_v.weight", [dim, nkv * hd], qt_m),
+            (f"blk.{i}.attn_output.weight", [nh * hd, dim], qt_m),
+            (f"blk.{i}.attn_q_norm.weight", [hd], 0),
+            (f"blk.{i}.attn_k_norm.weight", [hd], 0),
+            (f"blk.{i}.ffn_gate.weight", [dim, ff], qt_m),
+            (f"blk.{i}.ffn_up.weight", [dim, ff], qt_m),
+            (f"blk.{i}.ffn_down.weight", [ff, dim], qt_m),
+        ]
+    off = 0
+    table = b""
+    for nm, dims, qt in entries:
+        table += tensor(nm, dims, qt, off)
+        off += (qbytes(qt, dims) + align - 1) // align * align
+    body = b"".join(kvs)
+    head_bytes = b"GGUF" + struct.pack("<IQQ", 3, len(entries), len(kvs))
+    data = head_bytes + body + table
+    start = (len(data) + align - 1) // align * align
+    with open(path, "wb") as f:
+        f.write(data)
+        f.truncate(start + off)
+    return path
+
 
 def exps(out, cap):
     gguf(os.path.join(out, "DeepSeek-V4.1-Flash-Exps.gguf"), "deepseek41",

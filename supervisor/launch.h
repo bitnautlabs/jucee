@@ -66,6 +66,7 @@ int partial_remove(const char *name, char *why, size_t why_cap);
 const char *machine_holds_install(void);
 bool machine_is_idle(void);
 long long partial_file_bytes(const catalog_item *it);
+long long download_package_bytes(const catalog_item *items, int count, const catalog_item *it, long long *total_out);
 long long process_phys_footprint(pid_t pid);
 double metrics_worker_quiet_limit_locked(void);
 bool child_serving(int port);
@@ -122,6 +123,8 @@ bool slice_save(const char *model_path, slice_manifest *m);
 bool slice_in_use(const char *model_path);
 long long slice_punch(const char *model_path, unsigned long long off,
                              unsigned long long end);
+long long slice_make_room(unsigned long long want, const char *keep_path,
+                          const slice_range *keep, int nkeep);
 void slice_remove_whole(const char *model_path);
 void *slice_pull_worker(void *arg);
 void slice_layers_text(const slice_manifest *m, buf *b);

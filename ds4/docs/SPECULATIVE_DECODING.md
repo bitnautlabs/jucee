@@ -255,9 +255,10 @@ DFlash 2 drafts a block of rows with a small drafter that reads the target's
 own hidden rows, and the target verifies the block in one pass. It is exact:
 greedy DFlash writes one-row decode's text, which every measurement in
 [PERFORMANCE.md](PERFORMANCE.md) checks. The drafters are published as BF16
-checkpoints, and the Q8_0 file the engine reads is built here from them
-(`./download_model.sh glm53full-dflash2` and `muse-spark-dflash2`, or the
-recipes in `recipes/`):
+checkpoints, and the engine reads a Q8_0 file converted from them:
+`./download_model.sh glm53full-dflash2` builds GLM-5.3's here,
+`./download_model.sh muse-spark-dflash2` downloads Muse Spark's as published in
+`jucee/Muse-Spark-Open-DFlash2`, and the recipes in `recipes/` build either:
 
 ```sh
 ./ds4 -m gguf/GLM-5.3-UD-IQ2_XXS_RoutedIQ2XXS_blk78Q2K.gguf --dflash --mtp-model gguf/GLM-5.3-DFlash2-Q8_0.gguf
@@ -283,7 +284,7 @@ embedding and head to the draft pass, captures the residual stream after each
 of the drafter's target layers, and commits the rows it keeps.
 
 Muse Spark's drafter is DFlash 2 as well (`./download_model.sh
-muse-spark-dflash2`, built from nvidia/Muse-Spark-Open-816B-A42B-DFlash2,
+muse-spark-dflash2`, converted from nvidia/Muse-Spark-Open-816B-A42B-DFlash2
 under the NVIDIA Open Model Agreement): five layers 8192 wide, reading the
 residual stream after target layers 3, 19, 31, 47 and 59. Its head multiplies the target's logits
 by 0.1768 and softcaps them at 20, as the target's own head does; the

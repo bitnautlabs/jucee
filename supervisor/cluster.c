@@ -193,6 +193,9 @@ typedef struct {
     char node[64];
     char host[128];
     int port;
+    char via_node[64];
+    char via_host[128];
+    int via_port;
     char why[512];
     char *body;
     char *raw;
@@ -365,6 +368,8 @@ static void run_peer_watch_begin(run_peer_watch *w, int count);
 static bool run_peer_watch_note(run_peer_watch *w, run_peer_word word, bool link_broken);
 static void watch_run_workers(pid_t pid, const char *kind, const char *run_id,
                               const char hosts[][128], const int *ports, int count);
+static void host_csv_prepend_unique(char *out, size_t cap, const char *first, const char *list);
+
 static run_peer_word leader_read(leader_watch *lw, char *said, size_t said_cap,
                                  char *lost, size_t lost_cap);
 static void leader_lost_stop_slice(const char *run_id, const char *reason, bool cause);
@@ -434,7 +439,6 @@ bool peer_log_address(const char *host, int port, char *out, size_t cap);
 bool peer_address_query(const char *query, char *host, size_t cap, int *port);
 bool local_peer_name(char *out, size_t cap);
 int peer_get_whole(const char *host, int port, const char *path, buf *reply, size_t cap);
-bool peer_disk_holds(const char *ip, int port, const char *model_path);
 static void model_file_stamp(const struct stat *st, char out[COMPANION_SOURCE_ID_SIZE]);
 static launch_transfer_result send_transfer_plan(buf *b, const char *host, int port, const char *ip,
     const char *id, const char *model_path, const char *launch_body, const char *answer, bool slice,
@@ -1960,14 +1964,18 @@ void failover_store(const char *run_id, const char *table, int count,
             e->raw = raw;
             e->body = json_top_raw(raw, "body");
             char *flat = json_without(raw, "body");
-            char port_text[16] = "";
+            char port_text[16] = "", via_port_text[16] = "";
             json_field(flat, "lost", e->lost, sizeof(e->lost));
             json_field(flat, "node", e->node, sizeof(e->node));
             json_field(flat, "host", e->host, sizeof(e->host));
             json_field(flat, "port", port_text, sizeof(port_text));
+            json_field(flat, "viaNode", e->via_node, sizeof(e->via_node));
+            json_field(flat, "viaHost", e->via_host, sizeof(e->via_host));
+            json_field(flat, "viaPort", via_port_text, sizeof(via_port_text));
             json_field(flat, "why", e->why, sizeof(e->why));
             free(flat);
             e->port = atoi(port_text);
+            e->via_port = atoi(via_port_text);
             if (e->body && e->body[0] != '{') { free(e->body); e->body = NULL; }
             if (!e->lost[0]) { free(e->body); free(e->raw); memset(e, 0, sizeof(*e)); continue; }
             g_failover_count++;
@@ -2137,6 +2145,50 @@ static bool failover_launch(const failover_entry *e, const char *old_run,
     json_escape(&body, said);
     buf_puts(&body, "}}");
     bool started = false;
+    if ((e->via_node[0] || e->via_host[0]) && (e->via_node[0] || e->via_port > 0)) {
+        const char *self_ip = g_cfg.host[0] && strcmp(g_cfg.host, "0.0.0.0") != 0 &&
+            strcmp(g_cfg.host, "::") != 0 ? g_cfg.host : "127.0.0.1";
+        char resolved_via_host[128] = "";
+        int resolved_via_port = 0;
+        if (e->via_node[0] && strcmp(e->via_node, g_node.node_id) == 0) {
+            snprintf(resolved_via_host, sizeof(resolved_via_host), "%s", self_ip);
+            resolved_via_port = g_cfg.port;
+        } else if (e->via_node[0] &&
+                   peer_member_endpoint(e->via_node, resolved_via_host, sizeof(resolved_via_host),
+                                        &resolved_via_port)) {
+        } else if (e->via_host[0] && e->via_port > 0) {
+            snprintf(resolved_via_host, sizeof(resolved_via_host), "%s", e->via_host);
+            resolved_via_port = e->via_port;
+        }
+        if (resolved_via_host[0] && resolved_via_port > 0) {
+            const bool self_lead = !e->node[0] || strcmp(e->node, g_node.node_id) == 0;
+            char target_host[128] = "";
+            int target_port = 0;
+            if (!self_lead) {
+                if (!peer_member_endpoint(e->node, target_host, sizeof(target_host), &target_port)) {
+                    snprintf(target_host, sizeof(target_host), "%s", e->host);
+                    target_port = e->port;
+                }
+            }
+            buf via = {0};
+            buf_puts(&via, "{\"host\":");
+            json_escape(&via, target_host);
+            buf_printf(&via, ",\"port\":%d,\"viaHost\":", target_port);
+            json_escape(&via, resolved_via_host);
+            buf_printf(&via, ",\"viaPort\":%d,", resolved_via_port);
+            buf_puts(&via, body.ptr + 1);
+            buf reply = {0};
+            log_line("failover: %s is gone; launching via %s:%d", who, resolved_via_host, resolved_via_port);
+            const int status = peer_post(self_ip, g_cfg.port, "/cluster/launch", via.ptr, &reply);
+            started = status == 202;
+            if (!started) log_line("failover: launch via %s:%d answered %d",
+                                   resolved_via_host, resolved_via_port, status);
+            buf_free(&reply);
+            buf_free(&via);
+            buf_free(&body);
+            return started;
+        }
+    }
     if (!e->node[0] || strcmp(e->node, g_node.node_id) == 0) {
         log_line("failover: %s is gone; this machine leads the run without it", who);
         buf reply = {0};
@@ -2580,7 +2632,7 @@ static run_peer_word leader_read(leader_watch *lw, char *said, size_t said_cap,
         if (word == RUN_PEER_SILENT) continue;
         if (h != list) {
             char front[sizeof(lw->hosts)];
-            snprintf(front, sizeof(front), "%s,%s", h, lw->hosts);
+            host_csv_prepend_unique(front, sizeof(front), h, lw->hosts);
             snprintf(lw->hosts, sizeof(lw->hosts), "%s", front);
         }
         return word;
@@ -2605,7 +2657,7 @@ static run_peer_word leader_read(leader_watch *lw, char *said, size_t said_cap,
             if (word != RUN_PEER_SILENT) {
                 peer_endpoint_adopt(lw->node, cand_host[i], alt_port);
                 char front[sizeof(lw->hosts)];
-                snprintf(front, sizeof(front), "%s,%s", cand_host[i], lw->hosts);
+                host_csv_prepend_unique(front, sizeof(front), cand_host[i], lw->hosts);
                 snprintf(lw->hosts, sizeof(lw->hosts), "%s", front);
                 lw->port = alt_port;
                 return word;
@@ -2688,6 +2740,46 @@ static void *watch_run_leader(void *arg) {
     }
 }
 
+static bool host_csv_contains(const char *csv, const char *entry, size_t entry_len) {
+    if (!csv || !entry || !entry_len) return false;
+    for (const char *p = csv; *p; ) {
+        const char *comma = strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == entry_len && memcmp(p, entry, entry_len) == 0) return true;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
+static void host_csv_prepend_unique(char *out, size_t cap, const char *first, const char *list) {
+    if (!out || !cap) return;
+    out[0] = '\0';
+    size_t used = 0;
+    if (first && first[0]) {
+        const size_t flen = strlen(first);
+        if (flen + 1 <= cap) {
+            memcpy(out, first, flen + 1);
+            used = flen;
+        }
+    }
+    for (const char *p = list ? list : ""; *p; ) {
+        const char *comma = strchr(p, ',');
+        const size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len > 0 && !host_csv_contains(out, p, len)) {
+            const size_t sep = used ? 1 : 0;
+            if (used + sep + len + 1 <= cap) {
+                if (sep) out[used++] = ',';
+                memcpy(out + used, p, len);
+                used += len;
+                out[used] = '\0';
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
 void leader_watch_start(const char *run_id, const char *watch_raw, const char *from_ip) {
     if (!run_id[0] || !watch_raw) return;
     leader_watch *lw = calloc(1, sizeof(*lw));
@@ -2699,10 +2791,7 @@ void leader_watch_start(const char *run_id, const char *watch_raw, const char *f
     json_field(watch_raw, "node", lw->node, sizeof(lw->node));
     json_field(watch_raw, "name", lw->name, sizeof(lw->name));
     lw->port = atoi(port_text);
-    if (from_ip && from_ip[0])
-        snprintf(lw->hosts, sizeof(lw->hosts), "%s%s%s", from_ip, hosts[0] ? "," : "", hosts);
-    else
-        snprintf(lw->hosts, sizeof(lw->hosts), "%s", hosts);
+    host_csv_prepend_unique(lw->hosts, sizeof(lw->hosts), from_ip, hosts);
     pthread_mutex_lock(&g_reload_mu);
     snprintf(g_leader_hosts, sizeof(g_leader_hosts), "%s", lw->hosts);
     g_leader_port = lw->port;
@@ -4038,7 +4127,7 @@ static bool peer_pull_busy(int status, const char *reply) {
     return strcmp(code, "transfer_busy") == 0 || strcmp(code, "pull_refused") == 0;
 }
 
-static bool launch_refusal_proven(const char *answer) {
+bool launch_refusal_proven(const char *answer) {
     if (!json_object_whole(answer)) return false;
     uint8_t key[32];
     const bool keyed = cluster_key(key);
@@ -4136,7 +4225,7 @@ static void *watch_worker(void *arg) {
             if (replan_main && !slice && json_top_bool(reply.ptr, "wholeMain") != 1) {
                 placement pl;
                 placement_read(w->body, &pl);
-                slice = role_is_slice(pl.role) && (!pl.tensor || !peer_disk_holds(w->host, w->port, w->model_path));
+                slice = placement_can_slice(&pl) && !(pl.stream_set && pl.stream);
             }
             const launch_transfer_result result = send_transfer_plan(&sent, w->host, w->port, w->host, w->id,
                 w->model_path, w->body, reply.ptr, slice, w->stop_epoch, limit, true, reason, sizeof(reason));
@@ -4468,21 +4557,6 @@ bool peer_auto_rank_allowed(const char *host, int port, bool required, bool *gua
     return allowed;
 }
 
-bool peer_disk_holds(const char *ip, int port, const char *model_path) {
-    struct stat st;
-    if (!ip || !model_path || stat(model_path, &st) != 0) return true;
-    buf reply = {0};
-    bool holds = true;
-    if (peer_get_whole(ip, port, "/supervisor", &reply, 4u << 20) == 200 && reply.ptr) {
-        jv *sup = jv_parse(reply.ptr);
-        const jv *free_b = jv_get(jv_get(sup, "host"), "diskFreeBytes");
-        if (jv_is_num(free_b) && jv_num(free_b, 0) < (double)st.st_size) holds = false;
-        jv_free(sup);
-    }
-    buf_free(&reply);
-    return holds;
-}
-
 static bool model_export_path(const char *name, char path[MAX_PATH_LEN]) {
     const char *dot = strrchr(name, '.');
     if (!dot || strcasecmp(dot, ".gguf") != 0 || strchr(name, '/') || strlen(name) >= 256)
@@ -4554,7 +4628,7 @@ static bool peer_lists_companion(const jv *row, const char *name) {
 }
 
 static void companion_retry_body(buf *out, const char *body, const char *epoch, int port,
-                                 const char *main, const char *need, const buf *local) {
+                                 const char *main, const char *need, const buf *local, const buf *cluster_peers) {
     char *clean = json_without(body, "companionSource");
     if (!clean) return;
     const char *rest = clean;
@@ -4573,6 +4647,11 @@ static void companion_retry_body(buf *out, const char *body, const char *epoch, 
     if (local && local->len) {
         buf_puts(out, ",\"local\":{");
         buf_puts(out, local->ptr);
+        buf_puts(out, "}");
+    }
+    if (cluster_peers && cluster_peers->len) {
+        buf_puts(out, ",\"peers\":{");
+        buf_puts(out, cluster_peers->ptr);
         buf_puts(out, "}");
     }
     buf_puts(out, *rest == '}' ? "}" : "},");
@@ -5010,6 +5089,7 @@ int recover_launch_companions(const reg_entry *entry, const char *model, const s
     struct stat checked;
     companion_main_pin pin = {0};
     const char *local_files = source ? json_top_value(source, "local", NULL) : NULL;
+    const char *peer_files = source ? json_top_value(source, "peers", NULL) : NULL;
     const char *requested_files = source ? json_top_value(source, "files", NULL) : NULL;
     peer *peers = NULL;
     int count = 0, status = 404;
@@ -5067,17 +5147,44 @@ int recover_launch_companions(const reg_entry *entry, const char *model, const s
                 status = 409;
                 goto done;
             }
-            char local[256] = "";
+            char local[256] = "", from_peer[256] = "";
             if (local_files) json_top_field(local_files, d->key, local, sizeof(local));
-            const bool available = local[0] ?
-                strcmp(local, file) == 0 && model_export_readable(file, path) :
-                source_port > 0 && source_port <= 65535 && from_ip && from_ip[0] &&
-                peer_has_model_file(from_ip, source_port, file, entry->id, main, d->key, source_identity);
-            if (!available) {
-                snprintf(why, why_cap, "%s is not on this machine and the requester cannot send its configured copy.", file);
-                goto done;
-            }
-            if (!local[0]) {
+            if (peer_files) json_top_field(peer_files, d->key, from_peer, sizeof(from_peer));
+            if (local[0]) {
+                if (strcmp(local, file) != 0 || !model_export_readable(file, path)) {
+                    snprintf(why, why_cap, "%s is not on this machine and the requester cannot send its configured copy.", file);
+                    goto done;
+                }
+            } else if (from_peer[0]) {
+                if (strcmp(from_peer, file) != 0) {
+                    snprintf(why, why_cap, "The required companion settings changed before the transfer started.");
+                    status = 409;
+                    goto done;
+                }
+                if (!snapped) {
+                    peers = peers_snapshot(&count);
+                    snapped = true;
+                }
+                for (int i = 0; peers && i < count; i++) {
+                    const peer *p = &peers[i];
+                    if (!p->answered || p->offline || !p->member || p->port <= 0) continue;
+                    const char *pip = p->ip[0] ? p->ip : p->host;
+                    if (!peer_has_model_file(pip, p->port, file, entry->id, main, d->key, source_identity)) continue;
+                    host = pip;
+                    port = p->port;
+                    break;
+                }
+                if (!host[0]) {
+                    snprintf(why, why_cap, "%s is not on this machine and no peer can send its configured copy.", file);
+                    goto done;
+                }
+            } else {
+                const bool available = source_port > 0 && source_port <= 65535 && from_ip && from_ip[0] &&
+                    peer_has_model_file(from_ip, source_port, file, entry->id, main, d->key, source_identity);
+                if (!available) {
+                    snprintf(why, why_cap, "%s is not on this machine and the requester cannot send its configured copy.", file);
+                    goto done;
+                }
                 host = from_ip;
                 port = source_port;
             }
@@ -5272,6 +5379,99 @@ static launch_transfer_result wait_for_model_preparation(buf *b, const char *ip,
     return TRANSFER_REFUSED;
 }
 
+static bool peer_has_companion(const char *target_ip, int target_port, const char *file,
+                               const char *id, const char *main, const char *key) {
+    int peerc = 0;
+    peer *snap = peers_snapshot(&peerc);
+    bool found = false;
+    for (int i = 0; snap && i < peerc && !found; i++) {
+        const peer *p = &snap[i];
+        if (!p->answered || p->offline || !p->member || p->port <= 0) continue;
+        const char *addr = p->ip[0] ? p->ip : p->host;
+        if (!addr[0]) continue;
+        if (p->port == target_port &&
+            (strcmp(addr, target_ip) == 0 || strcmp(p->host, target_ip) == 0)) continue;
+        found = peer_has_model_file(addr, p->port, file, id, main, key, NULL);
+    }
+    free(snap);
+    return found;
+}
+
+static bool peer_slice_source(const char *target_ip, int target_port, const char *file, const char *id,
+                              char *host_out, size_t host_cap, int *port_out,
+                              long long *file_bytes_out, unsigned long long *header_bytes_out,
+                              char identity_out[COMPANION_SOURCE_ID_SIZE], buf *links_out) {
+    host_out[0] = '\0';
+    *port_out = 0;
+    *file_bytes_out = 0;
+    *header_bytes_out = 0;
+    identity_out[0] = '\0';
+    int peerc = 0;
+    peer *snap = peers_snapshot(&peerc);
+    bool found = false;
+    for (int i = 0; snap && i < peerc && !found; i++) {
+        const peer *p = &snap[i];
+        if (!p->answered || p->offline || !p->member || p->port <= 0) continue;
+        const char *probe_addr = p->ip[0] ? p->ip : p->host;
+        if (!probe_addr[0]) continue;
+        if (p->port == target_port &&
+            (strcmp(probe_addr, target_ip) == 0 || strcmp(p->host, target_ip) == 0)) continue;
+        buf ep = {0};
+        buf_puts(&ep, "/models/file/meta?name=");
+        url_escape_name(&ep, file);
+        buf_puts(&ep, "&id=");
+        url_escape_name(&ep, id);
+        buf_puts(&ep, "&main=");
+        url_escape_name(&ep, file);
+        buf_puts(&ep, "&companion=model");
+        char resp[2048], named[256] = "", fb_s[32] = "", hb_s[32] = "", ident[COMPANION_SOURCE_ID_SIZE] = "";
+        uint8_t cluster[32];
+        const bool keyed = cluster_key(cluster);
+        memset(cluster, 0, sizeof(cluster));
+        const bool ok = http_get_within(probe_addr, p->port, ep.ptr, resp, sizeof(resp), 2000) &&
+            (!keyed || t_get_proven) && json_bool(resp, "readable") == 1;
+        buf_free(&ep);
+        if (!ok) continue;
+        json_top_field(resp, "name", named, sizeof(named));
+        json_top_field(resp, "fileBytes", fb_s, sizeof(fb_s));
+        json_top_field(resp, "headerBytes", hb_s, sizeof(hb_s));
+        json_top_field(resp, "identity", ident, sizeof(ident));
+        const long long fb = strtoll(fb_s, NULL, 10);
+        const unsigned long long hb = strtoull(hb_s, NULL, 10);
+        if (strcmp(named, file) != 0 || fb < (64ll << 20) || !hb || (unsigned long long)fb <= hb ||
+            strspn(ident, "0123456789abcdef") != COMPANION_SOURCE_ID_SIZE - 1) continue;
+        const char *chosen = NULL;
+        if (p->ip[0] && strncmp(p->ip, "169.254.", 8) != 0) chosen = p->ip;
+        for (int k = 0; !chosen && k < p->alt_count; k++)
+            if (p->alt[k][0] && strncmp(p->alt[k], "169.254.", 8) != 0) chosen = p->alt[k];
+        if (!chosen) chosen = p->host[0] ? p->host : probe_addr;
+        snprintf(host_out, host_cap, "%s", chosen);
+        *port_out = p->port;
+        *file_bytes_out = fb;
+        *header_bytes_out = hb;
+        snprintf(identity_out, COMPANION_SOURCE_ID_SIZE, "%s", ident);
+        if (links_out) {
+            bool first = true;
+            if (p->ip[0] && strncmp(p->ip, "169.254.", 8) == 0) {
+                buf_puts(links_out, ",\"links\":[");
+                json_escape(links_out, p->ip);
+                first = false;
+            }
+            for (int k = 0; k < p->alt_count; k++) {
+                if (!p->alt[k][0] || strncmp(p->alt[k], "169.254.", 8) != 0) continue;
+                if (!first && strcmp(p->alt[k], p->ip) == 0) continue;
+                buf_puts(links_out, first ? ",\"links\":[" : ",");
+                json_escape(links_out, p->alt[k]);
+                first = false;
+            }
+            if (!first) buf_puts(links_out, "]");
+        }
+        found = true;
+    }
+    free(snap);
+    return found;
+}
+
 static launch_transfer_result send_transfer_plan(buf *b, const char *host, int port, const char *ip,
     const char *id, const char *model_path, const char *launch_body, const char *answer, bool slice,
     unsigned long stop_epoch, worker_transfer_limit limit, bool watching, char *refused, size_t refused_cap) {
@@ -5323,7 +5523,18 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             free(need);
             return TRANSFER_REFUSED;
         }
-        if (!can_send_model && !keep_main) {
+        char remote_host[256] = "";
+        int remote_port = 0;
+        long long remote_size = 0;
+        unsigned long long remote_header = 0;
+        char remote_identity[COMPANION_SOURCE_ID_SIZE] = "";
+        buf remote_links = {0};
+        const bool remote_source = !can_send_model && !keep_main && slice && launch_body &&
+            (!proven || json_top_bool(answer, "wholeMain") != 1) &&
+            peer_slice_source(ip, port, name, id, remote_host, sizeof(remote_host), &remote_port,
+                              &remote_size, &remote_header, remote_identity, &remote_links);
+        if (!can_send_model && !remote_source && !keep_main) {
+            buf_free(&remote_links);
             jv_free(inventory);
             free(need);
             export_refusal(b, host, port, name, true, refused, refused_cap);
@@ -5331,6 +5542,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         }
         const bool legacy_companions = keep_main && !need;
         if (legacy_companions && !jv_s(jv_path(row, "gguf.arch"))[0]) {
+            buf_free(&remote_links);
             jv_free(inventory);
             return TRANSFER_REFUSED;
         }
@@ -5338,6 +5550,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         placement_read(launch_body, &pl);
         const bool bound = need != NULL;
         if (bound && !epoch[0]) {
+            buf_free(&remote_links);
             jv_free(inventory);
             free(need);
             return TRANSFER_REFUSED;
@@ -5348,37 +5561,57 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         const reg_entry *entry = registry_get(&reg, id);
         if (!keep_main) {
             buf_puts(&pb, "{\"host\":");
-            json_escape(&pb, me);
-            buf_printf(&pb, ",\"port\":%d,\"file\":", g_cfg.port);
+            json_escape(&pb, remote_source ? remote_host : me);
+            buf_printf(&pb, ",\"port\":%d,\"file\":", remote_source ? remote_port : g_cfg.port);
             json_escape(&pb, name);
             buf_puts(&pb, ",\"id\":");
             json_escape(&pb, id);
             if (entry) buf_put_travelling_settings(&pb, entry);
-            put_link_addresses(&pb);
+            if (remote_source) {
+                if (remote_links.len) buf_puts(&pb, remote_links.ptr);
+            } else {
+                put_link_addresses(&pb);
+            }
         }
         struct stat mst;
         gguf_header mgh;
         memset(&mgh, 0, sizeof(mgh));
         bool preparing_slice = false;
+        bool remote_sliced = false;
         if (!keep_main && slice && (!proven || json_top_bool(answer, "wholeMain") != 1) &&
-            launch_body && stat(model_path, &mst) == 0 && mst.st_size >= (64ll << 20)) {
-            gguf_read(model_path, &mgh);
+            launch_body && (remote_source || (stat(model_path, &mst) == 0 && mst.st_size >= (64ll << 20)))) {
+            if (model_path && model_path[0]) gguf_read(model_path, &mgh);
             const engine_launch args = {
                 .role = pl.role, .arch = mgh.arch, .tensor = pl.tensor,
                 .stream = pl.stream, .stream_set = pl.stream_set,
                 .model_value = model_setting, .model_ctx = (void *)entry,
             };
-            if ((!file_only || !engine_streams_from_ssd(&args)) && mgh.data_start > 0 &&
-                (unsigned long long)mst.st_size > mgh.data_start) {
+            const long long fsize = remote_source ? remote_size : (long long)mst.st_size;
+            const unsigned long long hbytes = remote_source ? remote_header : (unsigned long long)mgh.data_start;
+            if (!engine_streams_from_ssd(&args) && hbytes > 0 && (unsigned long long)fsize > hbytes) {
                 preparing_slice = file_only && pl.run_id[0];
+                remote_sliced = remote_source;
                 buf_puts(&pb, ",\"slice\":");
                 json_escape(&pb, launch_body);
                 char identity[96];
-                if (file_only) model_file_stamp(&mst, identity);
+                if (remote_source) snprintf(identity, sizeof(identity), "%s", remote_identity);
+                else if (file_only) model_file_stamp(&mst, identity);
                 else snprintf(identity, sizeof(identity), "%lld:%lld", (long long)mst.st_size, (long long)mst.st_mtime);
                 buf_printf(&pb, ",\"fileBytes\":%lld,\"headerBytes\":%llu,\"identity\":\"%s\"",
-                           (long long)mst.st_size, (unsigned long long)mgh.data_start, identity);
+                           fsize, hbytes, identity);
             }
+        }
+        if (remote_source && !remote_sliced) {
+            buf_free(&remote_links);
+            buf_free(&pb);
+            registry_free(&reg);
+            jv_free(inventory);
+            free(need);
+            export_refusal(b, host, port, name, true, refused, refused_cap);
+            return TRANSFER_REFUSED;
+        }
+        if (remote_source) {
+            log_line("launch: %s:%d pulls its slice of %s from %s:%d", host, port, id, remote_host, remote_port);
         }
         unsigned companion_files = ENGINE_COMPANION_ALL;
         if (legacy_companions) {
@@ -5391,6 +5624,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         char *plan[SETTING_COUNT + 1];
         int plan_count = 0;
         buf local = {0};
+        buf cluster_peers = {0};
         const char *blocked = NULL;
         bool mismatch = false;
         for (int k = 0; !preparing_slice && k < SETTING_COUNT; k++) {
@@ -5421,21 +5655,28 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             entry_file_path(v, configured, sizeof(configured));
             char exported[MAX_PATH_LEN];
             const bool can_send = configured_export(configured, base) && model_export_readable(base, exported);
+            const bool remote_can_send = !can_send && remote_source &&
+                peer_has_model_file(remote_host, remote_port, base, NULL, NULL, NULL, NULL);
             if (legacy_companions && !can_send) {
                 mismatch = true;
                 break;
             }
-            if (!can_send && !peer_has_model_file(ip, port, base, NULL, NULL, NULL, NULL)) {
+            const bool worker_has = !can_send && !remote_can_send &&
+                peer_has_model_file(ip, port, base, NULL, NULL, NULL, NULL);
+            const bool cluster_has = bound && !can_send && !worker_has &&
+                peer_has_companion(ip, port, base, id, name, d->key);
+            if (!can_send && !remote_can_send && !worker_has && !cluster_has) {
                 blocked = base_name(v);
                 break;
             }
-            if (!can_send && !keep_main) continue;
+            if (!can_send && !remote_can_send && !keep_main) continue;
             if (bound) {
                 if (!can_send) {
-                    if (local.len) buf_puts(&local, ",");
-                    json_escape(&local, d->key);
-                    buf_puts(&local, ":");
-                    json_escape(&local, base);
+                    buf *dest = worker_has ? &local : &cluster_peers;
+                    if (dest->len) buf_puts(dest, ",");
+                    json_escape(dest, d->key);
+                    buf_puts(dest, ":");
+                    json_escape(dest, base);
                 }
                 plan_count++;
                 continue;
@@ -5459,22 +5700,25 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             }
             buf companion = {0};
             buf_puts(&companion, "{");
-            if (can_send) {
+            if (can_send || remote_can_send) {
                 buf_puts(&companion, "\"host\":");
-                json_escape(&companion, me);
-                buf_printf(&companion, ",\"port\":%d,", g_cfg.port);
+                json_escape(&companion, can_send ? me : remote_host);
+                buf_printf(&companion, ",\"port\":%d,", can_send ? g_cfg.port : remote_port);
             }
             buf_puts(&companion, "\"file\":");
             json_escape(&companion, base);
             if (file_only) buf_puts(&companion, ",\"fileOnly\":true");
             if (can_send) put_link_addresses(&companion);
+            else if (remote_can_send && remote_links.len) buf_puts(&companion, remote_links.ptr);
             plan[plan_count++] = companion.ptr;
         }
         jv_free(inventory);
+        buf_free(&remote_links);
         buf retry = {0};
         if (bound && !blocked && !mismatch && plan_count > 0)
-            companion_retry_body(&retry, launch_body, epoch, g_cfg.port, name, need, &local);
+            companion_retry_body(&retry, launch_body, epoch, g_cfg.port, name, need, &local, &cluster_peers);
         buf_free(&local);
+        buf_free(&cluster_peers);
         if (blocked || mismatch) {
             if (blocked) export_refusal(b, host, port, blocked, false, refused, refused_cap);
             free(need);
@@ -5624,13 +5868,35 @@ void cluster_launch_via(int fd, const char *body, const char *via_host, int via_
             buf nb = {0};
             buf_puts(&nb, "{\"host\":");
             json_escape(&nb, me);
-            buf_printf(&nb, ",\"port\":%d%s%s", g_cfg.port, *rest == '}' ? "" : ",", rest);
+            buf_printf(&nb, ",\"port\":%d,\"viaRelayed\":true%s%s", g_cfg.port, *rest == '}' ? "" : ",", rest);
             relay = nb.ptr ? strdup(nb.ptr) : NULL;
             buf_free(&nb);
             free(c);
             log_line("launch: this machine leads without the model; %s:%d holds it and is asked to send it, "
                      "this machine as %s:%d", via_host, via_port, me, g_cfg.port);
         }
+    } else if (relay && host[0]) {
+        char port_text[16] = "";
+        json_top_field(body, "port", port_text, sizeof(port_text));
+        const int leader_port = atoi(port_text);
+        char leader_ip[64] = "";
+        if (!peer_ip(host, leader_port, leader_ip, sizeof(leader_ip)))
+            snprintf(leader_ip, sizeof(leader_ip), "%s", host);
+        buf rewritten = {0};
+        body_with_self_worker(&rewritten, relay, leader_ip, leader_port);
+        free(relay);
+        relay = NULL;
+        if (rewritten.ptr) {
+            const char *rest = rewritten.ptr;
+            while (*rest && *rest != '{') rest++;
+            if (*rest == '{') rest++;
+            while (isspace((unsigned char)*rest)) rest++;
+            buf nb = {0};
+            buf_printf(&nb, "{\"viaRelayed\":true%s%s", *rest == '}' ? "" : ",", rest);
+            relay = nb.ptr ? strdup(nb.ptr) : NULL;
+            buf_free(&nb);
+        }
+        buf_free(&rewritten);
     }
     if (!relay) {
         respond_error(fd, 500, "no_memory", "The launch could not be passed to the machine holding the model.");
@@ -5665,7 +5931,16 @@ bool cluster_launch_send(int fd, const char *host, int port, const char *ip,
     json_escape(&out, host);
     buf_printf(&out, ",\"port\":%d,\"status\":404,\"ok\":false", port);
     char refused[512] = "";
-    const bool sending = send_model_then_start(&out, host, port, ip, id, model_path, body, answer, false,
+    placement *pl = calloc(1, sizeof(*pl));
+    bool slice = false;
+    if (pl) {
+        placement_read(body, pl);
+        const bool whole_main = (pl->stream_set && pl->stream) ||
+            (launch_refusal_proven(answer) && json_top_bool(answer, "wholeMain") == 1);
+        slice = placement_can_slice(pl) && !whole_main;
+        free(pl);
+    }
+    const bool sending = send_model_then_start(&out, host, port, ip, id, model_path, body, answer, slice,
                                                stop_epoch, refused, sizeof(refused));
     buf_puts(&out, "}}");
     if (sending) {
@@ -5700,9 +5975,13 @@ void body_with_self_worker(buf *out, const char *body, const char *leader_ip,
         if (len >= sizeof(entry)) { buf_append(out, open, len); at = end + 1; continue; }
         memcpy(entry, open, len);
         entry[len] = '\0';
-        char host[128] = "";
+        char host[128] = "", wnode[64] = "", wport_text[16] = "";
         json_field(entry, "host", host, sizeof(host));
-        if (!me[0] || !host_is_local(host)) {
+        json_field(entry, "node", wnode, sizeof(wnode));
+        json_field(entry, "port", wport_text, sizeof(wport_text));
+        const int wport = atoi(wport_text);
+        if (!me[0] || !host_is_local(host) || (wport > 0 && wport != g_cfg.port) ||
+            (wnode[0] && g_node.node_id[0] && strcmp(wnode, g_node.node_id) != 0)) {
             buf_append(out, open, len);
             at = end + 1;
             continue;
@@ -6230,9 +6509,15 @@ void serve_model_metadata(int cfd, const char *query) {
         model_export_readable(file, path) && stat(path, &st) == 0 &&
         model_file_qualified(query, file, &st, &qualified);
     if (found) {
+        gguf_header gh;
+        memset(&gh, 0, sizeof(gh));
+        gguf_read_cached(path, &gh);
         buf body = {0};
         buf_puts(&body, "{\"readable\":true,\"name\":");
         json_escape(&body, file);
+        buf_printf(&body, ",\"fileBytes\":%lld", (long long)st.st_size);
+        if (gh.readable && gh.data_start > 0)
+            buf_printf(&body, ",\"headerBytes\":%llu", (unsigned long long)gh.data_start);
         if (qualified) {
             char identity[COMPANION_SOURCE_ID_SIZE];
             model_file_stamp(&st, identity);

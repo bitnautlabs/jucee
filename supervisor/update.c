@@ -152,7 +152,7 @@ void app_token_write(void);
 bool json_download_override(const char *body);
 void pull_staged_follow_disk(void);
 void *autoupdate_loop(void *arg);
-long long download_bytes_written(pid_t pid);
+long long download_bytes_written(pid_t pid, long long *cache_out);
 bool download_is_paused(pid_t pid);
 static bool download_in_flight(pid_t *pid, char *id, size_t id_cap,
                               char *label, size_t label_cap, double *started_at);
@@ -475,9 +475,11 @@ void *autoupdate_loop(void *arg) {
     return NULL;
 }
 
-long long download_bytes_written(pid_t pid) {
+long long download_bytes_written(pid_t pid, long long *cache_out) {
+    if (cache_out) *cache_out = 0;
     if (pid <= 0) return 0;
-    long long best = open_file_bytes(pid);
+    long long best_cache = 0;
+    long long best = open_file_bytes(pid, &best_cache);
     const int want = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pid, NULL, 0);
     if (want > 0) {
         pid_t *group = malloc((size_t)want);
@@ -486,12 +488,15 @@ long long download_bytes_written(pid_t pid) {
             const int count = got > want ? want / (int)sizeof(pid_t) : got / (int)sizeof(pid_t);
             for (int i = 0; i < count; i++) {
                 if (group[i] <= 0 || group[i] == pid) continue;
-                const long long bytes = open_file_bytes(group[i]);
+                long long cache_bytes = 0;
+                const long long bytes = open_file_bytes(group[i], &cache_bytes);
                 if (bytes > best) best = bytes;
+                if (cache_bytes > best_cache) best_cache = cache_bytes;
             }
             free(group);
         }
     }
+    if (cache_out) *cache_out = best_cache;
     return best;
 }
 
@@ -628,6 +633,7 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
     if (code != 0 && !cancelled) {
         if (adopted) snprintf(g_dl.error, sizeof(g_dl.error), "The fetch stopped before all its files arrived.");
         else if (code == -2) snprintf(g_dl.error, sizeof(g_dl.error), "The download finished without all package files.");
+        else if (g_dl.last_line[0]) snprintf(g_dl.error, sizeof(g_dl.error), "%s", g_dl.last_line);
         else snprintf(g_dl.error, sizeof(g_dl.error), "The download stopped before it finished.");
     }
     pthread_mutex_unlock(&g_dl.mu);
@@ -814,7 +820,7 @@ void adopt_running_download(void) {
     snprintf(g_dl.state, sizeof(g_dl.state), "running");
     snprintf(g_dl.stage, sizeof(g_dl.stage), "still downloading");
     g_dl.active = true; g_dl.percent = 0; g_dl.have_percent = false;
-    g_dl.error[0] = '\0'; g_dl.exit_code = -1; g_dl.registered = false;
+    g_dl.last_line[0] = '\0'; g_dl.error[0] = '\0'; g_dl.exit_code = -1; g_dl.registered = false;
     g_dl.pid = pid;
     g_dl.started_at = started;
     g_dl.rate = 0; g_dl.sample_at = 0; g_dl.sample_bytes = 0; g_dl.have_seen = 0;
@@ -1053,7 +1059,7 @@ static int start_download_locked(const char *id, bool override, char *why, size_
     snprintf(g_dl.label, sizeof(g_dl.label), "%s", job->meta ? job->meta->name : id);
     snprintf(g_dl.state, sizeof(g_dl.state), "running");
     g_dl.active = true; g_dl.percent = 0; g_dl.have_percent = false;
-    g_dl.error[0] = '\0'; g_dl.exit_code = -1; g_dl.registered = false;
+    g_dl.last_line[0] = '\0'; g_dl.error[0] = '\0'; g_dl.exit_code = -1; g_dl.registered = false;
     g_dl.started_at = now_sec(); g_dl.pid = pid;
     g_dl.generation++;
     g_dl.rate = 0; g_dl.sample_at = 0; g_dl.sample_bytes = 0; g_dl.have_seen = 0;

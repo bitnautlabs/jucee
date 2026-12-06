@@ -57,3 +57,6 @@ drafter	muse-spark	pipeline	yes	DFlash 2 on every stage (the entry's --mtp-model
 drafter	hy_v4_flash	alone	yes	DFly2 (the entry's --mtp-model, Hy4-flash-DFly2-Q8_0.gguf, with --dflash): a seven-token block one target pass verifies	DFly2 drafter (layers=	not checked
 drafter	hy_v4_flash	tensor	yes	DFly2 (the entry's --mtp-model with --dflash, given to every rank)	DFly2 drafter (layers=	not checked
 drafter	hy_v4_flash	pipeline	yes	DFly2 on every stage (the entry's --mtp-model with --dflash)	DFly2 drafter (layers=	not checked
+drafter	ergo	alone	yes	DSpark (the entry's --mtp-model, Ergo-DSpark-Q8.gguf, with --dspark): 5-layer causal sliding-window drafter with Markov logits head and cost-adaptive verify window	DSpark drafter loaded	not checked
+drafter	ergo	tensor	yes	DSpark (the entry's --mtp-model with --dspark on the leader; --dspark on workers): leader drafts and judges, all ranks verify cost-adaptive window with exact sampling	DSpark drafter loaded	not checked
+drafter	ergo	pipeline	yes	DSpark on every stage (the entry's --mtp-model with --dspark): coordinator drafts, every stage captures its target layers, head stage judges	DSpark drafter loaded	not checked

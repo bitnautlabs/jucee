@@ -177,7 +177,8 @@ static void engine_status_note(int slot, int fd, const char *json);
 static void *engine_status_reader(void *arg);
 int engine_status_attach(int slot);
 void engine_status_json(buf *b, int slot);
-static bool engine_state_fits_run(const char *kind, const char *engine, run_state run);
+static bool engine_state_fits_run(const char *kind, const char *engine,
+                                  bool leader_finished, run_state run);
 static void engine_status_disagree_check(int slot);
 static void engine_status_ready_move(void);
 bool engine_status_says(const char *state);
@@ -971,6 +972,7 @@ static void engine_status_note(int slot, int fd, const char *json) {
             const bool coord_routing = !strcmp(kind, "coordinator") && !strcmp(state, "routing");
             const bool broke = (!strcmp(state, "connecting") || coord_routing) && st->served_once;
             if (serving) st->served_once = true;
+            if (!strcmp(state, "leader_finished")) st->leader_finished = true;
             if (!strcmp(state, "serving_alone")) g_tp_carry_on_at = now_sec();
             pthread_mutex_unlock(&g_engine_status_mu);
             if (coord_at[0]) engine_status_coordinator_note(coord_at);
@@ -1176,7 +1178,15 @@ void engine_status_mark_stopped(int slot) {
     pthread_mutex_unlock(&g_engine_status_mu);
 }
 
-static bool engine_state_fits_run(const char *kind, const char *engine, run_state run) {
+bool engine_status_leader_finished(int slot) {
+    if (slot < 0 || slot >= 1 + EXTRA_RANK_MAX) return false;
+    pthread_mutex_lock(&g_engine_status_mu);
+    const bool done = g_engine_status[slot].leader_finished;
+    pthread_mutex_unlock(&g_engine_status_mu);
+    return done;
+}
+
+static bool engine_state_fits_run(const char *kind, const char *engine, bool leader_finished, run_state run) {
     if (!engine[0]) return true;
     const bool loading = !strcmp(engine, "loading") || !strcmp(engine, "routing") ||
                          !strcmp(engine, "connecting") || !strcmp(engine, "authenticating") ||
@@ -1189,10 +1199,13 @@ static bool engine_state_fits_run(const char *kind, const char *engine, run_stat
                         !strcmp(engine, "failed") || !strcmp(engine, "leader_finished");
     const bool reconnects = !strcmp(kind, "worker") || !strcmp(kind, "stage") ||
                             !strcmp(kind, "tp-rank") || !strcmp(kind, "tp-worker") || !strcmp(kind, "helper");
+    const bool tp_peer = !strcmp(kind, "tp-rank") || !strcmp(kind, "tp-worker");
+    const bool peer_done = tp_peer && (!strcmp(engine, "leader_finished") ||
+                                       (leader_finished && !strcmp(engine, "exited")));
     switch (run) {
     case RUN_OFF: return true;
-    case RUN_STARTING: return loading || serving;
-    case RUN_READY: return serving || (reconnects && loading);
+    case RUN_STARTING: return loading || serving || peer_done;
+    case RUN_READY: return serving || (reconnects && loading) || peer_done;
     case RUN_STOPPING: return serving || ending;
     case RUN_FAILED: return ending || serving;
     }
@@ -1204,16 +1217,18 @@ static void engine_status_disagree_check(int slot) {
     char engine[32] = "";
     char kind[24] = "";
     char logged[32] = "";
+    bool leader_finished = false;
     pthread_mutex_lock(&g_engine_status_mu);
     snprintf(engine, sizeof engine, "%s", g_engine_status[slot].state);
     snprintf(kind, sizeof kind, "%s", g_engine_status[slot].kind);
     snprintf(logged, sizeof logged, "%s", g_engine_status[slot].logged_disagree);
+    leader_finished = g_engine_status[slot].leader_finished;
     pthread_mutex_unlock(&g_engine_status_mu);
     if (!engine[0] || strcmp(logged, engine) == 0) return;
     pthread_mutex_lock(&g_instance_mu);
     const run_state run = g_instance.state;
     pthread_mutex_unlock(&g_instance_mu);
-    if (engine_state_fits_run(kind, engine, run)) return;
+    if (engine_state_fits_run(kind, engine, leader_finished, run)) return;
     pthread_mutex_lock(&g_engine_status_mu);
     snprintf(g_engine_status[slot].logged_disagree, sizeof g_engine_status[slot].logged_disagree,
              "%s", engine);
@@ -1568,6 +1583,8 @@ void registry_default_drafts(void) {
         const bool dflash_key = registry_value(e, "dflash")[0] != '\0';
         gguf_read_cached(model, gh);
         const bool v41_text = gh->readable && strcmp(gh->arch, "deepseek41") == 0;
+        const bool ergo_text = gh->readable && strcmp(gh->arch, "ergo") == 0;
+        const bool dspark_arch = gh->readable && (strcmp(gh->arch, "deepseek4") == 0 || ergo_text);
         const bool ds4_text = gh->readable && (strcmp(gh->arch, "deepseek4") == 0 || v41_text);
         const bool glm_text = gh->readable && (strcmp(gh->arch, "glm5-next") == 0 ||
                                                strcmp(gh->arch, "glm-dsa") == 0);
@@ -1584,12 +1601,11 @@ void registry_default_drafts(void) {
         const char *dspark_v = registry_value(e, "dspark");
         const bool dspark_off = dspark_v[0] && !engine_setting_on(dspark_v);
         const bool dspark_misplaced = (names_dspark || dspark_v[0] != '\0') &&
-            gh->readable && strcmp(gh->arch, "deepseek4") != 0;
+            gh->readable && !dspark_arch;
         const bool dspark_unswitched =
             !dflash_unswitched && names_dspark && !dspark_misplaced &&
             dspark_v[0] == '\0';
-        const bool dspark_replace = dflash_misplaced && gh->readable &&
-            strcmp(gh->arch, "deepseek4") == 0 && !dspark_off;
+        const bool dspark_replace = dflash_misplaced && dspark_arch && !dspark_off;
         char *dflash = NULL;
         const bool dspark_keep_off = dspark_misplaced && v41_text && dspark_off && !dflash_key;
         const bool can_attach_dflash =
@@ -1606,8 +1622,8 @@ void registry_default_drafts(void) {
             continue;
         char *support = (dflash || dflash_unswitched || dspark_unswitched ||
                          dspark_misplaced || (dflash_misplaced && !dspark_replace) ||
-                         !ds4_text || v41_text) ? NULL :
-                        support_beside(model);
+                         !dspark_arch) ? NULL :
+                        dspark_beside(model, gh->arch);
         const char *self = strrchr(model, '/');
         self = self ? self + 1 : model;
         (void)self;
@@ -2671,7 +2687,7 @@ void registry_here_json(buf *b) {
         char where[MAX_PATH_LEN];
         struct stat st;
         entry_file_path(registry_value(e, "model"), where, sizeof(where));
-        if (stat(where, &st) != 0) continue;
+        if (stat(where, &st) != 0 || slice_present(where)) continue;
         if (!first) buf_puts(b, ",");
         first = false;
         buf_puts(b, "{\"id\":");

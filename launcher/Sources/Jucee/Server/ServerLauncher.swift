@@ -51,11 +51,19 @@ final class ServerLauncher {
         didSet { guard lastFailure != oldValue else { return }; notifyListeners() }
     }
 
+    private(set) var updateFailure: String? {
+        didSet { guard updateFailure != oldValue else { return }; notifyListeners() }
+    }
+
     private(set) var lastServerMessage: String?
 
-    var displayFailure: String? {
+    var startFailure: String? {
         if let lastFailure { return lastFailure }
         return state == .crashed ? lastServerMessage : nil
+    }
+
+    var displayFailure: String? {
+        startFailure ?? updateFailure
     }
 
     private var stateListeners: [() -> Void] = []
@@ -328,14 +336,17 @@ final class ServerLauncher {
         guard !updateArmed, plan != nil else { return }
         let home = Self.homeDirectory
         let manifest = Self.stagedManifest
-        guard Self.stagedManifestOnDisk else { return }
+        guard Self.stagedManifestOnDisk else {
+            updateFailure = nil
+            return
+        }
         guard Self.bundleIsLaunchable(Bundle.main.bundleURL) else {
-            lastFailure = "The staged update will not be installed: this app is not launchable."
+            updateFailure = "The staged update will not be installed: this app is not launchable."
             os_log(.error, "refusing to arm an update for an unlaunchable bundle")
             return
         }
         guard let installer = UpdateInstaller.bundledInstaller() else {
-            lastFailure = "The staged update will not be installed: this app carries no installer."
+            updateFailure = "The staged update will not be installed: this app carries no installer."
             os_log(.error, "no update installer in the bundle; not arming")
             return
         }
@@ -348,10 +359,11 @@ final class ServerLauncher {
                 pid: ProcessInfo.processInfo.processIdentifier,
                 home: home)
             updateArmed = true
+            updateFailure = nil
             os_log(.info, "update staged; it is installed when this app quits")
             notifyListeners()
         } catch {
-            lastFailure = "The staged update could not be armed: \(error)"
+            updateFailure = "The staged update could not be armed: \(error)"
             os_log(.error, "could not arm the staged update: %{public}@", "\(error)")
         }
     }
@@ -366,7 +378,7 @@ final class ServerLauncher {
             try UpdateInstaller.writeAgent(armed)
         } catch {
             os_log(.error, "the update agent could not be written: %{public}@", "\(error)")
-            lastFailure = "The staged update could not be handed to the installer."
+            updateFailure = "The staged update could not be handed to the installer."
             return
         }
         if UpdateInstaller.load(plist: armed.plist) {
@@ -374,7 +386,7 @@ final class ServerLauncher {
         } else {
             try? FileManager.default.removeItem(at: armed.plist)
             os_log(.error, "the update agent could not be loaded; the update stays staged")
-            lastFailure = "The staged update could not be handed to the installer."
+            updateFailure = "The staged update could not be handed to the installer."
         }
     }
 

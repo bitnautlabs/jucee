@@ -301,12 +301,15 @@ static bool glm_resident_expert_types(const uint32_t types[3]) {
 static uint64_t expert_slice_bytes(uint32_t type, uint32_t dims, const uint64_t dim[4]) {
     uint64_t block = 0, elems = 0;
     switch (type) {
+        case DS4Q_TYPE_F32:  elems = 1;   block = 4;  break;
+        case DS4Q_TYPE_F16:  elems = 1;   block = 2;  break;
         case 8:  elems = 32;  block = 34;  break;
         case GGUF_Q2_K: elems = 256; block = 84; break;
         case GGUF_Q4_K: elems = 256; block = 144; break;
         case 13: elems = 256; block = 176; break;
         case 14: elems = 256; block = 210; break;
         case GGUF_IQ2_XXS: elems = 256; block = 66; break;
+        case DS4Q_TYPE_BF16: elems = 1;   block = 2;  break;
         case 39: elems = 32;  block = 17;  break;
         default: return 0;
     }
@@ -364,10 +367,11 @@ static bool stream_finish_page(gguf_header *g, const int16_t *groups, uint8_t n,
 }
 
 static bool stream_page_profile(gguf_header *g, tensor_payload_entry *items, size_t count, uint64_t start,
-                                uint64_t end, bool tied) {
+                                uint64_t end, bool tied, bool ergo) {
     qsort(items, count, sizeof(*items), cmp_payload_off);
     bool seen[GGUF_MAX_LAYERS] = {0}, token = false, head = false;
     uint8_t expert[GGUF_MAX_LAYERS] = {0};
+    const uint8_t need_experts = ergo ? 2 : 3;
     const uint64_t page = (uint64_t)getpagesize();
     uint64_t previous_end = 0, pending = 0;
     int16_t groups[GGUF_MAX_STREAM_PAGE_GROUPS];
@@ -409,9 +413,9 @@ static bool stream_page_profile(gguf_header *g, tensor_payload_entry *items, siz
         n = 1;
     }
     for (uint32_t l = 0; l < g->block_count; l++)
-        if (!seen[l] || (expert[l] && expert[l] != 3)) return false;
+        if (!seen[l] || (expert[l] && expert[l] != need_experts)) return false;
     g->stream_tied_head = tied;
-    return token && head && stream_finish_page(g, groups, n, page);
+    return (ergo || token) && head && stream_finish_page(g, groups, n, page);
 }
 
 static uint64_t tensor_payload(uint32_t type, uint64_t elements, bool *proof_only) {
@@ -527,10 +531,13 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
             if (!rd_u32(f, &v)) { walked = false; break; }
             if (v > 0 && v <= (1u << 20)) alignment = v;
         } else if (type == 6 && (!strcmp(key, "dflash2.attention.layer_norm_rms_epsilon") ||
-                                !strcmp(key, "dflash2.rope.freq_base"))) {
+                                !strcmp(key, "dflash2.rope.freq_base") ||
+                                !strcmp(key, "dspark.attention.layer_norm_rms_epsilon") ||
+                                !strcmp(key, "dspark.rope.freq_base"))) {
             uint32_t bits = 0;
             if (!rd_u32(f, &bits)) { walked = false; break; }
-            float *value = !strcmp(key, "dflash2.rope.freq_base") ? &out->dflash_rope_base : &out->dflash_rms_epsilon;
+            float *value = (!strcmp(key, "dflash2.rope.freq_base") || !strcmp(key, "dspark.rope.freq_base"))
+                ? &out->dflash_rope_base : &out->dflash_rms_epsilon;
             memcpy(value, &bits, sizeof(bits));
         } else if (type_is_int(type) && (strstr(key, ".block_count") ||
                                  strstr(key, ".num_hidden_layers"))) {
@@ -622,6 +629,7 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
     bool complete = false;
     if (walked && tensors > 0 && tensors <= (1u << 20)) {
         uint64_t first_disk_only = 0;
+        uint64_t disk_only_sum = 0;
         bool truncated = false;
         uint64_t max_extent = 0;
         uint64_t *offsets = malloc(sizeof(uint64_t) * (size_t)tensors);
@@ -638,12 +646,17 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
         const bool v41 = !strcmp(arch, "deepseek41"), muse = !strcmp(arch, "muse-spark");
         const bool glm = !strcmp(arch, "glm5-next"), qwen = !strcmp(arch, "qwen4exp");
         const bool v4 = !strcmp(arch, "deepseek4"), glm_any = glm || !strcmp(arch, "glm-dsa");
-        const bool stream_arch = v41 || v4 || muse || glm_any;
+        const bool ergo = !strcmp(arch, "ergo");
+        const bool stream_arch = v41 || v4 || muse || glm_any || ergo;
         const char *head_norm = qwen ? "output_hc_norm.weight" : "output_norm.weight";
         int64_t glm_dense = -1;
+        int64_t ergo_dense = ergo ? 1 : -1;
         for (uint32_t k = 0; glm && k < out->shape_count; k++)
             if (!strcmp(out->shape[k].key, "glm5-next.leading_dense_block_count"))
                 glm_dense = out->shape[k].value;
+        for (uint32_t k = 0; ergo && k < out->shape_count; k++)
+            if (!strcmp(out->shape[k].key, "ergo.leading_dense_block_count"))
+                ergo_dense = out->shape[k].value;
         if (!offsets || !experts) { free(offsets); free(experts); offsets = NULL; experts = NULL; }
         for (uint64_t i = 0; i < tensors; i++) {
             char name[256] = "";
@@ -657,7 +670,9 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                     out->dspark_stages = stage + 1;
             }
             if (dims > 8) { truncated = true; break; }
-            tensor_extent *projection = strcmp(name, "token_embd.weight") == 0 ? &embed
+            const bool ergo_disk_embed = ergo && strcmp(name, "token_embd.weight") == 0;
+            const bool disk_only = disk_only_tensor(name) || ergo_disk_embed;
+            tensor_extent *projection = !ergo_disk_embed && strcmp(name, "token_embd.weight") == 0 ? &embed
                                       : strcmp(name, "output.weight") == 0 ? &head : NULL;
             uint64_t dim[4] = { 0 };
             uint64_t elements = 1;
@@ -699,7 +714,7 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
             if (elements > 0 && !scale_tensor(name) && strncmp(name, "mtp.", 4) != 0 &&
                 !nextn_block_tensor(name, out->block_count)) {
                 total_params += elements;
-                if (!disk_only_tensor(name)) {
+                if (!disk_only) {
                     if (routed) routed_params += elements;
                     else active_base_params += elements;
                 }
@@ -715,7 +730,7 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                 if (layer >= out->expert_slot_layers) out->expert_slot_layers = layer + 1;
                 if (glm) expert_types[layer][role == 1 ? 0 : role == 2 ? 1 : 2] = type;
             }
-            if (groups) groups[i] = disk_only_tensor(name)
+            if (groups) groups[i] = disk_only
                 ? TENSOR_OTHER : tensor_group(name, out->block_count);
             if (payload) {
                 const int32_t g = groups[i];
@@ -739,16 +754,21 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                 if (isolated_payload(type, bytes)) payload[i].isolated = bytes;
                 const int32_t layer = groups[i];
                 const bool glm_layer = glm && glm_dense >= 0;
-                if ((layer >= 0 && mandatory_layer_tensor(name, v41 || muse || glm,
-                      glm_layer && layer < glm_dense, v41 || muse || qwen || (glm_layer && layer >= glm_dense))) ||
-                    ((v41 || muse || glm || qwen) && !strcmp(name, head_norm))) payload[i].mandatory = bytes;
+                if ((layer >= 0 && mandatory_layer_tensor(name, v41 || muse || glm || ergo,
+                      (glm_layer && layer < glm_dense) || (ergo && layer < ergo_dense),
+                      v41 || muse || qwen || (glm_layer && layer >= glm_dense) ||
+                      (ergo && layer >= ergo_dense))) ||
+                    ((v41 || muse || glm || qwen || ergo) && !strcmp(name, head_norm))) payload[i].mandatory = bytes;
             }
-            if (disk_only_tensor(name) && (first_disk_only == 0 || offset < first_disk_only))
+            if (ergo_disk_embed)
+                disk_only_sum += stored_bytes;
+            else if (disk_only_tensor(name) && (first_disk_only == 0 || offset < first_disk_only))
                 first_disk_only = offset;
         }
         bool any_slot = false;
+        const uint8_t want_slot_parts = ergo ? 6 : 7;
         for (uint32_t l = 0; l < out->expert_slot_layers; l++) {
-            if (truncated || slot_parts[l] != 7) out->expert_slot_bytes[l] = 0;
+            if (truncated || slot_parts[l] != want_slot_parts) out->expert_slot_bytes[l] = 0;
             any_slot = any_slot || out->expert_slot_bytes[l];
         }
         if (!any_slot) out->expert_slot_layers = 0;
@@ -789,6 +809,9 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                         out->resident_bytes = resident;
                         out->disk_only_bytes = out->file_bytes - resident;
                     }
+                } else if (disk_only_sum > 0 && disk_only_sum < out->file_bytes) {
+                    out->disk_only_bytes = disk_only_sum;
+                    out->resident_bytes = out->file_bytes - disk_only_sum;
                 }
                 if (experts && expert_count > 0 && offsets) {
                     uint64_t data_end = out->file_bytes > data_start
@@ -875,7 +898,7 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                     }
                     if (payload && stream_arch)
                         out->stream_measured = stream_page_profile(out, payload, (size_t)tensors, data_start, data_end,
-                                                                  glm_any && !head.present);
+                                                                  glm_any && !head.present, ergo);
                     out->layers_measured = true;
                     for (uint32_t l = 0; l < out->block_count; l++)
                         if (!out->layer_bytes[l]) out->layers_measured = false;

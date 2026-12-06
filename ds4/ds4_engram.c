@@ -147,12 +147,21 @@ fail: {
     }
 }
 
-static uint64_t g_disk_table_resident_bytes, g_disk_table_cached_bytes;
+static uint64_t g_disk_table_resident_bytes, g_disk_table_planned_bytes, g_disk_table_cached_bytes;
 static pthread_mutex_t g_disk_table_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 void ds4_disk_table_note_resident(uint64_t bytes) {
     pthread_mutex_lock(&g_disk_table_mutex);
     g_disk_table_resident_bytes = bytes;
+    g_disk_table_planned_bytes = 0;
+    g_disk_table_cached_bytes = 0;
+    pthread_mutex_unlock(&g_disk_table_mutex);
+}
+
+void ds4_disk_table_note_planned(uint64_t mapped_weights, uint64_t planned_total) {
+    pthread_mutex_lock(&g_disk_table_mutex);
+    if (mapped_weights) g_disk_table_resident_bytes = mapped_weights;
+    g_disk_table_planned_bytes = planned_total;
     g_disk_table_cached_bytes = 0;
     pthread_mutex_unlock(&g_disk_table_mutex);
 }
@@ -172,17 +181,25 @@ ds4_disk_table_mode ds4_disk_table_mode_for(uint64_t table_bytes, const char *wh
     const bool forced = force && force[0];
     const double gib = 1024.0 * 1024.0 * 1024.0;
     const uint64_t physical = disk_table_physical_bytes();
+    const uint64_t min_headroom = UINT64_C(16) << 30;
     pthread_mutex_lock(&g_disk_table_mutex);
     const uint64_t need = g_disk_table_resident_bytes + g_disk_table_cached_bytes + table_bytes;
-    const bool fits = physical && (double)need <= 0.70 * (double)physical;
-    ds4_disk_table_mode mode = fits ? DS4_DISK_TABLE_WARMED : DS4_DISK_TABLE_TOUCHED;
+    const uint64_t planned = g_disk_table_planned_bytes ? g_disk_table_planned_bytes : g_disk_table_resident_bytes;
+    const bool tight = physical &&
+        ((double)planned > 0.80 * (double)physical ||
+         physical <= planned ||
+         physical - planned < min_headroom);
+    const bool fits = !tight && physical && (double)need <= 0.70 * (double)physical;
+    ds4_disk_table_mode mode = fits ? DS4_DISK_TABLE_WARMED
+                             : tight ? DS4_DISK_TABLE_UNCACHED : DS4_DISK_TABLE_TOUCHED;
     if (forced) mode = !strcmp(force, "0") ? DS4_DISK_TABLE_UNCACHED
                      : !strcmp(force, "touched") ? DS4_DISK_TABLE_TOUCHED : DS4_DISK_TABLE_WARMED;
     if (mode == DS4_DISK_TABLE_WARMED) g_disk_table_cached_bytes += table_bytes;
     pthread_mutex_unlock(&g_disk_table_mutex);
     const char *why = forced ? " (DS4_DISK_TABLE_CACHE)" : "";
-    char budget[96];
+    char budget[128];
     if (fits) snprintf(budget, sizeof(budget), "70%% of %.0f GiB is %.1f", physical / gib, 0.70 * physical / gib);
+    else if (tight) snprintf(budget, sizeof(budget), "%.1f GiB planned of %.0f GiB", planned / gib, physical / gib);
     else snprintf(budget, sizeof(budget), "over 70%% of %.0f GiB", physical / gib);
     const char *how = mode == DS4_DISK_TABLE_WARMED ? "through the page cache, warming in the background"
                     : mode == DS4_DISK_TABLE_TOUCHED ? "through the page cache, only the rows prompts touch"

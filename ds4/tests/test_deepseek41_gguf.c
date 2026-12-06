@@ -143,6 +143,44 @@ static int run_fixture(int bad_layout) {
         assert(ds4_engram_read(&table, &id, 1, values));
         for (int i = 0; i < DS4_ENGRAM_DIM; i++) assert(values[i] == 1);
         ds4_engram_table_close(&table);
+        if (shared == 0) {
+            const ds4_shape saved_shape = g_ds4_shape;
+            const ds4_family_ops *saved_family = g_ds4_family;
+            g_ds4_shape = DS4_SHAPE_FLASH41;
+            g_ds4_family = &ds4_family_deepseek41;
+            ds4_engine e = {0};
+            e.model = m;
+            ds4_tensor *tw = model_find_tensor(&m, "test.weight");
+            for (uint32_t il = 0; il < DS4_N_LAYER; il++) e.weights.layer[il].attn_norm = tw;
+            const ds4_tensor *t0 = model_find_tensor(&m, "blk.1.engram_embd.weight");
+            const ds4_tensor *t1 = model_find_tensor(&m, "blk.14.engram_embd.weight");
+            assert(t0 && t1);
+            const struct {
+                ds4_map_plan plan;
+                bool want0, want1;
+            } cases[] = {
+                {{.kind = DS4_MAP_SLICE, .layer_start = 0, .layer_end = 7}, true, false},
+                {{.kind = DS4_MAP_SLICE, .layer_start = 8, .layer_end = 39}, false, true},
+                {{.kind = DS4_MAP_SLICE, .layer_start = 2, .layer_end = 13}, false, false},
+                {{.kind = DS4_MAP_WHOLE}, true, true},
+            };
+            for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+                ds4_print_span *ranges = NULL;
+                uint32_t count = 0;
+                uint64_t mapped = 0;
+                assert(engine_read_ranges(&e, &cases[c].plan, &ranges, &count, &mapped));
+                bool has0 = false, has1 = false;
+                for (uint32_t r = 0; r < count; r++) {
+                    if (strcmp(ranges[r].label, "disk") != 0) continue;
+                    if (ranges[r].off <= t0->abs_offset && ranges[r].end >= t0->abs_offset + t0->bytes) has0 = true;
+                    if (ranges[r].off <= t1->abs_offset && ranges[r].end >= t1->abs_offset + t1->bytes) has1 = true;
+                }
+                assert(has0 == cases[c].want0 && has1 == cases[c].want1);
+                free(ranges);
+            }
+            g_ds4_shape = saved_shape;
+            g_ds4_family = saved_family;
+        }
         model_close(&m);
     }
     assert(fclose(fp) == 0 && unlink(path) == 0);

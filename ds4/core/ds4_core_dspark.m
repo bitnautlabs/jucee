@@ -1,8 +1,11 @@
-static float g_dspark_cal_a, g_dspark_cal_b, g_dspark_cal_tau;
+static float g_dspark_cal_a, g_dspark_cal_b, g_dspark_cal_tau, g_dspark_conf_bias;
 void ds4_gpu_dspark_draft_set_rule(float cal_a, float cal_b, float cal_tau) {
     g_dspark_cal_a = cal_a;
     g_dspark_cal_b = cal_b;
     g_dspark_cal_tau = cal_tau;
+}
+void ds4_gpu_dspark_draft_set_bias(float bias) {
+    g_dspark_conf_bias = bias;
 }
 
 typedef struct {
@@ -17,6 +20,7 @@ typedef struct {
     float    cal_a;
     float    cal_b;
     float    cal_tau;
+    float    conf_bias;
 } ds4_gpu_dspark_draft_args;
 
 int ds4_gpu_dspark_draft_markov_tensor(
@@ -69,6 +73,7 @@ int ds4_gpu_dspark_draft_markov_tensor(
                 .first_prev = first_prev, .conf_min = conf_min, .min_len = min_len,
                 .conf_min0 = conf_min0,
                 .cal_a = g_dspark_cal_a, .cal_b = g_dspark_cal_b, .cal_tau = g_dspark_cal_tau,
+                .conf_bias = g_dspark_conf_bias,
             };
             [enc setComputePipelineState:conf_pso];
             [enc setBytes:&args length:sizeof(args) atIndex:0];
@@ -165,6 +170,7 @@ int ds4_gpu_dspark_draft_markov_bf16_tensor(
                 .first_prev = first_prev, .conf_min = conf_min, .min_len = min_len,
                 .conf_min0 = conf_min0,
                 .cal_a = g_dspark_cal_a, .cal_b = g_dspark_cal_b, .cal_tau = g_dspark_cal_tau,
+                .conf_bias = g_dspark_conf_bias,
             };
             [enc setComputePipelineState:conf_pso];
             [enc setBytes:&args length:sizeof(args) atIndex:0];

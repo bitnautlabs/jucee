@@ -1,6 +1,6 @@
 # Support matrix
 
-What this repository runs as of 2026-11-30 (v0.1.0; the quoted refusals and RDMA checked 2026-10-27, the load checks of §1.1 2026-10-31): the quants, the models and their
+What this repository runs as of 2026-12-06 (v0.2.0; the quoted refusals and RDMA checked 2026-10-27, the load checks of §1.1 2026-10-31): the quants, the models and their
 sizes, and the systems. It runs on Apple Silicon only; the CUDA and ROCm
 backends were removed. The authorities this is read from: the download catalog
 (`ds4/download_model.sh --list-tsv`, the same list the console reads),
@@ -12,7 +12,7 @@ Sizes are GiB. **File** is the catalog's on-disk figure; **Measured** is a copy
 of that file on the machine this was written on, and is given only where one
 exists. **Resident** is what has to be in memory when the file carries tables
 the engine reads straight off the disk (V4.1 Engram rows, HY4-Flash Engram
-tables, Qwen3.8 n-grams);
+tables, Qwen3.8 n-grams, Amazon Ergo token embeddings);
 for every other model the file is the resident weights. None of these include
 the context, KV cache or runtime buffers.
 
@@ -94,6 +94,8 @@ under `jucee/*`.
 | `muse-spark-iq2xxs` | Muse Spark Open (816B, 42B active) | `IQ2_XXS` gate/up and down, Unsloth imatrix | `Q8_0` attention gate, K, V and latent projections; `Q6_K` Q, output and head; `Q4_K` embedding; six shards joined into one file by the downloader. Runs on one machine (a 256 GB Mac), as a pipeline and as a tensor world (§3.2) | 210.06 | | 210.06 |
 | `hy4-flash-q4km` | HY4-Flash (219B, 11.6B active) | `Q4_K` gate/up · `Q6_K` down on 19 layers, `Q4_K` on 22, AngelSlim's Q4_K_M | `Q8_0` attention, shared expert, latent projections and embedding; `BF16` output head and the drafter's source layer; F32 router and control; the Engram tables (59.01) read off the disk; two shards joined into one file by the downloader. Runs on one machine when its memory budget covers the weights and caches, as a pipeline and with tensor parallelism (§3.2). | 157 | 156.79 | 97.78 |
 | `hy4-flash-q8` | HY4-Flash (219B, 11.6B active) | `Q8_0` | `Q8_0` attention, shared expert, latent projections and embedding; `BF16` output head and the drafter's source layer; F32 router and control; the Engram tables (59.01) read off the disk; two shards joined into one file by the downloader from `jucee/Hy4-flash-GGUF`. Fits one 256 GB Mac resident or two 128 GB Macs as a pipeline or tensor world (§3.2). | 213.1 | 213.14 | 154.13 |
+| `ergo-q2` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · `Q2_K` down | `BF16` attention, shared expert, dense leading layers and output head; `F32` token embeddings (8.00) read off the disk; downloaded from `jucee/Amazon-Ergo-GGUF`. Fits one 512 GB Mac resident, across Macs as a tensor world or pipeline, or on 64 GB+ Macs with SSD streaming (§3.2). | 342.83 | 342.83 | 334.83 |
+| `ergo-mxfp4` | Amazon Ergo (1.1T, 55B active) | `MXFP4` losslessly repacked from `Amazon-FMR/Ergo` | `BF16` attention, shared expert, dense leading layers and output head; `F32` token embeddings (8.00) read off the disk; fifteen shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 43 GiB free disk while joining). Fits 768 GB+ of Macs resident or 128 GB+ Macs with SSD streaming (§3.2). | 583.00 | 583.00 | 575.00 |
 
 `glm53-q4` (`GLM-5.3-Flash-Q4_K-AttnQ8.gguf`) is now downloaded directly from `jucee/GLM-5.3-Flash-GGUF`; the recipe that builds it from an upstream BF16-attention Q4 file stays in the tree:
 
@@ -116,9 +118,10 @@ These are loaded beside a main model and never update `ds4flash.gguf`.
 | `glm53-dfly2` | GLM 5.3 Flash | DFly2 drafter, `Q4_K` experts + `Q8_0` attention, from `AngelSlim/GLM-5.3-Flash-DFly2-B6` (Apache 2.0, `jucee/GLM-5.3-Flash-DFly2`) | 5.5 | 5.47 |
 | `glm53full-dflash2` | GLM 5.3 | DFlash 2 drafter, `Q8_0`, converted locally from `incoai/GLM-5.3-DFlash2` (same licence); not offered in the app this release, with its model | 2.3 | 2.50 |
 | `hy4-vision` | HY4-Flash | Vision encoder: SigLIP2-So400m with its MLP projector, `BF16` (from `jucee/Hy4-flash-GGUF`) | 1 | 0.97 |
-| `hy4-dfly2` | HY4-Flash | DFly2 drafter, `Q8_0`, built locally from the BF16 tensors in `jucee/Hy4-flash-DFly2` (from `tencent/Hy4-flash`, Tencent Hy License) | 0.8 | 0.84 |
+| `hy4-dfly2` | HY4-Flash | DFly2 drafter, `Q8_0` (`Hy4-flash-DFly2-Q8_0.gguf` from `jucee/Hy4-flash-DFly2`, converted from the BF16 tensors in `tencent/Hy4-flash`, Tencent Hy License) | 0.8 | 0.84 |
 | `qwen38-vision` | Qwen3.8 Flash Next | llama.cpp's `Q8_0` mmproj (from `jucee/Qwen3.8-Flash-Next-GGUF`) | 0.6 | 0.57 |
-| `muse-spark-dflash2` | Muse Spark Open | DFlash 2 drafter, `Q8_0`, converted locally from `jucee/Muse-Spark-Open-DFlash2` (NVIDIA Open Model Agreement) | 4.4 | 4.43 |
+| `muse-spark-dflash2` | Muse Spark Open | DFlash 2 drafter, `Q8_0` (`Muse-Spark-Open-DFlash2-Q8_0.gguf` from `jucee/Muse-Spark-Open-DFlash2`, converted from `nvidia/Muse-Spark-Open-816B-A42B-DFlash2`, NVIDIA Open Model Agreement) | 4.4 | 4.43 |
+| `ergo-dspark` | Amazon Ergo | DSpark drafter, `Q8_0`, 5-layer causal sliding-window drafter with Markov logits head (`jucee/Amazon-Ergo-DSpark`, converted from `Amazon-FMR/Ergo-dspark`) | 3.32 | 3.32 |
 | `qwen35-08b-draft` | Speculative prefill, any model | Qwen3.5-0.8B `Q4_K_M` prompt scorer | | 0.41 |
 
 The catalog's "about 2.3" for `glm53full-dflash2` is under what the file
@@ -139,6 +142,7 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | GLM (any) | `gguf_bf16_to_q8_0.py` | Moves chosen `BF16` tensors to `Q8_0` (the recipe above) |
 | Qwen3.8 Flash Next | `qwen4_exp_convert.py` | `--outtype q8_0\|f32`; `--experts q8_0\|mxfp4\|q4_k\|f32`; `--experts-down`; `--hc-type f16\|f32\|q8_0`; `--indexer bf16\|f16\|q8_0\|f32`; `--dense-q4` over `linear-attention`, `full-attention`, `shared-expert`, `embedding`, `output`, `ple`, `mtp` or `all` |
 | Qwen3.8 Flash Next | `qwen4_iq2.py` | `IQ2_XXS` gate/up; `--projection down` for padded `Q2_K` down |
+| Amazon Ergo | `ergo_mxfp4_convert.py`, `dspark_convert.py` | Lossless 15-shard MXFP4 GGUF repacking from `Amazon-FMR/Ergo` (`recipes/ergo-mxfp4/ergo-mxfp4.sh`); Q8_0 DSpark drafter conversion from `Amazon-FMR/Ergo-dspark` (`recipes/ergo-dspark/ergo-dspark-q8.sh`) |
 
 ---
 
@@ -156,6 +160,7 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | Qwen3.8 Flash Next | `qwen4exp` | Q2, Q4 | 137.10 (41.73 resident) | 165.11 (69.74 resident) | Yes, separate encoder | Built-in MTP |
 | Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS (downloaded and joined) | 210.06 | 210.06 | Yes, separate encoder (Unsloth's `mmproj-Q8_0.gguf`; not in the app's Downloads in v0.1.0) | DFlash 2 (4.43) |
 | HY4-Flash (219B, 11.6B active) | `hy_v4_flash` | Q4_K_M, Q8_0 | 157 (97.78 resident) | 213.14 (154.13 resident) | Yes, separate encoder | DFly2 (0.84) |
+| Amazon Ergo (1.1T, 55B active) | `ergo` | IQ2_XXS/Q2_K, MXFP4 | 342.83 (334.83 resident) | 583.00 (575.00 resident) | No | DSpark (`ergo-dspark`, 3.32) |
 
 What fits where, from the guides (resident unless noted):
 
@@ -168,7 +173,8 @@ What fits where, from the guides (resident unless noted):
 | Two 128 GB Macs (pipeline) | Muse Spark Open UD-IQ2_XXS |
 | 256 GB Mac | GLM 5.3 Flash Q4; V4.1 Q2; HY4-Flash Q8_0; Muse Spark Open UD-IQ2_XXS |
 | 256 GB + 128 GB pair (tensor or pipeline) | V4.1 MXFP4 |
-| 512 GB Mac | V4.1 MXFP4 |
+| 512 GB Mac | V4.1 MXFP4; Amazon Ergo Q2 |
+| 768 GB+ Macs (tensor or pipeline) | Amazon Ergo MXFP4 |
 
 ---
 
@@ -182,7 +188,7 @@ What fits where, from the guides (resident unless noted):
 | **CPU** | Apple Silicon Macs | `make cpu` | A correctness reference for tests and first-token checks, not an inference backend |
 
 The engine's Makefile stops on any host other than macOS, and the binaries offer
-`--metal | --cpu` only. The Jucee app (launcher, supervisor, console) is macOS 14
+`--metal | --cpu` only. The Jucee app (launcher, supervisor, console) is macOS 15
 or later. The `gguf-tools` quantizers are plain C and still build on Linux, so a
 large Linux machine can convert weights; it cannot run them.
 
@@ -215,14 +221,15 @@ says so. The app gives each Thunderbolt port its own address itself
 | Qwen3.8 Flash Next | No | Two or more Macs; MTP split across the ranks, the image input and steering on every rank; batched sessions run the native batch, each layer's FFN gate carrying every session's row | Yes; MTP drafts on the head stage and every stage verifies; the image input rides on the coordinator, the stage from layer 0 | Yes |
 | Muse Spark Open | Yes | Two or more Macs: whole experts a rank by the planner's shares, one FFN gate a layer; attention, the router and the head whole on every rank; DFlash 2: the leader drafts the block and every rank verifies it | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DFlash 2 drafts across stages | No |
 | HY4-Flash | Yes | Two or more Macs: by default the leader runs the whole graph and every other rank serves its share of the routed experts; with the attention split every rank runs the whole graph; DFly2 and the image input on every rank | Yes; DFly2 drafts across stages; the image input rides on the stage from layer 0 | Yes |
+| Amazon Ergo | Yes | Two or more Macs: asymmetric expert, KV-head, FFN, and vocab splits; DSpark drafts on the leader and every rank verifies through armed RDMA verify windows | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DSpark drafts across stages | No |
 
-All five release families (DeepSeek V4.1 Flash, GLM 5.3 Flash, Qwen3.8 Flash
-Next, Muse Spark Open and HY4-Flash) also support **Co-Prefill** (a smaller
-second Mac accelerates prompt prefill with bit-identical output while the main
-Mac decodes) and **self-healing failover / live cable recovery**
+All six release families (DeepSeek V4.1 Flash, GLM 5.3 Flash, Qwen3.8 Flash
+Next, Muse Spark Open, HY4-Flash, and Amazon Ergo) also support **Co-Prefill**
+(a smaller second Mac accelerates prompt prefill with bit-identical output while
+the main Mac decodes) and **self-healing failover / live cable recovery**
 ([`docs/NODE_LOSS.md`](docs/NODE_LOSS.md)).
 
 DFly2 drafts for DeepSeek V4.1 Flash, GLM 5.3 Flash and HY4-Flash; DFlash 2
 drafts for Muse Spark Open and full GLM 5.3; built-in MTP drafts for Qwen3.8
-Flash Next and GLM 5.3 Flash; DSpark drafts for parked DeepSeek V4 Flash
-checkpoints and not for PRO.
+Flash Next and GLM 5.3 Flash; DSpark drafts for Amazon Ergo (`ergo-dspark`) and
+parked DeepSeek V4 Flash checkpoints (not PRO).

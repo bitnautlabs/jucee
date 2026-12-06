@@ -687,15 +687,13 @@ overruled by the machine", both written by the engine adapter's
 `launch: the engine is given: …`.
 
 **Engine settings stick with the machine that owns them.** The KV cache family,
-the machine's idle TTL and the machine's sampling ask are this machine's, on every
-launch it takes part in, leading or working. On 2026-10-05 the three machines answered
-`/engine` with `9GB`, `12GB` and nothing at all, and each machine's own
-`engine.ini` keys are the flags on its own launch line: this machine worked a run
-led from another machine and its engine was given `--kv-mem-cache`,
-`--kv-cache-cold-max-tokens` and `--kv-cache-reject-different-quant` — the three
-lines its own file holds, and none of the leader's. That is the design: the KV
-cache is the engine's memory of the requests that machine served, not this
-model's.
+the machine's idle TTL and the machine's sampling ask are this machine's, read
+from its own `engine.ini` on every launch it serves (single or coordinator), and
+never inherited from another machine. Because only the single host or the run's
+coordinator opens the KV checkpoint store (`ds4-server --role worker` and
+`--co-prefill-serve` return before opening it, and `ds4` CLI workers take no KV
+flags), `engine_command_line` leaves the `kv_*` flags home on workers and
+co-prefill helpers and logs that only the coordinator keeps checkpoints.
 
 **The leader decides two things about the others.** The run's streaming choice
 travels — `start_workers` puts `ssdStreaming` in every worker body and
@@ -1093,18 +1091,21 @@ decision already made. The rules it draws:
   every later stage ("a V4.1 pipeline stage never embeds: the run's coordinator
   takes the vision encoder").
 - **A V4.1 stage is sized the way the engine admits it.** The engine admits a
-  stage when its mapped spans, its graph's own buffers and 2 GiB of slack fit
-  the machine's budget (`ds41_memory_admit`); the buffers are mostly the prefill batch, which does not
+  stage when its mapped spans, its graph's own buffers, its narrow E4M3 weight
+  copies, any DFly2 Q4 draft/AC copies and verify/DFly2 session state, and 2 GiB
+  of slack fit the machine's budget (`ds41_memory_admit`, capped by the memory
+  guard ceiling); the buffers are mostly the prefill batch, which does not
   shrink with the slice, except the block mask, one column for a stage that ends before layer 20 and a
-  column for every 8 positions of context from layer 20 on. The plan counts the same: the file's own layers, the embedding on the leader, the
+  column for every 8 positions of context from layer 20 on. The plan counts the same: the file's own layers, the embedding on the leader and the DFly2 tail stage, the
   head on the leader and the last stage (the engine binds it on the
-  coordinator too), and a port of the engine's buffer arithmetic
+  coordinator too), the DFly2 file and Q4 copies on the tail stage, per-session
+  verify/DFly2 state on every stage, and a port of the engine's buffer arithmetic
   (`ds41GraphBytes`, checked to the byte against 168 contexts and slices the
-  engine printed for itself, both sides of layer 20 among them, `ds4/tests/deepseek41_graph_bytes.c`). The general
+  engine printed for itself, both sides of layer 20 among them, `ds4/tests/deepseek41_graph_bytes.c`),
+  checking both the machine's memory guard ceiling and V4.1's own wired/working-set
+  budget on every stage for one session and for batched `sessionsFit`. The general
   law the other families are sized by priced a V4.1 stage some 6 GiB short, and
-  the plan said "fits" over a launch the engine refused (2026-10-09). The budget it is held
-  to is the machine's GPU limit, which is the engine's too when an operator has
-  set `iogpu.wired_limit_mb`. Because that count is the engine's own, a V4.1
+  the plan said "fits" over a launch the engine refused (2026-10-09). Because that count is the engine's own, a V4.1
   split that does not fit under any leader is a fact and turns the button off,
   in the engine's figures: "Pipeline needs 114 GiB on this machine for its 14
   layers. This machine can hold 112 GiB."

@@ -5,3 +5,4 @@
 #include "models/qwen4/ds4_qwen4.c"
 #include "models/muse/ds4_muse.c"
 #include "models/hy4/ds4_hy4.c"
+#include "models/ergo/ds4_ergo.c"

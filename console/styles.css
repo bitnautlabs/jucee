@@ -880,6 +880,7 @@ body.in-setup-window dialog#add-machines-dialog[open] .add-machines-x { display:
 .setup-title { margin:0 0 0.3788rem; font-size:1.2879rem; font-weight:600; }
 .setup-note { margin:0 0 1.1364rem; color:var(--text-2); text-wrap:pretty; }
 .setup-small { margin:0.6061rem 0 0; color:var(--text-3); font-size:var(--fs-sm); }
+.setup-stage { overflow-wrap:anywhere; }
 .setup-foot { flex-wrap:wrap; flex-shrink:0; }
 .setup-foot:empty { display:none; }
 .setup-foot .btn { min-width:5.4545rem; }

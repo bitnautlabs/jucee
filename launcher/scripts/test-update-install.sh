@@ -92,6 +92,56 @@ kill "$DECOY_PID" 2>/dev/null
     && ok "and the same build will not be tried again" \
     || bad "and the same build will not be tried again" "$(ls "$WORK" | tr '\n' ' ')"
 
+running_app() {
+    make_app "$1" "$2" "$3"
+    /bin/cp /bin/sleep "$1/Contents/MacOS/Jucee"
+    /usr/bin/codesign -f -s - "$1/Contents/MacOS/Jucee" >/dev/null 2>&1
+    /usr/bin/codesign -f -s - "$1" >/dev/null 2>&1
+}
+
+echo "== an app still running from the install root keeps the update staged =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+running_app "$install_root/Jucee.app" "11.0-running" "$WORK/running-ran"
+make_app "$WORK/new/Jucee.app" "12.0-next" "$WORK/next2-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest "$WORK/Jucee.app.json" "$sha"
+"$install_root/Jucee.app/Contents/MacOS/Jucee" 300 &
+RUNNING_PID=$!
+sleep 0.3
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd true >/dev/null 2>&1
+[ "$(plist_field "$install_root/Jucee.app/Contents/Info.plist" CFBundleShortVersionString)" = "11.0-running" ] \
+    && ok "the running app's build stays installed" \
+    || bad "the running app's build stays installed" "$(ls "$install_root")"
+[ -e "$WORK/Jucee.app.zip" ] && [ -e "$WORK/Jucee.app.json" ] \
+    && ok "and the update stays staged for when it quits" \
+    || bad "and the update stays staged for when it quits" "$(ls "$WORK" | tr '\n' ' ')"
+kill -0 "$RUNNING_PID" 2>/dev/null \
+    && ok "and the running app is not stopped" \
+    || bad "and the running app is not stopped" "pid $RUNNING_PID is gone"
+kill "$RUNNING_PID" 2>/dev/null
+
+echo "== a build that does not come up has the copy it started stopped =="
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "13.0-good" "$WORK/good2-ran"
+running_app "$WORK/new/Jucee.app" "14.0-silent" "$WORK/silent-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest "$WORK/Jucee.app.json" "$sha"
+started="$WORK/started.pids"
+: > "$started"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" --install-root "$install_root" --health-cmd false \
+    --open-cmd "start() { \"\$1/Contents/MacOS/Jucee\" 300 & echo \$! >> '$started'; }; start" >/dev/null 2>&1
+SILENT_PID=$(/usr/bin/head -1 "$started")
+[ -n "$SILENT_PID" ] && ! kill -0 "$SILENT_PID" 2>/dev/null \
+    && ok "the build that did not answer is stopped" \
+    || bad "the build that did not answer is stopped" "pid ${SILENT_PID:-none} still running"
+[ "$(plist_field "$install_root/Jucee.app/Contents/Info.plist" CFBundleShortVersionString)" = "13.0-good" ] \
+    && ok "and the previous build is back in place" \
+    || bad "and the previous build is back in place" "$(ls "$install_root")"
+while read -r pid; do kill "$pid" 2>/dev/null; done < "$started"
+
 echo "== a bundle whose seal does not verify is refused, not repaired =="
 rm -rf "$install_root"; mkdir -p "$install_root"
 make_app "$install_root/Jucee.app" "7.0-here" "$WORK/here3-ran"

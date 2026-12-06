@@ -10,11 +10,22 @@ Main-model downloads update `ds4flash.gguf`. Encoders, draft models, packaged
 FP8 weights, and split PRO pieces do not. Pass `-m FILE` to avoid depending on
 which model was downloaded last.
 
-Some downloads require the Hugging Face CLI; the script prints installation
-instructions when needed. Authentication is optional for public weights;
-your cached Hugging Face token or `HF_TOKEN` is used when present.
+Downloads come over curl, which every Mac has, or over the Hugging Face CLI
+where it is installed. Only the checkpoints behind the Qwen3.5-0.8B prompt
+scorer and GLM-5.3's DFlash 2 drafter need the CLI, and the script prints
+installation instructions when they do. Authentication is optional for public
+weights; your cached Hugging Face token or `HF_TOKEN` is used when present.
+Every file the app offers is checked against its pinned size and SHA-256
+before it is kept. A partial file that can never match is removed, so running
+the same command again fetches it afresh.
 
-A DFlash 2 drafter that is not already built is built here from its published
+Shards are joined into one GGUF by `ds4-gguf-join`, which the app carries and
+`make` builds in a source checkout; `gguf-tools/gguf_join_split.py` joins them
+only where that program is missing.
+
+The other drafters are published as GGUFs and downloaded like the models; the
+recipes in `recipes/` rebuild them from the original checkpoints. GLM-5.3's
+DFlash 2 drafter (`glm53full-dflash2`) is built here from its published
 checkpoint, which needs a Python 3 that imports numpy (`DS4_PYTHON`, else
 Homebrew's, `/usr/local/bin`, `python3` on `PATH`, and `/usr/bin/python3` only
 where Apple's command line tools are installed). Its checkpoint goes under
@@ -337,7 +348,34 @@ run on one machine, as a pipeline and with tensor parallelism
 
 Vision uses a separate encoder: `./download_model.sh hy4-vision` downloads
 `mmproj-Hy4-flash-bf16.gguf` (about 1 GiB); pass it with `--vision`. The DFly2
-drafter, `./download_model.sh hy4-dfly2` (about 0.8 GiB, built locally from
+drafter, `./download_model.sh hy4-dfly2` (about 0.8 GiB, from
 `jucee/Hy4-flash-DFly2`), drafts with `--dflash --mtp-model`
 ([speculative decoding](SPECULATIVE_DECODING.md)); a run that streams its
 experts from SSD takes no drafter.
+
+## Amazon Ergo
+
+Amazon's Ergo (1.1T total, 55B active; `general.architecture = ergo`). Both
+weights download from `jucee/Amazon-Ergo-GGUF`:
+
+| Target | File size | Resident weights | Extra free disk while joining | Use |
+| --- | ---: | ---: | ---: | --- |
+| `ergo-q2` | 342.83 GiB | 334.83 GiB | 0 GiB | One 512 GB Mac resident, across Macs as a tensor world or pipeline, or on 64 GB+ Macs with SSD streaming |
+| `ergo-mxfp4` | 583.00 GiB | 575.00 GiB | 43 GiB | 768 GB+ across Macs resident, or 128 GB+ Macs with SSD streaming (15 shards joined into one GGUF) |
+
+```sh
+./download_model.sh ergo-q2
+./ds4 -m gguf/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192
+```
+
+About 8 GiB of each file is F32 token embeddings read from disk instead of held
+in memory. `ergo-q2` uses IQ2_XXS up and Q2_K down routed experts; `ergo-mxfp4`
+preserves the native MXFP4 routed experts losslessly repacked from
+`Amazon-FMR/Ergo`. Both keep BF16 attention, shared expert, dense leading layers
+and output head, and run on one machine, as a pipeline, with tensor parallelism,
+and with Co-Prefill ([Distributed](DISTRIBUTED.md)).
+
+Ergo is text-only (no vision encoder). The DSpark drafter,
+`./download_model.sh ergo-dspark` (`Ergo-DSpark-Q8.gguf`, 3.32 GiB, from
+`jucee/Amazon-Ergo-DSpark`), drafts with `--dspark --mtp-model`
+([speculative decoding](SPECULATIVE_DECODING.md)).

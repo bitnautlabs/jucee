@@ -101,7 +101,7 @@ bool local_peer_name(char *out, size_t cap);
 int peer_get_whole(const char *host, int port, const char *path, buf *reply, size_t cap);
 bool peer_auto_rank_allowed(const char *host, int port, bool required, bool *guarded,
                             char loopback[INET_ADDRSTRLEN], char *why, size_t why_cap);
-bool peer_disk_holds(const char *ip, int port, const char *model_path);
+bool launch_refusal_proven(const char *answer);
 bool send_model_then_start(buf *b, const char *host, int port, const char *ip,
                                   const char *id, const char *model_path,
                                   const char *launch_body, const char *answer, bool slice, unsigned long stop_epoch,

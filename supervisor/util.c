@@ -125,6 +125,7 @@ void state_file(const char *dir, const char *name, char *out, size_t cap);
 static bool state_copy_one(const char *from, const char *to);
 void state_dir_ensure(void);
 bool role_is_slice(const char *role);
+bool placement_can_slice(const placement *pl);
 double now_sec(void);
 int json_bool(const char *body, const char *key);
 const char *json_next_true(const char *from, const char *key);
@@ -158,7 +159,7 @@ int str_ptr_cmp(const void *a, const void *b);
 int entry_ptr_cmp(const void *a, const void *b);
 bool json_object_whole(const char *s);
 long long human_bytes(const char *text);
-long long open_file_bytes(pid_t pid);
+long long open_file_bytes(pid_t pid, long long *cache_out);
 bool file_sha256(const char *path, char *out, size_t cap);
 int free_port(int *held_fd);
 const char *json_value_end(const char *p);
@@ -464,6 +465,13 @@ void state_dir_ensure(void) {
 
 bool role_is_slice(const char *role) {
     return role && (strcmp(role, "worker") == 0 || strcmp(role, "helper") == 0);
+}
+
+bool placement_can_slice(const placement *pl) {
+    if (!pl) return false;
+    if (role_is_slice(pl->role)) return true;
+    return strcmp(pl->role, "coordinator") == 0 && !pl->tensor &&
+        pl->layers[0] && strcmp(pl->layers, "0:output") != 0;
 }
 
 double now_sec(void) {
@@ -845,7 +853,8 @@ long long human_bytes(const char *text) {
     return (long long)(value * unit);
 }
 
-long long open_file_bytes(pid_t pid) {
+long long open_file_bytes(pid_t pid, long long *cache_out) {
+    if (cache_out) *cache_out = 0;
     const int need = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
     if (need <= 0) return 0;
     struct proc_fdinfo *fds = malloc((size_t)need);
@@ -854,6 +863,7 @@ long long open_file_bytes(pid_t pid) {
     const size_t root_len = strlen(root);
     const int got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, need);
     long long best = 0;
+    long long best_cache = 0;
     for (int i = 0; i < got / (int)sizeof(struct proc_fdinfo); i++) {
         if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
         struct vnode_fdinfowithpath info;
@@ -867,8 +877,11 @@ long long open_file_bytes(pid_t pid) {
         struct stat st;
         if (stat(info.pvip.vip_path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         if (st.st_size > best) best = st.st_size;
+        const char *rel = info.pvip.vip_path + root_len + 1;
+        if (strncmp(rel, ".cache/", 7) == 0 && st.st_size > best_cache) best_cache = st.st_size;
     }
     free(fds);
+    if (cache_out) *cache_out = best_cache;
     return best;
 }
 

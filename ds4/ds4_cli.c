@@ -374,25 +374,6 @@ static void cli_prefill_progress_cb(void *ud, const char *event, int current, in
     fflush(stderr);
 }
 
-static bool is_rendered_chat_prompt(const char *prompt) {
-    static const char *prefixes[] = {
-        "<｜begin▁of▁sentence｜>",
-        "<｜User｜>",
-        "[gMASK]",
-        "<sop>",
-        "<|system|>",
-        "<|user|>",
-        "<|assistant|>",
-        "<|observation|>",
-    };
-    if (!prompt) return false;
-    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        size_t n = strlen(prefixes[i]);
-        if (strncmp(prompt, prefixes[i], n) == 0) return true;
-    }
-    return false;
-}
-
 typedef struct {
     ds4_engine *engine;
     FILE *fp;
@@ -436,8 +417,9 @@ static void token_printer_write_char(token_printer *p, char c) {
 }
 
 static void token_printer_process(token_printer *p, const char *text, size_t len, bool finish) {
-    const char *think_open = "<think>";
-    const char *think_close = "</think>";
+    const bool ergo = ds4_engine_is_ergo(p->engine);
+    const char *think_open = ergo ? "<ctrl1>" : "<think>";
+    const char *think_close = ergo ? "<ctrl2>" : "</think>";
     size_t total = p->pending_len + len;
     char *buf = malloc(total ? total : 1);
     if (!buf) return;
@@ -527,7 +509,7 @@ static void build_chat_prompt(ds4_engine *engine,
     const ds4_think_mode think_mode = cli_effective_think_mode(gen);
     ds4_chat_begin(engine, out);
     ds4_chat_append_think_prefix(engine, out, think_mode);
-    if (gen->system && gen->system[0])
+    if (gen->system && (gen->system[0] || ds4_engine_is_ergo(engine)))
         ds4_chat_append_message(engine, out, "system", gen->system);
     ds4_prompt_prefix_append(engine, out, &gen->prefix);
     ds4_chat_append_message(engine, out, "user", gen->prompt ? gen->prompt : "");
@@ -537,7 +519,7 @@ static void build_chat_prompt(ds4_engine *engine,
 static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, ds4_tokens *out) {
     if (gen->raw_prompt) {
         ds4_tokenize_text(engine, gen->prompt ? gen->prompt : "", out);
-    } else if (is_rendered_chat_prompt(gen->prompt)) {
+    } else if (ds4_cli_prompt_is_rendered(gen->prompt)) {
         ds4_tokenize_rendered_chat(engine, gen->prompt, out);
     } else if (gen->prefix.count == 0) {
         ds4_encode_chat_prompt(engine, gen->system, gen->prompt,
@@ -1455,7 +1437,7 @@ static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config 
     ds4_chat_begin(engine, &chat->transcript);
     chat->think_prefix_pos = chat->transcript.len;
     repl_chat_apply_think_prefix(engine, chat, cli_effective_think_mode(&cfg->gen));
-    if (cfg->gen.system && cfg->gen.system[0]) {
+    if (cfg->gen.system && (cfg->gen.system[0] || ds4_engine_is_ergo(engine))) {
         ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     }
     ds4_prompt_prefix_append(engine, &chat->transcript, &cfg->gen.prefix);
@@ -1916,6 +1898,12 @@ static char *read_prompt_file(const char *path, bool fatal) {
         if (fatal) exit(2);
         return NULL;
     }
+    if (memchr(buf, '\0', nread)) {
+        fprintf(stderr, "ds4: prompt file contains a NUL byte: %s\n", path);
+        free(buf);
+        if (fatal) exit(2);
+        return NULL;
+    }
     buf[len] = '\0';
     return buf;
 }
@@ -1923,8 +1911,8 @@ static char *read_prompt_file(const char *path, bool fatal) {
 static int cli_apply_spec_prefill(cli_config *cfg) {
     if (!cfg || !cfg->spec_prefill.enabled) return 0;
     const char *system = NULL;
-    if (!cfg->gen.raw_prompt && !is_rendered_chat_prompt(cfg->gen.prompt))
-        system = cfg->gen.system;
+    if (!cfg->gen.raw_prompt && !ds4_cli_prompt_is_rendered(cfg->gen.prompt))
+        system = cfg->gen.system ? cfg->gen.system : ds4_cli_default_system_prompt();
 
     char *compressed = NULL;
     char err[512] = {0};
@@ -1989,7 +1977,7 @@ static cli_config parse_options(int argc, char **argv) {
         },
         .gen = {
             .prompt = NULL,
-            .system = "You are a helpful assistant",
+            .system = NULL,
             .n_predict = 50000,
             .ctx_size = 32768,
             .temperature = DS4_DEFAULT_TEMPERATURE,
@@ -2306,11 +2294,6 @@ static cli_config parse_options(int argc, char **argv) {
         fprintf(stderr, "ds4: --prefix-file cannot be combined with --raw-prompt\n");
         exit(2);
     }
-    if (c.gen.prefix.count != 0 && is_rendered_chat_prompt(c.gen.prompt)) {
-        fprintf(stderr,
-                "ds4: --prefix-file cannot be combined with an already-rendered prompt\n");
-        exit(2);
-    }
     if (c.spec_prefill.enabled) {
         if (!c.gen.prompt) {
             fprintf(stderr,
@@ -2405,19 +2388,8 @@ int main(int argc, char **argv) {
             free(cfg.prompt_owned);
             return 2;
         }
-        int rc;
-        if (cfg.gen.raw_prompt || is_rendered_chat_prompt(cfg.gen.prompt)) {
-            rc = ds4_dump_text_tokenization(cfg.engine.model_path,
-                                            cfg.gen.prompt,
-                                            stdout);
-        } else {
-            rc = ds4_dump_chat_tokenization(cfg.engine.model_path,
-                                            cfg.gen.system,
-                                            cfg.gen.prompt,
-                                            cfg.gen.think_mode,
-                                            cfg.gen.ctx_size,
-                                            stdout);
-        }
+        int rc = ds4_dump_cli_tokenization(cfg.engine.model_path, cfg.gen.system, cfg.gen.prompt,
+                                           cfg.gen.raw_prompt, cfg.gen.think_mode, cfg.gen.ctx_size, stdout);
         ds4_dist_options_free(cfg.dist);
         ds4_prompt_prefix_free(&cfg.gen.prefix);
         free(cfg.prompt_owned);
@@ -2460,6 +2432,15 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 2;
     }
+    if (cfg.gen.prefix.count && ds4_cli_prompt_is_rendered(cfg.gen.prompt)) {
+        fprintf(stderr, "ds4: --prefix-file cannot be combined with an already-rendered prompt\n");
+        ds4_engine_close(engine);
+        ds4_dist_options_free(cfg.dist);
+        ds4_prompt_prefix_free(&cfg.gen.prefix);
+        free(cfg.prompt_owned);
+        return 2;
+    }
+    if (!cfg.gen.system) cfg.gen.system = ds4_cli_default_system_prompt();
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (cfg.engine.tp.role == DS4_TP_WORKER) {
         int rc = ds4_tp_worker_run(engine, &cfg.engine.tp);

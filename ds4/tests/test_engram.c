@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 int ds4_tp_side_write(int fd, const void *buf, size_t len);
 int ds4_tp_side_read(int fd, void *buf, size_t len);
@@ -443,12 +446,64 @@ static void test_warm_defer(void) {
     assert(unlink(path) == 0);
 }
 
+static void test_disk_table_mode(void) {
+    uint64_t phys = 0;
+#ifdef __APPLE__
+    size_t len = sizeof(phys);
+    assert(sysctlbyname("hw.memsize", &phys, &len, NULL, 0) == 0 && phys > 0);
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    assert(pages > 0 && page > 0);
+    phys = (uint64_t)pages * (uint64_t)page;
+#endif
+    const uint64_t gib = UINT64_C(1) << 30;
+    const uint64_t table = phys / 4u;
+    unsetenv("DS4_DISK_TABLE_CACHE");
+    ds4_disk_table_note_planned(phys / 4u, phys / 4u);
+    assert(ds4_disk_table_mode_for(table, "test warmed") == DS4_DISK_TABLE_WARMED);
+
+    const uint64_t mid = phys / 2u + phys / 10u;
+    if (phys > mid + 16u * gib) {
+        ds4_disk_table_note_planned(mid, mid);
+        assert(ds4_disk_table_mode_for(table, "test touched") == DS4_DISK_TABLE_TOUCHED);
+    }
+
+    const uint64_t tight_pct = (uint64_t)((double)phys * 0.85);
+    ds4_disk_table_note_planned(tight_pct, tight_pct);
+    assert(ds4_disk_table_mode_for(table, "test tight pct") == DS4_DISK_TABLE_UNCACHED);
+
+    ds4_disk_table_note_planned(phys / 4u, tight_pct);
+    assert(ds4_disk_table_mode_for(table, "test tight overrides warm") == DS4_DISK_TABLE_UNCACHED);
+
+    if (phys > 20u * gib) {
+        const uint64_t low_head = phys - 12u * gib;
+        ds4_disk_table_note_planned(phys / 2u, low_head);
+        assert(ds4_disk_table_mode_for(table, "test low headroom") == DS4_DISK_TABLE_UNCACHED);
+    }
+
+    setenv("DS4_DISK_TABLE_CACHE", "touched", 1);
+    ds4_disk_table_note_planned(tight_pct, tight_pct);
+    assert(ds4_disk_table_mode_for(table, "test env touched") == DS4_DISK_TABLE_TOUCHED);
+
+    setenv("DS4_DISK_TABLE_CACHE", "1", 1);
+    ds4_disk_table_note_planned(tight_pct, tight_pct);
+    assert(ds4_disk_table_mode_for(table, "test env warm") == DS4_DISK_TABLE_WARMED);
+
+    setenv("DS4_DISK_TABLE_CACHE", "0", 1);
+    ds4_disk_table_note_planned(phys / 4u, phys / 4u);
+    assert(ds4_disk_table_mode_for(table, "test env uncached") == DS4_DISK_TABLE_UNCACHED);
+
+    unsetenv("DS4_DISK_TABLE_CACHE");
+    ds4_disk_table_note_resident(0);
+}
+
 int main(void) {
     test_hash();
     test_rows();
     test_all_scaled_values();
     test_reader();
     test_warm_defer();
+    test_disk_table_mode();
     puts("Engram hashes, history, bounded disk rows and the step reader, a table at a time: PASS");
     return 0;
 }

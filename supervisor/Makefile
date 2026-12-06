@@ -2,7 +2,9 @@ CC ?= cc
 SUP_DIRTY := $(shell git status --porcelain --untracked-files=no 2>/dev/null | head -1)
 SUP_BUILD := $(shell git rev-parse --short=9 HEAD 2>/dev/null || echo unknown)$(if $(SUP_DIRTY),+)
 SUP_BUILD_EPOCH := $(shell git log -1 --format=%ct 2>/dev/null || echo 0)
+MACOS_MIN ?= 15.0
 CFLAGS ?= -O2 -Wall -Wextra -Werror -fstack-protector-strong -std=c11 -D_GNU_SOURCE \
+          -mmacosx-version-min=$(MACOS_MIN) \
           -DSUP_BUILD='"$(SUP_BUILD)"' -DSUP_BUILD_EPOCH=$(SUP_BUILD_EPOCH)
 LDFLAGS ?= -lpthread -framework IOKit -framework CoreFoundation -framework SystemConfiguration \
            -framework Metal -framework Security -framework Foundation -lobjc

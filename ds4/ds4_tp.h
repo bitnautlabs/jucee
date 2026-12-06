@@ -62,6 +62,7 @@ void ds4_tp_set_kernel_class(uint32_t bits);
 
 uint32_t ds4_hy4_tp_prefill_chunk(uint32_t model_id);
 uint32_t ds4_hy4_tp_exact_dim(uint32_t model_id);
+uint64_t ds4_ergo_tp_ffn_row_bytes(uint32_t model_id, uint32_t n_embd, uint32_t world);
 uint32_t ds4_hy4_kv_bits(uint32_t model_id);
 
 int ds4_tp_validate_engine_options(
@@ -76,6 +77,7 @@ int ds4_tp_create(
         char *err,
         size_t errlen);
 void ds4_tp_free(ds4_tp *tp);
+void ds4_tp_request_stop(ds4_tp *tp);
 
 int ds4_tp_rank(const ds4_tp *tp);
 bool ds4_tp_is_rdma(const ds4_tp *tp);
@@ -107,6 +109,73 @@ uint32_t ds4_tp_peer_ctx(const ds4_tp *tp);
 bool ds4_tp_failed(const ds4_tp *tp);
 void ds4_tp_mark_failed(ds4_tp *tp);
 void ds4_tp_set_leader_carries_on(bool on);
+
+static inline uint64_t ds4_tp_dense_cut_inline(uint64_t blocks, uint64_t sum, uint64_t total, uint32_t k,
+                                               uint32_t world, uint64_t previous) {
+    if (k == 0) return 0;
+    const uint64_t bias = (total - 1u) / 2u;
+    uint64_t c = total <= UINT32_MAX ? (blocks * sum + bias) / total :
+        (uint64_t)(((__uint128_t)blocks * sum + bias) / total);
+    if (blocks >= world) {
+        if (c <= previous) c = previous + 1u;
+        if (c > blocks - (world - k)) c = blocks - (world - k);
+    }
+    return c;
+}
+
+static inline void ds4_tp_dense_range_inline(const uint32_t *shares, uint32_t rank,
+                                             uint32_t world, uint32_t units, uint32_t align,
+                                             uint32_t *first, uint32_t *count) {
+    if (align == 0) align = 1;
+    if (world == 0 || world > DS4_TP_SHARE_SLOTS || rank >= world) { *first = 0; *count = 0; return; }
+    const uint64_t blocks = units / align;
+    uint64_t total = 0;
+    for (uint32_t r = 0; shares && r < world; r++) total += shares[r];
+    uint64_t lo, hi;
+    if (total == 0) {
+        const uint64_t per = blocks / world * align;
+        lo = (uint64_t)rank * per;
+        hi = rank + 1u == world ? units : lo + per;
+    } else {
+        uint64_t before = 0, previous = 0;
+        for (uint32_t r = 0; r < rank; r++) {
+            before += shares[r];
+            if (blocks >= world)
+                previous = ds4_tp_dense_cut_inline(blocks, before, total, r + 1u, world, previous);
+        }
+        if (blocks < world) previous = ds4_tp_dense_cut_inline(blocks, before, total, rank, world, 0);
+        lo = previous * align;
+        hi = rank + 1u == world ? units :
+             ds4_tp_dense_cut_inline(blocks, before + shares[rank], total, rank + 1u, world, previous) * align;
+    }
+    *first = (uint32_t)lo;
+    *count = (uint32_t)(hi - lo);
+}
+
+static inline void ds4_tp_dense_split_every_inline(const uint32_t *shares, uint32_t rank,
+                                                   uint32_t world, uint32_t units, uint32_t align,
+                                                   uint32_t *first, uint32_t *count) {
+    if (align == 0) align = 1;
+    bool every = true;
+    for (uint32_t r = 0; r < world; r++) {
+        uint32_t f = 0, n = 0;
+        ds4_tp_dense_range_inline(shares, r, world, units, align, &f, &n);
+        if (n == 0) every = false;
+    }
+    if (every) {
+        ds4_tp_dense_range_inline(shares, rank, world, units, align, first, count);
+        return;
+    }
+    const uint32_t per = units / align / world * align;
+    *first = rank * per;
+    *count = rank + 1u == world ? units - *first : per;
+}
+
+static inline uint32_t ds4_ergo_tp_ffn_align_inline(uint32_t width, uint32_t world) {
+    if (width >= world * 64u && (width % 64u) == 0u) return 64u;
+    if (width >= world * 32u && (width % 32u) == 0u) return 32u;
+    return 1u;
+}
 
 static inline uint64_t ds4_tp_layout_row_bytes(uint64_t vec, uint64_t ffn, uint32_t slot) {
     return ffn && slot % DS4_TP_GATES_PER_LAYER == DS4_TP_GATE_FFN ? ffn : vec;
@@ -172,6 +241,9 @@ enum {
 };
 int ds4_tp_batch_block_begin(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
                              uint32_t n_slots, uint32_t rows_form);
+int ds4_tp_batch_block_begin_slot_rows(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
+                                       const uint32_t *slot_rows, uint32_t n_slots,
+                                       uint32_t rows_form);
 int ds4_tp_batch_block_end(ds4_tp *tp);
 
 int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,

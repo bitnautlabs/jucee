@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
         snprintf(arch, sizeof(arch), "%.*s", (int)as.len, as.ptr);
     const bool glm = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA;
     if (!glm && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_QWEN4_EXP) {
-        fprintf(stderr, "%s: %s has its own grid program (deepseek41_graph_bytes, muse_graph_bytes)\n", argv[0], arch);
+        fprintf(stderr, "%s: %s has its own grid program (deepseek41_graph_bytes, muse_graph_bytes, ergo_graph_bytes)\n", argv[0], arch);
         return 2;
     }
     const uint32_t trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;

@@ -207,6 +207,16 @@ typedef decltype(kernel_add2_f32_impl<false>) kernel_add2_f32_t;
 template [[host_name("kernel_add2_f32")]] kernel kernel_add2_f32_t kernel_add2_f32_impl<false>;
 template [[host_name("kernel_add2_f32_rbf16")]] kernel kernel_add2_f32_t kernel_add2_f32_impl<true>;
 
+kernel void kernel_add2_bf16_f32(
+        constant ds4_metal_args_add3 &args,
+        device const ushort *a,
+        device const ushort *b,
+        device float *out,
+        uint i [[thread_position_in_grid]]) {
+    if (i >= args.n) return;
+    out[i] = as_type<float>(uint(a[i]) << 16) + as_type<float>(uint(b[i]) << 16);
+}
+
 kernel void kernel_add3_f32(
         constant ds4_metal_args_add3 &args,
         device const float *a,

@@ -125,6 +125,12 @@ static bool issues_have(const pissues *is, const char *level) {
     return false;
 }
 
+static bool issues_have_other_error(const pissues *is) {
+    for (int i = 0; i < is->n; i++)
+        if (strcmp(is->it[i].level, "error") == 0 && !is->it[i].size) return true;
+    return false;
+}
+
 static bool issues_have_text(const pissues *is, const char *text) {
     for (int i = 0; i < is->n; i++)
         if (is->it[i].text && strcmp(is->it[i].text, text) == 0) return true;
@@ -171,6 +177,8 @@ typedef struct {
     int port;
     bool self;
     double memFree, gpu, workingSet, memTotal, memUsable, ceiling, guardFree;
+    double sysWired, sysApp;
+    bool guardBalanced;
 } pnode;
 
 typedef struct {
@@ -388,6 +396,9 @@ static void build_cluster(pw *w) {
     s->memUsable = M(jv_get(host, "memoryUsableBytes"));
     s->ceiling = M(jv_get(host, "memoryCeilingBytes"));
     s->guardFree = M(jv_get(host, "memoryGuardAvailableBytes"));
+    s->sysWired = M(jv_get(host, "systemWiredBytes"));
+    s->sysApp = M(jv_get(host, "systemAppBytes"));
+    s->guardBalanced = strcmp(jv_s(jv_get(host, "memoryGuard")), "balanced") == 0;
     s->self = true;
     w->n = 1;
     const jv *list = peers_arr(w);
@@ -421,6 +432,9 @@ static void build_cluster(pw *w) {
         n->memUsable = M(jv_get(ph, "memoryUsableBytes"));
         n->ceiling = M(jv_get(ph, "memoryCeilingBytes"));
         n->guardFree = M(jv_get(ph, "memoryGuardAvailableBytes"));
+        n->sysWired = M(jv_get(ph, "systemWiredBytes"));
+        n->sysApp = M(jv_get(ph, "systemAppBytes"));
+        n->guardBalanced = strcmp(jv_s(jv_get(ph, "memoryGuard")), "balanced") == 0;
     }
 }
 
@@ -1082,6 +1096,20 @@ static double machine_ceiling(const pnode *n) {
     return wired > 0 ? fmin(total, wired) : total;
 }
 
+static double aggressive_ceiling(const pnode *n) {
+    if (!n || !n->guardBalanced) return 0;
+    const double usable = Z(n->memUsable);
+    const double wired = Z(n->sysWired);
+    if (!(usable > 0) || !(wired > 0)) return 0;
+    const double app = Z(n->sysApp);
+    const double kept = app - floor(app * 0.8);
+    const double reserve = 4.0 * GIB + kept;
+    const double room = usable > wired + reserve ? usable - wired - reserve : 0;
+    const double limit = Z(n->gpu) > 0 ? Z(n->gpu) : Z(n->workingSet);
+    const double agg = limit > 0 && limit < room ? limit : room;
+    return agg > machine_ceiling(n) ? agg : 0;
+}
+
 static double stream_metal_room(const pnode *n) {
     if (!(n->workingSet > 2 * GIB)) return 0;
     const double room = n->workingSet - 2 * GIB;
@@ -1148,13 +1176,18 @@ static int blend_leader(const pw *w) {
 static int chosen_leader_for(const pw *w, const prow *row) {
     if (w->c.blend[0]) return blend_leader(w);
     const int self = w->n ? 0 : -1;
+    const nlist plan = plan_nodes(w);
     if (!w->c.leaderPicked || !w->c.node[0]) {
         const int best = row ? best_leader_for(w, row) : best_leader(w);
-        return best >= 0 ? best : self;
+        if (best >= 0) return best;
+        if (!plan.n || nlist_has(&plan, self)) return self;
+        int v[MAXN];
+        memcpy(v, plan.idx, sizeof(int) * (size_t)plan.n);
+        stable_sort(w, v, plan.n, cmp_memfree_desc, NULL);
+        return v[0];
     }
     const int chosen = node_index(w, w->c.node);
     if (chosen < 0) return self;
-    const nlist plan = plan_nodes(w);
     if (!nlist_has(&plan, chosen)) {
         if (!plan.n) return self;
         int v[MAXN];
@@ -1414,6 +1447,20 @@ static double ds41_graph_bytes(const v41_shape *s, double ctx, int start, int en
     return floats * 4 + cacheBytes + V41_GRAPH_STRUCT + s->vocab * 4 + ds41_packed_bytes(prefillCap) + sort;
 }
 
+static double ds41_q4_bytes(double cols, double rows) {
+    return rows * fdiv(cols, 32) * 18;
+}
+
+static double ds41_dfly_q4_bytes(const v41_shape *s) {
+    const double E = s->embd, HQ = s->head * s->headDim, low = s->outGroup * s->loraO;
+    const double groupIn = fdiv(HQ, s->outGroup);
+    return ds41_q4_bytes(E, s->vocab)
+        + 2 * ds41_q4_bytes(2 * E, E) + ds41_q4_bytes(E, E)
+        + ds41_q4_bytes(2 * E, s->loraQ) + ds41_q4_bytes(s->loraQ, HQ)
+        + ds41_q4_bytes(2 * E, s->headDim) + ds41_q4_bytes(low, E)
+        + ds41_q4_bytes(groupIn, low);
+}
+
 #undef BF16
 #undef BITS
 
@@ -1474,6 +1521,77 @@ static double muse_graph_bytes(const muse_shape *s, double ctx, int start, int e
 static double muse_shared_bytes(const muse_shape *s, double ctx) {
     const double rows = fmin(fmin(MU_PREFILL_CAP, s->window), ctx);
     return muse_graph_bytes(s, ctx, 0, -1) - rows * 2.0 * s->window * 2 - s->embd * 4 - s->vocab * 4;
+}
+
+typedef struct {
+    double embd, head, headKv, headDim, ffDense, ffShared, ffExp, expert, used, vocab, window, chunk;
+    int layers, globalPeriod, leadDense;
+} ergo_shape;
+
+static bool ergo_shape_read(ergo_shape *s, const jv *sh) {
+    memset(s, 0, sizeof(*s));
+    s->embd = SK(sh, "embedding_length");
+    s->head = SK(sh, "attention.head_count");
+    s->headKv = SK(sh, "attention.head_count_kv");
+    s->headDim = SK(sh, "attention.key_length");
+    s->ffDense = SK(sh, "feed_forward_length");
+    s->ffShared = SK(sh, "expert_shared_feed_forward_length");
+    s->ffExp = SK(sh, "expert_feed_forward_length");
+    s->expert = SK(sh, "expert_count");
+    s->used = SK(sh, "expert_used_count");
+    s->vocab = SK(sh, "tokens");
+    s->window = SK(sh, "attention.sliding_window");
+    s->layers = (int)SK(sh, "block_count");
+    s->globalPeriod = (int)SK(sh, "attention.global_period");
+    if (s->globalPeriod <= 0) s->globalPeriod = 4;
+    s->leadDense = (int)SK(sh, "leading_dense_block_count");
+    if (s->leadDense <= 0) s->leadDense = 1;
+    return s->embd > 0 && s->head > 0 && s->headKv > 0 && s->headDim > 0 && s->ffDense > 0 &&
+           s->ffShared > 0 && s->ffExp > 0 && s->expert > 0 && s->used > 0 && s->vocab > 0 &&
+           s->window > 0 && s->layers > 0 && s->leadDense <= s->layers;
+}
+
+enum { ERGO_PREFILL_CAP = 2048, ERGO_MAX_PREFILL_CAP = 8192 };
+
+static double ergo_prefill_cap_for(double chunk, double ctx) {
+    double cap = chunk > 0 ? chunk : ERGO_PREFILL_CAP;
+    if (cap > ERGO_MAX_PREFILL_CAP) cap = ERGO_MAX_PREFILL_CAP;
+    if (cap > ctx) cap = ctx;
+    if (cap < 1) cap = 1;
+    return floor(cap);
+}
+
+static bool ergo_layer_is_sliding(const ergo_shape *s, int il) {
+    return s->globalPeriod > 0 && (il + 1) % s->globalPeriod != 0;
+}
+
+static double ergo_layer_kv_cap(const ergo_shape *s, int il, double ctx, double cap) {
+    if (!ergo_layer_is_sliding(s, il)) return ctx;
+    return fmin(s->window + cap, ctx);
+}
+
+static double ergo_workspace_row_floats(const ergo_shape *s) {
+    const double E = s->embd, D = s->headDim, QD = s->head * D, KD = s->headKv * D;
+    const double maxmid = fmax(s->ffDense, fmax(s->ffShared, s->ffExp));
+    return 6 * E + 3 * QD + 2 * KD + maxmid + s->used * E + 4 * s->used + s->expert + D;
+}
+
+static double ergo_cache_bytes(const ergo_shape *s, double ctx, int start, int end) {
+    const double c = fmax(1, floor(Z(ctx))), cap = ergo_prefill_cap_for(s->chunk, c);
+    const double kvDim = s->headKv * s->headDim;
+    double caches = 0;
+    for (int il = start; il <= end; il++)
+        caches += 4.0 * kvDim * ergo_layer_kv_cap(s, il, c, cap);
+    return caches;
+}
+
+static double ergo_shared_bytes(const ergo_shape *s, double ctx) {
+    const double c = fmax(1, floor(Z(ctx))), cap = ergo_prefill_cap_for(s->chunk, c);
+    return cap * ergo_workspace_row_floats(s) * 4.0;
+}
+
+static double ergo_graph_bytes(const ergo_shape *s, double ctx, int start, int end) {
+    return ergo_cache_bytes(s, ctx, start, end) + ergo_shared_bytes(s, ctx) + s->vocab * 4.0;
 }
 
 typedef struct {
@@ -1742,7 +1860,7 @@ typedef struct {
     bool routedMeasured;
     bool streamMeasured, fullGlm, narrowOff, visionOn, mtpEmbedded;
     double embed, head, resident, embedHeadOverlap, embedPayload, headPayload, payloadOverlap;
-    bool v41, muse, hy4;
+    bool v41, muse, hy4, ergo;
     double perLayer;
     cache_kind ck;
     const jv *shape;
@@ -1753,10 +1871,11 @@ typedef struct {
     v41_shape s41;
     muse_shape mu;
     hy4_shape hy;
+    ergo_shape eg;
     double visionFile, visionBytes, drafterBytes;
     double streamDrafterBytes, dsparkLayers, dsparkBlock, dsparkWindow, dsparkMarkov, dsparkTargets;
     double prefillChunk, rawCapOverride;
-    bool dspark, v41Dfly, streamGlm;
+    bool dspark, v41Dfly, ergoDspark, ergoTpFfnOff, streamGlm;
     int dsparkFirst;
     bool dsparkCapture;
     double glmDraftCap;
@@ -1802,6 +1921,7 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
     m->v41 = strcmp(arch, "deepseek41") == 0 && v41_shape_read(&m->s41, m->shape) && m->s41.layers == L;
     m->muse = strcmp(arch, "muse-spark") == 0 && muse_shape_read(&m->mu, m->shape) && m->mu.layers == L;
     m->hy4 = strcmp(arch, "hy_v4_flash") == 0 && hy4_shape_read(&m->hy, m->shape) && m->hy.layers == L;
+    m->ergo = strcmp(arch, "ergo") == 0 && ergo_shape_read(&m->eg, m->shape) && m->eg.layers == L;
     const jv *lb = jv_get(gguf, "layerBytes");
     bool every = jv_is_arr(lb) && L && jv_len(lb) == L && L <= PLAN_MAX_LAYERS;
     for (int i = 0; every && i < L; i++) every = jv_num(jv_at(lb, i), 0) > 0;
@@ -1809,8 +1929,8 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
     const jv *stream = jv_get(gguf, "layerStreamBytes"), *narrow = jv_get(gguf, "layerNarrowBytes");
     m->slotBytes = jv_get(gguf, "layerExpertSlotBytes");
     m->pageBytes = SK(gguf, "pageBytes");
-    m->expertUsed = m->v41 ? m->s41.used : SK(m->shape, "expert_used_count");
-    m->expertCount = m->v41 ? m->s41.expert : SK(gguf, "expertCount");
+    m->expertUsed = m->v41 ? m->s41.used : m->ergo ? m->eg.used : SK(m->shape, "expert_used_count");
+    m->expertCount = m->v41 ? m->s41.expert : m->ergo ? m->eg.expert : SK(gguf, "expertCount");
     m->streamEmbed = SK(gguf, "streamEmbedBytes");
     m->streamHead = SK(gguf, "streamHeadBytes");
     m->streamNextn = SK(gguf, "streamNextnBytes");
@@ -1847,7 +1967,7 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
         return;
     }
     m->perLayer = L && bytes > 0 ? bytes / L : 0;
-    m->known = m->perLayer > 0 || bounded || m->v41 || m->muse || m->hy4;
+    m->known = m->perLayer > 0 || bounded || m->v41 || m->muse || m->hy4 || m->ergo;
 }
 
 typedef enum { DRAFTER_NONE, DRAFTER_EVERY_STAGE, DRAFTER_HEAD_STAGE, DRAFTER_NO_STAGE } drafter_where;
@@ -1930,6 +2050,34 @@ static bool dflash_shape_read(smodel *m, const jv *sh) {
            m->df.targets > 0 && m->df.convGroup > 0;
 }
 
+static bool capture_ids_valid(const jv *ids, int n, int trunk);
+
+static bool ergo_dspark_shape_read(smodel *m, const jv *dg, const jv *sh) {
+    m->df.layers = SK(sh, "block_count");
+    m->df.embd = SK(sh, "embedding_length");
+    m->df.ff = SK(sh, "feed_forward_length");
+    m->df.head = SK(sh, "attention.head_count");
+    m->df.headKv = SK(sh, "attention.head_count_kv");
+    m->df.headDim = SK(sh, "attention.key_length");
+    m->df.window = SK(sh, "attention.sliding_window");
+    m->df.block = SK(sh, "block_size");
+    m->capture = SA(sh, "target_layer_ids");
+    m->df.targets = jv_len(m->capture);
+    m->dsparkMarkov = SK(sh, "markov.rank");
+    if (!(m->dsparkMarkov > 0)) m->dsparkMarkov = SK(sh, "markov_rank");
+    const double mask = jv_num(jv_get(sh, "mask_token_id"), -1);
+    return m->df.layers >= 1 && m->df.layers <= 8 && m->df.targets >= 1 && m->df.targets <= 8 &&
+        m->df.block >= 2 && m->df.block <= 15 && m->df.ff > 0 &&
+        m->df.embd == m->eg.embd && SK(sh, "target_embedding_length") == m->eg.embd &&
+        SK(sh, "vocab_size") == m->eg.vocab && SK(sh, "target_layer_count") == m->L &&
+        mask >= 0 && mask < m->eg.vocab &&
+        m->df.head > 0 && m->df.headKv > 0 && fmod(m->df.head, m->df.headKv) == 0 &&
+        m->df.headDim >= 64 && m->df.headDim <= 1024 && fmod(m->df.headDim, 64) == 0 &&
+        m->dsparkMarkov >= 4 && m->dsparkMarkov <= 512 && fmod(m->dsparkMarkov, 4) == 0 &&
+        capture_ids_valid(m->capture, (int)m->df.targets, m->L) &&
+        SK(dg, "dflashRmsEpsilon") > 0 && SK(dg, "dflashRopeBase") > 0;
+}
+
 enum { GLM_FULL_ATTENTION_ROWS = 4096, GLM53_PREFILL_CHUNK_TOKENS = 8192 };
 
 static bool hy4_workers_expert_only(const prow *row) {
@@ -2009,6 +2157,7 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
     m->mtpNoPrefix = env_value(extra, "DS4_GLM_DISABLE_MTP_SPEC_PREFIX", env, sizeof(env));
     m->mtpIndexer = env_value(extra, "DS4_GLM_MTP_DRAFT_TOPK", env, sizeof(env)) && !strcmp(env, "1");
     m->v4OneTier = env_value(extra, "DS4_TP_PREFILL_HALVES", env, sizeof(env)) && !strcmp(env, "0");
+    m->ergoTpFfnOff = !hy4_env_flag(extra, "DS4_ERGO_TP_FFN_SPLIT", true);
     double visionCache = 512 * 1048576.0;
     const char *args = jv_s(RG(row, "extraArgs"));
     if (streamed && args[0]) {
@@ -2050,6 +2199,7 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
     }
     m->hyExperts = hy4_workers_expert_only(row);
     const char *kv = jv_s(RG(row, "hy4KvF32"));
+    if (m->ergo) m->eg.chunk = Z(M(RG(row, "prefillChunk")));
     if (m->hy4) {
         m->hy.kvElem = !strcmp(kv, "on") || !strcmp(kv, "true") || !strcmp(kv, "1") ? 4 : 2;
         m->hy.chunk = Z(M(RG(row, "prefillChunk")));
@@ -2115,6 +2265,11 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
     } else if (!strcmp(arch, "deepseek4") && jv_is_true(RG(row, "dspark"))) {
         m->drafterAt = DRAFTER_HEAD_STAGE;
         m->drafterOnWorkers = true;
+    } else if (m->ergo && jv_is_true(RG(row, "dspark"))) {
+        m->drafterAt = DRAFTER_EVERY_STAGE;
+        m->drafterOnWorkers = false;
+        m->ergoDspark = !strcmp(draftArch, "dspark") && ergo_dspark_shape_read(m, dg, shape);
+        m->draftCompatible = m->ergoDspark;
     } else if (!strcmp(arch, "deepseek4") && jv_is_true(RG(row, "mtp"))) {
         m->drafterAt = DRAFTER_NO_STAGE;
         m->drafterOnWorkers = true;
@@ -2162,6 +2317,7 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
 static void stage_without_drafter(smodel *m) {
     m->drafterAt = DRAFTER_NONE;
     m->dfOn = false;
+    m->ergoDspark = false;
     m->glmDfly = false;
     m->mtpChain = false;
 }
@@ -2204,7 +2360,9 @@ static void stage_helper_companions(smodel *m, bool streamed) {
 
 static double stage_companion_bytes(const smodel *m, int from, bool tail) {
     double b = from == 0 && m->visionOn ? m->visionFile + 512 * 1048576.0 : 0;
-    if (!m->fullGlm && (m->drafterAt == DRAFTER_EVERY_STAGE || (m->drafterAt == DRAFTER_HEAD_STAGE && tail)))
+    if (!m->fullGlm && ((m->ergoDspark && from == 0) ||
+                        (!m->ergoDspark && (m->drafterAt == DRAFTER_EVERY_STAGE ||
+                                            (m->drafterAt == DRAFTER_HEAD_STAGE && tail)))))
         b += m->drafterBytes;
     return b;
 }
@@ -2215,7 +2373,9 @@ static double whole_companion_bytes(const smodel *m, bool tensor) {
     return b;
 }
 
-static bool stage_has_overhead(const smodel *m) { return m->measured && (m->v41 || m->muse || m->hy4); }
+static bool stage_has_overhead(const smodel *m) {
+    return m->measured && (m->v41 || m->muse || m->hy4 || m->ergo);
+}
 
 static double stage_weight_minimum(const smodel *m, int from, int to, bool output) {
     if (from < 0 || to < from - 1 || to >= GGUF_MAX_LAYERS) return 0;
@@ -2241,6 +2401,7 @@ static double stage_weights(const smodel *m, int from, int to, bool tail, bool c
 static double stage_overhead(const smodel *m, int from, int to, double ctx) {
     if (m->v41) return ds41_graph_bytes(&m->s41, ctx, from, to) + ds41_e4m3_bytes(&m->s41, from, to) + 2 * GIB;
     if (m->hy4) return hy4_graph_bytes(&m->hy, ctx, from, to) + 2 * GIB;
+    if (m->ergo) return ergo_graph_bytes(&m->eg, ctx, from, to) + 2 * GIB;
     return muse_graph_bytes(&m->mu, ctx, from, to) + 2 * GIB;
 }
 
@@ -2487,6 +2648,7 @@ static double stage_session_bytes(const smodel *m, int from, int to, double ctx)
     if (m->measured && m->v41) return ds41_graph_bytes(&m->s41, ctx, from, to);
     if (m->measured && m->muse) return muse_graph_bytes(&m->mu, ctx, from, to);
     if (m->measured && m->hy4) return hy4_graph_bytes(&m->hy, ctx, from, to);
+    if (m->measured && m->ergo) return ergo_graph_bytes(&m->eg, ctx, from, to);
     return stage_caches(m, from, to, ctx) + stage_buffers(m, from, to, ctx);
 }
 
@@ -2566,11 +2728,46 @@ static double muse_dflash_session(const smodel *m, double ctx) {
            4 * (fmin(cap, SPEC_WINDOW_CHUNK) * (m->mu.embd + 2 * m->mu.vocab) + m->df.block * m->df.selRank);
 }
 
+static double ergo_dspark_draft_bytes(const smodel *m, double cap, double ctx) {
+    const double F = 4, E = m->df.embd, B = m->df.block, FF = m->df.ff, V = m->eg.vocab;
+    const double kv = m->df.headKv * m->df.headDim, attn = m->df.head * m->df.headDim;
+    const double win = m->df.window > 0 ? m->df.window : 4096;
+    const double ring = fmin(fmax(1, floor(Z(ctx))), win);
+    const double n_partial = ceil(V / 64.0);
+    const bool flash = m->df.headDim == 64 || m->df.headDim == 128;
+    const double ring_elem = flash ? 2.0 : F;
+    double b = cap * m->df.targets * m->eg.embd * F + 2 * m->df.layers * ring * kv * ring_elem;
+    b += 2 * cap * E * F + 2 * cap * kv * F + B * 4 + 2 * B * E * F;
+    b += 2 * B * attn * F + 2 * B * kv * F + B * E * F + 3 * B * FF * F;
+    if (!flash) b += B * m->df.head * (ring + B) * F;
+    return b + B * V * F + 4096.0 + n_partial * 2 * F + E * F;
+}
+
+static double ergo_dspark_session(const smodel *m, int from, int to, double ctx,
+                                  bool pipeline, bool owns, bool tail) {
+    if (!m->ergoDspark) return 0;
+    const double c = fmax(1, floor(Z(ctx)));
+    const double cap = ergo_prefill_cap_for(m->eg.chunk, c);
+    const double rows = fmin(cap, SPEC_WINDOW_CHUNK);
+    if (!owns) {
+        if (!pipeline) return 0;
+        int layers = 0;
+        for (int i = 0; i < jv_len(m->capture); i++) {
+            const double at = SAT(m->capture, i);
+            layers += at >= from && at <= to;
+        }
+        return 4.0 * cap * layers * m->eg.embd + (tail && rows >= 2 ? 4.0 * rows * m->eg.vocab : 0);
+    }
+    return ergo_dspark_draft_bytes(m, cap, c) +
+           (!pipeline && rows >= 2 ? 8.0 * rows * m->eg.vocab
+                                   : (tail && rows >= 2 ? 4.0 * rows * m->eg.vocab : 0));
+}
+
 static bool stream_drafter_owns(const smodel *m, bool pipeline, bool tensor, bool lead, bool tail) {
     if (m->drafterAt == DRAFTER_NONE || (m->fullGlm && (pipeline || tensor))) return false;
     if (pipeline && m->dspark) return tail;
     if (m->drafterAt == DRAFTER_NO_STAGE) return false;
-    if (pipeline && (m->muse || m->streamGlm)) return lead;
+    if (pipeline && (m->muse || m->streamGlm || m->ergo)) return lead;
     return !tensor || lead;
 }
 
@@ -2586,6 +2783,7 @@ static double v4_raw_cap(const smodel *m, double ctx, double prefill) {
 }
 
 static double stream_drafter_session(const smodel *m, int from, int to, double ctx, bool pipeline, bool owns) {
+    if (m->ergoDspark) return ergo_dspark_session(m, from, to, ctx, pipeline, owns, to == m->L - 1);
     if (m->dspark && owns) {
         const double B = m->dsparkBlock;
         if (m->v41) {
@@ -2717,11 +2915,17 @@ static double v4_stream_session(const smodel *m, int from, int to, double ctx,
 static double stream_tp_transport_bytes(const smodel *m, int world, bool lead) {
     if (world <= 1) return 0;
     const double layers = m->layersAll > m->L ? m->layersAll : m->L;
-    const double embd = m->v41 ? m->s41.embd : m->muse ? m->mu.embd : m->embd;
+    const double embd = m->v41 ? m->s41.embd : m->muse ? m->mu.embd : m->ergo ? m->eg.embd : m->embd;
     if (!(layers > 0 && embd > 0)) return 0;
+    const double inRegions = (lead || (world > 2 && world <= 8)) ? (world - 1) : 1;
+    if (m->ergo) {
+        const bool ffn = !m->ergoTpFfnOff && m->eg.ffDense >= world && m->eg.ffShared >= world;
+        const uint64_t ffn_row = ffn ? 2ull * (uint64_t)m->eg.embd * sizeof(float) : 0u;
+        return ds4_tp_slab_layout_bytes((uint32_t)layers, (uint32_t)m->eg.embd, ffn_row, (uint32_t)inRegions) +
+               (uint64_t)m->eg.embd * sizeof(float);
+    }
     const double vec = embd * 4;
     const double slots = layers * 3;
-    const double inRegions = (lead || (world > 2 && world <= 8)) ? (world - 1) : 1;
     const double slab = slots * vec + inRegions * slots * vec +
                         slots * 8 + inRegions * slots * 8 +
                         16 + slots * 4 +
@@ -2738,7 +2942,7 @@ static streamcost stream_rank_cost(const smodel *m, int from, int to, double ctx
     const bool owns = !helper && stream_drafter_owns(m, pipeline, tensor, lead, tail);
     const bool mtp = !helper && m->mtpEmbedded && !pipeline && (!tensor || !m->fullGlm);
     const bool output = !helper && (!pipeline || lead || tail);
-    const bool token = from == 0 || (pipeline && owns && m->dspark);
+    const bool token = !m->ergo && (from == 0 || (pipeline && owns && m->dspark));
     c.weights = stream_weight_bytes(m, from, to, token, output, !helper && !pipeline && m->streamGlm);
     c.draft = owns ? m->streamDrafterBytes : 0;
     c.draftSession = helper ? 0 : mtp ? streamed_mtp_session(m, from, to, ctx)
@@ -2766,6 +2970,15 @@ static streamcost stream_rank_cost(const smodel *m, int from, int to, double ctx
         c.first = muse_graph_bytes(&m->mu, ctx, from, to) + 8 * m->mu.vocab + 4 * (cap * m->mu.used + m->mu.expert);
         if (tensor) c.first += (world + 1) * fmax(m->mu.latent * 8, m->mu.embd * 4) * cap;
         if (!helper) shared = muse_shared_bytes(&m->mu, ctx);
+    } else if (m->ergo) {
+        const double cap = ergo_prefill_cap_for(m->eg.chunk, ctx);
+        const bool ffn = !m->ergoTpFfnOff && m->eg.ffDense >= world && m->eg.ffShared >= world;
+        c.minSlots = fmin(m->expertCount, m->expertUsed);
+        c.familyFixed = c.weights + c.draft + reserve + c.minSlots * stride + 2 * GIB + 1
+            + (tensor ? stream_tp_transport_bytes(m, world, lead) : 0);
+        c.first = ergo_graph_bytes(&m->eg, ctx, from, to) + 8 * m->eg.vocab;
+        if (tensor) c.first += (world > 2 ? (double)world : 2.0) * (ffn ? 2.0 : 1.0) * m->eg.embd * 4.0 * cap;
+        if (!helper) shared = ergo_shared_bytes(&m->eg, ctx);
     } else if (m->v41) {
         const double derived = m->narrowOff ? 0 : ds41_e4m3_bytes(&m->s41, from, to);
         c.minSlots = 1;
@@ -2788,7 +3001,7 @@ static streamcost stream_rank_cost(const smodel *m, int from, int to, double ctx
     }
     c.fixed += c.minSlots * stride;
     if (m->steering) c.first += 4 * (m->layersAll > m->L ? m->layersAll : m->L) *
-        (m->v41 ? m->s41.embd : m->embd);
+        (m->v41 ? m->s41.embd : m->ergo ? m->eg.embd : m->embd);
     c.first += c.draftSession;
     c.each = fmax(0, c.first - shared);
     return c;
@@ -2809,7 +3022,7 @@ static double stream_stage_minimum(const smodel *m, const pnode *n, int from, in
 
 static const char *stream_model_refusal(const smodel *m, bool pipeline, bool tensor) {
     if (!m->streamMeasured || !m->routedMeasured || !(m->expertCount > 0) || !(m->expertUsed > 0) ||
-        !(m->muse || m->v41 || m->ck != CACHE_LAW) ||
+        !(m->muse || m->v41 || m->ergo || m->ck != CACHE_LAW) ||
         (m->ck == CACHE_V4 && (m->swa <= 0 || jv_len(m->ratios) < m->L ||
          !(m->embd > 0 && m->idx > 0 && SK(m->shape, "vocab_size") > 0 &&
            SK(m->shape, "hyper_connection.count") > 0 && SK(m->shape, "attention.head_count") > 0 &&
@@ -2875,9 +3088,30 @@ static double glm_dfly_stage_bytes(const glm_shape *g, int from, int to, bool ta
     return b;
 }
 
+static double ds41_spec_session_bytes(const smodel *m, bool dflyHere) {
+    const v41_shape *s = &m->s41;
+    const double R = V41_STREAM_BATCH_ROWS, F = 4;
+    const double dspark = R * (46 * s->headDim + s->vocab + 1) * F;
+    if (!dflyHere) return dspark;
+    const double B = m->dsparkBlock >= 2 && m->dsparkBlock <= V41_STREAM_BATCH_ROWS ? m->dsparkBlock : 6;
+    const double ctxMax = 128 + s->topk;
+    const double dfly = R * s->embd * F
+        + V41_DSPARK_TARGETS * R * s->topk * 4
+        + ctxMax * s->headDim * 2
+        + B * s->headDim * F + B * s->embd * F
+        + (8 * s->embd + s->loraQ + 2 * s->head * s->headDim + s->outGroup * s->loraO + s->head + s->vocab) * F
+        + 2 * B * 4 + 16 + fdiv(s->vocab + 4095, 4096) * 16
+        + B * V41_GRAPH_STRUCT;
+    return dspark + dfly;
+}
+
 static double stage_session_extra_bytes(const smodel *m, double ctx, int world, bool drafts, bool first) {
     const double c = floor(Z(ctx));
     if (c > 0 && drafts && m->dfOn && m->muse) return muse_dflash_session(m, c);
+    if (c > 0 && drafts && m->measured && m->v41 && m->v41Dfly)
+        return ds41_spec_session_bytes(m, true) + (first ? ds41_dfly_q4_bytes(&m->s41) : 0);
+    if (c > 0 && drafts && m->ergoDspark)
+        return ergo_dspark_session(m, 0, m->L - 1, c, false, true, true) + (first && world >= 2 ? m->drafterBytes : 0);
     if (m->measured && m->hy4)
         return (c > 0 && first ? hy4_tp_bytes(&m->hy, c, world, m->hyExperts) : 0) +
                (c > 0 && drafts && m->dfOn ? hy4_dfly_bytes(&m->hy, c, 0, m->L - 1) : 0);
@@ -2897,7 +3131,11 @@ static double stage_more_session_bytes(const smodel *m, int from, int to, double
         return stage_session_bytes(m, from, to, ctx) - (helper ? 0 : muse_shared_bytes(&m->mu, ctx)) +
                (pipeline && m->dfOn ? muse_dflash_session(m, ctx) : 0);
     if (m->measured && m->v41)
-        return stage_session_bytes(m, from, to, ctx) - (helper ? 0 : ds41_shared_bytes(&m->s41, ctx, to));
+        return stage_session_bytes(m, from, to, ctx) - (helper ? 0 : ds41_shared_bytes(&m->s41, ctx, to)) +
+               (pipeline && m->v41Dfly ? ds41_spec_session_bytes(m, to == m->L - 1) : 0);
+    if (m->measured && m->ergo)
+        return stage_session_bytes(m, from, to, ctx) - (helper ? 0 : ergo_shared_bytes(&m->eg, ctx)) +
+               (pipeline && m->ergoDspark ? ergo_dspark_session(m, from, to, ctx, true, from == 0, to == m->L - 1) : 0);
     return stage_session_bytes(m, from, to, ctx) - stage_shared_workspace(m, ctx, helper);
 }
 
@@ -2920,6 +3158,8 @@ static double stage_fixed_bytes(const smodel *m, int from, int to, double ctx, b
     if (stage_has_overhead(m))
         return stage_overhead(m, from, to, ctx) + fmax(0, more +
                (m->muse && m->dfOn ? muse_dflash_session(m, ctx) : 0) +
+               (m->v41 && m->v41Dfly ? ds41_spec_session_bytes(m, tail) + (tail ? ds41_dfly_q4_bytes(&m->s41) : 0) : 0) +
+               (m->ergo && m->ergoDspark ? ergo_dspark_session(m, from, to, ctx, true, from == 0, tail) : 0) +
                (m->hy4 && m->dfOn ? hy4_dfly_bytes(&m->hy, ctx, from, to) : 0));
     const double drafter = m->glm.flash && m->glmDfly
         ? glm_dfly_stage_bytes(&m->glm, from, to, tail, tail)
@@ -3148,7 +3388,23 @@ static double plan_session_bytes(const pw *w, const prow *row, double bytes, dou
 static double plan_tensor_worker_bytes(const pw *w, const prow *row, double bytes, double ctx, int world,
                                        double leader) {
     const int blocks = (int)row_blocks(row);
-    if (!row || blocks < 1 || strcmp(row_arch(row), "hy_v4_flash")) return leader;
+    if (!row || blocks < 1) return leader;
+    const char *arch = row_arch(row);
+    if (!strcmp(arch, "deepseek41")) {
+        smodel *model = malloc(sizeof(*model));
+        if (!model) return leader;
+        stage_model(model, bytes, blocks, row->gguf);
+        stage_companions(model, w, row, false);
+        double each = leader;
+        if (model->measured && model->v41 && model->v41Dfly && floor(Z(ctx)) > 0) {
+            const double leadOnly = (ds41_spec_session_bytes(model, true) - ds41_spec_session_bytes(model, false)) +
+                                    ds41_dfly_q4_bytes(&model->s41);
+            each = fmax(0.0, leader - leadOnly);
+        }
+        free(model);
+        return each;
+    }
+    if (strcmp(arch, "hy_v4_flash")) return leader;
     smodel *model = malloc(sizeof(*model));
     if (!model) return leader;
     stage_model(model, bytes, blocks, row->gguf);
@@ -3171,7 +3427,19 @@ static double plan_tensor_worker_bytes(const pw *w, const prow *row, double byte
 }
 
 static double plan_tensor_transport_bytes(const prow *row, int world) {
-    if (world < 2 || world > 8 || strcmp(row_arch(row), "hy_v4_flash")) return 0;
+    if (world < 2 || world > 8 || !row) return 0;
+    const char *arch = row_arch(row);
+    if (!strcmp(arch, "ergo")) {
+        ergo_shape eg;
+        if (!ergo_shape_read(&eg, jv_get(row->gguf, "shape"))) return 0;
+        const char *env = jv_str(RG(row, "extraEnv"));
+        const bool ffn = hy4_env_flag(env, "DS4_ERGO_TP_FFN_SPLIT", true) &&
+            eg.ffDense >= world && eg.ffShared >= world;
+        const uint64_t ffn_row = ffn ? 2ull * (uint64_t)eg.embd * sizeof(float) : 0u;
+        return ds4_tp_slab_layout_bytes((uint32_t)eg.layers, (uint32_t)eg.embd, ffn_row, (uint32_t)world - 1) +
+               (uint64_t)eg.embd * sizeof(float);
+    }
+    if (strcmp(arch, "hy_v4_flash")) return 0;
     const jv *sh = jv_get(row->gguf, "shape");
     const double layers = SK(sh, "block_count"), embd = SK(sh, "embedding_length"), ff = SK(sh, "expert_feed_forward_length");
     if (!(layers >= 1 && layers <= UINT32_MAX / DS4_TP_GATES_PER_LAYER &&
@@ -3207,12 +3475,14 @@ static const char *tp_switch_family(const prow *r) {
     if (!strcmp(arch, "qwen4exp")) return "qwen";
     if (!strcmp(arch, "deepseek4")) return "v4";
     if (!strcmp(arch, "muse-spark")) return "muse";
+    if (!strcmp(arch, "ergo")) return "ergo";
     return NULL;
 }
 
 static double plan_kv_cache_bytes(const pw *w, const prow *model, const char *mode, const char *leaderId) {
     const char *arch = row_arch(model);
-    const char *family = strcmp(arch, "deepseek41") == 0 ? "v41" : tp_switch_family(model);
+    const char *family = strcmp(arch, "deepseek41") == 0 ? "v41"
+                       : strcmp(arch, "hy_v4_flash") == 0 ? "hy4" : tp_switch_family(model);
     const bool keeps = (!strcmp(mode, "pipeline") || !strcmp(mode, "tensor")) && family != NULL;
     return keeps && leaderId ? machine_kv_mem_bytes(w, leaderId) : 0;
 }
@@ -3522,6 +3792,17 @@ static psplit do_split(const splitctx *s, const int *order, int n, bool recover)
     psplit out = s->cuts ? slice_split_at_cuts(s, order, n) : slice_split(s, order, n);
     if (!out.fit) return out;
     if (recover && !s->cuts && ss_find_fit(s, order, n, false, &out.slices)) { out.fit = 0; return out; }
+    if (recover && !s->cuts && !s->streamed) {
+        const psplit balanced = slice_split_at_cuts(s, order, n);
+        if (balanced.slices.ok && ss_keeps_candidate(s, order, n, &balanced.slices)) {
+            out = balanced;
+            if (out.fit) {
+                out.fit = 1;
+                out.slices.estimatedOver = true;
+            }
+            return out;
+        }
+    }
     if (ss_keeps_candidate(s, order, n, &out.slices) || (recover && ss_find_fit(s, order, n, true, &out.slices))) {
         out.fit = 1;
         out.slices.estimatedOver = true;
@@ -3858,6 +4139,8 @@ typedef struct {
     int nranks;
     bool has_shares;
     double shares[MAXN];
+    bool has_dense;
+    double dense[MAXN];
     bool has_prefill;
     double prefill[MAXN];
     bool has_windows;
@@ -3929,6 +4212,16 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
         t.every = jv_truthy(jv_get(sh, "every"));
         t.needBytes = M(jv_get(sh, "needBytes"));
         t.roomBytes = M(jv_get(sh, "roomBytes"));
+        const jv *sp = jv_get(sh, "split");
+        if (jv_is_arr(sp) && jv_len(sp) == t.nranks) {
+            t.has_shares = true;
+            for (int k = 0; k < t.nranks; k++) { t.shares[k] = jv_num(jv_at(sp, k), 0); t.total += t.shares[k]; }
+            const jv *ds = jv_get(sh, "dense");
+            if (jv_is_arr(ds) && jv_len(ds) == t.nranks) {
+                t.has_dense = true;
+                for (int k = 0; k < t.nranks; k++) t.dense[k] = jv_num(jv_at(ds, k), 0);
+            }
+        }
         return t;
     }
     const jv *shares = jv_get(v, "shares");
@@ -3944,6 +4237,11 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
     t.ok = true;
     t.has_shares = true;
     for (int k = 0; k < t.nranks; k++) { t.shares[k] = jv_num(jv_at(shares, k), 0); t.total += t.shares[k]; }
+    const jv *ds = jv_get(v, "denseShares");
+    if (jv_is_arr(ds) && jv_len(ds) == t.nranks) {
+        t.has_dense = true;
+        for (int k = 0; k < t.nranks; k++) t.dense[k] = jv_num(jv_at(ds, k), 0);
+    }
     const jv *pf = jv_get(v, "prefillShares");
     if (jv_is_arr(pf) && jv_len(pf) == t.nranks) {
         t.has_prefill = true;
@@ -3980,6 +4278,174 @@ static double tensor_node_bytes(double bytes, double expertBytes, int nnodes, co
     }
     if (!any || expert <= 0 || expert >= bytes || !total) return tensor_share_bytes(bytes, expertBytes, nnodes);
     return (bytes - expert) + expert * mine / total;
+}
+
+static bool ergo_setting_switch(const jv *v, const char *env, const char *name, bool def) {
+    if (jv_is_str(v)) {
+        const char *s = jv_s(v);
+        if (!strcmp(s, "on") || !strcmp(s, "true") || !strcmp(s, "1")) return true;
+        if (!strcmp(s, "off") || !strcmp(s, "false") || !strcmp(s, "0")) return false;
+    } else if (jv_is_true(v)) {
+        return true;
+    } else if (jv_is_false(v)) {
+        return false;
+    }
+    return hy4_env_flag(env, name, def);
+}
+
+static bool ergo_tp_switches(const prow *row, const ergo_shape *eg, int world,
+                             bool *attn, bool *ffn, bool *vocab, bool *worker_head) {
+    if (!row || !eg || world < 2 || world > (int)DS4_TP_SHARE_SLOTS) return false;
+    const char *env = jv_str(RG(row, "extraEnv"));
+    *attn = ergo_setting_switch(RG(row, "tpAttnSplit"), env, "DS4_ERGO_TP_ATTN_SPLIT", true) &&
+        (double)world <= eg->headKv;
+    *ffn = hy4_env_flag(env, "DS4_ERGO_TP_FFN_SPLIT", true) && eg->ffDense >= world && eg->ffShared >= world;
+    *vocab = ergo_setting_switch(RG(row, "tpVocabSplit"), env, "DS4_ERGO_TP_VOCAB_SPLIT", false);
+    *worker_head = hy4_env_flag(env, "DS4_TP_WORKER_HEAD", false);
+    return true;
+}
+
+static void ergo_tp_share_arrays(const tsplit *t, int world,
+                                 uint32_t exp_sh[DS4_TP_SHARE_SLOTS], const uint32_t **exp_ptr,
+                                 uint32_t dense_sh[DS4_TP_SHARE_SLOTS], const uint32_t **dense_ptr) {
+    *exp_ptr = NULL;
+    *dense_ptr = NULL;
+    if (!t || !t->ok || t->nranks != world || world < 2 || world > (int)DS4_TP_SHARE_SLOTS) return;
+    if (t->has_shares && t->total > 0) {
+        for (int r = 0; r < world; r++) exp_sh[r] = (uint32_t)fmax(0.0, jround(t->shares[r]));
+        *exp_ptr = exp_sh;
+    }
+    if (t->has_dense) {
+        bool ok = true;
+        for (int r = 0; r < world; r++) {
+            dense_sh[r] = (uint32_t)fmax(0.0, jround(t->dense[r]));
+            if (!dense_sh[r]) ok = false;
+        }
+        if (ok) *dense_ptr = dense_sh;
+    }
+}
+
+static double ergo_tensor_node_bytes(const prow *row, double bytes, double expertBytes,
+                                     int world, const tsplit *t, int idx, int lead) {
+    ergo_shape eg;
+    if (!row || strcmp(row_arch(row), "ergo") != 0 || world < 2 || world > (int)DS4_TP_SHARE_SLOTS ||
+        !ergo_shape_read(&eg, jv_get(row->gguf, "shape")))
+        return tensor_node_bytes(bytes, expertBytes, world, t, idx);
+    const double expert = Z(expertBytes);
+    if (expert <= 0 || expert >= bytes) return tensor_node_bytes(bytes, expertBytes, world, t, idx);
+    bool attn_on = false, ffn_on = false, vocab_on = false, worker_head = false;
+    ergo_tp_switches(row, &eg, world, &attn_on, &ffn_on, &vocab_on, &worker_head);
+    uint32_t exp_sh[DS4_TP_SHARE_SLOTS] = {0}, dense_sh[DS4_TP_SHARE_SLOTS] = {0};
+    const uint32_t *exp_ptr = NULL, *dense_ptr = NULL;
+    ergo_tp_share_arrays(t, world, exp_sh, &exp_ptr, dense_sh, &dense_ptr);
+    const uint32_t *dsh = dense_ptr ? dense_ptr : exp_ptr;
+    const double E = eg.embd, D = eg.headDim, H = eg.head, HK = eg.headKv;
+    const double attn_bytes = (double)eg.layers * E * (2.0 * H + 2.0 * HK) * D * 2.0;
+    const double ffn_dense_bytes = (double)eg.leadDense * 2.0 * E * eg.ffDense * 2.0;
+    const double ffn_shared_bytes = (double)(eg.layers - eg.leadDense) * 2.0 * E * eg.ffShared * 2.0;
+    const double head_bytes = E * eg.vocab * 2.0;
+    const double accounted = expert + attn_bytes + ffn_dense_bytes + ffn_shared_bytes + head_bytes;
+    const double replicated = bytes > accounted ? bytes - accounted : 0.0;
+    double total = 0.0;
+    bool matched = false;
+    for (int r = 0; r < world; r++) {
+        const bool mine = (t && t->nranks == world) ? t->ranks[r] == idx : (r == 0 ? idx == lead : r == 1 && idx != lead);
+        if (!mine) continue;
+        matched = true;
+        uint32_t kv0 = 0u, nkv = (uint32_t)HK;
+        if (attn_on) ds4_tp_dense_split_every_inline(dsh, (uint32_t)r, (uint32_t)world, (uint32_t)HK, 1u, &kv0, &nkv);
+        uint32_t dc0 = 0u, dnc = (uint32_t)eg.ffDense, sc0 = 0u, snc = (uint32_t)eg.ffShared;
+        if (ffn_on) {
+            ds4_tp_dense_split_every_inline(dsh, (uint32_t)r, (uint32_t)world, (uint32_t)eg.ffDense,
+                                            ds4_ergo_tp_ffn_align_inline((uint32_t)eg.ffDense, (uint32_t)world), &dc0, &dnc);
+            ds4_tp_dense_split_every_inline(dsh, (uint32_t)r, (uint32_t)world, (uint32_t)eg.ffShared,
+                                            ds4_ergo_tp_ffn_align_inline((uint32_t)eg.ffShared, (uint32_t)world), &sc0, &snc);
+        }
+        uint32_t v0 = 0u, nv = (uint32_t)eg.vocab;
+        if (vocab_on && r != 0 && !worker_head)
+            ds4_tp_dense_range_inline(dense_ptr, (uint32_t)r, (uint32_t)world, (uint32_t)eg.vocab, 32u, &v0, &nv);
+        const double exp_frac = exp_ptr ? t->shares[r] / t->total : 1.0 / (double)world;
+        total += replicated + expert * exp_frac;
+        total += attn_on ? attn_bytes * (double)nkv / HK : attn_bytes;
+        total += ffn_on ? ffn_dense_bytes * (double)dnc / eg.ffDense + ffn_shared_bytes * (double)snc / eg.ffShared
+                        : ffn_dense_bytes + ffn_shared_bytes;
+        if (r == 0 || worker_head) total += head_bytes;
+        else if (vocab_on) total += head_bytes * (double)nv / eg.vocab;
+    }
+    return matched ? total : tensor_node_bytes(bytes, expertBytes, world, t, idx);
+}
+
+static double plan_tensor_rank_bytes(const pw *w, const prow *row, double bytes, double ctx,
+                                     int world, const tsplit *t, int idx, int lead,
+                                     double leader_default, double worker_default) {
+    if (!row || strcmp(row_arch(row), "ergo") != 0 || world < 2 || world > (int)DS4_TP_SHARE_SLOTS)
+        return idx == lead ? leader_default : worker_default;
+    const int blocks = (int)row_blocks(row);
+    if (blocks < 1) return idx == lead ? leader_default : worker_default;
+    smodel *model = malloc(sizeof(*model));
+    if (!model) return idx == lead ? leader_default : worker_default;
+    stage_model(model, bytes, blocks, row->gguf);
+    stage_companions(model, w, row, false);
+    const double c = fmax(1.0, floor(Z(ctx)));
+    double out = idx == lead ? leader_default : worker_default;
+    if (model->measured && model->ergo) {
+        bool attn_on = false, ffn_on = false, vocab_on = false, worker_head = false;
+        ergo_tp_switches(row, &model->eg, world, &attn_on, &ffn_on, &vocab_on, &worker_head);
+        uint32_t exp_sh[DS4_TP_SHARE_SLOTS] = {0}, dense_sh[DS4_TP_SHARE_SLOTS] = {0};
+        const uint32_t *exp_ptr = NULL, *dense_ptr = NULL;
+        ergo_tp_share_arrays(t, world, exp_sh, &exp_ptr, dense_sh, &dense_ptr);
+        const uint32_t *dsh = dense_ptr ? dense_ptr : exp_ptr;
+        const double cap = ergo_prefill_cap_for(model->eg.chunk, c);
+        const double kv_full = ergo_cache_bytes(&model->eg, c, 0, model->L - 1);
+        const double ws = ergo_shared_bytes(&model->eg, c) + model->eg.vocab * 4.0;
+        const double bounce_one = (ffn_on ? 2.0 : 1.0) * cap * model->eg.embd * 4.0;
+        const double bounce = (world > 2 ? (double)world : 2.0) * bounce_one;
+        const double dspark = model->ergoDspark
+            ? model->drafterBytes + ergo_dspark_session(model, 0, model->L - 1, c, false, true, true) : 0.0;
+        const double vision = model->visionOn ? model->visionFile + 512.0 * 1048576.0 : 0.0;
+        double sum = 0.0;
+        bool matched = false;
+        for (int r = 0; r < world; r++) {
+            const bool mine = (t && t->nranks == world) ? t->ranks[r] == idx : (r == 0 ? idx == lead : r == 1 && idx != lead);
+            if (!mine) continue;
+            matched = true;
+            uint32_t kv0 = 0u, nkv = (uint32_t)model->eg.headKv;
+            if (attn_on)
+                ds4_tp_dense_split_every_inline(dsh, (uint32_t)r, (uint32_t)world, (uint32_t)model->eg.headKv, 1u, &kv0, &nkv);
+            sum += kv_full * (attn_on ? (double)nkv / model->eg.headKv : 1.0) + ws + bounce;
+            if (r == 0) sum += dspark + vision;
+        }
+        if (matched) out = sum;
+    }
+    free(model);
+    return out;
+}
+
+static double ergo_tensor_more_session_bytes(const prow *row, const smodel *m, double ctx,
+                                             int world, const tsplit *t, int idx, int lead) {
+    const double c = fmax(1.0, floor(Z(ctx)));
+    bool attn_on = false, ffn_on = false, vocab_on = false, worker_head = false;
+    ergo_tp_switches(row, &m->eg, world, &attn_on, &ffn_on, &vocab_on, &worker_head);
+    uint32_t exp_sh[DS4_TP_SHARE_SLOTS] = {0}, dense_sh[DS4_TP_SHARE_SLOTS] = {0};
+    const uint32_t *exp_ptr = NULL, *dense_ptr = NULL;
+    ergo_tp_share_arrays(t, world, exp_sh, &exp_ptr, dense_sh, &dense_ptr);
+    const uint32_t *dsh = dense_ptr ? dense_ptr : exp_ptr;
+    const double cap = ergo_prefill_cap_for(m->eg.chunk, c);
+    const double kv_full = ergo_cache_bytes(&m->eg, c, 0, m->L - 1);
+    const double bounce_one = (ffn_on ? 2.0 : 1.0) * cap * m->eg.embd * 4.0;
+    const double bounce = (world > 2 ? (double)world : 2.0) * bounce_one;
+    const double dspark_sess = m->ergoDspark ? ergo_dspark_session(m, 0, m->L - 1, c, false, true, true) : 0.0;
+    double sum = 0.0;
+    for (int r = 0; r < world; r++) {
+        const bool mine = (t && t->nranks == world) ? t->ranks[r] == idx : (r == 0 ? idx == lead : r == 1 && idx != lead);
+        if (!mine) continue;
+        uint32_t kv0 = 0u, nkv = (uint32_t)m->eg.headKv;
+        if (attn_on)
+            ds4_tp_dense_split_every_inline(dsh, (uint32_t)r, (uint32_t)world, (uint32_t)m->eg.headKv, 1u, &kv0, &nkv);
+        sum += kv_full * (attn_on ? (double)nkv / m->eg.headKv : 1.0) + m->eg.vocab * 4.0 + bounce;
+        if (r == 0) sum += dspark_sess;
+    }
+    return sum;
 }
 
 static const char *where_word(const pnode *n) {
@@ -4125,24 +4591,28 @@ static psender weights_sender(pw *w, const prow *row, int lead) {
         s.port = n->port;
         return s;
     }
-    const jv *h = RG(row, "holders");
-    for (int i = 0; i < jv_len(h); i++) {
-        const char *id = jv_str(jv_get(jv_at(h, i), "nodeId"));
-        if (!id || !id[0]) continue;
-        if (w->has_self && strcmp(id, w->self_id) == 0) continue;
-        const jv *p = peer_for_node(w, id);
-        if (!p) continue;
-        const char *host = jv_str(jv_get(p, "host"));
-        const double port = Z(M(jv_get(p, "port")));
-        if (!host || !host[0] || !port) continue;
-        s.ok = true;
-        scpy(s.id, sizeof(s.id), id);
-        label_of(w, id, s.name, sizeof(s.name));
-        scpy(s.host, sizeof(s.host), host);
-        s.port = (int)port;
-        return s;
+    if (!w->failover_why) {
+        const jv *h = RG(row, "holders");
+        for (int i = 0; i < jv_len(h); i++) {
+            const char *id = jv_str(jv_get(jv_at(h, i), "nodeId"));
+            if (!id || !id[0]) continue;
+            if (w->has_self && strcmp(id, w->self_id) == 0) continue;
+            const jv *p = peer_for_node(w, id);
+            if (!p) continue;
+            const char *host = jv_str(jv_get(p, "host"));
+            const double port = Z(M(jv_get(p, "port")));
+            if (!host || !host[0] || !port) continue;
+            s.ok = true;
+            scpy(s.id, sizeof(s.id), id);
+            label_of(w, id, s.name, sizeof(s.name));
+            scpy(s.host, sizeof(s.host), host);
+            s.port = (int)port;
+            return s;
+        }
     }
-    if (w->n > 0 && w->nodes[0].self && lead != 0 && !leader_lacks_weights(w, row, &w->nodes[0])) {
+    if (w->n > 0 && w->nodes[0].self && lead != 0 &&
+        (!w->failover_why || nlist_has(&plan, 0)) &&
+        !leader_lacks_weights(w, row, &w->nodes[0])) {
         const int port = self_sender_port(w);
         if (port > 0) {
             s.ok = true;
@@ -4280,15 +4750,18 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
         const double transport = plan_tensor_transport_bytes(srow, nodes.n);
         for (int i = 0; i < nodes.n && first < 0; i++) {
             const pnode *n = &w->nodes[nodes.idx[i]];
-            const double need = tensor_node_bytes(bytes, expertBytes, nodes.n, &split, nodes.idx[i]);
-            const double held = (nodes.idx[i] == lead ? buffers : workerBuffers) + transport;
+            const double need = ergo_tensor_node_bytes(srow, bytes, expertBytes, nodes.n, &split, nodes.idx[i], lead);
+            const double held = plan_tensor_rank_bytes(w, srow, bytes, ctxTok, nodes.n, &split,
+                                                       nodes.idx[i], lead, buffers, workerBuffers) + transport;
             if (machine_ceiling(n) > 0 && need + held > machine_ceiling(n)) first = nodes.idx[i];
         }
         if (first < 0) return;
         const pnode *s0 = &w->nodes[first];
-        const double room = fmax(0, machine_ceiling(s0) - (first == lead ? buffers : workerBuffers) - transport);
+        const double firstHeld = plan_tensor_rank_bytes(w, srow, bytes, ctxTok, nodes.n, &split,
+                                                        first, lead, buffers, workerBuffers) + transport;
+        const double room = fmax(0, machine_ceiling(s0) - firstHeld);
         wired_cap_tail(s0, room, &cap);
-        tx_catf(t, "Tensor needs %s", FB(tensor_node_bytes(bytes, expertBytes, nodes.n, &split, first)));
+        tx_catf(t, "Tensor needs %s", FB(ergo_tensor_node_bytes(srow, bytes, expertBytes, nodes.n, &split, first, lead)));
         if (split.ok && split.has_shares) tx_catf(t, " on %s. ", where_word(s0));
         else tx_cat(t, " on every machine. ");
         tx_catf(t, "%s can hold %s%s", Where_word(s0), FB(room), cap.s[0] ? cap.s : ".");
@@ -4489,6 +4962,265 @@ static const pper *per_get(const pplan *p, const char *id) {
     return NULL;
 }
 
+static void aggressive_guard_say(const pw *w, const int *idx, int count, pissues *is) {
+    if (!count) return;
+    ptext t = { "" };
+    tx_cat(&t, "Turning on Aggressive memory guard in Engine settings on ");
+    for (int i = 0; i < count; i++) {
+        if (i > 0) {
+            if (count == 2) tx_cat(&t, " and ");
+            else if (i == count - 1) tx_cat(&t, ", and ");
+            else tx_cat(&t, ", ");
+        }
+        tx_cat(&t, where_word(&w->nodes[idx[i]]));
+    }
+    tx_cat(&t, " would free enough memory to fit in RAM.");
+    if (!issues_have_text(is, t.s)) issue_add(is, "info", t.s, false, false, false);
+}
+
+static void single_aggressive_hint(const pw *w, int where, double bytes, double buffers, pissues *is) {
+    if (w->failover_why || issues_have_other_error(is)) return;
+    const double agg = aggressive_ceiling(&w->nodes[where]);
+    if (agg > 0 && bytes + buffers <= agg) aggressive_guard_say(w, &where, 1, is);
+}
+
+static bool pipeline_fits_ceilings(pw *w, const nlist *nodes, int blocks, double bytes, int lead,
+                                   const prow *row, double ctxTok, const double *ceilings) {
+    double saved[MAXN];
+    for (int i = 0; i < nodes->n; i++) {
+        saved[i] = w->nodes[nodes->idx[i]].ceiling;
+        w->nodes[nodes->idx[i]].ceiling = ceilings[i];
+    }
+    const pslices sl = slice_plan(w, nodes, blocks, bytes, lead >= 0 ? w->nodes[lead].id : NULL, row, ctxTok, false);
+    bool fit = sl.ok;
+    if (fit) {
+        pshort sh[MAXN];
+        fit = slice_shortfall(w, nodes, &sl, bytes, blocks, lead, sh, row, ctxTok) == 0;
+    }
+    for (int i = 0; i < nodes->n; i++) w->nodes[nodes->idx[i]].ceiling = saved[i];
+    return fit;
+}
+
+static void pipeline_aggressive_hint(pw *w, const nlist *nodes, int blocks, double bytes, int lead,
+                                     const prow *row, double ctxTok, const pplan *P, pissues *is) {
+    if (w->failover_why || issues_have_other_error(is) || !nodes->n) return;
+    double base[MAXN], agg[MAXN], cand[MAXN];
+    bool any = false;
+    for (int i = 0; i < nodes->n; i++) {
+        base[i] = machine_ceiling(&w->nodes[nodes->idx[i]]);
+        agg[i] = aggressive_ceiling(&w->nodes[nodes->idx[i]]);
+        if (agg[i] > 0) any = true;
+    }
+    if (!any) return;
+    if (pipeline_fits_ceilings(w, nodes, blocks, bytes, lead, row, ctxTok, base)) return;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < nodes->n; i++) {
+            if (!(agg[i] > 0)) continue;
+            const pper *e = per_get(P, w->nodes[nodes->idx[i]].id);
+            const bool short_here = e && e->over > 0;
+            if ((pass == 0) != short_here) continue;
+            memcpy(cand, base, sizeof(double) * (size_t)nodes->n);
+            cand[i] = agg[i];
+            if (pipeline_fits_ceilings(w, nodes, blocks, bytes, lead, row, ctxTok, cand)) {
+                aggressive_guard_say(w, &nodes->idx[i], 1, is);
+                return;
+            }
+        }
+    }
+    bool use[MAXN] = { 0 };
+    for (int i = 0; i < nodes->n; i++) {
+        use[i] = agg[i] > 0;
+        cand[i] = use[i] ? agg[i] : base[i];
+    }
+    if (!pipeline_fits_ceilings(w, nodes, blocks, bytes, lead, row, ctxTok, cand)) return;
+    for (int i = 0; i < nodes->n; i++) {
+        if (!use[i]) continue;
+        cand[i] = base[i];
+        if (pipeline_fits_ceilings(w, nodes, blocks, bytes, lead, row, ctxTok, cand)) use[i] = false;
+        else cand[i] = agg[i];
+    }
+    int pick[MAXN], npick = 0;
+    for (int i = 0; i < nodes->n; i++) if (use[i]) pick[npick++] = nodes->idx[i];
+    aggressive_guard_say(w, pick, npick, is);
+}
+
+static bool tensor_fits_ceilings(const pw *w, const nlist *nodes, const prow *row, int lead,
+                                 double bytes, double expertBytes, double ctxTok,
+                                 double buffers, double workerBuffers, double transport,
+                                 const tsplit *split, const double *ceilings) {
+    const int world = nodes->n;
+    if (world < 2 || world > (int)DS4_TP_SHARE_SLOTS) return false;
+    double eff[DS4_TP_SHARE_SLOTS], base_ceil[DS4_TP_SHARE_SLOTS], base_tot[DS4_TP_SHARE_SLOTS];
+    for (int i = 0; i < world; i++) {
+        base_ceil[i] = machine_ceiling(&w->nodes[nodes->idx[i]]);
+        const double bw = ergo_tensor_node_bytes(row, bytes, expertBytes, world, split, nodes->idx[i], lead);
+        const double bh = plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, split, nodes->idx[i], lead,
+                                                 buffers, workerBuffers) + transport;
+        base_tot[i] = bw + bh;
+        eff[i] = ceilings[i];
+    }
+    if (split && split->ok && split->has_short && split->shortNode >= 0) {
+        const double short_over = fmax(0.0, split->needBytes - split->roomBytes);
+        for (int i = 0; i < world; i++) {
+            if (nodes->idx[i] != split->shortNode) continue;
+            const double delta = fmax(0.0, ceilings[i] - base_ceil[i]);
+            const double tight = base_tot[i] - short_over + delta;
+            if (tight < eff[i]) eff[i] = fmax(0.0, tight);
+        }
+    }
+    const bool has_exp = expertBytes > 0 && expertBytes < bytes;
+    const int total = has_exp
+        ? (split && split->has_shares && split->total > 0 ? (int)jround(split->total)
+                                                          : (int)Z(M(jv_get(row->gguf, "expertCount"))))
+        : 0;
+    if (strcmp(row_arch(row), "ergo") == 0 && total >= world) {
+        tsplit cur = { 0 };
+        if (split && split->nranks == world) cur = *split;
+        cur.ok = true;
+        cur.has_shares = true;
+        cur.nranks = world;
+        cur.total = (double)total;
+        if (!(split && split->nranks == world)) {
+            int k = 0;
+            if (lead >= 0 && nlist_has(nodes, lead)) cur.ranks[k++] = lead;
+            for (int i = 0; i < world && k < world; i++)
+                if (nodes->idx[i] != lead) cur.ranks[k++] = nodes->idx[i];
+        }
+        if (!(split && split->has_shares && split->nranks == world && split->total > 0)) {
+            const int base_sh = total / world;
+            int rem = total % world;
+            for (int r = 0; r < world; r++) cur.shares[r] = (double)(base_sh + (rem-- > 0 ? 1 : 0));
+        }
+        int pos[DS4_TP_SHARE_SLOTS];
+        for (int r = 0; r < world; r++) {
+            pos[r] = -1;
+            for (int i = 0; i < world; i++) if (nodes->idx[i] == cur.ranks[r]) { pos[r] = i; break; }
+            if (pos[r] < 0) return false;
+        }
+        for (int step = 0; step < total; step++) {
+            int over = -1;
+            double worst = 0.0;
+            double before[DS4_TP_SHARE_SLOTS] = { 0 };
+            for (int r = 0; r < world; r++) {
+                const double lim = eff[pos[r]];
+                if (!(lim > 0.0)) return false;
+                const double tot = ergo_tensor_node_bytes(row, bytes, expertBytes, world, &cur, cur.ranks[r], lead)
+                    + plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, &cur, cur.ranks[r], lead,
+                                             buffers, workerBuffers) + transport;
+                before[r] = tot;
+                if (tot > lim && tot - lim > worst) { worst = tot - lim; over = r; }
+            }
+            if (over < 0) return true;
+            if (cur.shares[over] <= 1.0) return false;
+            int best_to = -1;
+            double best_hr = -1e30;
+            for (int r = 0; r < world; r++) {
+                if (r == over) continue;
+                cur.shares[over] -= 1.0;
+                cur.shares[r] += 1.0;
+                const double lim_r = eff[pos[r]];
+                const double tot_r = ergo_tensor_node_bytes(row, bytes, expertBytes, world, &cur, cur.ranks[r], lead)
+                    + plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, &cur, cur.ranks[r], lead,
+                                             buffers, workerBuffers) + transport;
+                bool safe = lim_r > 0.0 && tot_r <= lim_r;
+                for (int q = 0; safe && q < world; q++) {
+                    if (q == over || q == r) continue;
+                    const double lim_q = eff[pos[q]];
+                    const double tot_q = ergo_tensor_node_bytes(row, bytes, expertBytes, world, &cur, cur.ranks[q], lead)
+                        + plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, &cur, cur.ranks[q], lead,
+                                                 buffers, workerBuffers) + transport;
+                    if (!(lim_q > 0.0) || tot_q > fmax(lim_q, before[q])) safe = false;
+                }
+                cur.shares[r] -= 1.0;
+                cur.shares[over] += 1.0;
+                if (safe && lim_r - tot_r > best_hr) { best_hr = lim_r - tot_r; best_to = r; }
+            }
+            if (best_to < 0) return false;
+            cur.shares[over] -= 1.0;
+            cur.shares[best_to] += 1.0;
+        }
+        for (int r = 0; r < world; r++) {
+            const double lim = eff[pos[r]];
+            const double tot = ergo_tensor_node_bytes(row, bytes, expertBytes, world, &cur, cur.ranks[r], lead)
+                + plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, &cur, cur.ranks[r], lead,
+                                         buffers, workerBuffers) + transport;
+            if (!(lim > 0.0) || tot > lim) return false;
+        }
+        return true;
+    }
+    if (total >= world) {
+        const double per_exp = expertBytes / (double)total;
+        double sum_cap = 0.0;
+        for (int i = 0; i < world; i++) {
+            const double held = plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, split, nodes->idx[i], lead,
+                                                       buffers, workerBuffers) + transport;
+            const double fixed = (bytes - expertBytes) + held;
+            const double cap = eff[i] > fixed ? floor((eff[i] - fixed) / per_exp) : 0.0;
+            if (cap < 1.0) return false;
+            sum_cap += cap > (double)total ? (double)total : cap;
+        }
+        return sum_cap >= (double)total;
+    }
+    for (int i = 0; i < world; i++) {
+        const double bw = ergo_tensor_node_bytes(row, bytes, expertBytes, world, split, nodes->idx[i], lead);
+        const double bh = plan_tensor_rank_bytes(w, row, bytes, ctxTok, world, split, nodes->idx[i], lead,
+                                                 buffers, workerBuffers) + transport;
+        if (!(eff[i] > 0.0) || bw + bh > eff[i]) return false;
+    }
+    return true;
+}
+
+static void tensor_aggressive_hint(const pw *w, const nlist *nodes, const prow *row, int lead,
+                                   double bytes, double expertBytes, double ctxTok,
+                                   double buffers, double workerBuffers, double transport,
+                                   const tsplit *split, const pplan *P, pissues *is) {
+    const int world = nodes->n;
+    if (w->failover_why || issues_have_other_error(is) || world < 2 || world > (int)DS4_TP_SHARE_SLOTS) return;
+    double base[DS4_TP_SHARE_SLOTS], agg[DS4_TP_SHARE_SLOTS], cand[DS4_TP_SHARE_SLOTS];
+    bool any = false;
+    for (int i = 0; i < world; i++) {
+        base[i] = machine_ceiling(&w->nodes[nodes->idx[i]]);
+        agg[i] = aggressive_ceiling(&w->nodes[nodes->idx[i]]);
+        if (agg[i] > 0) any = true;
+    }
+    if (!any) return;
+    if (tensor_fits_ceilings(w, nodes, row, lead, bytes, expertBytes, ctxTok, buffers, workerBuffers,
+                             transport, split, base)) return;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < world; i++) {
+            if (!(agg[i] > 0)) continue;
+            const pper *e = per_get(P, w->nodes[nodes->idx[i]].id);
+            const bool short_here = (split && split->has_short && split->shortNode == nodes->idx[i])
+                || (e && e->over > 0);
+            if ((pass == 0) != short_here) continue;
+            memcpy(cand, base, sizeof(double) * (size_t)world);
+            cand[i] = agg[i];
+            if (tensor_fits_ceilings(w, nodes, row, lead, bytes, expertBytes, ctxTok, buffers, workerBuffers,
+                                     transport, split, cand)) {
+                aggressive_guard_say(w, &nodes->idx[i], 1, is);
+                return;
+            }
+        }
+    }
+    bool use[DS4_TP_SHARE_SLOTS] = { 0 };
+    for (int i = 0; i < world; i++) {
+        use[i] = agg[i] > 0;
+        cand[i] = use[i] ? agg[i] : base[i];
+    }
+    if (!tensor_fits_ceilings(w, nodes, row, lead, bytes, expertBytes, ctxTok, buffers, workerBuffers,
+                              transport, split, cand)) return;
+    for (int i = 0; i < world; i++) {
+        if (!use[i]) continue;
+        cand[i] = base[i];
+        if (tensor_fits_ceilings(w, nodes, row, lead, bytes, expertBytes, ctxTok, buffers, workerBuffers,
+                                 transport, split, cand)) use[i] = false;
+        else cand[i] = agg[i];
+    }
+    int pick[DS4_TP_SHARE_SLOTS], npick = 0;
+    for (int i = 0; i < world; i++) if (use[i]) pick[npick++] = nodes->idx[i];
+    aggressive_guard_say(w, pick, npick, is);
+}
+
 static const char *model_kind(const pw *w, const prow *r) {
     if (jv_truthy(RG(r, "blend"))) return "blend";
     const char *arch = row_arch(r);
@@ -4497,7 +5229,7 @@ static const char *model_kind(const pw *w, const prow *r) {
     for (char *c = a; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
     if (!strcmp(a, "clip")) return "projector";
     if (strstr(a, "vision")) return "encoder";
-    if (!strcmp(a, "dflash2") || !strcmp(a, "dfly2") || !strcmp(a, "deepseek4-dspark")) return "companion";
+    if (!strcmp(a, "dflash2") || !strcmp(a, "dfly2") || !strcmp(a, "deepseek4-dspark") || !strcmp(a, "dspark")) return "companion";
     const char *file = base_name(r->file[0] ? r->file : r->model);
     if (!file[0]) return "chat";
     const jv *items = jv_get(w->catalog, "items");
@@ -4580,26 +5312,67 @@ static double resident_model_bytes(const pw *w, const char *id) {
 
 static double disk_free_of(const pw *w, const pnode *n) {
     const jv *host = n->self ? jv_get(w->sup, "host") : jv_get(peer_payload(w, topo_peer(w, n->id)).j, "host");
-    return M(jv_get(host, "diskFreeBytes"));
+    const double models = M(jv_get(host, "modelsDiskFreeBytes"));
+    return isnan(models) ? M(jv_get(host, "diskFreeBytes")) : models;
+}
+
+static double disk_reclaimable_of(const pw *w, const pnode *n) {
+    const jv *host = n->self ? jv_get(w->sup, "host") : jv_get(peer_payload(w, topo_peer(w, n->id)).j, "host");
+    const double cache = M(jv_get(host, "modelsSliceCacheBytes"));
+    return (!isnan(cache) && cache > 0) ? cache : 0.0;
+}
+
+static bool plan_leader_slices(const pplan *P, const pnode *L, bool streamed) {
+    if (!P || !L || streamed || strcmp(P->mode, "pipeline") != 0 || P->nodes.n < 2) return false;
+    const pper *e = per_get(P, L->id);
+    return e && e->has_layers && e->layers[0] && strcmp(e->layers, "0:output") != 0 && e->weights > 0;
+}
+
+static double machine_table_bytes(const prow *row, const pper *e, bool pipeline);
+
+static double leader_transfer_bytes(const prow *row, const pplan *P, const pnode *L, bool streamed, bool *sliced) {
+    const double fileBytes = row ? M(jv_get(row->gguf, "fileBytes")) : NAN;
+    const bool is_slice = plan_leader_slices(P, L, streamed);
+    if (sliced) *sliced = is_slice;
+    if (!is_slice || !row) return fileBytes;
+    const pper *e = per_get(P, L->id);
+    const double diskOnly = machine_table_bytes(row, e, true);
+    const double total = e->weights + (diskOnly > 0 ? diskOnly : 0);
+    return (!isnan(fileBytes) && fileBytes > 0 && total > fileBytes) ? fileBytes : total;
 }
 
 static void disk_short_issues(pw *w, const prow *row, const nlist *nodes, const pplan *plan, bool streamed, pissues *is) {
     if (!row) return;
     const double fileBytes = M(jv_get(row->gguf, "fileBytes"));
     if (isnan(fileBytes) || !fileBytes) return;
+    const bool pipe_or_helper = plan && (!strcmp(plan->mode, "pipeline") || !strcmp(plan->mode, "helper"));
     for (int i = 0; i < nodes->n; i++) {
         const pnode *n = &w->nodes[nodes->idx[i]];
         if (!leader_lacks_weights(w, row, n)) continue;
         const double free_ = disk_free_of(w, n);
         if (isnan(free_)) continue;
+        const double reclaimable = disk_reclaimable_of(w, n);
+        const double room = free_ + reclaimable;
         const pper *e = per_get(plan, n->id);
-        const double need = streamed ? fileBytes : (e && e->weights ? e->weights : fileBytes);
-        if (!need || free_ >= need) continue;
+        double sliceNeed = fileBytes;
+        if (e && e->weights > 0) {
+            sliceNeed = e->weights + (pipe_or_helper ? fmax(0.0, machine_table_bytes(row, e, true)) : 0.0);
+            if (sliceNeed > fileBytes) sliceNeed = fileBytes;
+        }
+        const double need = streamed ? fileBytes : sliceNeed;
+        if (!need || room >= need) continue;
         ptext t = { "" };
-        tx_catf(&t, "%s has %s free%s%s has to be copied %s from the machine that holds the model.",
-                n->self ? "This machine" : LABEL(w, n->id), FB(free_),
-                streamed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
-                n->self ? "here" : "there");
+        const char *free_s = FB(free_), *room_s = FB(room);
+        if (reclaimable > 0 && strcmp(free_s, room_s) != 0)
+            tx_catf(&t, "%s has %s free (%s with cached layers cleared)%s%s has to be copied %s from the machine that holds the model.",
+                    n->self ? "This machine" : LABEL(w, n->id), free_s, room_s,
+                    streamed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
+                    n->self ? "here" : "there");
+        else
+            tx_catf(&t, "%s has %s free%s%s has to be copied %s from the machine that holds the model.",
+                    n->self ? "This machine" : LABEL(w, n->id), free_s,
+                    streamed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
+                    n->self ? "here" : "there");
         if (streamed) admission_error(is, t.s);
         else issue_add(is, "warn", t.s, false, false, false);
     }
@@ -5151,6 +5924,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             issue_add(is, "info", t.s, false, false, false);
         }
         const nlist one = { .idx = { where }, .n = 1 };
+        if (!streamed && sizeOver > 0) single_aggressive_hint(w, where, bytes, buffers, is);
         disk_short_issues(w, row, &one, P, streamed, is);
         P->ok = !issues_have(is, "error");
         return;
@@ -5183,6 +5957,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
                 if (!sizeHold.s[0])
                     issue_add(is, "error", streamed ? P->streamRefusal.s : "No safe contiguous pipeline split was found.",
                               false, false, false);
+                if (!streamed) pipeline_aggressive_hint(w, &nodes, blocks, bytes, lead, row, ctxTok, P, is);
                 P->ok = false;
             }
             return;
@@ -5248,6 +6023,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
                 tx_cat(&t, ".");
                 issue_add(is, "warn", t.s, true, false, false);
             }
+            if (!streamed) pipeline_aggressive_hint(w, &nodes, blocks, bytes, lead, row, ctxTok, P, is);
         } else if (!issues_have(is, "error") && fitsOne && nodes.n > 1) {
             ptext t = { "" };
             tx_catf(&t, "This fits on %s by itself. Single avoids network hops.", LABEL(w, w->nodes[bestRoom].id));
@@ -5270,11 +6046,13 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
                           false, false, false);
             const psender sender = weights_sender(w, row, lead);
             if (sender.ok) {
-                const double size = M(jv_get(row->gguf, "fileBytes"));
-                ptext s = { "" };
                 const pnode *L = &w->nodes[lead];
-                tx_catf(&s, "%s sends %s the model", sender.name[0] ? sender.name : sender.host,
-                        L->self ? "this machine" : (L->name[0] ? L->name : L->host));
+                bool sliced_send = false;
+                const double size = leader_transfer_bytes(row, P, L, streamed, &sliced_send);
+                ptext s = { "" };
+                tx_catf(&s, "%s sends %s %s", sender.name[0] ? sender.name : sender.host,
+                        L->self ? "this machine" : (L->name[0] ? L->name : L->host),
+                        sliced_send ? "its layers" : "the model");
                 if (!isnan(size) && size) tx_catf(&s, ", %s,", FB(size));
                 tx_cat(&s, " before the run starts.");
                 issue_add(is, "info", s.s, false, false, false);
@@ -5341,16 +6119,25 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
     }
 
     const double expertBytes = M(jv_get(row->gguf, "expertBytes"));
-    const double shareWeights = tensor_share_bytes(bytes, expertBytes, nodes.n);
     const int lead = preview ? plan_leader_at(w, row, ctxTok, streamed) : leader_node(w);
-    const tsplit split = tensor_split(w, &nodes, row, lead, ctxTok);
+    tsplit split = tensor_split(w, &nodes, row, lead, ctxTok);
+    if (streamed && split.has_short) {
+        split.has_shares = false;
+        split.has_dense = false;
+        split.total = 0;
+    }
+    const double shareWeights = !strcmp(row_arch(row), "ergo") && lead >= 0
+        ? ergo_tensor_node_bytes(row, bytes, expertBytes, nodes.n, &split, lead, lead)
+        : tensor_share_bytes(bytes, expertBytes, nodes.n);
     P->tensor = split;
     const double workerBuffers = plan_tensor_worker_bytes(w, row, bytes, ctxTok, nodes.n, buffers);
     const double transport = plan_tensor_transport_bytes(row, nodes.n);
     for (int i = 0; i < nodes.n; i++) {
         const pnode *n = &w->nodes[nodes.idx[i]];
-        const double weights = tensor_node_bytes(bytes, expertBytes, nodes.n, &split, nodes.idx[i]);
-        const double cost = weights + (nodes.idx[i] == lead ? buffers : workerBuffers) + transport;
+        const double weights = ergo_tensor_node_bytes(row, bytes, expertBytes, nodes.n, &split, nodes.idx[i], lead);
+        const double held = plan_tensor_rank_bytes(w, row, bytes, ctxTok, nodes.n, &split,
+                                                   nodes.idx[i], lead, buffers, workerBuffers) + transport;
+        const double cost = weights + held;
         pper e = { .layerCount = blocks, .stage = 1, .weights = weights, .cost = cost,
                    .over = fmax(0, cost - machine_ceiling(n)) };
         scpy(e.id, sizeof(e.id), n->id);
@@ -5384,7 +6171,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
         }
         if (!issues_have(is, "error")) {
             ptext t = { "" };
-            if (split.ok && split.has_shares) {
+            if (split.ok && split.has_shares && !split.has_short) {
                 tx_catf(&t, "Splits every layer %d ways by each machine's measured speed: ", nodes.n);
                 for (int k = 0; k < split.nranks; k++)
                     tx_catf(&t, "%s%s %s", k ? ", " : "", LABEL(w, w->nodes[split.ranks[k]].id), NUM(split.shares[k]));
@@ -5403,6 +6190,11 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             issue_add(is, "info", t.s, false, false, true);
         }
     }
+    bool anyOver = false;
+    for (int i = 0; i < P->nper && !anyOver; i++) anyOver = P->per[i].over > 0;
+    if (!streamed && ((split.ok && split.has_short) || anyOver))
+        tensor_aggressive_hint(w, &nodes, row, lead, bytes, expertBytes, ctxTok, buffers, workerBuffers,
+                               transport, &split, P, is);
     disk_short_issues(w, row, &nodes, P, streamed, is);
     P->ok = !issues_have(is, "error");
     #undef ROOM
@@ -5411,28 +6203,44 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
 static double v41_budget(const pnode *n) {
     const double wired = Z(n->gpu), host = Z(n->memTotal), working = Z(n->workingSet);
     if (wired > 0) return host > 0 && host < wired ? host : wired;
-    if (!(host > 0) || !(working > 0)) return 0;
-    return fmin(floor(host / 8) * 7, working);
+    return host > 0 && working > 0 ? fmin(floor(host / 8) * 7, working) : 0;
 }
 
-static double v41_rank_fixed(const smodel *m, double weights, bool lead) {
-    return weights + m->visionFile + (lead && m->drafterAt == DRAFTER_HEAD_STAGE ? m->drafterBytes : 0)
-        + ds41_e4m3_bytes(&m->s41, 0, m->L - 1) + 2 * GIB;
+static double v41_rank_fixed(const smodel *m, int from, int to, double weights,
+                             bool hasVision, bool hasDrafter, bool dflyHere) {
+    return weights
+        + (hasVision && m->visionOn ? m->visionFile : 0)
+        + (hasDrafter && m->drafterAt == DRAFTER_HEAD_STAGE ? m->drafterBytes : 0)
+        + (dflyHere && m->v41Dfly ? ds41_dfly_q4_bytes(&m->s41) : 0)
+        + ds41_e4m3_bytes(&m->s41, from, to) + 2 * GIB;
 }
 
 static void plan_v41_fit(pw *w, const smodel *m, double ctx, bool streamed, pplan *P) {
     const bool tensor = !strcmp(P->mode, "tensor");
+    const bool pipeline = !strcmp(P->mode, "pipeline");
     if (!stage_has_overhead(m) || !m->v41 || streamed ||
-        (tensor ? P->nper < 2 : strcmp(P->mode, "single") || P->nper != 1)) return;
-    const double each = ds41_graph_bytes(&m->s41, ctx, 0, m->L - 1);
-    const double more = each - ds41_shared_bytes(&m->s41, ctx, m->L - 1);
-    if (!(each > 0) || !(more > 0)) return;
-    const int lead = tensor ? (P->tensor.nranks ? P->tensor.ranks[0] : -1) : node_index(w, P->per[0].id);
+        ((tensor || pipeline) ? P->nper < 2 : strcmp(P->mode, "single") || P->nper != 1)) return;
+    const int lead = tensor ? (P->tensor.nranks ? P->tensor.ranks[0] : -1)
+                   : pipeline ? -1 : node_index(w, P->per[0].id);
     for (int i = 0; i < P->nper; i++) {
         const int idx = node_index(w, P->per[i].id);
-        const double budget = idx >= 0 ? v41_budget(&w->nodes[idx]) : 0;
+        double budget = idx >= 0 ? v41_budget(&w->nodes[idx]) : 0;
+        const double ceil = idx >= 0 ? Z(w->nodes[idx].ceiling) : 0;
+        if (budget > 0 && ceil > 0 && ceil < budget) budget = ceil;
         if (!(budget > 0)) continue;
-        const double fixed = v41_rank_fixed(m, tensor ? P->per[i].weights : P->bytes, idx == lead);
+        int from = 0, to = m->L - 1;
+        if (pipeline && P->per[i].has_layers) slice_range(P->per[i].layers, P->blocks, &from, &to);
+        const bool isTail = pipeline ? (P->per[i].tail || to == m->L - 1) : (idx == lead);
+        const bool hasVision = pipeline ? from == 0 : true;
+        const bool hasDrafter = isTail;
+        const bool dflyHere = isTail && m->v41Dfly;
+        const bool drafts = m->v41Dfly;
+        const double each = ds41_graph_bytes(&m->s41, ctx, from, to) +
+                            (drafts ? ds41_spec_session_bytes(m, dflyHere) : 0);
+        const double more = each - ds41_shared_bytes(&m->s41, ctx, to);
+        if (!(each > 0) || !(more > 0)) continue;
+        const double fixed = v41_rank_fixed(m, from, to, (tensor || pipeline) ? P->per[i].weights : P->bytes,
+                                            hasVision, hasDrafter, dflyHere);
         const double fit = fixed + each < budget ? 1 + floor((budget - 1 - fixed - each) / more) : 0;
         if (fit < 1) {
             if (issues_have(&P->issues, "error")) return;
@@ -5441,11 +6249,12 @@ static void plan_v41_fit(pw *w, const smodel *m, double ctx, bool streamed, ppla
                         "The machine can give the GPU only %.1f GiB of memory.", (fixed + each) / GIB,
                     w->nodes[idx].self ? "this machine" : (w->nodes[idx].name[0] ? w->nodes[idx].name : w->nodes[idx].host),
                     budget / GIB);
-            issue_add(&P->issues, "error", t.s, true, false, false);
+            pissue *x = issue_add(&P->issues, "error", t.s, true, false, false);
+            if (x) x->admission = true;
             P->ok = false;
             return;
         }
-        if (idx == lead && fit < P->sessionsFit) P->sessionsFit = (int)fit;
+        if (fit < P->sessionsFit) P->sessionsFit = (int)fit;
     }
 }
 
@@ -5675,8 +6484,12 @@ static void plan_sessions_fit(pw *w, const prow *preview, double ctxRun, pplan *
         const double each = m->measured && m->hy4 && ctx > 0
             ? hy4_more_session_bytes(m, from, to, ctx, !helper,
                                      !streamed && !helper, worker)
-            : stage_more_session_bytes(m, from, to, ctx, pipeline, helper)
-              + stage_session_extra_bytes(m, ctx, tensor ? P->nper : 0, !pipeline && !helper && !streamed, false);
+            : (tensor && m->measured && m->ergo && ctx > 0 && idx >= 0
+                ? ergo_tensor_more_session_bytes(row, m, ctx, P->nper, &P->tensor, idx, lead)
+                : (tensor && idx != lead && !streamed && m->measured && m->v41 && m->v41Dfly
+                    ? stage_more_session_bytes(m, from, to, ctx, false, false) + ds41_spec_session_bytes(m, false)
+                    : stage_more_session_bytes(m, from, to, ctx, pipeline, helper)
+                      + stage_session_extra_bytes(m, ctx, tensor ? P->nper : 0, !pipeline && !helper && !streamed, false)));
         if (e->table > 0) {
             const double all = e->cost + (P->sessionsAsked > 1 && each > 0 ? (P->sessionsAsked - 1) * each : 0);
             if (!n || !round_table_fits(n, all)) {
@@ -5684,7 +6497,11 @@ static void plan_sessions_fit(pw *w, const prow *preview, double ctxRun, pplan *
                 e->table = 0;
             }
         }
-        if (P->sessionsAsked < 2 || !(e->cost > 0) || !(ceiling > 0) || e->cost > ceiling || !(each > 0)) continue;
+        if (P->sessionsAsked < 2 || !(e->cost > 0) || !(ceiling > 0) || !(each > 0)) continue;
+        if (e->cost > ceiling) {
+            P->sessionsFit = 1;
+            continue;
+        }
         const double k = 1 + floor((ceiling - e->cost) / each);
         if (k < P->sessionsFit) P->sessionsFit = k < 1 ? 1 : (int)k;
     }
@@ -5701,7 +6518,7 @@ static double machine_table_bytes(const prow *row, const pper *e, bool pipeline)
     const jv *rows = SA(jv_get(row->gguf, "shape"), "engram.rows");
     if (jv_len(rows) != 2) return diskOnly;
     int from = 0, to = INT_MAX;
-    if (pipeline && e->has_layers && sscanf(e->layers, "%d:%d", &from, &to) < 2) to = INT_MAX;
+    if (pipeline && e && e->has_layers && sscanf(e->layers, "%d:%d", &from, &to) < 2) to = INT_MAX;
     double bytes = 0;
     if (from <= 1 && 1 <= to) bytes += SAT(rows, 0) * V41_ENGRAM_ROW_BYTES;
     if (from <= 14 && 14 <= to) bytes += SAT(rows, 1) * V41_ENGRAM_ROW_BYTES;
@@ -5761,6 +6578,7 @@ static void topo_plan(pw *w, const char *mode, const prow *preview, double ctxRu
 
 static bool plan_fits(pw *w, const pplan *P) {
     if (P->bytes <= 0 || !P->nper) return false;
+    if (!P->streamed && P->tensor.ok && P->tensor.has_short) return false;
     for (int i = 0; i < P->issues.n; i++) {
         const pissue *x = &P->issues.it[i];
         if (!strcmp(x->level, "error") && !(P->streamed && x->size)) return false;
@@ -5896,10 +6714,11 @@ static bool placement_body(pw *w, jb *b) {
 
 static bool failover_try(pw *w, const pchoice *saved, const int *members, int nm, int next,
                          const char *try_mode, bool pin_leader, pplan **out_plan, jb *out_body,
-                         int *out_by, const pissue **out_held) {
+                         int *out_by, psender *out_sender, const pissue **out_held) {
     *out_plan = NULL;
     *out_held = NULL;
     *out_by = next;
+    if (out_sender) memset(out_sender, 0, sizeof(*out_sender));
     memset(out_body, 0, sizeof(*out_body));
     w->c = *saved;
     w->c.blend[0] = '\0';
@@ -5922,6 +6741,12 @@ static bool failover_try(pw *w, const pchoice *saved, const int *members, int nm
     const bool bodyOk = !held && placement_body(w, out_body);
     int by = leader_node(w);
     if (by < 0) by = next;
+    if (bodyOk && out_sender) {
+        w->failover_why = true;
+        prow rb;
+        *out_sender = weights_sender(w, selected_row(w, &rb), by);
+        w->failover_why = false;
+    }
     w->c = *saved;
     *out_plan = P;
     *out_held = held;
@@ -5953,8 +6778,10 @@ static void failover_plan(pw *w, jb *b) {
         pplan *P = NULL;
         jb body = { 0 };
         int by = next;
+        psender sender;
+        memset(&sender, 0, sizeof(sender));
         const pissue *held = NULL;
-        bool ok = failover_try(w, &saved, rest, nr, next, primary_mode, true, &P, &body, &by, &held);
+        bool ok = failover_try(w, &saved, rest, nr, next, primary_mode, true, &P, &body, &by, &sender, &held);
         if (!ok && (!held || !held->admission) && nr > 1) {
             const char *fallbacks[4];
             bool pin[4];
@@ -5972,12 +6799,13 @@ static void failover_plan(pw *w, jb *b) {
                 pplan *altP = NULL;
                 jb altBody = { 0 };
                 int altBy = next;
+                psender altSender;
                 const pissue *altHeld = NULL;
                 if (failover_try(w, &saved, rest, nr, next, fallbacks[f], pin[f],
-                                 &altP, &altBody, &altBy, &altHeld)) {
+                                 &altP, &altBody, &altBy, &altSender, &altHeld)) {
                     jb_free(&body);
                     if (P) { plan_free(P); free(P); }
-                    P = altP; body = altBody; by = altBy; held = NULL;
+                    P = altP; body = altBody; by = altBy; sender = altSender; held = NULL;
                     ok = true;
                 } else {
                     jb_free(&altBody);
@@ -5989,12 +6817,13 @@ static void failover_plan(pw *w, jb *b) {
                 pplan *altP = NULL;
                 jb altBody = { 0 };
                 int altBy = sorted[0];
+                psender altSender;
                 const pissue *altHeld = NULL;
                 if (failover_try(w, &saved, sorted, sub, sorted[0], sub_mode, sub == 1,
-                                 &altP, &altBody, &altBy, &altHeld)) {
+                                 &altP, &altBody, &altBy, &altSender, &altHeld)) {
                     jb_free(&body);
                     if (P) { plan_free(P); free(P); }
-                    P = altP; body = altBody; by = altBy; held = NULL;
+                    P = altP; body = altBody; by = altBy; sender = altSender; held = NULL;
                     ok = true;
                 } else {
                     jb_free(&altBody);
@@ -6019,6 +6848,14 @@ static void failover_plan(pw *w, jb *b) {
             jb_str(b, host);
             const int port = B->self ? (w->hooks && w->hooks->self_port ? w->hooks->self_port : DS4_DEFAULT_PORT) : B->port;
             if (port) jb_printf(b, ",\"port\":%d", port);
+            if (sender.ok && strcmp(sender.id, B->id) != 0) {
+                const char *vh = peer_address(w, sender.id);
+                jb_puts(b, ",\"viaNode\":");
+                jb_str(b, sender.id);
+                jb_puts(b, ",\"viaHost\":");
+                jb_str(b, vh && vh[0] ? vh : sender.host);
+                if (sender.port) jb_printf(b, ",\"viaPort\":%d", sender.port);
+            }
             jb_puts(b, ",\"body\":{\"modelId\":");
             jb_str(b, saved.selected[0] ? saved.selected : NULL);
             if (saved.ctxRun) jb_printf(b, ",\"ctx\":\"%.0f\"", saved.ctxRun);
@@ -6196,8 +7033,8 @@ static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks
     if (!row || lead < 0 || helper < 0) return false;
     const char *arch = row_arch(row);
     if (strcmp(arch, "qwen4exp") != 0 && strcmp(arch, "glm5-next") != 0 && strcmp(arch, "muse-spark") != 0
-        && strcmp(arch, "deepseek41") != 0 && strcmp(arch, "hy_v4_flash") != 0) {
-        tx_cat(why, "Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark and HY4-Flash.");
+        && strcmp(arch, "deepseek41") != 0 && strcmp(arch, "hy_v4_flash") != 0 && strcmp(arch, "ergo") != 0) {
+        tx_cat(why, "Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark, HY4-Flash and Amazon Ergo.");
         return false;
     }
     if (blocks < 2) {
@@ -6611,15 +7448,18 @@ char *planner_stage_bytes(const jv *req) {
     v41_shape s41;
     muse_shape mu;
     hy4_shape hy;
+    ergo_shape eg;
     const bool v41 = !strcmp(arch, "deepseek41") && v41_shape_read(&s41, sh);
     const bool muse = !strcmp(arch, "muse-spark") && muse_shape_read(&mu, sh);
     const bool hy4 = !strcmp(arch, "hy_v4_flash") && hy4_shape_read(&hy, sh);
+    const bool ergo = !strcmp(arch, "ergo") && ergo_shape_read(&eg, sh);
     if (hy4 && jv_is_true(jv_get(req, "hy4KvF32"))) hy.kvElem = 4;
     if (hy4) {
         hy.chunk = Z(M(jv_get(req, "prefillChunk")));
         hy4_topk_settings(&hy, jv_str(jv_get(req, "extraEnv")));
     }
-    if (v41 || muse || hy4) {
+    if (ergo) eg.chunk = Z(M(jv_get(req, "prefillChunk")));
+    if (v41 || muse || hy4 || ergo) {
         jb_puts(&b, "{\"graph\":[");
         for (int i = 0; i < jv_len(points); i++) {
             const jv *pt = jv_at(points, i);
@@ -6628,7 +7468,8 @@ char *planner_stage_bytes(const jv *req) {
             if (i) jb_putc(&b, ',');
             jb_num(&b, v41 ? ds41_graph_bytes(&s41, ctx, from, to)
                            : muse ? muse_graph_bytes(&mu, ctx, from, to)
-                                  : hy4_graph_bytes(&hy, ctx, from, to));
+                                  : ergo ? ergo_graph_bytes(&eg, ctx, from, to)
+                                         : hy4_graph_bytes(&hy, ctx, from, to));
         }
         jb_puts(&b, "],\"e4m3\":[");
         for (int i = 0; i < jv_len(points) && v41; i++) {
@@ -6642,8 +7483,9 @@ char *planner_stage_bytes(const jv *req) {
             if (i) jb_putc(&b, ',');
             jb_num(&b, v41 ? ds41_shared_bytes(&s41, jv_num(jv_at(pt, 0), 0), (int)jv_num(jv_at(pt, 2), 0))
                            : muse ? muse_shared_bytes(&mu, jv_num(jv_at(pt, 0), 0))
-                                  : hy4_shared_bytes(&hy, jv_num(jv_at(pt, 0), 0), (int)jv_num(jv_at(pt, 1), 0),
-                                                     (int)jv_num(jv_at(pt, 2), 0)));
+                                  : ergo ? ergo_shared_bytes(&eg, jv_num(jv_at(pt, 0), 0))
+                                         : hy4_shared_bytes(&hy, jv_num(jv_at(pt, 0), 0), (int)jv_num(jv_at(pt, 1), 0),
+                                                            (int)jv_num(jv_at(pt, 2), 0)));
         }
         jb_puts(&b, "],\"sliding\":[");
         const hy4_shape *hs = hy4 ? &hy : NULL;
@@ -6655,11 +7497,16 @@ char *planner_stage_bytes(const jv *req) {
             if (il) jb_putc(&b, ',');
             jb_puts(&b, SAT(hs->sliding, il) != 0 ? "true" : "false");
         }
+        for (int il = 0; ergo && il < eg.layers; il++) {
+            if (il) jb_putc(&b, ',');
+            jb_puts(&b, ergo_layer_is_sliding(&eg, il) ? "true" : "false");
+        }
         jb_puts(&b, "]}");
         if (b.failed) { jb_free(&b); return NULL; }
         return b.p;
     }
-    if (!strcmp(arch, "deepseek41") || !strcmp(arch, "muse-spark") || !strcmp(arch, "hy_v4_flash")) return NULL;
+    if (!strcmp(arch, "deepseek41") || !strcmp(arch, "muse-spark") || !strcmp(arch, "hy_v4_flash") ||
+        !strcmp(arch, "ergo")) return NULL;
     smodel *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
     stage_cache_shape(m, req);
@@ -6775,12 +7622,6 @@ static double setup_usable(const pnode *n) {
     return Z(n->memTotal) * (1.0 - SETUP_SPARE);
 }
 
-static double setup_disk_free(const pw *w, const pnode *n) {
-    const jv *host = n->self ? jv_get(w->sup, "host") : jv_get(peer_payload(w, topo_peer(w, n->id)).j, "host");
-    const double models = M(jv_get(host, "modelsDiskFreeBytes"));
-    return isnan(models) ? M(jv_get(host, "diskFreeBytes")) : models;
-}
-
 static void setup_fit(const pw *w, const setup_candidate *c, int *machines, const char **limit, const char **on) {
     *machines = 0;
     *limit = "memory";
@@ -6800,7 +7641,7 @@ static void setup_fit(const pw *w, const setup_candidate *c, int *machines, cons
     *limit = "disk";
     const double here = (jv_is_true(jv_get(c->item, "weightsPresent")) ? 0 : c->file + c->join)
         + Z(M(jv_get(c->item, "besideMissingBytes")));
-    const double free_here = setup_disk_free(w, &w->nodes[0]);
+    const double free_here = disk_free_of(w, &w->nodes[0]);
     if (!isnan(free_here) && here > free_here) { *on = w->nodes[0].name; return; }
     if (use > 1) {
         prow held;
@@ -6809,8 +7650,8 @@ static void setup_fit(const pw *w, const setup_candidate *c, int *machines, cons
             if (Z(w->nodes[i].memTotal) <= 0) continue;
             if (listed && row_held_by(&held, w->nodes[i].id)) continue;
             const double share = c->file * w->nodes[i].memTotal / total;
-            const double free_there = setup_disk_free(w, &w->nodes[i]);
-            if (!isnan(free_there) && share > free_there) { *on = w->nodes[i].name; return; }
+            const double free_there = disk_free_of(w, &w->nodes[i]);
+            if (!isnan(free_there) && share > free_there + disk_reclaimable_of(w, &w->nodes[i])) { *on = w->nodes[i].name; return; }
         }
     }
     *limit = NULL;
@@ -7068,7 +7909,7 @@ char *planner_setup_pick(const jv *world) {
         jb_puts(&b, ",\"name\":"); jb_str(&b, node->name);
         jb_puts(&b, ",\"self\":"); jb_puts(&b, node->self ? "true" : "false");
         jb_puts(&b, ",\"memoryBytes\":"); jb_num(&b, Z(node->memTotal));
-        const double free_disk = setup_disk_free(w, node);
+        const double free_disk = disk_free_of(w, node);
         jb_puts(&b, ",\"diskFreeBytes\":");
         if (isnan(free_disk)) jb_puts(&b, "null"); else jb_num(&b, free_disk);
         jb_putc(&b, '}');
@@ -7217,21 +8058,36 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
     jb_str(&b, t.s);
     prow selb;
     const prow *sel = selected_row(w, &selb);
+    const bool same = !preview || !sel || !strcmp(preview->id, sel->id);
+    const bool streams = run_streams(w);
+    pplan *launch = NULL;
+    if (!same) {
+        launch = calloc(1, sizeof(*launch));
+        if (launch) topo_plan(w, shown, NULL, w->c.ctxRun, launch);
+    }
+    const pplan *launch_plan = same ? P : launch;
     const psender sender = weights_sender(w, sel, lead);
     jb_puts(&b, ",\"weightsSender\":");
     if (sender.ok) {
+        bool sliced_send = false;
+        const double sbytes = leader_transfer_bytes(sel, launch_plan, &w->nodes[lead], streams, &sliced_send);
         jb_puts(&b, "{\"id\":");
         jb_str(&b, sender.id);
         jb_puts(&b, ",\"name\":");
         jb_str(&b, sender.name);
         jb_puts(&b, ",\"host\":");
         jb_str(&b, sender.host);
-        jb_printf(&b, ",\"port\":%d}", sender.port);
+        jb_printf(&b, ",\"port\":%d,\"slice\":%s", sender.port, sliced_send ? "true" : "false");
+        if (!isnan(sbytes) && sbytes > 0) {
+            jb_puts(&b, ",\"bytes\":");
+            jb_num(&b, sbytes);
+        }
+        jb_putc(&b, '}');
     } else {
         jb_puts(&b, "null");
     }
     jb_printf(&b, ",\"streams\":%s,\"streamsOffered\":%s,\"launchStreamsOffered\":%s",
-              run_streams(w) ? "true" : "false", streams_offered(sel) ? "true" : "false",
+              streams ? "true" : "false", streams_offered(sel) ? "true" : "false",
               launch_streams_offered(w, sel) ? "true" : "false");
     jb_puts(&b, ",\"kvCache\":");
     jb_num(&b, plan_kv_cache_bytes(w, preview ? preview : sel, P->mode, lead >= 0 ? w->nodes[lead].id : NULL));
@@ -7252,24 +8108,11 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
     jb_puts(&b, "],\"body\":");
     {
         jb body = { 0 };
-        const bool same = !preview || !sel || !strcmp(preview->id, sel->id);
-        const bool streams = run_streams(w);
-        bool allowed = same ? (!held && !P->streamRefusal.s[0]) : true;
-        int sessions = streams && same ? P->sessionsAsked : w->c.sessionsRun;
-        int fit = P->sessionsFit;
-        int asked = P->sessionsAsked;
-        if (!same) {
-            pplan *launch = calloc(1, sizeof(*launch));
-            if (launch) {
-                topo_plan(w, shown, NULL, w->c.ctxRun, launch);
-                allowed = !admission_refusal(&launch->issues) && !launch->streamRefusal.s[0];
-                if (streams) sessions = launch->sessionsAsked;
-                fit = launch->sessionsFit;
-                asked = launch->sessionsAsked;
-                plan_free(launch);
-                free(launch);
-            } else allowed = false;
-        }
+        bool allowed = same ? (!held && !P->streamRefusal.s[0])
+            : (launch && !admission_refusal(&launch->issues) && !launch->streamRefusal.s[0]);
+        int sessions = streams ? (launch_plan ? launch_plan->sessionsAsked : w->c.sessionsRun) : w->c.sessionsRun;
+        int fit = launch_plan ? launch_plan->sessionsFit : P->sessionsFit;
+        int asked = launch_plan ? launch_plan->sessionsAsked : P->sessionsAsked;
         if (allowed && placement_body(w, &body)) {
             jb_putc(&b, '{');
             jb_puts(&b, body.p ? body.p : "");
@@ -7281,6 +8124,10 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
         }
         else jb_puts(&b, "null");
         jb_free(&body);
+    }
+    if (launch) {
+        plan_free(launch);
+        free(launch);
     }
     if (jv_is_true(jv_get(req, "failover"))) {
         jb_puts(&b, ",\"failover\":");

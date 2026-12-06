@@ -43,13 +43,11 @@ finish() {
 }
 
 plist_field() {
-    /usr/bin/python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb")).get(sys.argv[2], ""))' \
-        "$1" "$2" 2>/dev/null
+    /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null
 }
 
 manifest_field() {
-    /usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
-        "$1" "$2" 2>/dev/null
+    /usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null
 }
 
 fail() {
@@ -122,20 +120,19 @@ fi
 NEW="$WORK/Jucee.app"
 [ -d "$NEW" ] || refuse "the staged archive does not contain Jucee.app"
 
-if ! /usr/bin/python3 - "$NEW" <<'PY'
-import os, sys
-root = os.path.realpath(sys.argv[1])
-for dirpath, dirnames, filenames in os.walk(root):
-    for name in dirnames + filenames:
-        p = os.path.join(dirpath, name)
-        if os.path.islink(p):
-            target = os.path.realpath(os.path.join(dirpath, os.readlink(p)))
-            if target != root and not target.startswith(root + os.sep):
-                print(p + " -> " + target)
-                sys.exit(1)
-sys.exit(0)
-PY
-then
+ROOT_REAL=$(/bin/realpath "$NEW" 2>/dev/null) || refuse "the staged build could not be resolved"
+BAD_LINK=$(/usr/bin/find "$ROOT_REAL" -type l -exec /bin/sh -c '
+    root=$1; shift
+    for p do
+        t=$(/bin/realpath "$p" 2>/dev/null) || { printf "%s -> (unresolved)\n" "$p"; exit 0; }
+        case "$t" in
+            "$root"|"$root"/*) ;;
+            *) printf "%s -> %s\n" "$p" "$t"; exit 0 ;;
+        esac
+    done
+' sh "$ROOT_REAL" {} + 2>/dev/null)
+if [ -n "$BAD_LINK" ]; then
+    say "$BAD_LINK"
     refuse "the staged build contains a link out of the bundle"
 fi
 
@@ -156,7 +153,7 @@ OLD="$INSTALL_ROOT/Jucee.app"
 STAMP=$(date '+%Y%m%d%H%M%S')
 KEPT="$INSTALL_ROOT/.Jucee.app.$STAMP"
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/MacOS/" 2>/dev/null); do
-    exe=$(/usr/bin/ps -o comm= -p "$pid" 2>/dev/null)
+    exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     [ "$exe" = "$OLD/Contents/MacOS/$NAME" ] && fail "the app (pid $pid) is still running; leaving the update staged"
 done
 if [ -d "$OLD" ]; then
@@ -213,11 +210,11 @@ fi
 
 say "the new build did not answer; putting the previous one back"
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/MacOS/" 2>/dev/null); do
-    exe=$(/usr/bin/ps -o comm= -p "$pid" 2>/dev/null)
+    exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     [ "$exe" = "$OLD/Contents/MacOS/$NAME" ] && /bin/kill "$pid" 2>/dev/null
 done
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/Resources/" 2>/dev/null); do
-    exe=$(/usr/bin/ps -o comm= -p "$pid" 2>/dev/null)
+    exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     case "$exe" in
         "$OLD"/Contents/Resources/supervisor/*|"$OLD"/Contents/Resources/ds4-server)
             /bin/kill "$pid" 2>/dev/null ;;
@@ -225,7 +222,7 @@ for pid in $(/usr/bin/pgrep -f "$OLD/Contents/Resources/" 2>/dev/null); do
 done
 sleep 1
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/Resources/" 2>/dev/null); do
-    exe=$(/usr/bin/ps -o comm= -p "$pid" 2>/dev/null)
+    exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     case "$exe" in
         "$OLD"/Contents/Resources/supervisor/*|"$OLD"/Contents/Resources/ds4-server)
             /bin/kill -9 "$pid" 2>/dev/null ;;

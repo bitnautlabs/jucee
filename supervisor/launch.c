@@ -150,7 +150,7 @@ sup_g_tp_link g_tp_link;
 
 sup_g_pipe_link g_pipe_link;
 
-sup_g_dl g_dl = {PTHREAD_MUTEX_INITIALIZER, "idle", false, "", "", "", "", 0, false, 0, 0, 0, 0, false, 0, 0,
+sup_g_dl g_dl = {PTHREAD_MUTEX_INITIALIZER, "idle", false, "", "", "", "", "", 0, false, 0, 0, 0, 0, false, 0, 0,
           {0}, 0, 0, 0, 0, 0, {{0}, 0}};
 
 volatile double g_engine_line_at;
@@ -283,6 +283,7 @@ int partial_remove(const char *name, char *why, size_t why_cap);
 const char *machine_holds_install(void);
 bool machine_is_idle(void);
 long long partial_file_bytes(const catalog_item *it);
+long long download_package_bytes(const catalog_item *items, int count, const catalog_item *it, long long *total_out);
 long long process_phys_footprint(pid_t pid);
 double metrics_worker_quiet_limit_locked(void);
 static void *pump_child(void *arg);
@@ -390,8 +391,8 @@ bool slice_in_use(const char *model_path);
 long long slice_punch(const char *model_path, unsigned long long off,
                              unsigned long long end);
 void slice_remove_whole(const char *model_path);
-static long long slice_make_room(unsigned long long want, const char *keep_path,
-                                 const slice_range *keep, int nkeep);
+long long slice_make_room(unsigned long long want, const char *keep_path,
+                          const slice_range *keep, int nkeep);
 static int slice_fetch_range(const char *host, int port, unsigned ifindex, const char *url_path,
                              int file_fd, unsigned long long off, unsigned long long end,
                              unsigned long long size, long long *have, bool compare);
@@ -910,16 +911,74 @@ bool machine_is_idle(void) {
     return !staged;
 }
 
-long long partial_file_bytes(const catalog_item *it) {
-    if (!it || !it->model[0]) return 0;
-    static const char *const suffixes[] = {".part", ".part1", ".part2", ".assembling", NULL};
+static bool shard_name_matches(const char *name, const char *stem, size_t stem_len) {
+    if (strncmp(name, stem, stem_len) != 0 || name[stem_len] != '-') return false;
+    const char *p = name + stem_len + 1;
+    for (int i = 0; i < 5; i++) if (!isdigit((unsigned char)p[i])) return false;
+    if (strncmp(p + 5, "-of-", 4) != 0) return false;
+    for (int i = 9; i < 14; i++) if (!isdigit((unsigned char)p[i])) return false;
+    return strcmp(p + 14, ".gguf") == 0 || strcmp(p + 14, ".gguf.part") == 0;
+}
+
+static long long model_file_or_parts_bytes(const char *rel) {
+    if (!rel || !rel[0]) return 0;
+    char path[MAX_PATH_LEN];
+    path_join(path, sizeof(path), g_cfg.models_dir, rel);
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) return st.st_size;
+    static const char *const suffixes[] = {".part", ".part1", ".part2", ".assembling", ".partial", NULL};
     long long sum = 0;
     for (int s = 0; suffixes[s]; s++) {
-        char path[MAX_PATH_LEN];
-        snprintf(path, sizeof(path), "%s/%s%s", g_cfg.models_dir, it->model, suffixes[s]);
-        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s%s", g_cfg.models_dir, rel, suffixes[s]);
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) sum += st.st_size;
     }
+    const size_t rlen = strlen(rel);
+    if (!strchr(rel, '/') && rlen > 5 && strcmp(rel + rlen - 5, ".gguf") == 0) {
+        const size_t stem_len = rlen - 5;
+        DIR *d = opendir(g_cfg.models_dir);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (!shard_name_matches(de->d_name, rel, stem_len)) continue;
+                snprintf(path, sizeof(path), "%s/%s", g_cfg.models_dir, de->d_name);
+                if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) sum += st.st_size;
+            }
+            closedir(d);
+        }
+    }
+    return sum;
+}
+
+long long partial_file_bytes(const catalog_item *it) {
+    if (!it || !it->model[0]) return 0;
+    return model_file_or_parts_bytes(it->model);
+}
+
+long long download_package_bytes(const catalog_item *items, int count, const catalog_item *it, long long *total_out) {
+    if (!it) {
+        if (total_out) *total_out = 0;
+        return 0;
+    }
+    long long total = human_bytes(it->size);
+    long long sum = model_file_or_parts_bytes(it->model);
+    char extras[8192];
+    snprintf(extras, sizeof(extras), "%s", it->extras);
+    char *save = NULL;
+    for (char *f = strtok_r(extras, " ", &save); f; f = strtok_r(NULL, " ", &save))
+        sum += model_file_or_parts_bytes(f);
+    const package_meta *meta = package_for(it->id);
+    if (meta && items && count > 0) {
+        const catalog_item *beside[2] = {
+            meta->companion[0] ? catalog_find(items, count, meta->companion) : NULL,
+            meta->support[0] ? catalog_find(items, count, meta->support) : NULL,
+        };
+        for (int p = 0; p < 2; p++) {
+            if (!beside[p] || catalog_has_extra(it, beside[p]->model)) continue;
+            if (total > 0) total += human_bytes(beside[p]->size);
+            sum += model_file_or_parts_bytes(beside[p]->model);
+        }
+    }
+    if (total_out) *total_out = total;
     return sum;
 }
 
@@ -1046,6 +1105,8 @@ static void *watch_child(void *arg) {
                             g_instance.state == RUN_STOPPING;
     const bool had_served = g_instance.state == RUN_READY;
     const run_state was = g_instance.state;
+    char run_id[sizeof(g_instance.run_id)] = "";
+    snprintf(run_id, sizeof(run_id), "%s", g_instance.run_id);
     if (current && !deliberate) {
         const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         g_child_pid = 0;
@@ -1056,6 +1117,12 @@ static void *watch_child(void *arg) {
         g_instance.started_at = 0;
         pthread_mutex_unlock(&g_instance_mu);
         usleep(200000);
+        if (run_id[0] && code == 0 && engine_status_leader_finished(0)) {
+            if (stop_model_run(run_id, "the leader finished")) {
+                log_line("the model stopped: the leader finished");
+            }
+            return NULL;
+        }
         char said[sizeof(g_instance.last_error)] = "";
         pthread_mutex_lock(&g_engine_line_mu);
         snprintf(said, sizeof(said), "%s", g_engine_last_line);
@@ -1369,9 +1436,11 @@ static void start_workers(buf *b, const placement *pl, const char *run_id, const
             (status == 404 || (status == 422 && json_top_bool(reply.ptr, "missingMain") == 1) ||
              (status == 409 && json_top_bool(reply.ptr, "mainPreparing") == 1))) {
             const bool companion_only = json_top_value(reply.ptr, "missingCompanions", NULL) != NULL;
-            const bool slice = !tensor || (!companion_only && !peer_disk_holds(ip, port, model_path));
+            const bool whole_main = worker_streams ||
+                (launch_refusal_proven(reply.ptr) && json_top_bool(reply.ptr, "wholeMain") == 1);
+            const bool slice = role_is_slice(role) && !companion_only && !whole_main;
             if (tensor && slice)
-                log_line("launch: %s:%d cannot hold the whole of %s: its tensor share is sent as a slice",
+                log_line("launch: %s:%d lacks %s: its tensor share is sent as a slice",
                          host, port, id);
             coming = send_model_then_start(b, host, port, ip, id, model_path,
                                            full.ptr ? full.ptr : "", reply.ptr, slice, stop_epoch, refused, refused_cap);
@@ -1606,12 +1675,32 @@ static void *watch_extra(void *arg) {
     if (current && !deliberate) {
         const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         const run_state was = g_extra[slot].state;
-        char said[sizeof(g_extra[slot].last_error)];
-        snprintf(said, sizeof(said), "%s", g_extra[slot].last_error);
-        model_stopped_sentence(was, slot, code, g_extra[slot].last_error, sizeof(g_extra[slot].last_error));
-        g_extra[slot].state = RUN_FAILED;
-        snprintf(reason, sizeof(reason), "%s: %s", who, g_extra[slot].last_error);
-        log_line("%s stopped with code %d", who, code);
+        pthread_mutex_unlock(&g_instance_mu);
+        usleep(200000);
+        if (run[0] && code == 0 && engine_status_leader_finished(1 + slot)) {
+            pthread_mutex_lock(&g_instance_mu);
+            if (strcmp(g_extra[slot].run_id, run) == 0 && g_extra[slot].pid == 0 &&
+                g_extra[slot].state != RUN_OFF)
+                g_extra[slot].state = RUN_OFF;
+            pthread_mutex_unlock(&g_instance_mu);
+            extra_pids_write();
+            if (stop_model_run(run, "the leader finished")) {
+                log_line("the model stopped: the leader finished");
+            }
+            return NULL;
+        }
+        pthread_mutex_lock(&g_instance_mu);
+        const bool overtaken = g_instance.state == RUN_OFF ||
+                               g_instance.state == RUN_STOPPING ||
+                               g_extra[slot].state == RUN_OFF ||
+                               strcmp(g_extra[slot].run_id, run) != 0 ||
+                               g_extra[slot].pid != 0;
+        if (!overtaken) {
+            model_stopped_sentence(was, 1 + slot, code, g_extra[slot].last_error, sizeof(g_extra[slot].last_error));
+            g_extra[slot].state = RUN_FAILED;
+            snprintf(reason, sizeof(reason), "%s: %s", who, g_extra[slot].last_error);
+            log_line("%s stopped with code %d", who, code);
+        }
     }
     pthread_mutex_unlock(&g_instance_mu);
     if (current) extra_pids_write();
@@ -2668,19 +2757,20 @@ void *pump_download(void *arg) {
                 line[used] = '\0';
                 if (used) {
                     char *pct = strchr(line, '%');
+                    char *start = pct;
                     if (pct) {
-                        char *start = pct;
                         while (start > line && start[-1] >= '0' && start[-1] <= '9') start--;
-                        if (start < pct) {
-                            int value = atoi(start);
-                            pthread_mutex_lock(&g_dl.mu);
-                            g_dl.percent = value;
-                            g_dl.have_percent = true;
-                            pthread_mutex_unlock(&g_dl.mu);
-                        }
+                    }
+                    if (pct && start < pct) {
+                        int value = atoi(start);
+                        pthread_mutex_lock(&g_dl.mu);
+                        g_dl.percent = value;
+                        g_dl.have_percent = true;
+                        pthread_mutex_unlock(&g_dl.mu);
                     } else {
                         pthread_mutex_lock(&g_dl.mu);
                         snprintf(g_dl.stage, sizeof(g_dl.stage), "%.60s", line);
+                        snprintf(g_dl.last_line, sizeof(g_dl.last_line), "%s", line);
                         pthread_mutex_unlock(&g_dl.mu);
                         log_line("%s", line);
                     }
@@ -2725,7 +2815,9 @@ void stop_model(const char *reason) {
 bool stop_model_run(const char *only_run, const char *reason) {
     if (!reason || !reason[0]) reason = "no reason was given";
     pthread_mutex_lock(&g_instance_mu);
-    if (only_run && strcmp(g_instance.run_id, only_run) != 0) {
+    if (only_run && (strcmp(g_instance.run_id, only_run) != 0 ||
+                     g_instance.state == RUN_STOPPING ||
+                     g_instance.state == RUN_OFF)) {
         pthread_mutex_unlock(&g_instance_mu);
         return false;
     }
@@ -2765,7 +2857,7 @@ bool stop_model_run(const char *only_run, const char *reason) {
     g_child_pid = 0;
     g_instance.pid = 0;
     g_instance.port = 0;
-    g_instance.last_uptime = ran;
+    if (ran > 0.0) g_instance.last_uptime = ran;
     g_instance.started_at = 0;
     g_instance.role[0] = '\0';
     g_instance.layers[0] = '\0';
@@ -3000,21 +3092,29 @@ static void reload_remember(const char *body, const char *model_id, const placem
             return;
         }
     }
+    if (held) {
+        char kept[sizeof(g_reload_model)];
+        snprintf(kept, sizeof(kept), "%s", g_reload_model);
+        pthread_mutex_unlock(&g_reload_mu);
+        if (kept[0])
+            log_line("reload: %s is launched while %s holds the machines; the %s launch comes back after "
+                     "that job", model_id, held_by, kept);
+        else
+            log_line("reload: %s is launched while %s holds the machines; not remembered for auto-reload",
+                     model_id, held_by);
+        return;
+    }
     reload_keep_last_locked(body, model_id, owner);
     const bool frozen = g_reload_frozen_until > (double)time(NULL);
-    if (frozen || held) {
+    if (frozen) {
         if (!g_reload_body[0] || strcmp(body, g_reload_body) == 0) {
-            if (frozen) g_reload_frozen_until = (double)time(NULL) + 1800.0;
+            g_reload_frozen_until = (double)time(NULL) + 1800.0;
         } else {
             char kept[sizeof(g_reload_model)];
             snprintf(kept, sizeof(kept), "%s", g_reload_model);
             pthread_mutex_unlock(&g_reload_mu);
-            if (frozen)
-                log_line("reload: %s is launched while the %s launch waits to come back; the one that was "
-                         "stopped is the one that comes back", model_id, kept);
-            else
-                log_line("reload: %s is launched while %s holds the machines; the %s launch comes back after "
-                         "that job", model_id, held_by, kept);
+            log_line("reload: %s is launched while the %s launch waits to come back; the one that was "
+                     "stopped is the one that comes back", model_id, kept);
             return;
         }
     }
@@ -4194,6 +4294,7 @@ static int slice_spans(const char *model_id, const char *model_path, const place
     char port_text[16] = "0";
     engine_launch el;
     placement_engine_launch(&el, model_path, ctx, pl, gh.arch, port_text);
+    el.quiet = true;
     el.model_ctx = (void *)e;
     el.model_value = slice_model_setting;
     const char *program = g_cfg.self_cmd[0] ? g_cfg.self_cmd : g_engine;
@@ -4237,6 +4338,60 @@ static int slice_spans(const char *model_id, const char *model_path, const place
         snprintf(why, why_cap, "The parts of %s this machine needs could not be worked out.", base_name(model_path));
         return -1;
     }
+    return n;
+}
+
+static int slice_placement_spans(const char *model_id, const char *model_path, const placement *pl,
+                                 slice_range *out, int cap, char *why, size_t why_cap) {
+    int n = slice_spans(model_id, model_path, pl, out, cap, why, why_cap);
+    if (n <= 0 || strcmp(pl->role, "coordinator") != 0 || pl->tensor || pl->worker_count <= 0)
+        return n;
+    slice_range *extra = calloc(SLICE_RANGES_MAX, sizeof(*extra));
+    placement *wp = calloc(1, sizeof(*wp));
+    if (!extra || !wp) {
+        free(extra);
+        free(wp);
+        snprintf(why, why_cap, "Out of memory while checking the local stages of %s.", base_name(model_path));
+        return -1;
+    }
+    for (int i = 0; i < pl->worker_count; i++) {
+        const placement_worker *w = &pl->workers[i];
+        const bool local = w->local || (!w->helper && host_is_local(w->host) && w->port == g_cfg.port &&
+            (!w->node[0] || strcmp(w->node, g_node.node_id) == 0));
+        if (!local || w->helper || !w->layers[0]) continue;
+        *wp = *pl;
+        snprintf(wp->role, sizeof(wp->role), "worker");
+        snprintf(wp->layers, sizeof(wp->layers), "%s", w->layers);
+        snprintf(wp->coordinator, sizeof(wp->coordinator), "%s",
+                 w->coordinator[0] ? w->coordinator : "127.0.0.1 9911");
+        snprintf(wp->listen, sizeof(wp->listen), "%s",
+                 w->listen[0] ? w->listen : "0.0.0.0 9913");
+        wp->helper[0] = '\0';
+        wp->worker_count = 0;
+        const int m = slice_spans(model_id, model_path, wp, extra, SLICE_RANGES_MAX, why, why_cap);
+        if (m <= 0) {
+            free(wp);
+            free(extra);
+            return m;
+        }
+        for (int k = 0; k < m; k++) {
+            bool dup = false;
+            for (int j = 0; j < n && !dup; j++)
+                dup = out[j].off == extra[k].off && out[j].end == extra[k].end &&
+                    strcmp(out[j].label, extra[k].label) == 0;
+            if (!dup) {
+                if (n >= cap) {
+                    snprintf(why, why_cap, "Too many slice ranges are needed for %s.", base_name(model_path));
+                    free(wp);
+                    free(extra);
+                    return -1;
+                }
+                out[n++] = extra[k];
+            }
+        }
+    }
+    free(wp);
+    free(extra);
     return n;
 }
 
@@ -4301,69 +4456,112 @@ void slice_remove_whole(const char *model_path) {
     log_line("slices: %s removed: nothing of it was left", base_name(model_path));
 }
 
-static long long slice_make_room(unsigned long long want, const char *keep_path,
-                                 const slice_range *keep, int nkeep) {
+static unsigned long long statfs_bytes(uint64_t blocks, uint32_t bsize) {
+    if (!blocks || !bsize) return 0;
+    if ((unsigned long long)blocks > ULLONG_MAX / (unsigned long long)bsize) return ULLONG_MAX;
+    return (unsigned long long)blocks * (unsigned long long)bsize;
+}
+
+static unsigned long long slice_disk_floor(const struct statfs *fs) {
+    const unsigned long long cap = 64ull << 30;
+    const unsigned long long total = statfs_bytes(fs->f_blocks, fs->f_bsize);
+    if (!total) return 8ull << 30;
+    const unsigned long long tenth = total / 10;
+    return tenth < cap ? tenth : cap;
+}
+
+static bool slice_range_pinned(const slice_range *range, const slice_range *keep, int nkeep) {
+    for (int k = 0; k < nkeep; k++) {
+        if (strcmp(keep[k].label, range->label) == 0 ||
+            (keep[k].off < range->end && range->off < keep[k].end))
+            return true;
+    }
+    return false;
+}
+
+long long slice_make_room(unsigned long long want, const char *keep_path,
+                          const slice_range *keep, int nkeep) {
     struct statfs fs;
     if (statfs(g_cfg.models_dir, &fs) != 0) return 0;
-    const unsigned long long margin = 8ull << 30;
-    unsigned long long avail = (unsigned long long)fs.f_bavail * (unsigned long long)fs.f_bsize;
-    if (avail >= want + margin) return 0;
-    long long freed = 0;
+    const unsigned long long floor = slice_disk_floor(&fs);
+    const unsigned long long avail = statfs_bytes(fs.f_bavail, fs.f_bsize);
+    const unsigned long long target = want > ULLONG_MAX - floor ? ULLONG_MAX : want + floor;
+    if (avail >= target) return 0;
+    const unsigned long long deficit = target - avail;
+    unsigned long long freed = 0;
     slice_manifest *m = calloc(1, sizeof(*m));
     if (!m) return 0;
-    for (int round = 0; round < 4096 && avail + (unsigned long long)freed < want + margin; round++) {
+    for (int round = 0; round < 4096 && freed < deficit; round++) {
         DIR *d = opendir(g_cfg.models_dir);
         if (!d) break;
         char best_path[MAX_PATH_LEN] = "", best_label[24] = "";
         long long best_used = LLONG_MAX;
+        bool found = false;
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             const size_t len = strlen(de->d_name);
             if (len < 7 || strcmp(de->d_name + len - 6, ".slice") != 0) continue;
             char path[MAX_PATH_LEN];
             snprintf(path, sizeof(path), "%s/%.*s", g_cfg.models_dir, (int)(len - 6), de->d_name);
+            const bool same = keep_path && strcmp(path, keep_path) == 0;
             if (!model_mutation_lock(path)) continue;
             model_mutation_unlock();
-            if (slice_in_use(path) || !slice_load(path, m)) continue;
+            if (slice_in_use(path) || (!same && model_transfer_pending(path)) || !slice_load(path, m)) continue;
             for (int i = 0; i < m->count; i++) {
-                if (strcmp(m->r[i].label, "header") == 0 || m->r[i].used >= best_used) continue;
-                bool needed = false;
-                if (keep_path && strcmp(path, keep_path) == 0)
-                    for (int k = 0; k < nkeep && !needed; k++)
-                        needed = strcmp(keep[k].label, m->r[i].label) == 0;
-                if (needed) continue;
+                if (strcmp(m->r[i].label, "header") == 0 || (found && m->r[i].used >= best_used)) continue;
+                if (same) {
+                    bool pinned = false;
+                    for (int j = 0; j < m->count && !pinned; j++)
+                        if (strcmp(m->r[j].label, m->r[i].label) == 0)
+                            pinned = slice_range_pinned(&m->r[j], keep, nkeep);
+                    if (pinned) continue;
+                }
+                found = true;
                 best_used = m->r[i].used;
                 snprintf(best_path, sizeof(best_path), "%s", path);
                 snprintf(best_label, sizeof(best_label), "%s", m->r[i].label);
             }
         }
         closedir(d);
-        if (!best_path[0]) break;
+        if (!found) break;
+        const bool same = keep_path && strcmp(best_path, keep_path) == 0;
         if (!model_mutation_lock(best_path)) continue;
-        if (slice_in_use(best_path) || !slice_load(best_path, m)) {
+        if (slice_in_use(best_path) || (!same && model_transfer_pending(best_path)) || !slice_load(best_path, m)) {
             model_mutation_unlock();
             continue;
         }
         long long got = 0;
         int out = 0;
         for (int i = 0; i < m->count; i++) {
-            if (strcmp(m->r[i].label, best_label) == 0) got += slice_punch(best_path, m->r[i].off, m->r[i].end);
+            if (strcmp(m->r[i].label, best_label) == 0 && !(same && slice_range_pinned(&m->r[i], keep, nkeep)))
+                got += slice_punch(best_path, m->r[i].off, m->r[i].end);
             else m->r[out++] = m->r[i];
         }
+        if (out == m->count) {
+            model_mutation_unlock();
+            continue;
+        }
         m->count = out;
-        freed += got;
+        if (got > 0) freed += (unsigned long long)got;
         log_line("slices: layer %s of %s given back to make room (%.2f GiB)", best_label,
                  base_name(best_path), (double)got / 1073741824.0);
         bool only_header = true;
         for (int i = 0; i < m->count; i++)
             if (strcmp(m->r[i].label, "header") != 0) only_header = false;
-        if (only_header && !(keep_path && strcmp(best_path, keep_path) == 0))
+        bool persisted = true;
+        if (only_header && !same) {
             slice_remove_whole(best_path);
-        else slice_save(best_path, m);
+            persisted = !slice_present(best_path);
+        } else {
+            persisted = slice_save(best_path, m);
+        }
         model_mutation_unlock();
+        if (!persisted) break;
+        if (statfs(g_cfg.models_dir, &fs) == 0 && statfs_bytes(fs.f_bavail, fs.f_bsize) >= target)
+            break;
     }
     free(m);
-    return freed;
+    return freed > (unsigned long long)LLONG_MAX ? LLONG_MAX : (long long)freed;
 }
 
 static int slice_fetch_range(const char *host, int port, unsigned ifindex, const char *url_path,
@@ -4638,7 +4836,7 @@ void *slice_pull_worker(void *arg) {
     placement pl;
     placement_read(launch_body, &pl);
     char why[256] = "";
-    const int nneed = slice_spans(id, dest, &pl, need, SLICE_RANGES_MAX, why, sizeof(why));
+    const int nneed = slice_placement_spans(id, dest, &pl, need, SLICE_RANGES_MAX, why, sizeof(why));
     if (nneed <= 0) {
         snprintf(err, sizeof(err), "%s", why);
         rc = -8;
@@ -4653,7 +4851,7 @@ void *slice_pull_worker(void *arg) {
         slice_make_room(missing, dest, need, nneed);
         struct statfs space;
         if (statfs(g_cfg.models_dir, &space) == 0 &&
-            (unsigned long long)space.f_bavail * (unsigned long long)space.f_bsize < missing) {
+            statfs_bytes(space.f_bavail, space.f_bsize) < missing) {
             snprintf(err, sizeof(err), "There is not enough disk space for the remaining parts of %s.", file);
             rc = -3;
             goto done;
@@ -4754,12 +4952,12 @@ done:
         g_pull.percent = 100;
         snprintf(g_pull.stage, sizeof(g_pull.stage), "complete");
         g_pull.error[0] = '\0';
-        g_pull.generation++;
     } else {
         snprintf(g_pull.stage, sizeof(g_pull.stage), "failed");
         snprintf(g_pull.error, sizeof(g_pull.error), "%s",
                  rc == -4 ? "The download was cancelled." : err);
     }
+    g_pull.generation++;
     pthread_mutex_unlock(&g_pull.mu);
     log_line("slices: pulling %s %s%s%s", file, rc == 0 ? "finished" : "failed",
              rc == 0 ? "" : ": ", rc == 0 ? "" : err);
@@ -4803,7 +5001,8 @@ static int slice_start_status(const reg_entry *entry, const char *model_path, co
         }
         return 200;
     }
-    if (!pl || !pl->role[0] || strcmp(pl->role, "coordinator") == 0) {
+    if (!placement_can_slice(pl)) {
+        *whole = true;
         snprintf(why, why_cap, "This machine holds only part of %s.", base_name(model_path));
         return 404;
     }
@@ -4821,8 +5020,8 @@ static int slice_start_status(const reg_entry *entry, const char *model_path, co
     int status = 409;
     if (m && need && miss && slice_load(model_path, m)) {
         char said[256] = "";
-        const int nneed = slice_spans(entry->id, model_path, pl, need, SLICE_RANGES_MAX,
-                                      said, sizeof(said));
+        const int nneed = slice_placement_spans(entry->id, model_path, pl, need, SLICE_RANGES_MAX,
+                                                said, sizeof(said));
         unsigned long long missing = 0;
         const int nmiss = nneed > 0 ? slice_missing(m, need, nneed, miss, SLICE_RANGES_MAX, &missing) : 0;
         if (nneed <= 0) {

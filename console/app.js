@@ -874,8 +874,8 @@ async function pollOnce() {
   const knownSup = isSupervisor(sup);
   const quiet = ui.live === 'noapi';
   const supish = knownSup || (!sup && !quiet);
-  const downloading = !!(dl && dl.active);
-  const wantsDl = knownSup && !quiet && (downloading || ui.tab === 'models');
+  const downloading = !!(dl && (dl.active || dl.state === 'queued' || (Array.isArray(dl.queue) && dl.queue.length > 0)));
+  const wantsDl = knownSup && !quiet && (downloading || ui.tab === 'models' || setup.step === 'download');
   const wantsPeers = !quiet && !peersAbsent;
   const wantsModels = supish && !quiet &&
     (ui.tab === 'models' || ui.tab === 'bench' || ui.pickerOpen || !!ui.selected || !!setup.step);
@@ -1043,7 +1043,7 @@ async function tick() {
 
     if (state && next.state && typeof next.state.seq === 'number'
         && next.state.seq === ui.lastSeq
-        && ui.live === 'live' && ui.tab !== 'models' && ui.tab !== 'topology'
+        && ui.live === 'live' && !setup.step && ui.tab !== 'models' && ui.tab !== 'topology'
         && ui.tab !== 'metrics' && ui.tab !== 'requests' && ui.tab !== 'bench') {
       ui.lastPollAt = Date.now();
       setLive('live');
@@ -1059,7 +1059,7 @@ async function tick() {
     state = next.state;
     if (next.download) {
       const staleIdle = dlOptimisticAt && dl && dl.active
-        && next.download.state === 'idle'
+        && next.download.state === 'idle' && next.download.stage !== 'cancelled'
         && Date.now() - dlOptimisticAt < 3 * POLL_MS;
       if (!staleIdle) dl = next.download;
       if (dl && dl.state !== 'idle') dlOptimisticAt = 0;
@@ -2946,7 +2946,7 @@ function componentArchKind(arch) {
   const a = String(arch || '').toLowerCase();
   if (a === 'clip') return 'projector';
   if (a.indexOf('vision') >= 0) return 'encoder';
-  if (a === 'dflash' || a === 'dflash2' || a === 'dfly2' || a === 'deepseek4-dspark') return 'companion';
+  if (a === 'dflash' || a === 'dflash2' || a === 'dfly2' || a === 'deepseek4-dspark' || a === 'dspark') return 'companion';
   return null;
 }
 
@@ -5117,8 +5117,8 @@ const DRAFTER_SWITCHES = [
 const TP_SWITCHES = [
   { id: 'config-tp-kda', key: 'tpKdaSplit', families: ['glm'] },
   { id: 'config-tp-dense', key: 'tpDenseSplit', families: ['glm'] },
-  { id: 'config-tp-vocab', key: 'tpVocabSplit', families: ['glm', 'qwen', 'muse'] },
-  { id: 'config-tp-attn', key: 'tpAttnSplit', families: ['qwen', 'muse', 'hy4'] },
+  { id: 'config-tp-vocab', key: 'tpVocabSplit', families: ['glm', 'qwen', 'muse', 'ergo'] },
+  { id: 'config-tp-attn', key: 'tpAttnSplit', families: ['qwen', 'muse', 'hy4', 'ergo'] },
   { id: 'config-kv-f32', key: 'hy4KvF32', families: ['hy4'] },
   { id: 'config-tp-shared', key: 'tpSharedSplit', families: ['qwen'] },
   { id: 'config-tp-delta', key: 'tpDeltaSplit', families: ['qwen'] },
@@ -5138,6 +5138,7 @@ function tpSwitchFamily(row) {
   if (arch === 'deepseek41') return 'v41';
   if (arch === 'muse-spark') return 'muse';
   if (arch === 'hy_v4_flash') return 'hy4';
+  if (arch === 'ergo') return 'ergo';
   return null;
 }
 
@@ -6418,7 +6419,9 @@ async function doRun(id, opts) {
       askPullWeights({
         id,
         model: (row0 && (row0.id || row0.model)) || id,
-        bytes: row0 && row0.bytes,
+        bytes: (sender0 && sender0.bytes) || (row0 && row0.bytes),
+        slice: !!(sender0 && sender0.slice),
+        slicedHere: !!(row0 && row0.sliced && lead0 && lead0.self),
         from: sender0.name || sender0.id,
         to: leaderNode() && leaderNode().self ? 'this machine'
           : (leaderNode() ? (leaderNode().name || nodeLabel(leaderNode().id)) : 'this machine'),
@@ -6656,9 +6659,16 @@ function askPullWeights(job) {
   const code = document.createElement('code');
   code.textContent = job.model;
   note.append(code);
-  if (job.bytes) note.append(' (' + fmtBytes(job.bytes) + ')');
-  note.append(' is currently on ' + job.from + '. It will be copied to ' + job.to
-    + ' and launch automatically once the transfer is complete.');
+  if (job.slice) {
+    note.append(job.slicedHere ? '\u2019s missing layers' : '\u2019s layers');
+    if (job.bytes) note.append(job.slicedHere ? ' (up to ' + fmtBytes(job.bytes) + ')' : ' (' + fmtBytes(job.bytes) + ')');
+    note.append(' are on ' + job.from + '. They will be copied to ' + job.to
+      + ' and launch automatically once the transfer is complete.');
+  } else {
+    if (job.bytes) note.append(' (' + fmtBytes(job.bytes) + ')');
+    note.append(' is currently on ' + job.from + '. It will be copied to ' + job.to
+      + ' and launch automatically once the transfer is complete.');
+  }
   openDialog($('pull-weights-dialog'));
   $('pull-weights-cancel').focus();
 }
@@ -7512,6 +7522,7 @@ function setupThunderboltAll(body, foot) {
 const PACKAGE_TIERS = {
   'ds41f-mxfp4': 'pure',
   'hy4-flash-q8': 'pure',
+  'ergo-mxfp4': 'pure',
   'glm53-q4': 'fresh',
   'qwen38-q4k': 'fresh',
   'hy4-flash-q4km': 'fresh',
@@ -7519,6 +7530,7 @@ const PACKAGE_TIERS = {
   'glm53-q2': 'squeezed',
   'qwen38-q2': 'squeezed',
   'muse-spark-iq2xxs': 'squeezed',
+  'ergo-q2': 'squeezed',
 };
 
 const TIER_META = {
@@ -7971,7 +7983,7 @@ async function setupChoose(c) {
   setup.fetchSent = false;
   setupGo('download');
   await doFetch(c.id);
-  setup.fetchSent = !!dl && ((dl.id === c.id && (dl.active || dl.state === 'queued'))
+  setup.fetchSent = !!dl && ((dl.id === c.id && (dl.active || dl.state === 'queued' || dl.state === 'complete'))
     || (dl.queue || []).includes(c.id));
   renderSetup();
 }
@@ -7979,9 +7991,10 @@ async function setupChoose(c) {
 function setupFetched(c) {
   const fetching = dl;
   const item = ((catalog && catalog.items) || []).find((i) => i.id === c.id);
+  const cancelled = !!(fetching && fetching.id === c.id && fetching.stage === 'cancelled');
   return !!c.present
     || (setup.fetchSent && !!fetching && fetching.id === c.id && fetching.state === 'complete')
-    || (setup.fetchSent && !!item && item.present === true && !(fetching && fetching.active && fetching.id === c.id));
+    || (setup.fetchSent && !cancelled && !!item && item.present === true && !(fetching && fetching.active && fetching.id === c.id));
 }
 
 function setupDownload(body, foot) {
@@ -7991,18 +8004,24 @@ function setupDownload(body, foot) {
   const fetching = dl;
   const mine = fetching && fetching.id === c.id;
   const name = setupCandidateName(c);
-  if ((mine && fetching.state === 'failed') || (!setup.fetchSent && ui.fetchNote)) {
-    setupHead(body, 'Downloading ' + name, (mine && fetching.error) || ui.fetchNote || 'The download stopped.');
-    setupButton(foot, 'Back', () => { setupGo('model'); });
+  const behind = !!fetching && !mine && Array.isArray(fetching.queue) && fetching.queue.includes(c.id);
+  const queued = (mine && fetching.state === 'queued') || behind;
+  const running = !!(mine && (fetching.active === true || fetching.state === 'running' || fetching.state === 'cancelling'));
+  const abandoned = setup.fetchSent && !running && !queued;
+  if ((mine && fetching.state === 'failed') || (!setup.fetchSent && ui.fetchNote) || abandoned) {
+    const cancelled = !!(fetching && fetching.stage === 'cancelled');
+    const stopMsg = (mine && fetching.error) || ui.fetchNote
+      || (cancelled ? 'The download was cancelled.' : 'The download stopped.');
+    setupHead(body, 'Downloading ' + name, stopMsg);
+    setupButton(foot, 'Back', () => { setup.fetchSent = false; setupGo('model'); });
     setupButton(foot, 'Try again', () => { setupChoose(c); }, 'primary');
     return;
   }
-  const behind = !!fetching && !mine && (fetching.queue || []).includes(c.id);
-  setupHead(body, 'Downloading ' + name, behind || (mine && fetching.state === 'queued')
+  setupHead(body, 'Downloading ' + name, queued
     ? 'It starts when the download ahead of it ends.'
     : 'You can keep using your Mac while it downloads.');
   const have = mine ? measured(fetching.have) : null;
-  const total = mine && measured(fetching.total) !== null ? measured(fetching.total) : c.fileBytes;
+  const total = mine && measured(fetching.total) > 0 ? measured(fetching.total) : c.fileBytes;
   const pct = have !== null && total > 0 ? Math.min(100, (have / total) * 100)
     : (mine && measured(fetching.percent) !== null ? measured(fetching.percent) : 0);
   const bar = el('div', 'setup-bar');
@@ -8012,14 +8031,28 @@ function setupDownload(body, foot) {
   const meta = el('div', 'setup-meta');
   meta.append(el('span', '', (have !== null ? fmtBytes(have) : '0 B') + ' of ' + fmtBytes(total)));
   const rate = mine ? measured(fetching.bytesPerSecond) : null;
-  if (rate !== null && rate > 0 && have !== null) {
+  if (rate !== null && rate > 0 && have !== null && total > have) {
     const minutes = Math.max(1, Math.round((total - have) / rate / 60));
     const hours = Math.round(minutes / 60);
     meta.append(el('span', '', 'about ' + (minutes >= 90 ? hours + ' hours'
       : minutes === 1 ? 'a minute' : minutes + ' minutes') + ' left'));
   }
   body.append(bar, meta);
+  const stageText = mine && running && typeof fetching.stage === 'string'
+    ? fetching.stage.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').trim() : '';
+  if (stageText && stageText !== 'starting') {
+    body.append(el('p', 'setup-small setup-stage', stageText));
+  }
   if (ui.fetchNote && !setup.fetchSent) body.append(el('p', 'setup-small', ui.fetchNote));
+  const cancelBtn = setupButton(foot, 'Cancel', async () => {
+    if (ui.busyAction) return;
+    cancelBtn.disabled = true;
+    await (queued && !running ? doDropFetch(c.id) : doCancelFetch());
+    setup.fetchSent = false;
+    if (ui.fetchNote) renderSetup();
+    else setupGo('model');
+  }, 'left');
+  cancelBtn.disabled = !!ui.busyAction || (!setup.fetchSent && !running && !queued);
   setupButton(foot, 'Finish later', closeSetup);
 }
 
@@ -8154,7 +8187,8 @@ function setupSig() {
   const fetching = dl;
   return JSON.stringify([setup.step, setupMacs().map((m) => [m.name, m.mem, m.rdma && m.rdma.status, m.tb && m.tb.ready]),
     sup && sup.account,
-    fetching && [fetching.id, fetching.state, fetching.have, fetching.percent],
+    fetching && [fetching.id, fetching.state, fetching.stage, fetching.error,
+      fetching.have, fetching.total, fetching.percent, (fetching.queue || []).length],
     run && run.machines.map((m) => m.inst && m.inst.state),
     Array.from(setup.tbSetUp.keys()).filter(setupTbCounted).length,
     actionErrorText(), ui.busyAction]);
@@ -8262,7 +8296,8 @@ async function doCancelFetch() {
   ui.fetchNote = '';
   renderModels();
   try {
-    await postJSON('models/download', undefined, 'DELETE');
+    const record = await postJSON('models/download', undefined, 'DELETE');
+    if (record && typeof record === 'object' && record.state) dl = record;
     dlOptimisticAt = 0;
   } catch (e) {
     ui.fetchNote = e.message;

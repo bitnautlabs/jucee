@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -454,16 +454,54 @@ function editTargets(input: EditInput | undefined): string[] {
     return [...named, ...headers];
 }
 
+let resolvedGitPath: string | null | undefined;
+
+function isAppleShim(path: string, shim: string): boolean {
+    try {
+        return realpathSync(path) === shim;
+    } catch {
+        return false;
+    }
+}
+
+function resolveGitBinary(): string | null {
+    if (resolvedGitPath !== undefined) return resolvedGitPath;
+    if (process.platform !== "darwin") {
+        resolvedGitPath = "git";
+        return resolvedGitPath;
+    }
+    const candidates = ["/opt/homebrew/bin/git", "/usr/local/bin/git"];
+    for (const dir of (process.env.PATH ?? "").split(":")) {
+        if (dir) candidates.push(join(dir, "git"));
+    }
+    for (const cand of candidates) {
+        if (existsSync(cand) && !isAppleShim(cand, "/usr/bin/git")) {
+            resolvedGitPath = cand;
+            return resolvedGitPath;
+        }
+    }
+    const clt = spawnSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8" });
+    const devDir = clt.status === 0 ? (clt.stdout ?? "").trim() : "";
+    resolvedGitPath = devDir && existsSync(join(devDir, "usr", "bin", "git")) && existsSync("/usr/bin/git")
+        ? "/usr/bin/git" : null;
+    return resolvedGitPath;
+}
+
+function spawnGit(cwd: string, args: string[], opts: { input?: string; maxBuffer?: number } = {}) {
+    const bin = resolveGitBinary();
+    if (!bin) return { status: 1, stdout: "", stderr: "git is not installed" };
+    return spawnSync(bin, ["-C", cwd, ...args], { encoding: "utf8", ...opts });
+}
+
 function treeOf(path: string): string {
     let dir = path;
     while (dir !== dirname(dir) && !existsSync(dir)) dir = dirname(dir);
     const at = existsSync(dir) && statSync(dir).isDirectory() ? dir : dirname(dir);
-    return (spawnSync("git", ["-C", at, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout ?? "").trim();
+    return (spawnGit(at, ["rev-parse", "--show-toplevel"]).stdout ?? "").trim();
 }
 
 function mainCheckout(cwd: string): string {
-    const common = (spawnSync("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        { encoding: "utf8" }).stdout ?? "").trim();
+    const common = (spawnGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout ?? "").trim();
     return common ? dirname(common) : "";
 }
 
@@ -545,7 +583,7 @@ let sessionBase = "";
 let standingSuites: { supervisorSections?: string; consoleSuites?: string } = {};
 
 function headOf(cwd: string): string {
-    return (spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout ?? "").trim();
+    return (spawnGit(cwd, ["rev-parse", "HEAD"]).stdout ?? "").trim();
 }
 
 function runRestore(): Promise<string> {
@@ -625,7 +663,7 @@ async function runTest(pi: ExtensionAPI, params: TestParams, ctx: any,
     signal?: AbortSignal, onUpdate?: (text: string) => void): Promise<any> {
     if (!existsSync(RUNNER)) return { verdict: "fail", steps: [{ ok: false, name: "runner", summary: `${RUNNER} is not installed: run clients/install.sh` }] };
     const cwd = goal?.worktree || ctx?.cwd || process.cwd();
-    const repo = spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout.trim();
+    const repo = (spawnGit(cwd, ["rev-parse", "--show-toplevel"]).stdout ?? "").trim();
     if (!repo) return { verdict: "fail", steps: [{ ok: false, name: "repository", summary: `${cwd} is not inside a git checkout of Jucee` }] };
     const out = join(RUNS, new Date().toISOString().replace(/[:.]/g, "-"));
     mkdirSync(out, { recursive: true });
@@ -880,11 +918,11 @@ function pause(ctx: any, why: string): void {
 }
 
 function gitTop(cwd: string): string {
-    return (spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout ?? "").trim() || cwd;
+    return (spawnGit(cwd, ["rev-parse", "--show-toplevel"]).stdout ?? "").trim() || cwd;
 }
 
 function gitOut(cwd: string, args: string[], input?: string): string {
-    return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", input, maxBuffer: 1 << 30 }).stdout ?? "";
+    return spawnGit(cwd, args, { input, maxBuffer: 1 << 30 }).stdout ?? "";
 }
 
 function diffFingerprint(cwd: string): string {
@@ -997,7 +1035,7 @@ function dropWorktree(open: Goal, runnerPid?: number): string {
         return said;
     }
     const main = mainCheckout(path);
-    const r = spawnSync("git", ["-C", main || path, "worktree", "remove", path], { encoding: "utf8" });
+    const r = spawnGit(main || path, ["worktree", "remove", path]);
     if (r.status !== 0) {
         scheduleDrop(open, runnerPid);
         const said = `left ${path}: ${(r.stderr || r.stdout || "git worktree remove failed").trim()} (branch ${branch} kept)`;
@@ -1115,7 +1153,7 @@ function goalWorktree(cwd: string, text: string, keep?: boolean) {
     if (!main) return { error: `${cwd} is not inside a git checkout of Jucee` };
     const slug = text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).slice(0, 5).join("-")
         .slice(0, 40).replace(/-+$/, "") || "goal";
-    const git = (...args: string[]) => spawnSync("git", ["-C", main, ...args], { encoding: "utf8" });
+    const git = (...args: string[]) => spawnGit(main, args);
     git("worktree", "prune");
     for (let n = 1; n < 100; n++) {
         const branch = n === 1 ? slug : `${slug}-${n}`;

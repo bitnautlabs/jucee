@@ -173,7 +173,50 @@ int ds4_gpu_dflash_store_kv_tensor(
     }
 }
 
-int ds4_gpu_dflash_attention_tensor(
+int ds4_gpu_dflash_store_kv_bf16_tensor(
+        ds4_gpu_tensor       *ring_k,
+        ds4_gpu_tensor       *ring_v,
+        const ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v,
+        uint32_t              rows,
+        uint32_t              n_kv_heads,
+        uint32_t              head_dim,
+        uint32_t              pos0,
+        uint32_t              cap) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint64_t act = (uint64_t)rows * kv_dim * sizeof(float);
+    const uint64_t ring = (uint64_t)cap * kv_dim * sizeof(uint16_t);
+    if (rows == 0 || n_kv_heads == 0 || head_dim == 0 || cap == 0 || rows > cap ||
+        !dflash_gpu_has(k, act) || !dflash_gpu_has(v, act) ||
+        !dflash_gpu_has(ring_k, ring) || !dflash_gpu_has(ring_v, ring)) {
+        fprintf(stderr, "ds4: DFlash bf16 context store received invalid buffers\n");
+        return 0;
+    }
+    @autoreleasepool {
+        id<MTLComputePipelineState> pipe = ds4_gpu_get_pipeline("kernel_dflash_store_kv_bf16");
+        if (!pipe) return 0;
+        struct { uint32_t rows, n_kv_heads, head_dim, pos0, cap; } args = {
+            rows, n_kv_heads, head_dim, pos0, cap
+        };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipe];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        DFLASH_SET(enc, k, 1);
+        DFLASH_SET(enc, v, 2);
+        DFLASH_SET(enc, ring_k, 3);
+        DFLASH_SET(enc, ring_v, 4);
+        [enc dispatchThreadgroups:MTLSizeMake((kv_dim + 255u) / 256u, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "DFlash bf16 context store");
+    }
+}
+
+int ds4_gpu_dflash_attention_causal_tensor(
         ds4_gpu_tensor       *out,
         ds4_gpu_tensor       *scores,
         const ds4_gpu_tensor *q,
@@ -189,7 +232,8 @@ int ds4_gpu_dflash_attention_tensor(
         uint32_t              block_pos,
         uint32_t              ctx_lo,
         uint32_t              n_ctx,
-        uint32_t              window) {
+        uint32_t              window,
+        bool                  causal) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     const uint32_t n_keys = n_ctx + rows;
     const uint64_t kv_dim = (uint64_t)n_kv_heads * head_dim;
@@ -215,8 +259,9 @@ int ds4_gpu_dflash_attention_tensor(
         struct {
             uint32_t rows, n_heads, n_kv_heads, head_dim, cap, block_pos, ctx_lo, n_ctx, window;
             float scale;
+            uint32_t causal;
         } args = { rows, n_heads, n_kv_heads, head_dim, cap, block_pos, ctx_lo, n_ctx, window,
-                   1.0f / sqrtf((float)head_dim) };
+                   1.0f / sqrtf((float)head_dim), causal ? 1u : 0u };
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
@@ -244,16 +289,177 @@ int ds4_gpu_dflash_attention_tensor(
     }
 }
 
+int ds4_gpu_dflash_attention_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *scores,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *block_k,
+        const ds4_gpu_tensor *block_v,
+        const ds4_gpu_tensor *ring_k,
+        const ds4_gpu_tensor *ring_v,
+        uint32_t              rows,
+        uint32_t              n_heads,
+        uint32_t              n_kv_heads,
+        uint32_t              head_dim,
+        uint32_t              cap,
+        uint32_t              block_pos,
+        uint32_t              ctx_lo,
+        uint32_t              n_ctx,
+        uint32_t              window) {
+    return ds4_gpu_dflash_attention_causal_tensor(out, scores, q, block_k, block_v, ring_k, ring_v,
+                                                  rows, n_heads, n_kv_heads, head_dim, cap,
+                                                  block_pos, ctx_lo, n_ctx, window, false);
+}
+
 static id<MTLBuffer> g_dflash_topk_val_buffer;
 static NSUInteger    g_dflash_topk_val_bytes;
 static id<MTLBuffer> g_dflash_topk_idx_buffer;
 static NSUInteger    g_dflash_topk_idx_bytes;
+static id<MTLBuffer> g_dflash_attn_part_buffer;
+static NSUInteger    g_dflash_attn_part_bytes;
 
 static void core_dflash_release_scratch(void) {
     g_dflash_topk_val_buffer = nil;
     g_dflash_topk_val_bytes = 0;
     g_dflash_topk_idx_buffer = nil;
     g_dflash_topk_idx_bytes = 0;
+    g_dflash_attn_part_buffer = nil;
+    g_dflash_attn_part_bytes = 0;
+}
+
+int ds4_gpu_dflash_attention_flash_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *block_k,
+        const ds4_gpu_tensor *block_v,
+        const ds4_gpu_tensor *ring_k,
+        const ds4_gpu_tensor *ring_v,
+        uint32_t              rows,
+        uint32_t              n_heads,
+        uint32_t              n_kv_heads,
+        uint32_t              head_dim,
+        uint32_t              cap,
+        uint32_t              block_pos,
+        uint32_t              ctx_lo,
+        uint32_t              n_ctx,
+        uint32_t              window,
+        bool                  causal,
+        bool                  kv_bf16) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    const uint64_t kv_dim = (uint64_t)n_kv_heads * head_dim;
+    const uint64_t ring_elem = kv_bf16 ? sizeof(uint16_t) : sizeof(float);
+    if (rows == 0 || n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0u ||
+        (head_dim != 64u && head_dim != 128u) || cap == 0 || n_ctx > cap ||
+        (n_ctx && ctx_lo + n_ctx != block_pos) ||
+        !dflash_gpu_has(q, (uint64_t)rows * n_heads * head_dim * sizeof(float)) ||
+        !dflash_gpu_has(out, (uint64_t)rows * n_heads * head_dim * sizeof(float)) ||
+        !dflash_gpu_has(block_k, (uint64_t)rows * kv_dim * sizeof(float)) ||
+        !dflash_gpu_has(block_v, (uint64_t)rows * kv_dim * sizeof(float)) ||
+        !dflash_gpu_has(ring_k, (uint64_t)cap * kv_dim * ring_elem) ||
+        !dflash_gpu_has(ring_v, (uint64_t)cap * kv_dim * ring_elem)) {
+        fprintf(stderr, "ds4: DFlash flash attention received invalid buffers\n");
+        return 0;
+    }
+    const uint64_t off_or = ds4_gpu_tensor_offset(out) | ds4_gpu_tensor_offset(q) |
+                            ds4_gpu_tensor_offset(block_k) | ds4_gpu_tensor_offset(block_v) |
+                            ds4_gpu_tensor_offset(ring_k) | ds4_gpu_tensor_offset(ring_v);
+    if ((off_or & 15u) != 0u) {
+        fprintf(stderr, "ds4: DFlash flash attention requires 16-byte aligned buffers\n");
+        return 0;
+    }
+    @autoreleasepool {
+        const uint32_t n_keys = n_ctx + rows;
+        const uint32_t gqa = n_heads / n_kv_heads;
+        const bool use_nax = kv_bf16 && ds4_gpu_mpp_available() &&
+                             ds4_gpu_env_bool("DS4_DFLASH_ATTN_NAX") != 0 &&
+                             rows * gqa >= 16u;
+        const char *red_name = head_dim == 64u ? "kernel_dflash_attn_flash_reduce_d64"
+                                               : "kernel_dflash_attn_flash_reduce_d128";
+        id<MTLComputePipelineState> part_pipe = nil;
+        id<MTLComputePipelineState> red_pipe = ds4_gpu_get_pipeline(red_name);
+        if (use_nax) {
+            part_pipe = ds4_gpu_get_pipeline(head_dim == 64u ? "kernel_dflash_attn_flash_nax_part_d64"
+                                                             : "kernel_dflash_attn_flash_nax_part_d128");
+        }
+        const bool nax_ok = part_pipe != nil;
+        const uint32_t bt = (rows <= 4u || ds4_gpu_env_bool("DS4_DFLASH_ATTN_BT4") > 0) ? 4u : 8u;
+        if (!nax_ok) {
+            const char *part_name = NULL;
+            if (kv_bf16) {
+                if (head_dim == 64u) part_name = bt == 4u ? "kernel_dflash_attn_flash_part_bf16_d64_b4"
+                                                          : "kernel_dflash_attn_flash_part_bf16_d64_b8";
+                else part_name = bt == 4u ? "kernel_dflash_attn_flash_part_bf16_d128_b4"
+                                          : "kernel_dflash_attn_flash_part_bf16_d128_b8";
+            } else {
+                if (head_dim == 64u) part_name = bt == 4u ? "kernel_dflash_attn_flash_part_f32_d64_b4"
+                                                          : "kernel_dflash_attn_flash_part_f32_d64_b8";
+                else part_name = bt == 4u ? "kernel_dflash_attn_flash_part_f32_d128_b4"
+                                          : "kernel_dflash_attn_flash_part_f32_d128_b8";
+            }
+            part_pipe = ds4_gpu_get_pipeline(part_name);
+        }
+        if (!part_pipe || !red_pipe) return 0;
+
+        const uint32_t grid_x = nax_ok ? (rows * gqa + 63u) / 64u : (rows + bt - 1u) / bt;
+        const uint32_t grid_y = nax_ok ? n_kv_heads : n_kv_heads * ((gqa + 7u) / 8u);
+        const uint32_t base_tgs = grid_x * grid_y;
+        const uint32_t max_splits = 64u;
+        uint32_t n_splits = n_keys >= 256u ? (n_keys + 255u) / 256u : 1u;
+        if (n_keys >= 512u) {
+            uint32_t want = (256u + base_tgs - 1u) / base_tgs;
+            const uint32_t by_min = n_keys / 128u;
+            if (want > by_min) want = by_min;
+            if (want > n_splits) n_splits = want;
+        }
+        if (n_splits > max_splits) n_splits = max_splits;
+        if (n_splits == 0u) n_splits = 1u;
+
+        id<MTLBuffer> part_buf = ds4_gpu_tensor_buffer(out);
+        if (n_splits > 1u) {
+            const NSUInteger need = (NSUInteger)((uint64_t)rows * n_heads * n_splits *
+                                                 (head_dim + 2u) * sizeof(float));
+            if (!ds4_gpu_ensure_scratch_buffer(&g_dflash_attn_part_buffer, &g_dflash_attn_part_bytes,
+                                               need, "ds4_dflash_attn_part")) {
+                return 0;
+            }
+            part_buf = g_dflash_attn_part_buffer;
+        }
+        struct {
+            uint32_t rows, n_heads, n_kv_heads, head_dim, cap, block_pos, ctx_lo, n_ctx, window;
+            float scale_log2;
+            uint32_t causal, n_splits;
+        } args = {
+            rows, n_heads, n_kv_heads, head_dim, cap, block_pos, ctx_lo, n_ctx, window,
+            1.4426950408889634074f / sqrtf((float)head_dim), causal ? 1u : 0u, n_splits,
+        };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        if (!enc) return 0;
+        [enc setComputePipelineState:part_pipe];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        DFLASH_SET(enc, q, 1);
+        DFLASH_SET(enc, ring_k, 2);
+        DFLASH_SET(enc, ring_v, 3);
+        DFLASH_SET(enc, block_k, 4);
+        DFLASH_SET(enc, block_v, 5);
+        DFLASH_SET(enc, out, 6);
+        [enc setBuffer:part_buf offset:0 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, n_splits)
+            threadsPerThreadgroup:MTLSizeMake(nax_ok ? 128 : 256, 1, 1)];
+        if (n_splits > 1u) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:red_pipe];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:part_buf offset:0 atIndex:1];
+            DFLASH_SET(enc, out, 2);
+            [enc dispatchThreadgroups:MTLSizeMake(n_heads, rows, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "DFlash flash attention");
+    }
 }
 
 int ds4_gpu_dflash_topk_tensor(

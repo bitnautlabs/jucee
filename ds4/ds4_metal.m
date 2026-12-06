@@ -2318,6 +2318,91 @@ static void ds4_gpu_model_views_remove_map(const void *model_map) {
     g_model_view_count = kept;
 }
 
+typedef struct {
+    uintptr_t map;
+    uint64_t start;
+    uint64_t end;
+} ds4_gpu_view_span;
+
+static int ds4_gpu_view_span_cmp(const void *a, const void *b) {
+    const ds4_gpu_view_span *x = (const ds4_gpu_view_span *)a;
+    const ds4_gpu_view_span *y = (const ds4_gpu_view_span *)b;
+    if (x->map != y->map) return x->map < y->map ? -1 : 1;
+    if (x->start != y->start) return x->start < y->start ? -1 : 1;
+    if (x->end != y->end) return x->end < y->end ? -1 : 1;
+    return 0;
+}
+
+static void ds4_gpu_model_views_bytes(id residency_set, uint64_t *wrapped_out, uint64_t *unique_out) {
+    if (wrapped_out) *wrapped_out = 0;
+    if (unique_out) *unique_out = 0;
+    const uint32_t count = g_model_view_count <= DS4_METAL_MAX_MODEL_VIEWS
+        ? g_model_view_count : DS4_METAL_MAX_MODEL_VIEWS;
+    if (count == 0) return;
+    ds4_gpu_view_span stack_iv[64];
+    ds4_gpu_view_span *iv = count <= 64u ? stack_iv : (ds4_gpu_view_span *)malloc((size_t)count * sizeof(*iv));
+    uint32_t n = 0;
+    uint64_t raw_sum = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        id<MTLBuffer> b = g_model_views[i].buffer;
+        if (!b) continue;
+#if TARGET_OS_OSX
+        if (residency_set) {
+            if (@available(macOS 15.0, *)) {
+                if (![(id<MTLResidencySet>)residency_set containsAllocation:b]) continue;
+            }
+        }
+#else
+        (void)residency_set;
+#endif
+        const uint64_t len = (uint64_t)[b length];
+        if (len == 0) continue;
+        raw_sum += len;
+        if (!iv) continue;
+        const uint64_t start = g_model_views[i].model_offset;
+        iv[n].map = (uintptr_t)g_model_views[i].model_map;
+        iv[n].start = start;
+        iv[n].end = start <= UINT64_MAX - len ? start + len : UINT64_MAX;
+        n++;
+    }
+    if (!iv) {
+        if (wrapped_out) *wrapped_out = raw_sum;
+        if (unique_out) *unique_out = raw_sum;
+        return;
+    }
+    if (n > 1u) qsort(iv, n, sizeof(*iv), ds4_gpu_view_span_cmp);
+    uint64_t wrapped = 0, unique = 0;
+    for (uint32_t i = 0; i < n; ) {
+        const uintptr_t map = iv[i].map;
+        uint64_t cur_s = iv[i].start;
+        uint64_t cur_e = iv[i].end;
+        wrapped += cur_e - cur_s;
+        uint32_t j = i + 1u;
+        while (j < n && iv[j].map == map) {
+            wrapped += iv[j].end - iv[j].start;
+            if (iv[j].start <= cur_e) {
+                if (iv[j].end > cur_e) cur_e = iv[j].end;
+            } else {
+                unique += cur_e - cur_s;
+                cur_s = iv[j].start;
+                cur_e = iv[j].end;
+            }
+            j++;
+        }
+        unique += cur_e - cur_s;
+        i = j;
+    }
+    if (iv != stack_iv) free(iv);
+    if (wrapped_out) *wrapped_out = wrapped;
+    if (unique_out) *unique_out = unique;
+}
+
+static uint64_t ds4_gpu_model_views_overlap_bytes(void) {
+    uint64_t wrapped = 0, unique = 0;
+    ds4_gpu_model_views_bytes(nil, &wrapped, &unique);
+    return wrapped > unique ? wrapped - unique : 0;
+}
+
 static void ds4_gpu_model_residency_clear(void) {
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
@@ -2366,8 +2451,7 @@ static void ds4_gpu_session_residency_add(id<MTLBuffer> buffer, uint64_t bytes) 
     if (@available(macOS 15.0, *)) {
         pthread_mutex_lock(&g_session_residency_mu);
         uint64_t views = 0;
-        for (uint32_t i = 0; i < g_model_view_count; i++)
-            if (g_model_views[i].buffer) views += (uint64_t)g_model_views[i].buffer.length;
+        ds4_gpu_model_views_bytes(nil, NULL, &views);
         const uint64_t working = (uint64_t)[g_device recommendedMaxWorkingSetSize];
         const uint64_t margin = (uint64_t)2u << 30;
         g_session_residency_budget = working > views + margin ? working - views - margin : 0;
@@ -4372,13 +4456,19 @@ uint64_t ds4_gpu_recommended_working_set_size(void) {
 uint64_t ds4_gpu_current_allocated_size(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!g_device) return 0;
-    return (uint64_t)[g_device currentAllocatedSize];
+    const uint64_t raw = (uint64_t)[g_device currentAllocatedSize];
+    const uint64_t overlap = ds4_gpu_model_views_overlap_bytes();
+    return raw > overlap ? raw - overlap : 0;
 }
 
 static uint64_t g_memory_ceiling;
 
 void ds4_gpu_set_memory_ceiling(uint64_t bytes) {
     g_memory_ceiling = bytes;
+}
+
+uint64_t ds4_gpu_memory_ceiling(void) {
+    return g_memory_ceiling;
 }
 
 uint64_t ds4_gpu_memory_limit(void) {
@@ -4560,6 +4650,7 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_CORE_DFLASH_SOURCE", @"core/core_dflash.metal"],
         @[@"DS4_METAL_MUSE_SOURCE",       @"models/muse/muse.metal"],
         @[@"DS4_METAL_HY4_SOURCE",        @"models/hy4/hy4.metal"],
+        @[@"DS4_METAL_ERGO_SOURCE",       @"models/ergo/ergo.metal"],
     ];
 
     NSMutableString *source = [NSMutableString stringWithString:base];
@@ -7369,6 +7460,7 @@ static void core_moe_release_scratch(void);
 static void core_hm_attention_release_scratch(void);
 static void core_dflash_release_scratch(void);
 static void qwen4_batch_release_scratch(void);
+static void ergo_metal_release_scratch(void);
 
 void ds4_gpu_cleanup(void) {
     ds4_gpu_narrow_forget(NULL);
@@ -7474,6 +7566,7 @@ void ds4_gpu_cleanup(void) {
         core_hm_attention_release_scratch();
         core_dflash_release_scratch();
         qwen4_batch_release_scratch();
+        ergo_metal_release_scratch();
         ds4_gpu_tensor_tracking_reset();
         g_flash_attn_mask_bytes = 0;
         g_flash_attn_zero_mask_bytes = 0;
@@ -7629,7 +7722,6 @@ int ds4_gpu_keep_weight_map_resident(const void *map, uint64_t size, uint64_t re
                 pthread_mutex_unlock(&g_model_residency_mu);
                 return DS4_GPU_KEEP_NO_SET;
             }
-            uint64_t kept = 0;
             for (uint32_t i = 0; i < g_model_view_count; i++) {
                 id<MTLBuffer> b = g_model_views[i].buffer;
                 if (![set containsAllocation:b]) continue;
@@ -7637,8 +7729,9 @@ int ds4_gpu_keep_weight_map_resident(const void *map, uint64_t size, uint64_t re
                     pthread_mutex_unlock(&g_model_residency_mu);
                     return DS4_GPU_KEEP_RESIDENT;
                 }
-                kept += (uint64_t)b.length;
             }
+            uint64_t kept = 0;
+            ds4_gpu_model_views_bytes(set, NULL, &kept);
             pthread_mutex_lock(&g_session_residency_mu);
             kept += g_session_residency_bytes > reserve_bytes ? g_session_residency_bytes : reserve_bytes;
             pthread_mutex_unlock(&g_session_residency_mu);
@@ -13916,4 +14009,5 @@ void ds4_gpu_set_glm_mtp_verify_mode(bool enabled) {
 #include "models/glm53/ds4_metal_glm53.m"
 #include "models/muse/ds4_metal_muse.m"
 #include "models/hy4/ds4_metal_hy4.m"
+#include "models/ergo/ds4_metal_ergo.m"
 

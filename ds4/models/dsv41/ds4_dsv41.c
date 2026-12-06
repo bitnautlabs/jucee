@@ -1042,17 +1042,22 @@ uint64_t ds41_graph_bytes(uint32_t ctx) {
     return ds41_graph_slice_bytes(ctx, 0, DS4_N_LAYER - 1u);
 }
 
-static ds4_context_memory ds41_graph_memory(uint32_t ctx) {
+static ds4_context_memory ds41_layers_context(uint32_t ctx, uint32_t start, uint32_t end) {
     ds4_context_memory m = {.prefill_cap = ds41_prefill_limit(ctx),
                            .raw_cap = 128, .comp_cap = ctx + 1u};
-    m.raw_bytes = 40u * 128u * 512u * sizeof(float);
+    m.raw_bytes = (uint64_t)(end - start + 1u) * 128u * 512u * sizeof(float);
     for (uint32_t i = 0; i < 4; i++)
-        m.compressed_bytes += (uint64_t)ds41_comp_cap_rows(ctx, i) *
-                              (ds41_comp_row_bytes() + ds41_key_row_bytes());
-    m.total_bytes = ds41_graph_bytes(ctx);
+        if (ds41_slice_uses_owner(start, end, i))
+            m.compressed_bytes += (uint64_t)ds41_comp_cap_rows(ctx, i) *
+                                  (ds41_comp_row_bytes() + ds41_key_row_bytes());
+    m.total_bytes = ds41_graph_slice_bytes(ctx, start, end);
     m.scratch_bytes = m.total_bytes - m.raw_bytes - m.compressed_bytes;
-    m.shared_scratch_bytes = ds41_workspace_slice_bytes(ctx, 0, DS4_N_LAYER - 1u);
+    m.shared_scratch_bytes = ds41_workspace_slice_bytes(ctx, start, end);
     return m;
+}
+
+static ds4_context_memory ds41_graph_memory(uint32_t ctx) {
+    return ds41_layers_context(ctx, 0, DS4_N_LAYER - 1u);
 }
 
 void ds41_graph_reset(ds41_gpu_graph *g) {
@@ -1208,7 +1213,7 @@ static bool ds41_graph_make(ds41_gpu_graph *g, const ds4_model *m, const ds4_wei
             if (ds41_engram_layer(il)) { tried++; built += ds41_e4m3_build(m, w->layer[il].engram_kv, &f16); }
             if (ds41_index_source(il)) { tried++; built += ds41_e4m3_build(m, w->layer[il].indexer_attn_q_b, &f16); }
         }
-        if (ds41_e4m3_enabled() && tried)
+        if (ds41_e4m3_enabled() && tried && f16)
             fprintf(stderr, "ds4: V4.1 decode reads %u of %u weights the file widened at their checkpoint's "
                             "precision (%.1f MB of the file's at half)\n", built, tried, (double)f16 / 1.0e6);
     }
@@ -1467,8 +1472,13 @@ static uint64_t ds41_e4m3_bytes(uint32_t start, uint32_t end) {
     return bytes;
 }
 
-static uint64_t ds41_streamed_target_extra_bytes(const ds4_engine *e) {
-    return ds41_e4m3_bytes(e->weights.bound_layer_start, e->weights.bound_layer_end);
+static void ds41_family_narrow_each(const ds4_engine *e, void (*fn)(const ds4_tensor *t, void *ud), void *ud) {
+    if (!e || !fn) return;
+    for (uint32_t il = e->weights.bound_layer_start; il <= e->weights.bound_layer_end && il < DS4_N_LAYER; il++) {
+        fn(e->weights.layer[il].ffn_gate_inp, ud);
+        if (ds41_engram_layer(il)) fn(e->weights.layer[il].engram_kv, ud);
+        if (ds41_index_source(il)) fn(e->weights.layer[il].indexer_attn_q_b, ud);
+    }
 }
 
 static int ds41_e4m3_build(const ds4_model *m, const ds4_tensor *w, uint64_t *file_bytes) {
@@ -7689,10 +7699,86 @@ static bool ds41_streamed_drafter_compatible(const ds4_engine *e) {
     return true;
 }
 
-static uint64_t ds41_streamed_session_bytes(const ds4_engine *e) {
-    if (!ds41_streamed_drafter_here(e)) return 0u;
-    return ds41_dfly_state_bytes(&e->ds41_dfly) +
-        (uint64_t)e->ds41_dfly.block_size * sizeof(ds41_gpu_graph) + sizeof(ds41_prefill_row);
+static bool ds41_plan_dfly_here(const ds4_engine *e) {
+#if defined(__APPLE__)
+    if (!e) return false;
+    if (e->ssd_streaming) return ds41_streamed_drafter_here(e) && e->dflash;
+    const bool stage = ds41_spec_stage_on(e);
+    const bool tp = e->tp.active || e->tp.planned_world > 1u;
+    const bool tp_worker = e->tp.active ? e->tp.rank != 0 : e->tp.planned_worker;
+    return ds41_dfly_on(e) && e->backend == DS4_BACKEND_METAL &&
+        (stage ? e->distributed.layers.has_output
+               : (!tp || (!tp_worker && !e->tp.vocab_split)));
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+static bool ds41_plan_drafts(const ds4_engine *e) {
+#if defined(__APPLE__)
+    if (!e || e->ssd_streaming || e->backend != DS4_BACKEND_METAL) return false;
+    if (ds41_plan_dfly_here(e) || ds41_spec_stage_on(e)) return true;
+    const bool tp = e->tp.active || e->tp.planned_world > 1u;
+    const bool tp_worker = e->tp.active ? e->tp.rank != 0 : e->tp.planned_worker;
+    return tp && e->dflash && !e->tp.vocab_split && e->distributed.role == DS4_DISTRIBUTED_NONE &&
+        (tp_worker || e->support_kind == DS4_SUPPORT_DFLASH);
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+static uint64_t ds41_session_spec_bytes(const ds4_engine *e) {
+#if defined(__APPLE__)
+    const bool dfly_here = ds41_plan_dfly_here(e);
+    const bool drafts = ds41_plan_drafts(e);
+    const uint64_t dspark_bytes = drafts ? ds41_dspark_state_bytes(true) : 0u;
+    const uint64_t dfly_bytes = dfly_here ?
+        ds41_dfly_state_bytes(&e->ds41_dfly) +
+        (uint64_t)e->ds41_dfly.block_size * sizeof(ds41_gpu_graph) + sizeof(ds41_prefill_row) : 0u;
+    return ds4_add_sat_u64(dspark_bytes, dfly_bytes);
+#else
+    (void)e;
+    return 0u;
+#endif
+}
+
+static uint64_t ds41_q4_tensor_bytes(const ds4_tensor *w) {
+    if (!w || (w->type != DS4_TENSOR_Q8_0 && w->type != DS4_TENSOR_BF16) ||
+        w->ndim < 2 || (w->dim[0] % 32u) != 0)
+        return 0u;
+    return (uint64_t)w->dim[1] * ((uint64_t)w->dim[0] / 32u) * 18u;
+}
+
+static uint64_t ds41_dfly_q4_bytes(const ds4_engine *e) {
+#if defined(__APPLE__)
+    if (!ds41_plan_dfly_here(e) || !e->weights.output) return 0u;
+    uint64_t bytes = 0u;
+    if (ds41_draft_head_mode() != 0u) bytes = ds4_add_sat_u64(bytes, ds41_q4_tensor_bytes(e->weights.output));
+    if (!e->quality && ds41_dfly_ac_q4_on()) {
+        const ds41_dfly_weights *dw = &e->ds41_dfly;
+        const ds4_tensor *src[DS41_AC_Q4_COUNT] = {
+            dw->fix_gate, dw->fix_up, dw->fix_down, dw->ac_q_in, dw->ac_q_b, dw->ac_kv_in, dw->ac_out_b,
+            dw->ac_out_a,
+        };
+        for (int i = 0; i < DS41_AC_Q4_COUNT; i++)
+            bytes = ds4_add_sat_u64(bytes, ds41_q4_tensor_bytes(src[i]));
+    }
+    return bytes;
+#else
+    (void)e;
+    return 0u;
+#endif
+}
+
+static bool ds41_family_slice_context(const ds4_engine *e, int ctx_size, ds4_context_memory *out) {
+    uint32_t ls = 0, le = 0;
+    if (!e || !out || e->distributed.role == DS4_DISTRIBUTED_NONE || !e->distributed.layers.set || ctx_size <= 0 ||
+        !ds4_engine_layer_slice(e, DS4_N_LAYER, &ls, &le, NULL, 0))
+        return false;
+    *out = ds41_layers_context((uint32_t)ctx_size, ls, le);
+    return true;
 }
 
 static uint32_t ds41_streaming_min_cache_experts(const ds4_engine *e, const ds4_context_memory *mem) {
@@ -7709,15 +7795,20 @@ static uint64_t ds41_streamed_private_bytes(const ds4_engine *e) {
 }
 
 static void ds41_family_session_context(const ds4_engine *e, ds4_context_memory *mem) {
-    const uint64_t bytes = ds41_streamed_session_bytes(e) + ds41_streamed_private_bytes(e);
-    mem->scratch_bytes = ds4_add_sat_u64(mem->scratch_bytes, bytes);
-    mem->total_bytes = ds4_add_sat_u64(mem->total_bytes, bytes);
+    const uint64_t own = ds4_add_sat_u64(ds41_session_spec_bytes(e), ds41_streamed_private_bytes(e));
+    if (own) ds4_context_memory_add_scratch(mem, own, 0);
+    const uint64_t q4 = ds41_dfly_q4_bytes(e);
+    if (q4) {
+        ds4_context_memory_add_scratch(mem, q4, 0);
+        mem->process_scratch_bytes = ds4_add_sat_u64(mem->process_scratch_bytes, q4);
+    }
 }
 
 static uint64_t ds41_engine_sessions_bytes(const ds4_engine *e, uint32_t ctx, uint32_t sessions) {
     const uint32_t start = e->weights.bound_layer_start, end = e->weights.bound_layer_end;
     const uint64_t each = ds4_add_sat_u64(ds41_graph_slice_bytes(ctx, start, end),
-                                            ds41_streamed_session_bytes(e) + ds41_streamed_private_bytes(e));
+                                          ds4_add_sat_u64(ds41_session_spec_bytes(e),
+                                                          ds41_streamed_private_bytes(e)));
     if (sessions < 2u) return each;
     const uint64_t shared = ds41_engine_shares_workspace(e) ? ds41_workspace_slice_bytes(ctx, start, end) : 0u;
     return ds4_add_sat_u64(each, ds4_mul_sat_u64(each - shared, sessions - 1u));
@@ -7742,6 +7833,11 @@ static bool ds41_memory_law_for_host(ds4_engine *e, uint64_t host, uint64_t reco
         law->budget = wired_limit < host ? wired_limit : host;
         law->source = "iogpu.wired_limit_mb";
     }
+    const uint64_t ceiling = ds4_gpu_memory_ceiling();
+    if (ceiling && ceiling < law->budget) {
+        law->budget = ceiling;
+        law->source = "memory ceiling";
+    }
     uint64_t weights = g_tp_shard_model_bytes ? g_tp_shard_model_bytes : e->model.size;
     if (!g_tp_shard_model_bytes && ds41_engine_is_stage(e)) {
         ds4_model_map_span_vec spans;
@@ -7761,6 +7857,7 @@ static bool ds41_memory_law_for_host(ds4_engine *e, uint64_t host, uint64_t reco
     else if (e->support_kind == DS4_SUPPORT_DFLASH && e->dflash)
         weights = ds4_add_sat_u64(weights, e->mtp_model.size);
     weights = ds4_add_sat_u64(weights, ds41_e4m3_bytes(e->weights.bound_layer_start, e->weights.bound_layer_end));
+    weights = ds4_add_sat_u64(weights, ds41_dfly_q4_bytes(e));
     law->fixed = ds4_add_sat_u64(weights, 2u * gib + e->ssd_streaming_prefill_headroom_bytes);
     if (e->ssd_streaming && e->tp.planned_world > 1u) {
         const bool mesh_or_leader = !e->tp.planned_worker ||
@@ -7890,9 +7987,8 @@ static int ds41_family_session_create(ds4_session **out, ds4_session *s, ds4_eng
     const bool drafts = !e->ssd_streaming && (dfly_here || stage || ds41_tp_verifier(e));
     const uint64_t dspark_bytes = drafts ? ds41_dspark_state_bytes(true) : 0u;
     const uint64_t dfly_bytes = dfly_here ?
-        (e->ssd_streaming ? ds41_streamed_session_bytes(e) :
-         ds41_dfly_state_bytes(&e->ds41_dfly) +
-         (uint64_t)e->ds41_dfly.block_size * sizeof(ds41_gpu_graph) + sizeof(ds41_prefill_row)) : 0u;
+        ds41_dfly_state_bytes(&e->ds41_dfly) +
+        (uint64_t)e->ds41_dfly.block_size * sizeof(ds41_gpu_graph) + sizeof(ds41_prefill_row) : 0u;
     const uint64_t spec_bytes = ds4_add_sat_u64(dspark_bytes, dfly_bytes);
 #else
     const bool dfly_here = false;
@@ -10194,6 +10290,7 @@ const ds4_family_ops ds4_family_deepseek41 = {
     .load.check_weights = ds41_family_check_weights,
     .load.prepare = ds41_family_prepare,
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+    .load.narrow_each = ds41_family_narrow_each,
     .load.gpu_admit = ds41_family_gpu_admit,
 #endif
     .load.warm_after_admit = true,
@@ -10217,10 +10314,10 @@ const ds4_family_ops ds4_family_deepseek41 = {
     .chat.joyai_split_arm = true,
 #if defined(DS4_HAS_DEEPSEEK41_GPU)
     .memory.graph_context = ds41_family_graph_context,
+    .memory.slice_context = ds41_family_slice_context,
     .memory.session_context = ds41_family_session_context,
     .memory.shares_workspace = ds41_engine_shares_workspace,
     .memory.streamed_workspace = ds41_streamed_workspace,
-    .streaming.target_extra_bytes = ds41_streamed_target_extra_bytes,
     .streaming.drafter_weights_here = ds41_streamed_drafter_here,
     .streaming.drafter_compatible = ds41_streamed_drafter_compatible,
     .streaming.min_cache_experts = ds41_streaming_min_cache_experts,

@@ -10,7 +10,7 @@ One Mac, or several working together as one.</p>
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0">
   <img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Platform: Apple Silicon">
-  <img src="https://img.shields.io/badge/macOS-14%2B-lightgrey" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/macOS-15%2B-lightgrey" alt="macOS 15 or later">
 </p>
 
 <p align="center">
@@ -34,12 +34,12 @@ One Mac, or several working together as one.</p>
 
 Jucee is a free, open-source Mac app that runs large AI models on your own
 Macs instead of in the cloud. It runs GLM-5.3 Flash (Z.ai), Qwen3.8 Flash Next
-(Alibaba), Muse Spark Open (Meta), DeepSeek V4.1 Flash (DeepSeek) and HY4-Flash
-(Tencent). You download a model, click Launch, and chat with it, or connect
-your own apps and coding agents to it. Your prompts and answers stay on your
-Macs.
+(Alibaba), Muse Spark Open (Meta), DeepSeek V4.1 Flash (DeepSeek), HY4-Flash
+(Tencent) and Amazon Ergo (Amazon). You download a model, click Launch, and chat
+with it, or connect your own apps and coding agents to it. Your prompts and
+answers stay on your Macs.
 
-These models are big (177 to 816 billion parameters), often too big for one
+These models are big (177 billion to 1.1 trillion parameters), often too big for one
 Mac's memory. Jucee solves that two ways: it can read part of the model from
 the SSD as needed, and it can join several Macs together so they share the
 model and run it as one. Its Asymmetric Tensor & Expert Parallelism splits the
@@ -48,7 +48,7 @@ together. Connect the Macs with Thunderbolt 5 cables for the best speed, or just
 use your regular network. If one of the Macs fails, the others take over the
 model on their own, as long as it still fits.
 
-You need an Apple Silicon Mac running macOS 14 or later. The smallest setup is
+You need an Apple Silicon Mac running macOS 15 or later. The smallest setup is
 a Mac with 64 GB of memory, which runs the 2-bit Qwen3.8 Flash Next with up to
 8,000 tokens of context. More memory, or more Macs, fits bigger models and
 longer prompts.
@@ -165,7 +165,7 @@ a second Mac to work on it.
 - **Nothing breaks if the helper leaves.** If the helper Mac drops out, the main
   Mac carries on alone without stopping your request.
 
-It works with all five model families. On November 29, 2026, with a 128 GB
+It works with all six model families. On November 29, 2026, with a 128 GB
 MacBook Pro helping a 256 GB Mac Studio, HY4-Flash read a 32K prompt 24% faster
 than on the Studio alone. See [`ds4/docs/FEATURES.md`](ds4/docs/FEATURES.md) for details.
 
@@ -228,9 +228,9 @@ Every case is described in [`docs/NODE_LOSS.md`](docs/NODE_LOSS.md).
 - **SSD streaming.** When a model doesn't fit in memory, Jucee keeps the parts
   it needs most in memory and reads the rest from the SSD as it goes. This is
   how the 816B Muse Spark Open runs on a single 128 GB Mac.
-- **Lookup tables stay on the SSD.** DeepSeek V4.1 Flash, HY4-Flash and Qwen3.8
-  Flash Next have large lookup tables that Jucee reads from disk, so only the
-  weights that do the work take up memory.
+- **Lookup tables stay on the SSD.** DeepSeek V4.1 Flash, HY4-Flash, Qwen3.8
+  Flash Next and Amazon Ergo keep large lookup or token-embedding tables on disk,
+  so only the weights that do the work take up memory.
 
 ### Fast
 
@@ -238,8 +238,8 @@ Every case is described in [`docs/NODE_LOSS.md`](docs/NODE_LOSS.md).
   Neural Accelerators.
 - **Speculative decoding.** A small "drafter" model guesses the next few words
   and the big model checks them all at once. The output is exactly the same,
-  just faster. Every model comes with a drafter (DFly2, DFlash 2, or MTP built
-  into the model).
+  just faster. Every model comes with a drafter (DFly2, DFlash 2, DSpark, or MTP
+  built into the model).
 - **It remembers what it has read.** Each conversation's state stays in memory
   while its session is open, so a follow-up message doesn't make it read the
   whole conversation again. Images are remembered too. Set a **Cache folder** in
@@ -370,7 +370,7 @@ ports. Details are in [`docs/APP_BUNDLE.md`](docs/APP_BUNDLE.md).
 
 ## Supported models
 
-All five model families download inside Jucee from
+All six model families download inside Jucee from
 [huggingface.co/jucee](https://huggingface.co/jucee), together with the vision
 encoder and drafter that go with each one. Every model supports all four run
 modes; which ones you can use depends on your Macs.
@@ -389,10 +389,11 @@ built in, so there is nothing extra to download.
 | **HY4-Flash** | 219B (11.6B active) | **Pure** (`Q8_0`, 154 GiB RAM · 213.1 GiB dl)<br>**Fresh** (`Q4_K_M`, 98 GiB RAM · 157 GiB dl) | 256 GB<br>128 GB | DFly2 (0.8 GiB) | Yes (1.0 GiB) |
 | **Qwen3.8 Flash Next** | 177B (7.3B active) | **Fresh** (`Q4`, 70 GiB RAM · 165.1 GiB dl)<br>**Squeezed** (`Q2`, 42 GiB RAM · 137.1 GiB dl) | 128 GB<br>64 GB (8K context) | Built-in MTP | Yes (0.6 GiB) |
 | **Muse Spark Open** | 816B (42B active) | **Squeezed** (`UD-IQ2_XXS`, 210 GiB RAM · 210 GiB dl) | 256 GB, or 128 GB + SSD streaming | DFlash 2 (4.4 GiB) | Not in Downloads yet |
+| **Amazon Ergo** | 1.1T (55B active) | **Pure** (`MXFP4`, 575 GiB RAM · 583 GiB dl)<br>**Squeezed** (`Q2`, 335 GiB RAM · 343 GiB dl) | 768 GB+ across Macs, or 128 GB+ with SSD streaming<br>512 GB, 384 GB+ across Macs, or 64 GB+ with SSD streaming | DSpark (3.3 GiB) | No |
 
-DeepSeek V4.1 Flash, HY4-Flash and Qwen3.8 Flash Next download more than they
-load into memory because their lookup tables stay on the SSD. For exact file
-formats and sizes, see [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md).
+DeepSeek V4.1 Flash, HY4-Flash, Qwen3.8 Flash Next and Amazon Ergo download more
+than they load into memory because their lookup or token-embedding tables stay
+on the SSD. For exact file formats and sizes, see [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md).
 
 <details>
 <summary>More screenshots: Chat with the built-in omp coding agent</summary>
@@ -436,6 +437,10 @@ Also measured:
 - **DeepSeek V4.1 Flash** (`MXFP4`, 278.3 GiB in memory) ran across the Studio
   and the MacBook Pro over Thunderbolt 5. With a 16K prompt it read 2,209
   tokens/s and generated 64.8 tokens/s.
+- **Amazon Ergo** (1.1T, `Q2`, DSpark drafter) ran across the same 256 GB Mac
+  Studio and 128 GB MacBook Pro over Thunderbolt 5 RDMA on December 5, 2026.
+  With an 8K prompt it read 743 tokens/s (prose) and 657 tokens/s (code), and on
+  a 14K prompt it generated 34 to 36 tokens/s on follow-up turns.
 
 ## How it works
 

@@ -145,8 +145,12 @@ The quality gate is required for changes to production kernel implementations,
 their host dispatch and selection, and shared numerical source. It reads
 kernel and dispatch source in `ds4/core/`, family-specific source in
 `ds4/models/`, shared engine translation units and headers that also contain
-kernel code, and `ds4/Makefile`'s production kernel compiler flags and recipes.
-The gate excludes nonrelease family directories (`dsv4`, `qwen35`) whether
+kernel code, `ds4/Makefile`'s production kernel compiler flags and recipes,
+and the kernel compiler flags `launcher/Makefile` hands to the engine build,
+because those override the engine's own in every app the launcher builds,
+local installs and releases alike. A `launcher/Makefile` whose engine build
+the gate cannot read counts as a kernel change on every edit.
+The gate excludes nonrelease family directories (`dsv4`, `qwen35`, `ergo`) whether
 touched directly or found through shared changes. Mixed changes still need
 scores for every other affected family, including new families with pinned
 controls. A kernel change with no determinable quality family reach is refused.

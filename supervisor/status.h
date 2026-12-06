@@ -19,6 +19,7 @@ int engine_status_attach(int slot);
 void engine_status_frames(int fd, void (*note)(void *, const char *), void *ctx);
 void engine_status_json(buf *b, int slot);
 void engine_status_mark_stopped(int slot);
+bool engine_status_leader_finished(int slot);
 bool engine_status_says(const char *state);
 void gguf_json(buf *b, const gguf_header *g);
 void registry_auto_register(void);

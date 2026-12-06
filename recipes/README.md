@@ -28,8 +28,8 @@ from.
 | [`ds4f-vision-q8k-experts.sh`](ds4f-vision-q8k-experts.sh) | `DeepSeek-V4-Flash-Vision-Exp-Q8KExperts-AProjQ8-SExpQ8-OutQ8.gguf` | Every routed expert at Q8_K: the pair's file, the score's ceiling |
 | [`qwen38-iq2xxs-mxfp4down.sh`](qwen38-iq2xxs-mxfp4down.sh) | `Qwen3.8-Flash-Next-IQ2XXSImatrix-MXFP4Down-MTP.gguf` | Gate/up at 2 bits with the Q4's MXFP4 down kept: between the Q4 and the Q2 |
 | [`muse-spark-q2k-q4k.sh`](muse-spark-q2k-q4k.sh) | `Muse-Spark-Open-816B-A42B-<GateUp>GateUp-<Down>Down[-DenseQ4K].gguf` | The published Muse Spark files offer no 2/4-bit mix; from ggml-org's Q8_0 read in place, with Unsloth's imatrix |
-| [`muse-spark-dflash2-q8.sh`](muse-spark-dflash2-q8.sh) | `Muse-Spark-Open-DFlash2-Q8_0.gguf` | Muse Spark's DFlash 2 drafter is published as a BF16 checkpoint; the engine reads the Q8_0 built here from it |
-| [`hy4-dfly2/hy4-dfly2.sh`](hy4-dfly2/hy4-dfly2.sh) | `Hy4-flash-DFly2-Q8_0.gguf` | HY4-Flash's DFly2 drafter ships as BF16 tensors inside the last shard of tencent/Hy4-flash; the engine reads the Q8_0 built here from them |
+| [`muse-spark-dflash2-q8.sh`](muse-spark-dflash2-q8.sh) | `Muse-Spark-Open-DFlash2-Q8_0.gguf` | Muse Spark's DFlash 2 drafter is published as a BF16 checkpoint; this builds the Q8_0 the engine reads, which `download_model.sh muse-spark-dflash2` fetches as published |
+| [`hy4-dfly2/hy4-dfly2.sh`](hy4-dfly2/hy4-dfly2.sh) | `Hy4-flash-DFly2-Q8_0.gguf` | HY4-Flash's DFly2 drafter ships as BF16 tensors inside the last shard of tencent/Hy4-flash; this builds the Q8_0 the engine reads, which `download_model.sh hy4-dfly2` fetches as published |
 | [`dsv41-dfly2/dsv41-dfly2.sh`](dsv41-dfly2/dsv41-dfly2.sh) | `DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf` | DeepSeek V4.1 Flash's DFly2 drafter (`AngelSlim/DS-V4.1-Flash-DFly2-B6`, Apache 2.0) keeps upstream FP4 experts losslessly repacked as MXFP4 with Q8_0 attention and correction weights, beating DSpark on short and long context |
 
 An entry below with no measurement of its own is a candidate, not a recipe,
@@ -124,7 +124,8 @@ the drafter's confidence product falls below 0.5 (`DS4_DFLASH_CONF`).
 ### `muse-spark-dflash2-q8.sh`
 
 Starts from `nvidia/Muse-Spark-Open-816B-A42B-DFlash2` (`config.json` and
-`model.safetensors`, fetched by `download_model.sh muse-spark-dflash2`), a BF16
+`model.safetensors`, fetched with a resumable `curl` from the copy in
+`jucee/Muse-Spark-Open-DFlash2`), a BF16
 checkpoint under the NVIDIA Open Model Agreement, converted on the machine that
 runs it. Five Qwen3-style layers at the target's 8192 width (128 query heads
 and 16 KV heads of 64, a 24,576-wide MLP, a 2,048-token sliding window),
@@ -152,9 +153,9 @@ tokens (mask token 120009). Matrices are Q8_0; `--bf16` keeps them BF16 and
 writes `Hy4-flash-DFly2-BF16.gguf` (`attn_k_b`/`attn_v_b` stay Q8_0 either way,
 the per-head row dot reads Q8_0, and the folded `eh_proj` is quantized from its
 float32 product), 0.84 GiB as Q8_0. The converter is
-`ds4/gguf-tools/dfly2_convert.py`, which `download_model.sh hy4-dfly2` also runs
-(fetching the same two files with the Hugging Face CLI): the Models screen's
-HY4-Flash package fetches the drafter that way. The engine takes it
+`ds4/gguf-tools/dfly2_convert.py`. `download_model.sh hy4-dfly2`, which the
+Models screen's HY4-Flash package runs, fetches the Q8_0 this writes, as
+published in `jucee/Hy4-flash-DFly2`. The engine takes it
 with `--dflash --mtp-model <file>` beside the HY4-Flash GGUF
 (`make test-hy4-dfly2-gguf` checks the file against the engine's binder), and
 the supervisor writes it into an HY4-Flash entry with `dflash` on when the file

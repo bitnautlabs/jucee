@@ -48,6 +48,7 @@ static void model_prefetch_cpu_mapping(const ds4_model *m);
 static void parse_metadata(ds4_model *m, ds4_cursor *c);
 static void parse_tensors(ds4_model *m, ds4_cursor *c);
 static void model_unmap_engram(ds4_model *m);
+static void model_unmap_disk_table_ex(ds4_model *m, const char *path, bool warm, bool defer_config);
 static void model_unmap_disk_table(ds4_model *m, const char *path, bool warm);
 static void print_size(uint64_t bytes);
 static void model_summary(const ds4_model *m);
@@ -1047,9 +1048,9 @@ static uint64_t next_pow2(uint64_t n);
 static void table_init(str_i32_table *t, uint64_t expected);
 static void table_free(str_i32_table *t);
 static void table_put(str_i32_table *t, ds4_str key, int value);
-static bool table_get(const str_i32_table *t, const char *ptr, uint64_t len, int *value);
+bool table_get(const str_i32_table *t, const char *ptr, uint64_t len, int *value);
 static void token_vec_grow(token_vec *tv);
-static void token_vec_push_off(token_vec *tv, int token, uint64_t start, uint64_t end);
+void token_vec_push_off(token_vec *tv, int token, uint64_t start, uint64_t end);
 static uint64_t ds4_engine_dynamic_expert_cache_bytes(
         const ds4_engine *e);
 static void ds4_engine_print_startup_memory(
@@ -1068,9 +1069,9 @@ static bool cpu_load_directional_steering(ds4_engine *e);
 static void utf8_put(char **p, uint32_t cp);
 static uint32_t gpt2_byte_to_codepoint(uint8_t b);
 static char *byte_encode(ds4_str in, uint64_t *out_len);
-static int utf8_len_from_first_byte(uint8_t c);
+int utf8_len_from_first_byte(uint8_t c);
 static owned_str owned_copy(const char *ptr, uint64_t len);
-static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b);
+int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b);
 static bool utf8_is_cjk_hira_kata(uint32_t cp);
 static bool qwen_is_letter(uint32_t cp);
 static bool qwen_is_mark(uint32_t cp);
@@ -1653,6 +1654,7 @@ void ds4_gpu_pipeline_keepalive_start(void) {}
 void ds4_gpu_pipeline_keepalive_idle(int idle) { (void)idle; }
 void ds4_gpu_pipeline_keepalive_stop(void) {}
 uint64_t ds4_gpu_current_allocated_size(void) { return 0; }
+uint64_t ds4_gpu_memory_ceiling(void) { return 0; }
 uint64_t ds4_gpu_memory_limit(void) { return 0; }
 int ds4_gpu_commands_active(void) { return 0; }
 #endif
@@ -2454,6 +2456,10 @@ bool ds4_model_is_hy4(void) {
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_HY4;
 }
 
+bool ds4_model_is_ergo(void) {
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO;
+}
+
 static uint32_t g_tp_expert_shares[DS4_TP_SHARE_SLOTS];
 static uint32_t g_tp_expert_slots[DS4_TP_SHARE_SLOTS];
 static uint32_t g_tp_expert_slot_world;
@@ -2506,6 +2512,25 @@ void ds4_tp_dense_split_every_rank(uint32_t rank, uint32_t world, uint32_t units
     }
     if (every_rank) {
         ds4_tp_dense_split(rank, world, units, align, first, count);
+        return;
+    }
+    const uint32_t per = units / align / world * align;
+    *first = rank * per;
+    *count = rank + 1u == world ? units - *first : per;
+}
+
+void ds4_tp_dense_split_by_shares(uint32_t rank, uint32_t world, uint32_t units, uint32_t align,
+                                  uint32_t *first, uint32_t *count) {
+    const uint32_t *shares = g_tp_dense_share_world == world ? g_tp_dense_shares
+                           : g_tp_expert_share_world == world ? g_tp_expert_shares : NULL;
+    bool every_rank = true;
+    for (uint32_t r = 0; r < world; r++) {
+        uint32_t f = 0, n = 0;
+        ds4_tp_dense_range(shares, r, world, units, align, &f, &n);
+        if (n == 0) every_rank = false;
+    }
+    if (every_rank) {
+        ds4_tp_dense_range(shares, rank, world, units, align, first, count);
         return;
     }
     const uint32_t per = units / align / world * align;
@@ -4131,12 +4156,68 @@ static void model_unmap_engram(ds4_model *m) {
     ds4_disk_table_note_resident(start);
 }
 
-static void model_unmap_disk_table(ds4_model *m, const char *path, bool warm) {
+static void model_configure_disk_table(ds4_model *m, const char *path) {
+    if (!m || m->ngram_configured || !m->ngram_tensor || m->ngram_fd < 0) return;
+    m->ngram_configured = true;
     const ds4_family_ops *family = ds4_family_for_architecture(m);
     const bool qwen = family == &ds4_family_qwen4;
     const bool hy4 = family == &ds4_family_hy4;
     if (!qwen && !hy4) return;
     const char *what = qwen ? "Qwen3.8 n-gram table" : "HY4-Flash Engram table";
+    const ds4_tensor *table = m->ngram_tensor;
+    const long page = sysconf(_SC_PAGESIZE);
+#ifdef __APPLE__
+    const bool remote = ds4_disk_rows_tables_remote();
+    if (remote) {
+        fprintf(stderr, "ds4: %s: %.1f GiB read from the leader\n", what,
+                table->bytes / (1024.0 * 1024.0 * 1024.0));
+        char event[320];
+        ds4_json j;
+        ds4_json_init(&j, event, sizeof event, "table", NULL);
+        ds4_json_text(&j, "what", what);
+        ds4_json_double(&j, "gib", table->bytes / (1024.0 * 1024.0 * 1024.0));
+        ds4_json_text(&j, "read", "leader");
+        ds4_json_send(&j);
+    }
+    const ds4_disk_table_mode mode = remote ? DS4_DISK_TABLE_UNCACHED :
+        ds4_disk_table_mode_for(table->bytes, what);
+    const bool cached = mode != DS4_DISK_TABLE_UNCACHED;
+    if ((!cached && fcntl(m->ngram_fd, F_NOCACHE, 1)) || fcntl(m->ngram_fd, F_RDAHEAD, 0))
+        ds4_die_errno("cannot configure n-gram disk reads", path ? path : "");
+    if (mode == DS4_DISK_TABLE_WARMED && m->ngram_warm_wanted && path)
+        ds4_disk_table_warm(path, table->abs_offset, table->bytes, what);
+    if (mode == DS4_DISK_TABLE_WARMED && page > 0) {
+        const uint64_t floor = table->abs_offset / (uint64_t)page * (uint64_t)page;
+        const uint64_t delta = table->abs_offset - floor;
+        const uint64_t bytes = (table->bytes + delta + (uint64_t)page - 1) / (uint64_t)page * (uint64_t)page;
+        void *rows = mmap(NULL, (size_t)bytes, PROT_READ, MAP_SHARED, m->ngram_fd, (off_t)floor);
+        if (rows != MAP_FAILED) {
+            m->ngram_map = rows;
+            m->ngram_map_bytes = bytes;
+            m->ngram_map_delta = (uint32_t)delta;
+        } else {
+            fprintf(stderr, "ds4: %s not mapped (%s); its rows are read with pread\n",
+                    what, strerror(errno));
+        }
+    }
+#elif defined(POSIX_FADV_RANDOM)
+    (void)path;
+    (void)page;
+    (void)posix_fadvise(m->ngram_fd, (off_t)table->abs_offset, (off_t)table->bytes, POSIX_FADV_RANDOM);
+#ifdef POSIX_FADV_NOREUSE
+    (void)posix_fadvise(m->ngram_fd, (off_t)table->abs_offset, (off_t)table->bytes, POSIX_FADV_NOREUSE);
+#endif
+#else
+    (void)path;
+    (void)page;
+#endif
+}
+
+static void model_unmap_disk_table_ex(ds4_model *m, const char *path, bool warm, bool defer_config) {
+    const ds4_family_ops *family = ds4_family_for_architecture(m);
+    const bool qwen = family == &ds4_family_qwen4;
+    const bool hy4 = family == &ds4_family_hy4;
+    if (!qwen && !hy4) return;
     const ds4_tensor *table = NULL;
     uint64_t resident_end = m->tensor_data_pos;
     m->max_tensor_bytes = 0;
@@ -4174,30 +4255,7 @@ static void model_unmap_disk_table(ds4_model *m, const char *path, bool warm) {
     }
 #ifdef __APPLE__
     ds4_disk_table_note_resident(table->abs_offset);
-    const bool remote = ds4_disk_rows_tables_remote();
-    if (remote) {
-        fprintf(stderr, "ds4: %s: %.1f GiB read from the leader\n", what,
-                table->bytes / (1024.0 * 1024.0 * 1024.0));
-        char event[320];
-        ds4_json j;
-        ds4_json_init(&j, event, sizeof event, "table", NULL);
-        ds4_json_text(&j, "what", what);
-        ds4_json_double(&j, "gib", table->bytes / (1024.0 * 1024.0 * 1024.0));
-        ds4_json_text(&j, "read", "leader");
-        ds4_json_send(&j);
-    }
-    const ds4_disk_table_mode mode = remote ? DS4_DISK_TABLE_UNCACHED :
-        ds4_disk_table_mode_for(table->bytes, what);
-    const bool cached = mode != DS4_DISK_TABLE_UNCACHED;
-    if ((!cached && fcntl(fd, F_NOCACHE, 1)) || fcntl(fd, F_RDAHEAD, 0))
-        ds4_die_errno("cannot configure n-gram disk reads", path);
-    if (mode == DS4_DISK_TABLE_WARMED && warm)
-        ds4_disk_table_warm(path, table->abs_offset, table->bytes, what);
-#elif defined(POSIX_FADV_RANDOM)
-    (void)posix_fadvise(fd, (off_t)table->abs_offset, (off_t)table->bytes, POSIX_FADV_RANDOM);
-#ifdef POSIX_FADV_NOREUSE
-    (void)posix_fadvise(fd, (off_t)table->abs_offset, (off_t)table->bytes, POSIX_FADV_NOREUSE);
-#endif
+    if (fcntl(fd, F_RDAHEAD, 0)) ds4_die_errno("cannot configure n-gram disk reads", path);
 #endif
     const uint64_t drop_from = (table->abs_offset + (uint64_t)page - 1) / (uint64_t)page * (uint64_t)page;
     if (drop_from < m->size &&
@@ -4206,22 +4264,13 @@ static void model_unmap_disk_table(ds4_model *m, const char *path, bool warm) {
     m->size = table->abs_offset;
     m->ngram_fd = fd;
     m->ngram_tensor = table;
-#ifdef __APPLE__
-    if (mode == DS4_DISK_TABLE_WARMED) {
-        const uint64_t floor = table->abs_offset / (uint64_t)page * (uint64_t)page;
-        const uint64_t delta = table->abs_offset - floor;
-        const uint64_t bytes = (table->bytes + delta + (uint64_t)page - 1) / (uint64_t)page * (uint64_t)page;
-        void *rows = mmap(NULL, (size_t)bytes, PROT_READ, MAP_SHARED, fd, (off_t)floor);
-        if (rows != MAP_FAILED) {
-            m->ngram_map = rows;
-            m->ngram_map_bytes = bytes;
-            m->ngram_map_delta = (uint32_t)delta;
-        } else {
-            fprintf(stderr, "ds4: %s not mapped (%s); its rows are read with pread\n",
-                    what, strerror(errno));
-        }
-    }
-#endif
+    m->ngram_warm_wanted = warm;
+    m->ngram_configured = false;
+    if (!defer_config) model_configure_disk_table(m, path);
+}
+
+static void model_unmap_disk_table(ds4_model *m, const char *path, bool warm) {
+    model_unmap_disk_table_ex(m, path, warm, false);
 }
 
 bool ds4_model_ngram_disk_tables(ds4_engine *e, ds4_disk_rows_server *server) {
@@ -4237,8 +4286,8 @@ bool ds4_model_ngram_disk_tables(ds4_engine *e, ds4_disk_rows_server *server) {
     return true;
 }
 
-void model_open(ds4_model *m, const char *path, bool metal_mapping,
-                       bool prefetch_cpu) {
+static void model_open_ex(ds4_model *m, const char *path, bool metal_mapping,
+                          bool prefetch_cpu, bool defer_disk_table) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
     m->ngram_fd = -1;
@@ -4272,9 +4321,15 @@ void model_open(ds4_model *m, const char *path, bool metal_mapping,
     parse_metadata(m, &c);
     parse_tensors(m, &c);
     model_unmap_engram(m);
-    model_unmap_disk_table(m, path, prefetch_cpu);
+    if (defer_disk_table) model_unmap_disk_table_ex(m, path, prefetch_cpu, true);
+    else model_unmap_disk_table(m, path, prefetch_cpu);
 
     if (!metal_mapping && prefetch_cpu) model_prefetch_cpu_mapping(m);
+}
+
+void model_open(ds4_model *m, const char *path, bool metal_mapping,
+                bool prefetch_cpu) {
+    model_open_ex(m, path, metal_mapping, prefetch_cpu, false);
 }
 
 static void print_size(uint64_t bytes) {
@@ -4515,61 +4570,99 @@ bool dflash_weights_bind(ds4_dflash_weights *dw, const ds4_model *m,
                                 char *err, size_t errlen) {
     memset(dw, 0, sizeof(*dw));
     ds4_str arch = {0};
-    if (!model_get_string(m, "general.architecture", &arch) || !ds4_streq(arch, "dflash2")) {
-        snprintf(err, errlen, "the support file is not a DFlash 2 drafter");
+    if (!model_get_string(m, "general.architecture", &arch)) {
+        snprintf(err, errlen, "the support file has no architecture");
         return false;
     }
-    static const char *const target_keys[] = { "dflash2.target_layer_ids" };
+    const bool is_dspark = ds4_streq(arch, "dspark");
+    if (!is_dspark && !ds4_streq(arch, "dflash2")) {
+        snprintf(err, errlen, "the support file is not a DFlash 2 or DSpark drafter");
+        return false;
+    }
+    dw->is_dspark = is_dspark;
+    dw->has_conv = !is_dspark;
+    const char *pfx = is_dspark ? "dspark" : "dflash2";
+    char kbuf[96];
+#define DF_KEY(s) (snprintf(kbuf, sizeof(kbuf), "%s.%s", pfx, (s)), kbuf)
+    char tkey[96];
+    snprintf(tkey, sizeof(tkey), "%s.target_layer_ids", pfx);
+    const char *target_keys[1] = { tkey };
     bool causal = false;
-    if (!model_get_u32(m, "dflash2.block_count", &dw->n_layer) ||
-        !model_get_u32(m, "dflash2.embedding_length", &dw->n_embd) ||
-        !model_get_u32(m, "dflash2.feed_forward_length", &dw->n_ff) ||
-        !model_get_u32(m, "dflash2.attention.head_count", &dw->n_head) ||
-        !model_get_u32(m, "dflash2.attention.head_count_kv", &dw->n_head_kv) ||
-        !model_get_u32(m, "dflash2.attention.key_length", &dw->head_dim) ||
-        !model_get_f32_compat(m, "dflash2.attention.layer_norm_rms_epsilon", &dw->eps) ||
-        !model_get_u32(m, "dflash2.attention.sliding_window", &dw->window) ||
-        !model_get_f32_compat(m, "dflash2.rope.freq_base", &dw->rope_theta) ||
-        !model_get_u32(m, "dflash2.vocab_size", &dw->vocab) ||
-        !model_get_u32(m, "dflash2.block_size", &dw->block_size) ||
-        !model_get_u32(m, "dflash2.mask_token_id", &dw->mask_token) ||
+    if (!model_get_u32(m, DF_KEY("block_count"), &dw->n_layer) ||
+        !model_get_u32(m, DF_KEY("embedding_length"), &dw->n_embd) ||
+        !model_get_u32(m, DF_KEY("feed_forward_length"), &dw->n_ff) ||
+        !model_get_u32(m, DF_KEY("attention.head_count"), &dw->n_head) ||
+        !model_get_u32(m, DF_KEY("attention.head_count_kv"), &dw->n_head_kv) ||
+        !model_get_u32(m, DF_KEY("attention.key_length"), &dw->head_dim) ||
+        !model_get_f32_compat(m, DF_KEY("attention.layer_norm_rms_epsilon"), &dw->eps) ||
+        !model_get_u32(m, DF_KEY("attention.sliding_window"), &dw->window) ||
+        !model_get_f32_compat(m, DF_KEY("rope.freq_base"), &dw->rope_theta) ||
+        !model_get_u32(m, DF_KEY("vocab_size"), &dw->vocab) ||
+        !model_get_u32(m, DF_KEY("block_size"), &dw->block_size) ||
+        !model_get_u32(m, DF_KEY("mask_token_id"), &dw->mask_token) ||
         !model_get_u32_array_any(m, target_keys, 1, dw->target_layers,
                                  DS4_DFLASH_MAX_TARGETS, &dw->n_target) ||
-        !model_get_u32(m, "dflash2.target_layer_count", &dw->target_layer_count) ||
-        !model_get_u32(m, "dflash2.target_embedding_length", &dw->target_embd) ||
-        !model_get_u32(m, "dflash2.selector.rank", &dw->sel_rank) ||
-        !model_get_u32(m, "dflash2.selector.top_k", &dw->sel_top_k) ||
-        !model_get_u32(m, "dflash2.conv.group_size", &dw->conv_group)) {
-        snprintf(err, errlen, "the DFlash support file is missing drafter metadata");
+        !model_get_u32(m, DF_KEY("target_layer_count"), &dw->target_layer_count) ||
+        !model_get_u32(m, DF_KEY("target_embedding_length"), &dw->target_embd)) {
+        snprintf(err, errlen, "the drafter support file is missing metadata");
         return false;
     }
-    uint32_t conv_kernel = 0;
-    if (!model_get_u32(m, "dflash2.conv.kernel_size", &conv_kernel) || conv_kernel != 2u ||
-        (model_get_bool(m, "dflash2.attention.causal", &causal) && causal)) {
-        snprintf(err, errlen, "the DFlash drafter is not the two-tap, non-causal block the engine runs");
-        return false;
+    if (is_dspark) {
+        if (model_get_bool(m, "dspark.attention.causal", &causal)) dw->causal = causal;
+        else dw->causal = dw->window > 0u;
+        bool sfa = true;
+        if (model_get_bool(m, "dspark.sample_from_anchor", &sfa)) dw->sample_from_anchor = sfa;
+        else dw->sample_from_anchor = true;
+        if (!model_get_u32(m, "dspark.markov.rank", &dw->markov_rank) &&
+            !model_get_u32(m, "dspark.markov_rank", &dw->markov_rank)) {
+            snprintf(err, errlen, "the DSpark drafter has no markov rank");
+            return false;
+        }
+        bool cwm = true;
+        if (model_get_bool(m, "dspark.confidence.with_markov", &cwm)) dw->conf_with_markov = cwm;
+        else dw->conf_with_markov = true;
+        if (!dw->conf_with_markov) {
+            snprintf(err, errlen, "DSpark drafters without Markov confidence input are not supported");
+            return false;
+        }
+    } else {
+        uint32_t conv_kernel = 0;
+        if (!model_get_u32(m, "dflash2.selector.rank", &dw->sel_rank) ||
+            !model_get_u32(m, "dflash2.selector.top_k", &dw->sel_top_k) ||
+            !model_get_u32(m, "dflash2.conv.group_size", &dw->conv_group)) {
+            snprintf(err, errlen, "the DFlash support file is missing selector or conv metadata");
+            return false;
+        }
+        if (!model_get_u32(m, "dflash2.conv.kernel_size", &conv_kernel) || conv_kernel != 2u ||
+            (model_get_bool(m, "dflash2.attention.causal", &causal) && causal)) {
+            snprintf(err, errlen, "the DFlash drafter is not the two-tap, non-causal block the engine runs");
+            return false;
+        }
     }
-    if (!model_get_f32_compat(m, "dflash2.output_multiplier", &dw->out_scale)) dw->out_scale = 1.0f;
-    if (!model_get_f32_compat(m, "dflash2.final_logit_softcapping", &dw->out_softcap)) dw->out_softcap = 0.0f;
-    if (!(dw->out_scale > 0.0f) || !(dw->out_softcap >= 0.0f)) {
-        snprintf(err, errlen, "the DFlash drafter's head transform is not a scale and a softcap");
+    if (!model_get_f32_compat(m, DF_KEY("output_multiplier"), &dw->out_scale)) dw->out_scale = 1.0f;
+    if (!model_get_f32_compat(m, DF_KEY("final_logit_softcapping"), &dw->out_softcap)) dw->out_softcap = 0.0f;
+#undef DF_KEY
+    if (!(dw->out_scale > 0.0f) || !(dw->out_softcap >= 0.0f) ||
+        (is_dspark && (dw->out_scale != 1.0f || dw->out_softcap != 0.0f))) {
+        snprintf(err, errlen, "the drafter's head transform is not supported");
         return false;
     }
     if (dw->n_layer == 0 || dw->n_layer > DS4_DFLASH_MAX_LAYERS ||
         dw->n_target == 0 || dw->n_target > DS4_DFLASH_MAX_TARGETS ||
         dw->block_size < 2 || dw->block_size > DS4_DFLASH_MAX_BLOCK ||
-        dw->sel_top_k == 0 || dw->sel_top_k > DS4_DFLASH_MAX_TOPK ||
         dw->head_dim == 0 || dw->head_dim % 64u != 0 || dw->head_dim > 1024u || dw->n_head == 0 || dw->n_head_kv == 0 ||
-        dw->n_head % dw->n_head_kv != 0 ||
-        dw->conv_group == 0 || dw->n_embd % dw->conv_group != 0 ||
-        dw->mask_token >= dw->vocab) {
-        snprintf(err, errlen, "the DFlash drafter's shape is outside what the engine runs");
+        dw->n_head % dw->n_head_kv != 0 || dw->mask_token >= dw->vocab ||
+        (is_dspark
+            ? (dw->markov_rank == 0 || (dw->markov_rank % 4u) != 0 || dw->markov_rank > 512u || dw->block_size > 15u)
+            : (dw->sel_top_k == 0 || dw->sel_top_k > DS4_DFLASH_MAX_TOPK ||
+               dw->conv_group == 0 || dw->n_embd % dw->conv_group != 0))) {
+        snprintf(err, errlen, "the drafter's shape is outside what the engine runs");
         return false;
     }
     const uint64_t E = dw->n_embd;
     const uint64_t kv = (uint64_t)dw->n_head_kv * dw->head_dim;
     const uint64_t A = (uint64_t)dw->n_head * dw->head_dim;
-    const uint64_t groups = E / dw->conv_group;
+    const uint64_t groups = dw->has_conv ? E / dw->conv_group : 0u;
     const uint32_t MAT_A = DS4_TENSOR_BF16, MAT_B = DS4_TENSOR_Q8_0, F32 = DS4_TENSOR_F32;
     char name[96];
 #define DFLASH_BIND(dst, nm, ta, tb, a, b) do { \
@@ -4580,12 +4673,25 @@ bool dflash_weights_bind(ds4_dflash_weights *dw, const ds4_model *m,
                 (uint64_t)dw->n_target * dw->target_embd, E);
     DFLASH_BIND(dw->hidden_norm, "dflash.hidden_norm.weight", F32, F32, E, 0);
     DFLASH_BIND(dw->output_norm, "dflash.output_norm.weight", F32, F32, E, 0);
-    DFLASH_BIND(dw->sel_hidden, "dflash.selector.hidden_proj.weight", MAT_A, MAT_B,
-                E, dw->sel_rank);
-    DFLASH_BIND(dw->sel_pred, "dflash.selector.pred_codebook", MAT_A, MAT_A,
-                dw->sel_rank, dw->vocab);
-    DFLASH_BIND(dw->sel_succ, "dflash.selector.succ_codebook", MAT_A, MAT_A,
-                dw->sel_rank, dw->vocab);
+    if (is_dspark) {
+        DFLASH_BIND(dw->markov_w1, "dspark.markov.w1.weight", MAT_A, MAT_A,
+                    dw->markov_rank, dw->vocab);
+        DFLASH_BIND(dw->markov_w2, "dspark.markov.w2.weight", MAT_A, MAT_A,
+                    dw->markov_rank, dw->vocab);
+        DFLASH_BIND(dw->conf_proj, "dspark.confidence.proj.weight", F32, F32,
+                    E + dw->markov_rank, 0);
+        if (model_find_tensor(m, "dspark.confidence.proj.bias")) {
+            DFLASH_BIND(dw->conf_bias, "dspark.confidence.proj.bias", F32, F32, 1u, 0);
+            memcpy(&dw->conf_bias_val, tensor_data(m, dw->conf_bias), sizeof(float));
+        }
+    } else {
+        DFLASH_BIND(dw->sel_hidden, "dflash.selector.hidden_proj.weight", MAT_A, MAT_B,
+                    E, dw->sel_rank);
+        DFLASH_BIND(dw->sel_pred, "dflash.selector.pred_codebook", MAT_A, MAT_A,
+                    dw->sel_rank, dw->vocab);
+        DFLASH_BIND(dw->sel_succ, "dflash.selector.succ_codebook", MAT_A, MAT_A,
+                    dw->sel_rank, dw->vocab);
+    }
     for (uint32_t il = 0; il < dw->n_layer; il++) {
         ds4_dflash_layer_weights *l = &dw->layer[il];
 #define DFLASH_LAYER(dst, suffix, ta, tb, a, b) do { \
@@ -4603,10 +4709,12 @@ bool dflash_weights_bind(ds4_dflash_weights *dw, const ds4_model *m,
         DFLASH_LAYER(l->gate, "ffn_gate.weight", MAT_A, MAT_B, E, dw->n_ff);
         DFLASH_LAYER(l->up, "ffn_up.weight", MAT_A, MAT_B, E, dw->n_ff);
         DFLASH_LAYER(l->down, "ffn_down.weight", MAT_A, MAT_B, dw->n_ff, E);
-        DFLASH_LAYER(l->attn_conv_base, "attn_conv.base", F32, F32, E, 4u * E);
-        DFLASH_LAYER(l->attn_conv_proj, "attn_conv.proj.weight", MAT_A, MAT_B, E, 4u * groups);
-        DFLASH_LAYER(l->ffn_conv_base, "ffn_conv.base", F32, F32, E, 4u * E);
-        DFLASH_LAYER(l->ffn_conv_proj, "ffn_conv.proj.weight", MAT_A, MAT_B, E, 4u * groups);
+        if (dw->has_conv) {
+            DFLASH_LAYER(l->attn_conv_base, "attn_conv.base", F32, F32, E, 4u * E);
+            DFLASH_LAYER(l->attn_conv_proj, "attn_conv.proj.weight", MAT_A, MAT_B, E, 4u * groups);
+            DFLASH_LAYER(l->ffn_conv_base, "ffn_conv.base", F32, F32, E, 4u * E);
+            DFLASH_LAYER(l->ffn_conv_proj, "ffn_conv.proj.weight", MAT_A, MAT_B, E, 4u * groups);
+        }
 #undef DFLASH_LAYER
     }
 #undef DFLASH_BIND
@@ -4685,7 +4793,8 @@ static ds4_support_kind support_model_detect(
 
     ds4_str arch = {0};
     if (model_get_string(m, "general.architecture", &arch) &&
-        (ds4_streq(arch, "dflash2") || (ds4_streq(arch, "dfly2") && g_ds4_family->drafter.bind))) {
+        (ds4_streq(arch, "dflash2") || ds4_streq(arch, "dspark") ||
+         (ds4_streq(arch, "dfly2") && g_ds4_family->drafter.bind))) {
         return DS4_SUPPORT_DFLASH;
     }
 
@@ -6159,26 +6268,26 @@ bool streaming_layer_routed_expert_bytes(
     if (per_expert_bytes_out) *per_expert_bytes_out = 0;
     if (!layer ||
         !per_expert_bytes_out ||
-        !layer->ffn_gate_exps ||
         !layer->ffn_up_exps ||
-        !layer->ffn_down_exps) {
+        !layer->ffn_down_exps ||
+        (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERGO && !layer->ffn_gate_exps)) {
         return false;
     }
 
-    const uint64_t gate_row_bytes =
-        routed_expert_row_bytes(layer->ffn_gate_exps);
+    const uint64_t gate_row_bytes = layer->ffn_gate_exps
+        ? routed_expert_row_bytes(layer->ffn_gate_exps) : 0u;
     const uint64_t up_row_bytes =
         routed_expert_row_bytes(layer->ffn_up_exps);
     const uint64_t down_row_bytes =
         routed_expert_row_bytes(layer->ffn_down_exps);
-    if (layer->ffn_gate_exps->dim[1] > UINT64_MAX / gate_row_bytes ||
+    if ((layer->ffn_gate_exps && layer->ffn_gate_exps->dim[1] > UINT64_MAX / gate_row_bytes) ||
         layer->ffn_up_exps->dim[1] > UINT64_MAX / up_row_bytes ||
         layer->ffn_down_exps->dim[1] > UINT64_MAX / down_row_bytes) {
         return false;
     }
 
-    const uint64_t gate_expert_bytes =
-        layer->ffn_gate_exps->dim[1] * gate_row_bytes;
+    const uint64_t gate_expert_bytes = layer->ffn_gate_exps
+        ? layer->ffn_gate_exps->dim[1] * gate_row_bytes : 0u;
     const uint64_t up_expert_bytes =
         layer->ffn_up_exps->dim[1] * up_row_bytes;
     const uint64_t down_expert_bytes =
@@ -7551,6 +7660,11 @@ static void model_map_span_vec_include_layer(ds4_model_map_span_vec *spans, cons
     DS4_INCLUDE_TENSOR(l->nextn_hc_head_norm);
     DS4_INCLUDE_TENSOR(l->nextn_hc_head_down);
     DS4_INCLUDE_TENSOR(l->nextn_hc_head_up);
+    DS4_INCLUDE_TENSOR(l->attn_qkv);
+    DS4_INCLUDE_TENSOR(l->attn_residual);
+    DS4_INCLUDE_TENSOR(l->ffn_residual);
+    DS4_INCLUDE_TENSOR(l->ffn_exp_norm);
+    DS4_INCLUDE_TENSOR(l->ffn_shexp_norm);
 #undef DS4_INCLUDE_TENSOR
 }
 
@@ -7672,6 +7786,11 @@ static void model_map_span_vec_include_layer_decode_static(ds4_model_map_span_ve
     DS4_INCLUDE_TENSOR(l->nextn_hc_head_norm);
     DS4_INCLUDE_TENSOR(l->nextn_hc_head_down);
     DS4_INCLUDE_TENSOR(l->nextn_hc_head_up);
+    DS4_INCLUDE_TENSOR(l->attn_qkv);
+    DS4_INCLUDE_TENSOR(l->attn_residual);
+    DS4_INCLUDE_TENSOR(l->ffn_residual);
+    DS4_INCLUDE_TENSOR(l->ffn_exp_norm);
+    DS4_INCLUDE_TENSOR(l->ffn_shexp_norm);
 #undef DS4_INCLUDE_TENSOR
 }
 
@@ -7704,7 +7823,8 @@ bool weights_model_map_decode_static_supported(const ds4_weights *w) {
     }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
-        if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) continue;
+        if (!l->ffn_up_exps || !l->ffn_down_exps ||
+            (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERGO && !l->ffn_gate_exps)) continue;
         if (!weights_streaming_layer_experts_uniform(w, il)) {
             return false;
         }
@@ -7765,7 +7885,8 @@ DS4_MAYBE_UNUSED bool weights_model_map_spans(
     if (w->bound_nextn && layer_end == w->bound_layer_end) layer_end = DS4_N_LAYER - 1u;
 
     memset(spans, 0, sizeof(*spans));
-    if (layer_start == 0 || w->map_token_embd) model_map_span_vec_include_one(spans, w->token_embd);
+    if (!g_ds4_family->load.disk_token_embd && (layer_start == 0 || w->map_token_embd))
+        model_map_span_vec_include_one(spans, w->token_embd);
     for (uint32_t il = layer_start; il <= layer_end; il++) {
         model_map_span_vec_include_layer(spans, &w->layer[il]);
     }
@@ -7782,7 +7903,8 @@ static DS4_MAYBE_UNUSED bool weights_model_map_sharded_spans(
     if (!w || !m || !spans || world < 2u || world > 8u ||
         rank < 0 || rank >= (int)world) return false;
     memset(spans, 0, sizeof(*spans));
-    model_map_span_vec_include_one(spans, w->token_embd);
+    if (!g_ds4_family->load.disk_token_embd)
+        model_map_span_vec_include_one(spans, w->token_embd);
     for (uint32_t il = 0; il < (uint32_t)DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         model_map_span_vec_include_layer_decode_static(spans, l);
@@ -7827,7 +7949,8 @@ static DS4_MAYBE_UNUSED bool weights_model_map_decode_static_spans(
         ds4_model_map_span_vec *spans) {
     if (!w || !spans) return false;
     memset(spans, 0, sizeof(*spans));
-    if (include_token) model_map_span_vec_include_one(spans, w->token_embd);
+    if (include_token && !g_ds4_family->load.disk_token_embd)
+        model_map_span_vec_include_one(spans, w->token_embd);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         model_map_span_vec_include_layer_decode_static(spans, &w->layer[il]);
     }
@@ -7848,7 +7971,8 @@ DS4_MAYBE_UNUSED bool weights_model_map_decode_static_slice_spans(
     if (layer_end >= DS4_N_LAYER || layer_end < layer_start) return false;
 
     memset(spans, 0, sizeof(*spans));
-    if (include_token) model_map_span_vec_include_one(spans, w->token_embd);
+    if (include_token && !g_ds4_family->load.disk_token_embd)
+        model_map_span_vec_include_one(spans, w->token_embd);
     for (uint32_t il = layer_start; il <= layer_end; il++) {
         model_map_span_vec_include_layer_decode_static(spans, &w->layer[il]);
     }
@@ -15524,7 +15648,7 @@ static void table_put(str_i32_table *t, ds4_str key, int value) {
     t->used++;
 }
 
-static bool table_get(const str_i32_table *t, const char *ptr, uint64_t len, int *value) {
+bool table_get(const str_i32_table *t, const char *ptr, uint64_t len, int *value) {
     if (t->cap == 0) return false;
 
     uint64_t mask = t->cap - 1;
@@ -15566,7 +15690,7 @@ void token_vec_push(token_vec *tv, int token) {
     tv->v[tv->len++] = token;
 }
 
-static void token_vec_push_off(token_vec *tv, int token, uint64_t start, uint64_t end) {
+void token_vec_push_off(token_vec *tv, int token, uint64_t start, uint64_t end) {
     token_vec_grow(tv);
     if (tv->has_offsets) {
         tv->starts[tv->len] = start;
@@ -15747,6 +15871,15 @@ static ds4_context_memory ds4_engine_context_for_session(const ds4_engine *e, in
     return mem;
 }
 
+static bool engine_worker_skips_drafter(const ds4_engine *e) {
+    return ((e->support_kind == DS4_SUPPORT_DSPARK ||
+             (e->support_kind == DS4_SUPPORT_DFLASH &&
+              (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 || e->dflash_weights.is_dspark))) &&
+            e->tp.planned_worker) ||
+           (e->support_kind == DS4_SUPPORT_DFLASH && e->dflash_weights.is_dspark &&
+            e->distributed.role == DS4_DISTRIBUTED_WORKER);
+}
+
 static void ds4_engine_startup_memory(
         const ds4_engine   *e,
         int                 ctx_size,
@@ -15783,6 +15916,7 @@ static void ds4_engine_startup_memory(
         resident_model_bytes = ds4_add_sat_u64(resident_model_bytes, g_ds4_family->streaming.target_extra_bytes(e));
 #endif
     resident_model_bytes = ds4_add_sat_u64(resident_model_bytes, ds4_engine_narrow_bytes(e));
+    resident_model_bytes = ds4_add_sat_u64(resident_model_bytes, e->tp.packed_bytes);
     const uint64_t gpu_table_bytes = ds4_engine_gpu_table_bytes(e);
     resident_model_bytes = ds4_add_sat_u64(resident_model_bytes, gpu_table_bytes);
     uint64_t total = kv_bytes;
@@ -15793,7 +15927,7 @@ static void ds4_engine_startup_memory(
     uint64_t companion_bytes = e->vision_cache_bytes;
     if (e->ssd_streaming) {
         companion_bytes = ds4_add_sat_u64(companion_bytes, e->ssd_drafter_weight_bytes);
-    } else if (e->mtp_model.size > e->mtp_model.tensor_data_pos) {
+    } else if (!engine_worker_skips_drafter(e) && e->mtp_model.size > e->mtp_model.tensor_data_pos) {
         companion_bytes = ds4_add_sat_u64(
             companion_bytes,
             e->mtp_model.size - e->mtp_model.tensor_data_pos);
@@ -16034,7 +16168,7 @@ static char *byte_encode(ds4_str in, uint64_t *out_len) {
     return out;
 }
 
-static int utf8_len_from_first_byte(uint8_t c) {
+int utf8_len_from_first_byte(uint8_t c) {
     if (c < 0x80) return 1;
     if ((c & 0xe0) == 0xc0) return 2;
     if ((c & 0xf0) == 0xe0) return 3;
@@ -16050,7 +16184,7 @@ static owned_str owned_copy(const char *ptr, uint64_t len) {
     return s;
 }
 
-static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b) {
+int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b) {
     uint64_t len = a->len + 1 + b->len;
     char stack[512];
     char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
@@ -16909,6 +17043,7 @@ const struct ds4_marker_list *ds4_engine_marker_list(ds4_engine *e) {
 }
 
 void chat_push_bos_sequence(const ds4_vocab *vocab, token_vec *out) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) return;
     if (vocab->bos_id < 0) return;
     token_vec_push(out, vocab->bos_id);
     if (g_ds4_family->chat.sop_after_bos && vocab->sop_id >= 0)
@@ -17061,6 +17196,10 @@ static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, uint6
 void tokenize_rendered_chat_vocab(const ds4_vocab *vocab, const char *text,
                                          token_vec *out) {
     if (!text) text = "";
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        g_ds4_family->chat.tokenize(vocab, text, 0, out);
+        return;
+    }
 
     const char *span = text;
     const char *p = text;
@@ -17320,9 +17459,45 @@ static ds4_str vocab_token_piece(const ds4_vocab *vocab, int token) {
     return token >= 0 && token < vocab->n_vocab ? vocab->token[token] : (ds4_str){0};
 }
 
+static int ergo_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
 static inline size_t vocab_render_token(ds4_str s, char *out, const char *text,
                                         size_t text_bytes, bool compare) {
     if (!s.len) return 0;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        if (s.len == 6 && s.ptr[0] == '<' && s.ptr[1] == '0' && s.ptr[2] == 'x' && s.ptr[5] == '>') {
+            const int hi = ergo_hex_val(s.ptr[3]), lo = ergo_hex_val(s.ptr[4]);
+            if (hi >= 0 && lo >= 0) {
+                const unsigned char b = (unsigned char)((hi << 4) | lo);
+                if (compare) return (text_bytes >= 1 && (unsigned char)text[0] == b) ? 1 : SIZE_MAX;
+                out[0] = (char)b;
+                return 1;
+            }
+        }
+        size_t n = 0;
+        for (uint64_t i = 0; i < s.len;) {
+            unsigned char b = (unsigned char)s.ptr[i];
+            if (i + 3 <= s.len && (unsigned char)s.ptr[i] == 0xe2 &&
+                (unsigned char)s.ptr[i + 1] == 0x96 && (unsigned char)s.ptr[i + 2] == 0x81) {
+                b = ' ';
+                i += 3;
+            } else {
+                i++;
+            }
+            if (compare) {
+                if (n >= text_bytes || (unsigned char)text[n] != b) return SIZE_MAX;
+            } else {
+                out[n] = (char)b;
+            }
+            n++;
+        }
+        return n;
+    }
     if (vocab_token_is_literal_special(s)) {
         const size_t n = (size_t)s.len;
         if (compare) {
@@ -18674,6 +18849,14 @@ static bool ds4_engine_streamed_drafter_admit(ds4_engine *e, int ctx, uint32_t r
 }
 #endif
 
+static void ds4_note_disk_table_plan(const ds4_startup_memory *sm) {
+    const uint64_t mapped = sm->resident_model_bytes > sm->gpu_table_bytes ?
+        sm->resident_model_bytes - sm->gpu_table_bytes : 0;
+    const uint64_t planned = sm->total > sm->gpu_table_bytes ?
+        sm->total - sm->gpu_table_bytes : 0;
+    ds4_disk_table_note_planned(mapped, planned);
+}
+
 static bool ds4_engine_memory_admit(ds4_engine *e,
                                     int ctx_size,
                                     const ds4_engine_options *opt,
@@ -18681,6 +18864,11 @@ static bool ds4_engine_memory_admit(ds4_engine *e,
     if (!e || ctx_size <= 0) return true;
     ds4_startup_memory sm;
     ds4_engine_startup_memory(e, ctx_size, &sm);
+    ds4_note_disk_table_plan(&sm);
+    if (e->model.ngram_tensor && !e->model.ngram_configured) {
+        model_configure_disk_table(&e->model, opt && opt->model_path ? opt->model_path : e->model_path);
+        if (e->model.ngram_map) ds4_engine_startup_memory(e, ctx_size, &sm);
+    }
     if (sm.gpu_table_bytes != 0) {
 #ifndef DS4_NO_GPU
         const uint64_t room = ds4_gpu_resident_limit();
@@ -18715,6 +18903,7 @@ static bool ds4_engine_memory_admit(ds4_engine *e,
                     ds4_bytes_to_gib(ceiling));
             e->placement_session_count_hint = (int)fit;
             ds4_engine_startup_memory(e, ctx_size, &sm);
+            ds4_note_disk_table_plan(&sm);
             e->launch_session_bytes = ds4_startup_session_bytes(&sm);
         }
     }
@@ -20517,7 +20706,9 @@ void ds4_session_slice_next_token(ds4_session *s, int token) {
 int ds4_engine_routed_quant_bits(ds4_engine *e) {
     if (!e) return 0;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const ds4_tensor *gate = e->weights.layer[il].ffn_gate_exps;
+        const ds4_tensor *gate = e->weights.layer[il].ffn_gate_exps
+            ? e->weights.layer[il].ffn_gate_exps
+            : e->weights.layer[il].ffn_up_exps;
         if (!gate) continue;
         return (gate->type == DS4_TENSOR_Q4_K ||
                 gate->type == DS4_TENSOR_MXFP4) ? 4 : 2;
@@ -21192,29 +21383,60 @@ static int ds4_session_tp_rebuild(ds4_session *s, const ds4_tokens *tokens, char
     return rc;
 }
 
-static int ds4_session_load_payload_bytes(ds4_session *s, const uint8_t *payload, uint64_t bytes,
-                                          ds4_session_payload_reader load, char *err, size_t errlen) {
-    if (!s || !payload || bytes == 0 || bytes > (uint64_t)SIZE_MAX) {
+static int session_load_payload_stream(ds4_session *s, FILE *fp, uint64_t bytes,
+                                       ds4_session_payload_reader load, char *err, size_t errlen) {
+    if (!s || !fp || bytes == 0) {
         payload_set_err(err, errlen, "invalid session payload");
         return 1;
     }
-    ds4_vision_identity *images = NULL;
-    uint32_t image_count = 0;
-    uint64_t prefix_bytes = 0;
-    if (session_vision_prefix_parse(payload, bytes, &images, &image_count, &prefix_bytes, err, errlen) != 0)
-        return 1;
-    payload += prefix_bytes;
-    bytes -= prefix_bytes;
-    FILE *fp = bytes ? fmemopen((void *)payload, (size_t)bytes, "rb") : NULL;
-    if (!fp) {
-        free(images);
-        payload_set_err(err, errlen, "failed to open session payload memory stream");
+    uint8_t first[4];
+    if (bytes < sizeof(first) || fread(first, 1, sizeof(first), fp) != sizeof(first)) {
+        payload_set_err(err, errlen, "failed to read session payload");
         return 1;
     }
-    uint64_t remaining = bytes;
+    uint64_t remaining = bytes - sizeof(first);
+    const uint32_t w0 = payload_get_u32(first);
+    ds4_vision_identity *images = NULL;
+    uint32_t image_count = 0;
     uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    uint32_t h_from = 0;
+    if (w0 == DS4_SESSION_VISION_MAGIC) {
+        uint8_t count_word[4];
+        if (remaining < sizeof(count_word) || fread(count_word, 1, sizeof(count_word), fp) != sizeof(count_word)) {
+            payload_set_err(err, errlen, "failed to read session payload");
+            return 1;
+        }
+        remaining -= sizeof(count_word);
+        const uint32_t n = payload_get_u32(count_word);
+        const uint64_t need = session_vision_prefix_bytes(n);
+        if (!n || n > DS4_SESSION_VISION_MAX || need - 8u > remaining) {
+            payload_set_err(err, errlen, "invalid image identities in the session payload");
+            return 1;
+        }
+        uint8_t *prefix = malloc((size_t)need);
+        if (!prefix) {
+            payload_set_err(err, errlen, "out of memory loading the session's image identities");
+            return 1;
+        }
+        memcpy(prefix, first, sizeof(first));
+        memcpy(prefix + sizeof(first), count_word, sizeof(count_word));
+        const uint64_t body = need - 8u;
+        if (fread(prefix + 8u, 1, (size_t)body, fp) != (size_t)body) {
+            free(prefix);
+            payload_set_err(err, errlen, "failed to read session payload");
+            return 1;
+        }
+        remaining -= body;
+        uint64_t parsed = 0;
+        const int prc = session_vision_prefix_parse(prefix, need, &images, &image_count, &parsed, err, errlen);
+        free(prefix);
+        if (prc != 0) return 1;
+    } else {
+        h[0] = w0;
+        h_from = 1;
+    }
     int rc = 0;
-    for (uint32_t i = 0; rc == 0 && i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+    for (uint32_t i = h_from; rc == 0 && i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
         rc = payload_read_u32(fp, &h[i], &remaining, err, errlen);
     }
     if (rc == 0 && (h[0] != DS4_SESSION_PAYLOAD_MAGIC ||
@@ -21224,9 +21446,24 @@ static int ds4_session_load_payload_bytes(ds4_session *s, const uint8_t *payload
         rc = 1;
     }
     if (rc == 0) rc = load(s, fp, h, remaining, err, errlen);
-    fclose(fp);
     if (rc == 0) session_vision_install(s, images, image_count);
     else free(images);
+    return rc;
+}
+
+static int ds4_session_load_payload_bytes(ds4_session *s, const uint8_t *payload, uint64_t bytes,
+                                          ds4_session_payload_reader load, char *err, size_t errlen) {
+    if (!s || !payload || bytes == 0 || bytes > (uint64_t)SIZE_MAX) {
+        payload_set_err(err, errlen, "invalid session payload");
+        return 1;
+    }
+    FILE *fp = fmemopen((void *)payload, (size_t)bytes, "rb");
+    if (!fp) {
+        payload_set_err(err, errlen, "failed to open session payload memory stream");
+        return 1;
+    }
+    const int rc = session_load_payload_stream(s, fp, bytes, load, err, errlen);
+    fclose(fp);
     return rc;
 }
 
@@ -21295,12 +21532,27 @@ static int ds4_session_tp_restore(ds4_session *s, const uint8_t *payload, uint64
 
 int ds4_session_tp_load_state(ds4_session *s, const uint8_t *payload, uint64_t bytes,
                               bool *target_only, char *err, size_t errlen) {
+    if (target_only) *target_only = false;
     int rc = ds4_session_load_payload_bytes(s, payload, bytes, g_ds4_family->session.load_payload,
                                             err, errlen);
     if (rc == 0) {
         s->tp_alone_whole = false;
         const int status = ds4_session_tp_restore_status(s, err, errlen);
-        *target_only = status == DS4_TP_STATE_TARGET_ONLY;
+        if (target_only) *target_only = status == DS4_TP_STATE_TARGET_ONLY;
+        rc = status > 0;
+    }
+    return rc;
+}
+
+int ds4_session_tp_load_state_stream(ds4_session *s, FILE *fp, uint64_t bytes,
+                                     bool *target_only, char *err, size_t errlen) {
+    if (target_only) *target_only = false;
+    int rc = session_load_payload_stream(s, fp, bytes, g_ds4_family->session.load_payload,
+                                         err, errlen);
+    if (rc == 0) {
+        s->tp_alone_whole = false;
+        const int status = ds4_session_tp_restore_status(s, err, errlen);
+        if (target_only) *target_only = status == DS4_TP_STATE_TARGET_ONLY;
         rc = status > 0;
     }
     return rc;
@@ -21363,7 +21615,8 @@ static int ds4_session_tp_pull_peer_state(ds4_session *s, char *err, size_t errl
 }
 
 static int session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_bytes, const uint8_t *prefix,
-                                     uint64_t prefix_bytes, bool *installed, char *err, size_t errlen) {
+                                     uint64_t prefix_bytes, const uint8_t *direct, uint64_t direct_bytes,
+                                     bool *installed, char *err, size_t errlen) {
     *installed = false;
     if (s->distributed) {
         return ds4_dist_session_load_payload(s->distributed, s, fp, payload_bytes, err, errlen);
@@ -21389,7 +21642,9 @@ static int session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_
         if (restore < 0) { const char *e = getenv("DS4_TP_CHECKPOINT_RESTORE"); restore = !(e && strcmp(e, "0") == 0); }
         const uint64_t head = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t);
         const uint64_t front = prefix_bytes + head;
-        uint8_t *whole = restore && remaining <= (uint64_t)SIZE_MAX - front ? malloc((size_t)(front + remaining)) : NULL;
+        const bool use_direct = restore && direct && direct_bytes == front + remaining;
+        uint8_t *whole = !use_direct && restore && remaining <= (uint64_t)SIZE_MAX - front ? malloc((size_t)(front + remaining)) : NULL;
+        const uint8_t *buf = use_direct ? direct : whole;
         if (whole) {
             if (prefix_bytes) memcpy(whole, prefix, (size_t)prefix_bytes);
             for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++)
@@ -21399,8 +21654,10 @@ static int session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_
                 payload_set_err(err, errlen, "failed to read session payload");
                 return 1;
             }
+        }
+        if (buf) {
             char tp_err[256] = "";
-            if (ds4_session_tp_restore(s, whole, front + remaining, tp_err, sizeof(tp_err)) == 0) {
+            if (ds4_session_tp_restore(s, buf, front + remaining, tp_err, sizeof(tp_err)) == 0) {
                 free(whole);
                 *installed = true;
                 return 0;
@@ -21412,7 +21669,7 @@ static int session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_
                 return 1;
             }
             fprintf(stderr, "ds4: tensor checkpoint restore fell back to a rebuild: %s\n", tp_err);
-            FILE *mem = fmemopen(whole + head, (size_t)remaining, "rb");
+            FILE *mem = fmemopen((void *)(buf + head), (size_t)remaining, "rb");
             ds4_tokens tokens = {0};
             int rc = mem ? payload_read_tokens_for_rebuild(mem, h[7], remaining, &tokens, err, errlen) : 1;
             if (mem) fclose(mem);
@@ -21444,7 +21701,9 @@ static int session_load_payload_body(ds4_session *s, FILE *fp, uint64_t payload_
     return g_ds4_family->session.load_payload(s, fp, h, remaining, err, errlen);
 }
 
-int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+static int session_load_payload_from(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                     const uint8_t *direct, uint64_t direct_bytes,
+                                     char *err, size_t errlen) {
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
         return 1;
@@ -21463,11 +21722,16 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         return 1;
     }
     bool installed = false;
-    const int rc = session_load_payload_body(s, fp, payload_bytes, prefix, prefix_bytes, &installed, err, errlen);
+    const int rc = session_load_payload_body(s, fp, payload_bytes, prefix, prefix_bytes,
+                                             direct, direct_bytes, &installed, err, errlen);
     free(prefix);
     if (rc == 0 && !installed) session_vision_install(s, images, image_count);
     else free(images);
     return rc;
+}
+
+int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    return session_load_payload_from(s, fp, payload_bytes, NULL, 0, err, errlen);
 }
 
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen) {
@@ -21533,7 +21797,7 @@ int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, 
         payload_set_err(err, errlen, "failed to open memory stream for session snapshot restore");
         return 1;
     }
-    const int rc = ds4_session_load_payload(s, fp, snap->len, err, errlen);
+    const int rc = session_load_payload_from(s, fp, snap->len, snap->ptr, snap->len, err, errlen);
     if (fclose(fp) != 0 && rc == 0) {
         payload_set_err(err, errlen, "failed to close memory session snapshot");
         return 1;
@@ -21551,7 +21815,45 @@ void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *tokens) {
     dump_tokens(&e->vocab, tokens);
 }
 
-int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp) {
+static bool ergo_prompt_is_rendered(const char *prompt) {
+    static const char *const ergo[] = {
+        "System<ctrl0>", "User<ctrl0>", "Assistant<ctrl0>", "CodeExecutor<ctrl0>", NULL,
+    };
+    for (const char *const *p = ergo; *p; p++) {
+        if (!strncmp(prompt, *p, strlen(*p))) return true;
+    }
+    return false;
+}
+
+bool ds4_cli_prompt_is_rendered(const char *prompt) {
+    if (!prompt) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) return ergo_prompt_is_rendered(prompt);
+    if (ergo_prompt_is_rendered(prompt)) return true;
+    static const char *const other[] = {
+        "<｜begin▁of▁sentence｜>", "<｜User｜>", "[gMASK]", "<sop>", "<|system|>",
+        "<|user|>", "<|assistant|>", "<|observation|>", NULL,
+    };
+    for (const char *const *p = other; *p; p++) {
+        if (!strncmp(prompt, *p, strlen(*p))) return true;
+    }
+    return false;
+}
+
+const char *ds4_cli_default_system_prompt(void) {
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO ?
+        ds4_ergo_default_system() : "You are a helpful assistant";
+}
+
+typedef enum {
+    DUMP_TOKENIZE_RAW,
+    DUMP_TOKENIZE_RENDERED,
+    DUMP_TOKENIZE_CHAT,
+    DUMP_TOKENIZE_CLI,
+} dump_tokenize_mode;
+
+static int dump_model_tokenization(const char *model_path, const char *system, const char *prompt,
+                                   ds4_think_mode think_mode, int ctx_size, FILE *fp,
+                                   dump_tokenize_mode mode) {
     ds4_model model;
     ds4_vocab vocab;
     token_vec tokens = {0};
@@ -21559,14 +21861,36 @@ int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *f
     if (!fp) fp = stdout;
     model_open(&model, model_path, false, false);
     config_validate_model(&model);
+    if (!prompt) prompt = "";
+    if (mode == DUMP_TOKENIZE_CLI) {
+        mode = ds4_cli_prompt_is_rendered(prompt) ? DUMP_TOKENIZE_RENDERED : DUMP_TOKENIZE_CHAT;
+        if (!system) system = ds4_cli_default_system_prompt();
+    }
+    if (mode == DUMP_TOKENIZE_CHAT &&
+        ds4_think_mode_level(think_mode) >= 0 &&
+        !g_ds4_family->chat.think_levels) {
+        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
+        model_close(&model);
+        return 2;
+    }
     vocab_load(&vocab, &model);
-    tokenize_rendered_chat_vocab(&vocab, text ? text : "", &tokens);
-
+    if (mode == DUMP_TOKENIZE_RAW) {
+        bpe_tokenize_text(&vocab, prompt, &tokens);
+    } else if (mode == DUMP_TOKENIZE_RENDERED) {
+        tokenize_rendered_chat_vocab(&vocab, prompt, &tokens);
+    } else {
+        think_mode = ds4_think_mode_for_context(think_mode, ctx_size);
+        encode_chat_prompt(&vocab, system, prompt, think_mode, &tokens);
+    }
     dump_tokens_fp(fp, &vocab, &tokens);
     token_vec_free(&tokens);
     vocab_free(&vocab);
     model_close(&model);
     return 0;
+}
+
+int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp) {
+    return dump_model_tokenization(model_path, NULL, text, DS4_THINK_NONE, 0, fp, DUMP_TOKENIZE_RENDERED);
 }
 
 int ds4_dump_chat_tokenization(const char *model_path,
@@ -21575,29 +21899,13 @@ int ds4_dump_chat_tokenization(const char *model_path,
                                ds4_think_mode think_mode,
                                int ctx_size,
                                FILE *fp) {
-    ds4_model model;
-    ds4_vocab vocab;
-    token_vec tokens = {0};
+    return dump_model_tokenization(model_path, system, prompt, think_mode, ctx_size, fp, DUMP_TOKENIZE_CHAT);
+}
 
-    if (!fp) fp = stdout;
-    model_open(&model, model_path, false, false);
-    config_validate_model(&model);
-    if (ds4_think_mode_level(think_mode) >= 0 &&
-        !g_ds4_family->chat.think_levels) {
-        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
-        model_close(&model);
-        return 2;
-    }
-    think_mode = ds4_think_mode_for_context(think_mode, ctx_size);
-    vocab_load(&vocab, &model);
-    encode_chat_prompt(&vocab, system, prompt ? prompt : "", think_mode,
-                       &tokens);
-
-    dump_tokens_fp(fp, &vocab, &tokens);
-    token_vec_free(&tokens);
-    vocab_free(&vocab);
-    model_close(&model);
-    return 0;
+int ds4_dump_cli_tokenization(const char *model_path, const char *system, const char *prompt,
+                              bool raw, ds4_think_mode think_mode, int ctx_size, FILE *fp) {
+    return dump_model_tokenization(model_path, system, prompt, think_mode, ctx_size, fp,
+                                   raw ? DUMP_TOKENIZE_RAW : DUMP_TOKENIZE_CLI);
 }
 #ifndef DS4_NO_GPU
 static bool imatrix_read_text_file(const char *path, char **out, size_t *len_out) {
@@ -23744,6 +24052,36 @@ static void model_warm_weights_sharded(const ds4_model *m,
                                        uint32_t world) {
     typedef struct { uint64_t off, len; } skip_range;
     if (world < 2u || world > 8u || rank < 0 || rank >= (int)world) return;
+    if (g_ds4_family && g_ds4_family->tp.shard_spans) {
+        ds4_model_map_span_vec spans;
+        if (!g_ds4_family->tp.shard_spans(w, m, rank, world, &spans)) return;
+        const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+        const uint8_t *p = m->map;
+        const uint64_t total = model_map_span_vec_total_bytes(&spans);
+        fprintf(stderr,
+                "ds4: warming sharded tensor pages (rank %d): %.2f of %.2f GiB\n",
+                rank,
+                (double)total / 1073741824.0,
+                (double)(m->size - m->tensor_data_pos) / 1073741824.0);
+        const double t0 = now_sec();
+        volatile uint64_t checksum = 0;
+        for (uint32_t i = 0; i < spans.len; i++) {
+            const uint64_t lo = spans.v[i].off, hi = spans.v[i].end;
+            if (hi <= lo || hi > m->size) continue;
+#if defined(POSIX_MADV_WILLNEED)
+            (void)posix_madvise((void *)(p + lo), (size_t)(hi - lo), POSIX_MADV_WILLNEED);
+#endif
+            for (uint64_t off = lo; off < hi; off += page) checksum += p[off];
+        }
+        free(spans.v);
+        fprintf(stderr, "ds4: sharded warm done in %.1fs (checksum=%llu)\n",
+                now_sec() - t0, (unsigned long long)checksum);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        if (!ds4_gpu_warm_command_queue())
+            fprintf(stderr, "ds4: command queue warm failed (continuing)\n");
+#endif
+        return;
+    }
     skip_range *skips = xmalloc((size_t)DS4_N_LAYER * 3 * 2 * sizeof(*skips));
     uint32_t n_skips = 0;
     uint64_t skip_bytes = 0;
@@ -24860,6 +25198,8 @@ static bool map_plan_spans(const ds4_map_plan *p, const ds4_weights *w, const ds
     case DS4_MAP_QWEN4_SHARD:
         return weights_model_map_qwen4_sharded_spans(w, m, p->qwen4_first, p->qwen4_count, spans);
     case DS4_MAP_TP_SHARD:
+        if (g_ds4_family && g_ds4_family->tp.shard_spans)
+            return g_ds4_family->tp.shard_spans(w, m, p->tp_rank, p->tp_world, spans);
         return weights_model_map_sharded_spans(w, m, p->tp_rank, p->tp_world, spans);
     case DS4_MAP_WHOLE:
         break;
@@ -24949,8 +25289,19 @@ static bool engine_read_ranges(const ds4_engine *e, const ds4_map_plan *plan,
             print_span_push(&v, &n, &cap, a, b, label);
         }
     }
-    if (m->file_size > m->size && !ds4_disk_rows_tables_remote())
-        print_span_push(&v, &n, &cap, m->size, m->file_size, "disk");
+    if (m->file_size > m->size && !ds4_disk_rows_tables_remote()) {
+        if (plan->kind == DS4_MAP_SLICE && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
+            const uint32_t layers[2] = {1u, 14u};
+            const char *names[2] = {"blk.1.engram_embd.weight", "blk.14.engram_embd.weight"};
+            for (int i = 0; i < 2; i++) {
+                if (layers[i] < plan->layer_start || layers[i] > plan->layer_end) continue;
+                const ds4_tensor *t = model_find_tensor(m, names[i]);
+                if (t && t->bytes) print_span_push(&v, &n, &cap, t->abs_offset, t->abs_offset + t->bytes, "disk");
+            }
+        } else {
+            print_span_push(&v, &n, &cap, m->size, m->file_size, "disk");
+        }
+    }
     *mapped_out = model_map_span_vec_total_bytes(&mapped);
     free(bound);
     free(mapped.v);
@@ -25303,10 +25654,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     ds4_disk_rows_set_worker(opt->tp.role == DS4_TP_WORKER);
     const bool warm_defer = !opt->inspect_only && ds4_disk_table_warm_defer_enter();
-    model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
+    model_open_ex(&e->model, opt->model_path, graph_backend, !opt->inspect_only, !opt->inspect_only);
     config_validate_model(&e->model);
     if (opt->dspark && (!opt->mtp_path || !opt->mtp_path[0]) && !dspark_stage && dspark_worker &&
-        g_ds4_family != &ds4_family_deepseek41) {
+        g_ds4_family != &ds4_family_deepseek41 && g_ds4_family != &ds4_family_ergo) {
         fprintf(stderr, "ds4: --dspark requires --mtp-model FILE\n");
         ds4_engine_close(e);
         *out = NULL;
@@ -25424,7 +25775,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
-    e->weights.map_token_embd = load_slice && load_output && e->weights.token_embd &&
+    e->weights.map_token_embd = !g_ds4_family->load.disk_token_embd &&
+                                load_slice && load_output && e->weights.token_embd &&
                                 (glm_pipe_mtp_want ||
                                  ((opt->dspark || (opt->dflash && g_ds4_family->drafter.head_embeds)) &&
                                   opt->mtp_path && opt->mtp_path[0]));
@@ -25781,11 +26133,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (tp_shard && tp_shard_world != 0) {
         ds4_model_map_span_vec shard_spans;
-        if (weights_model_map_sharded_spans(&e->weights, &e->model,
-                                            tp_shard_rank, tp_shard_world,
-                                            &shard_spans)) {
-            g_tp_shard_model_bytes =
-                model_map_span_vec_total_bytes(&shard_spans);
+        const bool ok_spans = g_ds4_family && g_ds4_family->tp.shard_spans
+            ? g_ds4_family->tp.shard_spans(&e->weights, &e->model,
+                                           tp_shard_rank, tp_shard_world, &shard_spans)
+            : weights_model_map_sharded_spans(&e->weights, &e->model,
+                                              tp_shard_rank, tp_shard_world, &shard_spans);
+        if (ok_spans) {
+            g_tp_shard_model_bytes = model_map_span_vec_total_bytes(&shard_spans);
+            if (g_ds4_family && g_ds4_family->tp.packed_bytes)
+                g_tp_shard_model_bytes = ds4_add_sat_u64(
+                    g_tp_shard_model_bytes,
+                    g_ds4_family->tp.packed_bytes(e, tp_shard_rank, tp_shard_world));
             free(shard_spans.v);
         }
     }
@@ -25832,6 +26190,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         if (ready > 0) {
+            model_configure_disk_table(&e->model, opt->model_path);
             if (warm_defer) ds4_disk_table_warm_flush(false);
             *out = e;
             return 0;
@@ -25985,8 +26344,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
         g_ds4_family->streaming.drafter_weights_here && !g_ds4_family->streaming.drafter_weights_here(e);
     const bool dspark_head_stage = opt->dspark && opt->distributed.role != DS4_DISTRIBUTED_NONE &&
                                    opt->distributed.layers.set && opt->distributed.layers.has_output;
+    const bool dspark_every_stage = opt->dspark && g_ds4_family->spec.dflash_every_stage;
     if (!streamed_tp_captureless && opt->mtp_path && opt->mtp_path[0] &&
-        (opt->distributed.role == DS4_DISTRIBUTED_NONE || opt->dflash || dspark_head_stage)) {
+        (opt->distributed.role == DS4_DISTRIBUTED_NONE || opt->dflash || dspark_head_stage ||
+         dspark_every_stage)) {
         model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
     }
     if (e->mtp_model.map) {
@@ -26055,26 +26416,30 @@ static int ds4_engine_open_internal(ds4_engine **out,
             ds4_str darch = {0};
             const bool is_dfly2 = model_get_string(&e->mtp_model, "general.architecture", &darch) &&
                                   ds4_streq(darch, "dfly2");
+            const bool is_dense_dspark = ds4_streq(darch, "dspark");
             const bool own = g_ds4_family->drafter.bind != NULL && (is_dfly2 || !ds4_model_is_glm53());
             const bool usable = own ? g_ds4_family->drafter.bind(e, why, sizeof(why)) :
                 dflash_weights_bind(&e->dflash_weights, &e->mtp_model, why, sizeof(why)) &&
                 dflash_weights_match_target(&e->dflash_weights, e, opt, why, sizeof(why));
-            if (!usable && e->dflash) {
-                fprintf(stderr, "ds4: DFlash: %s\n", why);
+            const bool draft_on = e->dflash || (is_dense_dspark && e->dspark);
+            if (!usable && draft_on) {
+                fprintf(stderr, "ds4: %s: %s\n", is_dense_dspark ? "DSpark" : "DFlash", why);
                 ds4_engine_close(e);
                 *out = NULL;
                 return 1;
             }
             if (!usable) {
-                fprintf(stderr, "ds4: DFlash support model %s is not used: %s\n",
-                        opt->mtp_path, why);
+                fprintf(stderr, "ds4: %s support model %s is not used: %s\n",
+                        is_dense_dspark ? "DSpark" : "DFlash", opt->mtp_path, why);
                 memset(&e->dflash_weights, 0, sizeof(e->dflash_weights));
                 model_close(&e->mtp_model);
                 e->support_kind = DS4_SUPPORT_NONE;
-            } else if (!e->dflash) {
+            } else if (!draft_on) {
                 fprintf(stderr,
                         "ds4: %s support model detected: %s; "
-                        "use --dflash to draft with it\n", own ? why : "DFlash 2", opt->mtp_path);
+                        "use %s to draft with it\n",
+                        own ? why : is_dense_dspark ? "DSpark" : "DFlash 2",
+                        opt->mtp_path, is_dense_dspark ? "--dspark" : "--dflash");
             } else if (own) {
                 fprintf(stderr, "ds4: %s loaded: %s\n", why, opt->mtp_path);
             } else if (e->glm_mtp && ds4_model_is_glm53() && DS4_N_NEXTN_PREDICT != 0 &&
@@ -26097,11 +26462,20 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 for (uint32_t i = 0; i < dw->n_target && used + 12 < sizeof(layers); i++)
                     used += (size_t)snprintf(layers + used, sizeof(layers) - used,
                                              "%s%u", i ? "," : "", dw->target_layers[i]);
-                fprintf(stderr,
-                        "ds4: DFlash 2 drafter loaded: %s (layers=%u block=%u "
-                        "target_layers=%s top_k=%u window=%u weights=%s)\n",
-                        opt->mtp_path, dw->n_layer, dw->block_size, layers,
-                        dw->sel_top_k, dw->window, tensor_type_name(dw->fc->type));
+                if (dw->is_dspark) {
+                    fprintf(stderr,
+                            "ds4: DSpark drafter loaded: %s (layers=%u block=%u "
+                            "target_layers=%s markov_rank=%u window=%u causal=%s weights=%s)\n",
+                            opt->mtp_path, dw->n_layer, dw->block_size, layers,
+                            dw->markov_rank, dw->window, dw->causal ? "yes" : "no",
+                            tensor_type_name(dw->fc->type));
+                } else {
+                    fprintf(stderr,
+                            "ds4: DFlash 2 drafter loaded: %s (layers=%u block=%u "
+                            "target_layers=%s top_k=%u window=%u weights=%s)\n",
+                            opt->mtp_path, dw->n_layer, dw->block_size, layers,
+                            dw->sel_top_k, dw->window, tensor_type_name(dw->fc->type));
+                }
                 if (e->glm_mtp) {
                     fprintf(stderr, "ds4: DFlash replaces the built-in MTP for this run\n");
                     e->glm_mtp = false;
@@ -26119,7 +26493,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
     }
-    if (streamed_tp_captureless) e->dflash = false;
+    if (streamed_tp_captureless) {
+        e->dflash = false;
+        if (e->support_kind == DS4_SUPPORT_DFLASH && e->dflash_weights.is_dspark) e->dspark = false;
+    }
     if (e->dflash && e->support_kind != DS4_SUPPORT_DFLASH &&
         (e->ssd_streaming || (opt->distributed.role == DS4_DISTRIBUTED_NONE &&
                               !(opt->tp.role == DS4_TP_WORKER && g_ds4_family->drafter.head_embeds)))) {
@@ -26130,7 +26507,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     const bool streamed_drafter = e->ssd_streaming && e->backend == DS4_BACKEND_METAL &&
-        ((e->dflash && e->support_kind == DS4_SUPPORT_DFLASH && !streamed_tp_captureless) ||
+        (((e->dflash || (e->dspark && e->dflash_weights.is_dspark)) &&
+          e->support_kind == DS4_SUPPORT_DFLASH && !streamed_tp_captureless) ||
          (e->dspark && (e->support_kind == DS4_SUPPORT_DSPARK ||
                         g_ds4_family->streaming.drafter_kind == DS4_SUPPORT_DSPARK)));
     const bool fit_streamed_rank = e->ssd_streaming && e->backend == DS4_BACKEND_METAL;
@@ -26206,6 +26584,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 *out = NULL;
                 return 1;
             }
+            model_configure_disk_table(&e->model, opt->model_path);
             if (warm_defer) ds4_disk_table_warm_flush(false);
             *out = e;
             return 0;
@@ -26330,7 +26709,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 uint32_t routed = 0, boosted = 0;
                 for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
                     const ds4_layer_weights *l = &e->weights.layer[il];
-                    if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) continue;
+                    if ((DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_ERGO && !l->ffn_gate_exps) ||
+                        !l->ffn_up_exps || !l->ffn_down_exps) continue;
                     routed++;
                     if (!weights_streaming_layer_experts_uniform(&e->weights, il)) boosted++;
                 }
@@ -26580,22 +26960,61 @@ static int ds4_engine_open_internal(ds4_engine **out,
             load_sizes = sizes;
             load_span_count = spans.len;
             e->startup_model_span_bytes = span_bytes;
+            e->tp.packed_bytes = g_ds4_family && g_ds4_family->tp.packed_bytes
+                ? g_ds4_family->tp.packed_bytes(e, tp_shard_rank, tp_shard_world) : 0u;
             fprintf(stderr,
                     "ds4: TP expert shard (rank %d, world %u): mapping %u spans, %.2f GiB of %.2f GiB\n",
                     tp_shard_rank,
                     tp_shard_world,
                     spans.len,
-                    (double)span_bytes / 1073741824.0,
+                    (double)(span_bytes + e->tp.packed_bytes) / 1073741824.0,
                     (double)(e->model.size - e->model.tensor_data_pos) / 1073741824.0);
             if (!ds4_engine_memory_admit(e, opt->context_size, opt, opt->memory_ceiling_bytes)) {
                 memory_refused = true;
-            } else
-            model_map_ok = ds4_gpu_set_model_map_spans(e->model.map,
-                                                        e->model.size,
-                                                        load_offsets,
-                                                        load_sizes,
-                                                        load_span_count,
-                                                        spans.max_tensor_bytes);
+            } else {
+                model_map_ok = ds4_gpu_set_model_map_spans(e->model.map,
+                                                            e->model.size,
+                                                            load_offsets,
+                                                            load_sizes,
+                                                            load_span_count,
+                                                            spans.max_tensor_bytes);
+                if (model_map_ok && g_ds4_family && g_ds4_family->tp.pack &&
+                    !g_ds4_family->tp.pack(e, tp_shard_rank, tp_shard_world)) {
+                    model_map_ok = 0;
+                }
+            }
+            free(spans.v);
+        } else if (g_ds4_family->load.disk_token_embd) {
+            ds4_model_map_span_vec spans;
+            if (!weights_model_map_spans(&e->weights, 0u, DS4_N_LAYER - 1u, true, &spans)) {
+                fprintf(stderr, "ds4: failed to build resident model spans\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            uint64_t *offsets = xmalloc((size_t)spans.len * sizeof(offsets[0]));
+            uint64_t *sizes = xmalloc((size_t)spans.len * sizeof(sizes[0]));
+            uint64_t span_bytes = 0;
+            for (uint32_t i = 0; i < spans.len; i++) {
+                offsets[i] = spans.v[i].off;
+                sizes[i] = spans.v[i].end - spans.v[i].off;
+                span_bytes += sizes[i];
+            }
+            load_offsets = offsets;
+            load_sizes = sizes;
+            load_span_count = spans.len;
+            e->startup_model_span_bytes = span_bytes;
+            ds4_engine_decide_model_residency(span_bytes);
+            if (!ds4_engine_memory_admit(e, opt->context_size, opt, opt->memory_ceiling_bytes)) {
+                memory_refused = true;
+            } else {
+                model_map_ok = ds4_gpu_set_model_map_spans(e->model.map,
+                                                           e->model.size,
+                                                           load_offsets,
+                                                           load_sizes,
+                                                           load_span_count,
+                                                           spans.max_tensor_bytes);
+            }
             free(spans.v);
         } else {
             e->startup_model_span_bytes = e->model.size > e->model.tensor_data_pos ?
@@ -26650,17 +27069,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         const bool support_model_runtime_ready =
             e->mtp_ready ||
             (e->support_kind == DS4_SUPPORT_DSPARK && e->dspark) ||
-            (e->support_kind == DS4_SUPPORT_DFLASH && e->dflash);
+            (e->support_kind == DS4_SUPPORT_DFLASH &&
+             (e->dflash || (e->dspark && e->dflash_weights.is_dspark)));
         bool support_uses_secondary_rocm_cache = false;
 #ifdef DS4_ROCM_BUILD
         support_uses_secondary_rocm_cache =
             e->support_kind == DS4_SUPPORT_DSPARK &&
             ds4_gpu_dspark_gfx1151_fast_path() != 0;
 #endif
-        const bool worker_skips_drafter =
-            (e->support_kind == DS4_SUPPORT_DSPARK ||
-             (e->support_kind == DS4_SUPPORT_DFLASH && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)) &&
-            opt->tp.role == DS4_TP_WORKER;
+        const bool worker_skips_drafter = engine_worker_skips_drafter(e);
         if (worker_skips_drafter && support_model_runtime_ready)
             fprintf(stderr, "ds4: DSpark's drafter stays off this tensor worker's GPU: the leader drafts\n");
         const bool map_support_model = support_model_runtime_ready &&
@@ -26769,6 +27186,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #endif
 
     if (!opt->inspect_only) {
+        model_configure_disk_table(&e->model, opt->model_path);
         ds4_engine_kernel_tune(e);
         ds4_engine_print_startup_memory(e, opt->context_size);
     }
@@ -26877,6 +27295,11 @@ bool ds4_engine_is_muse(ds4_engine *e) {
 bool ds4_engine_is_hy4(ds4_engine *e) {
     (void)e;
     return ds4_model_is_hy4();
+}
+
+bool ds4_engine_is_ergo(ds4_engine *e) {
+    (void)e;
+    return ds4_model_is_ergo();
 }
 
 void ds4_engine_tp_gate_schedule(ds4_engine *e,
@@ -28296,9 +28719,13 @@ void ds4_engine_tp_unbind(ds4_engine *e) {
     free(e->tp.host_slab);
     const uint32_t qwen4_shard_world = e->tp.qwen4_shard_world;
     const uint32_t qwen4_shard_rank = e->tp.qwen4_shard_rank;
+    void *pack = e->tp.pack;
+    const uint64_t packed_bytes = e->tp.packed_bytes;
     memset(&e->tp, 0, sizeof(e->tp));
     e->tp.qwen4_shard_world = qwen4_shard_world;
     e->tp.qwen4_shard_rank = qwen4_shard_rank;
+    e->tp.pack = pack;
+    e->tp.packed_bytes = packed_bytes;
 #else
     (void)e;
 #endif
@@ -28387,6 +28814,7 @@ void ds4_engine_close(ds4_engine *e) {
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     ds41_shared_workspace_free(e);
 #endif
+    if (g_ds4_family && g_ds4_family->tp.free_pack) g_ds4_family->tp.free_pack(e);
     ds4_gpu_cleanup();
 #endif
     ds4_ssd_memory_lock_release(&e->simulated_memory);
@@ -30461,6 +30889,12 @@ int ds4_session_argmax(ds4_session *s) {
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (s->qwen4_device_logits_valid) return s->qwen4_device_logits_argmax;
 #endif
+    if (s->tp_vocab_deferred) {
+        int best = -1;
+        if (ds4_session_tp_vocab_sample(s, 0.0f, 0, 1.0f, 0.0f, NULL, NULL, 0u, &best))
+            return best;
+        if (!ds4_session_materialize_logits(s)) return -1;
+    }
     return sample_argmax(s->logits, DS4_N_VOCAB);
 }
 
@@ -30883,7 +31317,8 @@ static void ds4_tp_profile_control(double mark) {
 
 int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
                                      char *err, size_t errlen) {
-    if (!s || !s->checkpoint_valid) {
+    if (!s || (!s->checkpoint_valid &&
+               !(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO && s->checkpoint.len > 0))) {
         payload_set_err(err, errlen, "decode requires a synchronized checkpoint");
         return 1;
     }
@@ -30906,6 +31341,7 @@ int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
     if (vocab_slice) s->qwen4_graph.tp_vocab_slice = true;
 #endif
     if (vocab_slice) ds4_muse_set_vocab_slice(s, true);
+    if (vocab_slice) ds4_ergo_set_vocab_slice(s, true);
 #endif
     int rc = ds4_session_eval_internal(
         s, ds4_tp_test_diverge_token(s, s->checkpoint.len, token),
@@ -30916,6 +31352,7 @@ int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
     if (vocab_slice) s->qwen4_graph.tp_vocab_slice = false;
 #endif
     if (vocab_slice) ds4_muse_set_vocab_slice(s, false);
+    if (vocab_slice) ds4_ergo_set_vocab_slice(s, false);
 #endif
 #if !defined(DS4_NO_GPU) && defined(__APPLE__)
     const bool gate_world_failed = s->engine && s->engine->tp.active && ds4_gpu_tp_failed();
@@ -31142,7 +31579,7 @@ static void ds4_session_publish_batch_logits(ds4_session *s, ds4_batch_logits lo
 }
 
 static bool ds4_batch_used_native_rows(const ds4_batch_paths *paths) {
-    return paths && (paths->ds41 || paths->glm53 || paths->qwen4 || paths->v4_rows || paths->muse_rows || paths->hy4_rows);
+    return paths && (paths->ds41 || paths->glm53 || paths->qwen4 || paths->v4_rows || paths->muse_rows || paths->hy4_rows || paths->ergo_rows);
 }
 
 static void ds4_sessions_finish_batch_report(ds4_engine *e, int rows, uint32_t prefill_rows,
@@ -35846,7 +36283,19 @@ ds4_rewind_outcome ds4_session_rewind(ds4_session *s, int pos) {
 #endif
     if (pos < s->checkpoint.len) s->tp_vocab_deferred = false;
     s->checkpoint.len = pos;
-    if (!state_ok) s->checkpoint_valid = false;
+    if (state_ok) {
+        while (s->checkpoint_image_count > 0 &&
+               (uint64_t)s->checkpoint_images[s->checkpoint_image_count - 1].token_start +
+               s->checkpoint_images[s->checkpoint_image_count - 1].token_count > (uint64_t)pos) {
+            s->checkpoint_image_count--;
+        }
+        if (s->checkpoint_image_count == 0) {
+            free(s->checkpoint_images);
+            s->checkpoint_images = NULL;
+        }
+    } else {
+        s->checkpoint_valid = false;
+    }
     s->mtp_draft_valid = false;
     ds4_session_dspark_capture_invalidate(s);
 #ifndef DS4_NO_GPU
@@ -35922,6 +36371,19 @@ int ds4_session_resume_pos(ds4_session *s) {
 
 int ds4_session_sync_start(const ds4_session *s) {
     return s ? s->sync_start : -1;
+}
+
+bool ds4_session_can_rewind_to(const ds4_session *s, int pos) {
+    if (!s || !s->checkpoint_valid || s->distributed) return false;
+    if (pos <= 0 || pos >= s->checkpoint.len) return false;
+    if (s->test_rewind_floor > 0) return pos >= s->test_rewind_floor;
+    if (!s->engine) return false;
+    if (ds4_session_tp_leader(s) && ds4_tp_failed(s->engine->tp.ctx)) return false;
+#ifndef DS4_NO_GPU
+    if (g_ds4_family->session.can_rewind_to)
+        return g_ds4_family->session.can_rewind_to(s, pos);
+#endif
+    return false;
 }
 
 bool ds4_session_rewind_supported(const ds4_session *s) {
@@ -36003,8 +36465,32 @@ void ds4_session_test_set_checkpoint_valid(ds4_session *s, bool valid) {
     if (s) s->checkpoint_valid = valid;
 }
 
+void ds4_session_test_set_rewind_floor(ds4_session *s, int floor) {
+    if (s) s->test_rewind_floor = floor;
+}
+
 ds4_engine *ds4_engine_new_test_dummy(void) {
     return xcalloc(1, sizeof(struct ds4_engine));
+}
+
+void ds4_engine_test_set_tokens(ds4_engine *e, const char *const *pieces, int n) {
+    if (!e) return;
+    free(e->vocab.token);
+    e->vocab.token = NULL;
+    e->vocab.n_vocab = 0;
+    if (n <= 0 || !pieces) return;
+    e->vocab.token = xcalloc((size_t)n, sizeof(*e->vocab.token));
+    for (int i = 0; i < n; i++) {
+        const char *p = pieces[i] ? pieces[i] : "";
+        e->vocab.token[i] = (ds4_str){ p, strlen(p) };
+    }
+    e->vocab.n_vocab = n;
+}
+
+void ds4_engine_free_test_dummy(ds4_engine *e) {
+    if (!e) return;
+    free(e->vocab.token);
+    free(e);
 }
 
 static int ds4_session_test_family_create(ds4_session **out, ds4_session *s, ds4_engine *e, int ctx_size) {
@@ -36097,6 +36583,7 @@ static const struct {
     { "muse-spark", &ds4_family_muse },
     { "hy4", &ds4_family_hy4 },
     { "hy_v4_flash", &ds4_family_hy4 },
+    { "ergo", &ds4_family_ergo },
 };
 
 static const ds4_family_ops *ds4_family_for_architecture(const ds4_model *m) {
@@ -36115,6 +36602,7 @@ static const ds4_family_ops *ds4_family_for_shape(const ds4_shape *shape) {
     case DS4_VARIANT_GLM53: return &ds4_family_glm53;
     case DS4_VARIANT_MUSE_SPARK_OPEN: return &ds4_family_muse;
     case DS4_VARIANT_HY4: return &ds4_family_hy4;
+    case DS4_VARIANT_ERGO: return &ds4_family_ergo;
     case DS4_VARIANT_QWEN4_EXP:
     case DS4_VARIANT_QWEN4_MINI: return &ds4_family_qwen4;
     default: return &ds4_family_deepseek4;

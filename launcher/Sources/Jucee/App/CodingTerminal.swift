@@ -29,6 +29,24 @@ final class CodingTerminal {
         return values?.isRegularFile == true && FileManager.default.isExecutableFile(atPath: target.path)
     }
 
+    private static func activeDeveloperDir() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        process.arguments = ["-p"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     private static var program: Program? {
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("omp/omp")
         let bundledPath = bundled?.resolvingSymlinksInPath().path
@@ -148,6 +166,18 @@ final class CodingTerminal {
             let extensionFile = resources.appendingPathComponent("clients/jucee-models.ts")
             args = ["--offline", "--no-extensions", "--extension", extensionFile.path,
                     "--approval-mode", "always-ask", "--models", "jucee/*"]
+            let pathEntries = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+            let ompFlags = FirstRunPolicy.bundledOmpFlags(
+                developerDir: Self.activeDeveloperDir(),
+                pathEntries: pathEntries,
+                isExecutable: { Self.isExecutable(URL(fileURLWithPath: $0)) }
+            )
+            if ompFlags.disablePython, env["PI_PY"] == nil {
+                env["PI_PY"] = "0"
+            }
+            if ompFlags.disableLSP {
+                args.append("--no-lsp")
+            }
         } else {
             env["PATH"] = Self.searchPath.joined(separator: ":")
             let home = FileManager.default.homeDirectoryForCurrentUser.path

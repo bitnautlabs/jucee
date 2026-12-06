@@ -8987,6 +8987,31 @@ enum {
     DS4_CORE_MOE_K_MV_DOWN_Q2K_EXACT_TILED,
     DS4_CORE_MOE_K_MV_SHARED_MID,
     DS4_CORE_MOE_K_MV_SHARED_DOWN,
+    DS4_CORE_MOE_K_MOE_GATHER_SORTED_BF16,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAXSG_DB_BF16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAXSG_DB_BF16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAXSG_DB_BF16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAXSG_DB_BF16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAXSG_DB_BF16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAXSG_DB_BF16_MXFP4,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_IQ2,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_Q2K,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_BM64_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_BM64_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_BM64_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_BM64_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_BM64_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_BM64_MXFP4,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_M3_IQ2,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_M3_Q2K,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_M3_MXFP4,
     DS4_CORE_MOE_K_COUNT,
 };
 
@@ -9071,6 +9096,31 @@ static const char *const core_moe_kernel_names[DS4_CORE_MOE_K_COUNT] = {
     "kernel_core_moe_mv_down_q2k_exact_tiled",
     "kernel_core_moe_mv_shared_mid",
     "kernel_core_moe_mv_shared_down",
+    "kernel_core_moe_gather_sorted_bf16",
+    "kernel_core_moe_mm_up_relu2_naxsg_db_bf16_iq2",
+    "kernel_core_moe_mm_up_relu2_naxsg_db_bf16_q2k",
+    "kernel_core_moe_mm_up_relu2_naxsg_db_bf16_mxfp4",
+    "kernel_core_moe_mm_down_naxsg_db_bf16_iq2",
+    "kernel_core_moe_mm_down_naxsg_db_bf16_q2k",
+    "kernel_core_moe_mm_down_naxsg_db_bf16_mxfp4",
+    "kernel_core_quant_mm_bf16_iq2",
+    "kernel_core_quant_mm_bf16_q2k",
+    "kernel_core_quant_mm_bf16_mxfp4",
+    "kernel_core_moe_mm_up_relu2_m3_bf16_iq2",
+    "kernel_core_moe_mm_up_relu2_m3_bf16_q2k",
+    "kernel_core_moe_mm_up_relu2_m3_bf16_mxfp4",
+    "kernel_core_moe_mm_down_m3_bf16_iq2",
+    "kernel_core_moe_mm_down_m3_bf16_q2k",
+    "kernel_core_moe_mm_down_m3_bf16_mxfp4",
+    "kernel_core_moe_mm_up_relu2_m3_bf16_bm64_iq2",
+    "kernel_core_moe_mm_up_relu2_m3_bf16_bm64_q2k",
+    "kernel_core_moe_mm_up_relu2_m3_bf16_bm64_mxfp4",
+    "kernel_core_moe_mm_down_m3_bf16_bm64_iq2",
+    "kernel_core_moe_mm_down_m3_bf16_bm64_q2k",
+    "kernel_core_moe_mm_down_m3_bf16_bm64_mxfp4",
+    "kernel_core_quant_mm_bf16_m3_iq2",
+    "kernel_core_quant_mm_bf16_m3_q2k",
+    "kernel_core_quant_mm_bf16_m3_mxfp4",
 };
 static id<MTLComputePipelineState> g_core_moe_pipelines[DS4_CORE_MOE_K_COUNT];
 
@@ -9409,14 +9459,24 @@ static bool core_moe_bind_experts(ds4_core_bind *b, const void *map, uint64_t si
 
 static id<MTLLibrary> g_core_moe_routed_library;
 
-static id<MTLComputePipelineState> g_core_moe_routed_pipes[10];
+static id<MTLComputePipelineState> g_core_moe_routed_pipes[30];
 
-static const char *const core_moe_routed_names[10] = {
+static const char *const core_moe_routed_names[30] = {
     "kernel_core_moe_routed_tiles64", "kernel_core_moe_routed_tiles128",
     "kernel_core_moe_routed_down_q4k_64", "kernel_core_moe_routed_down_q4k_128",
     "kernel_core_moe_routed_mid_q4k_64_all", "kernel_core_moe_routed_mid_q4k_128_all",
     "kernel_core_moe_routed_down_mx_64", "kernel_core_moe_routed_down_mx_128",
-    "kernel_core_moe_routed_mid_q4k_64", "kernel_core_moe_routed_mid_q4k_128" };
+    "kernel_core_moe_routed_mid_q4k_64", "kernel_core_moe_routed_mid_q4k_128",
+    "kernel_core_moe_routed_up_relu2_iq2_64", "kernel_core_moe_routed_up_relu2_iq2_128",
+    "kernel_core_moe_routed_up_relu2_q2k_64", "kernel_core_moe_routed_up_relu2_q2k_128",
+    "kernel_core_moe_routed_up_relu2_mx_64", "kernel_core_moe_routed_up_relu2_mx_128",
+    "kernel_core_moe_routed_down_bf16_iq2_64", "kernel_core_moe_routed_down_bf16_iq2_128",
+    "kernel_core_moe_routed_down_bf16_q2k_64", "kernel_core_moe_routed_down_bf16_q2k_128",
+    "kernel_core_moe_routed_down_bf16_mx_64", "kernel_core_moe_routed_down_bf16_mx_128",
+    "kernel_core_moe_routed_mid_iq2_64_all", "kernel_core_moe_routed_mid_iq2_128_all",
+    "kernel_core_moe_routed_mid_q2k_64_all", "kernel_core_moe_routed_mid_q2k_128_all",
+    "kernel_core_moe_routed_down_iq2_64", "kernel_core_moe_routed_down_iq2_128",
+    "kernel_core_moe_routed_down_q2k_64", "kernel_core_moe_routed_down_q2k_128" };
 
 static id<MTLComputePipelineState> core_moe_routed_pipeline(int which) {
     static int failed;
@@ -9806,14 +9866,21 @@ static int core_moe_mm_mid_impl(
             const uint64_t mid_rows = (uint64_t)n_tokens * n_slots;
             const int mid_env = ds4_gpu_env_bool("DS4_QWEN4_MOE_MID_ROUTED");
             const int mid_big = mid_rows >= 96ull * n_expert && in_dim >= 1024u;
-            if (core_moe_q4k_vec(weight_type) && in_dim % 256u == 0u && ff_dim % 32u == 0u && n_expert <= 1024u &&
+            const uint32_t mid_iq2_align = weight_type == 10u ? 3u : 1u;
+            const bool mid_iq2 = (weight_type == 16u || weight_type == 10u) &&
+                (b[0].off & mid_iq2_align) == 0u && (b[1].off & mid_iq2_align) == 0u &&
+                ds4_gpu_env_bool("DS4_CORE_MOE_ROUTED_IQ2") > 0;
+            if ((core_moe_q4k_vec(weight_type) || mid_iq2) && in_dim % 256u == 0u && ff_dim % 32u == 0u && n_expert <= 1024u &&
                 (mid_env >= 0 ? mid_env != 0
-                              : (mid_big || ff_dim < 1024u || !ds4_gpu_device_name_contains("M5 Ultra")))) {
+                              : (mid_iq2 || mid_big || ff_dim < 1024u || !ds4_gpu_device_name_contains("M5 Ultra")))) {
                 const uint64_t rows = mid_rows;
                 const int big = mid_big;
                 const uint32_t bm = big ? 128u : 64u;
                 const uint32_t max_tiles = (uint32_t)((rows + bm - 1u) / bm) + n_expert;
-                id<MTLComputePipelineState> pt = core_moe_routed_pipeline(big ? 1 : 0), pm = core_moe_routed_pipeline(big ? 5 : 4);
+                const int pm_id = weight_type == 16u ? (big ? 23 : 22)
+                                : weight_type == 10u ? (big ? 25 : 24)
+                                : (big ? 5 : 4);
+                id<MTLComputePipelineState> pt = core_moe_routed_pipeline(big ? 1 : 0), pm = core_moe_routed_pipeline(pm_id);
                 ds4_gpu_tensor *tl = core_moe_nax_scratch(&g_core_moe_routed_tiles, &g_core_moe_routed_tiles_bytes, (uint64_t)max_tiles * 16u);
                 ds4_gpu_tensor *tc = core_moe_nax_scratch(&g_core_moe_routed_tile_count, &g_core_moe_routed_tile_count_bytes, 16u);
                 if (pt && pm && tl && tc) {
@@ -9936,15 +10003,22 @@ int ds4_gpu_core_moe_mm_down_tensor(
         const int routed_env = ds4_gpu_env_bool("DS4_QWEN4_MOE_DOWN_ROUTED");
         const int routed_big = rows_routed >= 96ull * n_expert && ff_dim >= 1024u;
         const int routed_mx = weight_type == 39u && ff_dim % 128u == 0u;
-        if (((core_moe_q4k_vec(weight_type) && ff_dim % 256u == 0u) || routed_mx) && out_dim % 64u == 0u && n_expert <= 1024u &&
+        const uint32_t down_iq2_align = weight_type == 10u ? 3u : 1u;
+        const bool routed_iq2 = (weight_type == 16u || weight_type == 10u) && ff_dim % 256u == 0u &&
+            (db[0].off & down_iq2_align) == 0u && ds4_gpu_env_bool("DS4_CORE_MOE_ROUTED_IQ2") > 0;
+        if (((core_moe_q4k_vec(weight_type) && ff_dim % 256u == 0u) || routed_mx || routed_iq2) && out_dim % 64u == 0u && n_expert <= 1024u &&
             (routed_env >= 0 ? routed_env != 0
-                             : (routed_big || ff_dim < 1024u || !ds4_gpu_device_name_contains("M5 Ultra")))) {
+                             : (routed_iq2 || routed_big || ff_dim < 1024u || !ds4_gpu_device_name_contains("M5 Ultra")))) {
             const uint64_t rows = rows_routed;
             const int big = routed_big;
             const uint32_t bm = big ? 128u : 64u;
             const uint32_t max_tiles = (uint32_t)((rows + bm - 1u) / bm) + n_expert;
+            const int pd_id = routed_mx ? (big ? 7 : 6)
+                            : weight_type == 16u ? (big ? 27 : 26)
+                            : weight_type == 10u ? (big ? 29 : 28)
+                            : (big ? 3 : 2);
             id<MTLComputePipelineState> pt = core_moe_routed_pipeline(big ? 1 : 0),
-                pd = core_moe_routed_pipeline(routed_mx ? (big ? 7 : 6) : (big ? 3 : 2));
+                pd = core_moe_routed_pipeline(pd_id);
             ds4_gpu_tensor *tl = core_moe_nax_scratch(&g_core_moe_routed_tiles, &g_core_moe_routed_tiles_bytes, (uint64_t)max_tiles * 16u);
             ds4_gpu_tensor *tc = core_moe_nax_scratch(&g_core_moe_routed_tile_count, &g_core_moe_routed_tile_count_bytes, 16u);
             if (pt && pd && tl && tc) {
@@ -10763,6 +10837,307 @@ int ds4_gpu_core_moe_mm_tensor(
                                               n_tokens, n_expert, n_expert, out_dim);
     ds4_gpu_core_moe_set_expert_window(was_first, was_count);
     return ok;
+}
+
+static int ds4_core_quant_mm_bf16_encode(
+        id<MTLCommandBuffer> cb,
+        id<MTLBuffer>        wbuf,
+        NSUInteger           woff,
+        id<MTLBuffer>        xbuf,
+        NSUInteger           xoff,
+        id<MTLBuffer>        outbuf,
+        NSUInteger           outoff,
+        uint32_t             qt,
+        uint32_t             in_dim,
+        uint32_t             out_dim,
+        uint32_t             out_stride,
+        uint32_t             out_col0,
+        uint32_t             batch) {
+    const uint32_t q_align = qt == 39u ? 32u : 256u;
+    const uint32_t w_align = qt == 10u ? 4u : qt == 16u ? 2u : 1u;
+    if (!cb || !wbuf || !xbuf || !outbuf || g_quality_mode ||
+        (qt != 16u && qt != 10u && qt != 39u) ||
+        batch == 0 || in_dim == 0 || (in_dim % 64u) != 0 || (in_dim % q_align) != 0 ||
+        out_dim == 0 || (out_dim % 4u) != 0 || out_stride < out_col0 + out_dim ||
+        (out_col0 % 4u) != 0u || (out_stride % 4u) != 0u ||
+        (xoff & 15u) != 0u || (outoff & 15u) != 0u || (woff & (w_align - 1u)) != 0u) {
+        return 0;
+    }
+    const uint32_t row_bytes = core_moe_expert_row_bytes(qt, in_dim);
+    if (row_bytes == 0) return 0;
+    const NSUInteger w_bytes = [wbuf length];
+    const NSUInteger out_bytes = [outbuf length];
+    if (woff > w_bytes || (uint64_t)out_dim * row_bytes > (uint64_t)(w_bytes - woff) ||
+        outoff > out_bytes || (uint64_t)batch * out_stride * sizeof(float) > (uint64_t)(out_bytes - outoff)) {
+        return 0;
+    }
+    const bool mpp = ds4_gpu_mpp_available() != 0;
+    const uint32_t bm = mpp ? 64u : 32u;
+    const int kernel = mpp
+        ? (qt == 16u ? DS4_CORE_MOE_K_QUANT_MM_BF16_IQ2
+         : qt == 10u ? DS4_CORE_MOE_K_QUANT_MM_BF16_Q2K
+                     : DS4_CORE_MOE_K_QUANT_MM_BF16_MXFP4)
+        : (qt == 16u ? DS4_CORE_MOE_K_QUANT_MM_BF16_M3_IQ2
+         : qt == 10u ? DS4_CORE_MOE_K_QUANT_MM_BF16_M3_Q2K
+                     : DS4_CORE_MOE_K_QUANT_MM_BF16_M3_MXFP4);
+    if (!g_core_moe_pipelines[kernel]) {
+        g_core_moe_pipelines[kernel] = ds4_gpu_get_pipeline(core_moe_kernel_names[kernel]);
+        if (!g_core_moe_pipelines[kernel]) return 0;
+    }
+    id<MTLBuffer> bfbuf = ds4_core_mm_ensure_bf16_x(cb, xbuf, xoff, (uint64_t)batch * in_dim);
+    if (!bfbuf) return 0;
+    const core_moe_mm_args args = {
+        batch, out_col0, out_stride, in_dim, out_dim, qt, row_bytes, 0u,
+        0u, 1u, 1u, 0u, 0u, 0u, 0u
+    };
+    const NSUInteger tg_mem = mpp ? (2u * 64u * 72u * sizeof(uint16_t)) : ((64u + 32u) * 36u * sizeof(float));
+    id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+    if (!enc) return 0;
+    [enc setComputePipelineState:g_core_moe_pipelines[kernel]];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:wbuf offset:woff atIndex:1];
+    [enc setBuffer:bfbuf offset:0 atIndex:2];
+    [enc setBuffer:outbuf offset:outoff atIndex:3];
+    [enc setThreadgroupMemoryLength:tg_mem atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake((out_dim + 63u) / 64u, (batch + bm - 1u) / bm, 1)
+         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    ds4_gpu_end_compute_encoder(cb, enc);
+    return 1;
+}
+
+bool ds4_gpu_core_moe_mm_relu2_bf16_available(void) {
+    return (g_initialized || ds4_gpu_init()) && !g_quality_mode;
+}
+
+int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
+        ds4_gpu_tensor       *part,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected,
+        ds4_gpu_tensor       *owned_out,
+        ds4_gpu_tensor       *scratch_xs,
+        ds4_gpu_tensor       *scratch_mids,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              up_offset,
+        uint64_t              down_offset,
+        uint32_t              up_type,
+        uint32_t              down_type,
+        uint32_t              n_total_expert,
+        uint32_t              own_first,
+        uint32_t              own_count,
+        uint32_t              n_tokens,
+        uint32_t              n_slots,
+        uint32_t              in_dim,
+        uint32_t              ff_dim,
+        uint32_t              out_dim) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (g_quality_mode || !part || !x || !selected || !model_map) return 0;
+    if ((up_type != 16u && up_type != 10u && up_type != 39u) ||
+        (down_type != 16u && down_type != 10u && down_type != 39u)) return 0;
+    const uint32_t up_align = up_type == 39u ? 32u : 256u;
+    const uint32_t dn_align = down_type == 39u ? 32u : 256u;
+    if (n_tokens == 0 || n_slots == 0 || n_total_expert == 0 || n_total_expert > 512u ||
+        own_count == 0 || own_first > n_total_expert || own_count > n_total_expert - own_first ||
+        in_dim == 0 || (in_dim % 64u) != 0 || (in_dim % up_align) != 0 ||
+        ff_dim == 0 || (ff_dim % 64u) != 0 || (ff_dim % dn_align) != 0 ||
+        out_dim == 0 || (out_dim % 4u) != 0) {
+        return 0;
+    }
+    const uint32_t up_rb = core_moe_expert_row_bytes(up_type, in_dim);
+    const uint32_t dn_rb = core_moe_expert_row_bytes(down_type, ff_dim);
+    if (!up_rb || !dn_rb) return 0;
+    const uint64_t up_exp_bytes = (uint64_t)up_rb * ff_dim;
+    const uint64_t dn_exp_bytes = (uint64_t)dn_rb * out_dim;
+    const uint64_t slots = (uint64_t)n_tokens * n_slots;
+    const uint64_t xs_bytes = slots * in_dim * sizeof(uint16_t);
+    const uint64_t mids_bytes = slots * ff_dim * sizeof(uint16_t);
+    const uint64_t part_bytes = slots * out_dim * sizeof(float);
+    if (ds4_gpu_tensor_bytes(x) < (uint64_t)n_tokens * in_dim * sizeof(float) ||
+        ds4_gpu_tensor_bytes(selected) < slots * sizeof(int32_t) ||
+        ds4_gpu_tensor_bytes(part) < part_bytes ||
+        (owned_out && ds4_gpu_tensor_bytes(owned_out) < slots * sizeof(int32_t)) ||
+        (ds4_gpu_tensor_offset(x) & 15u) != 0u ||
+        (ds4_gpu_tensor_offset(part) & 15u) != 0u) {
+        return 0;
+    }
+
+    ds4_core_bind ub[5];
+    ds4_core_bind db[6];
+    const uint32_t up_w_align = up_type == 10u ? 4u : up_type == 16u ? 2u : 1u;
+    const uint32_t dn_w_align = down_type == 10u ? 4u : down_type == 16u ? 2u : 1u;
+    if (!ds4_core_bind_weight(&ub[0], model_map, model_size,
+                              up_offset + (uint64_t)own_first * up_exp_bytes,
+                              (uint64_t)own_count * up_exp_bytes, "moe up experts") ||
+        !ds4_core_bind_weight(&db[0], model_map, model_size,
+                              down_offset + (uint64_t)own_first * dn_exp_bytes,
+                              (uint64_t)own_count * dn_exp_bytes, "moe down experts") ||
+        (ub[0].off & (up_w_align - 1u)) != 0u ||
+        (db[0].off & (dn_w_align - 1u)) != 0u) {
+        return 0;
+    }
+
+    const uint32_t list_cap = n_tokens;
+    ds4_gpu_tensor *lists = core_moe_nax_scratch(&g_core_moe_mm_lists, &g_core_moe_mm_lists_bytes,
+                                                 (uint64_t)n_total_expert * list_cap * sizeof(int32_t));
+    ds4_gpu_tensor *counts = core_moe_nax_scratch(&g_core_moe_mm_counts, &g_core_moe_mm_counts_bytes,
+                                                  (uint64_t)n_total_expert * sizeof(int32_t));
+    ds4_gpu_tensor *offs = core_moe_nax_scratch(&g_core_moe_nax_sorted_offs, &g_core_moe_nax_sorted_offs_bytes,
+                                                (uint64_t)n_total_expert * sizeof(uint32_t));
+    ds4_gpu_tensor *xs = (scratch_xs && ds4_gpu_tensor_buffer(scratch_xs) &&
+                          ds4_gpu_tensor_bytes(scratch_xs) >= xs_bytes &&
+                          (ds4_gpu_tensor_offset(scratch_xs) & 15u) == 0u &&
+                          ds4_gpu_tensor_buffer(scratch_xs) != ds4_gpu_tensor_buffer(x))
+        ? scratch_xs
+        : core_moe_nax_scratch(&g_core_moe_nax_sorted_x, &g_core_moe_nax_sorted_x_bytes, xs_bytes);
+    ds4_gpu_tensor *mids = (scratch_mids && ds4_gpu_tensor_buffer(scratch_mids) &&
+                            ds4_gpu_tensor_bytes(scratch_mids) >= mids_bytes &&
+                            (ds4_gpu_tensor_offset(scratch_mids) & 7u) == 0u)
+        ? scratch_mids
+        : core_moe_nax_scratch(&g_core_moe_nax_sorted_mid, &g_core_moe_nax_sorted_mid_bytes, mids_bytes);
+    if (!lists || !counts || !offs || !xs || !mids) return 0;
+    if ((ds4_gpu_tensor_offset(xs) & 15u) != 0u ||
+        (ds4_gpu_tensor_offset(mids) & 7u) != 0u ||
+        ds4_gpu_tensor_buffer(xs) == ds4_gpu_tensor_buffer(x) ||
+        ds4_gpu_tensor_buffer(xs) == ds4_gpu_tensor_buffer(mids) ||
+        ds4_gpu_tensor_buffer(mids) == ds4_gpu_tensor_buffer(part)) {
+        return 0;
+    }
+
+    const ds4_gpu_tensor *ids = selected;
+    if (own_count < n_total_expert) {
+        ds4_gpu_tensor *owned = owned_out ? owned_out
+            : core_moe_nax_scratch(&g_core_moe_mm_owned, &g_core_moe_mm_owned_bytes, slots * sizeof(int32_t));
+        if (!owned ||
+            !ds4_gpu_tensor_copy(owned, 0, selected, 0, slots * sizeof(int32_t)) ||
+            !ds4_gpu_core_moe_tp_owner_mask_tensor(owned, (uint32_t)slots, own_first, own_count)) {
+            return 0;
+        }
+        ids = owned;
+    } else if (owned_out && owned_out != selected) {
+        if (!ds4_gpu_tensor_copy(owned_out, 0, selected, 0, slots * sizeof(int32_t))) return 0;
+    }
+
+    if (!ds4_gpu_core_moe_build_lists_tensor(lists, counts, ids, n_tokens, n_slots, n_total_expert, list_cap)) {
+        return 0;
+    }
+
+    const bool mpp = ds4_gpu_mpp_available() != 0;
+    const uint64_t avg_tok = ((uint64_t)n_tokens * n_slots) / n_total_expert;
+    int routed_req = 0;
+    if (mpp) {
+        const char *me = getenv("DS4_CORE_MOE_RELU2_NAX_MODE");
+        if (me && !strcmp(me, "old")) routed_req = 0;
+        else if (me && !strcmp(me, "routed64")) routed_req = 1;
+        else if (me && !strcmp(me, "routed128")) routed_req = 2;
+        else {
+            const bool mxfp4_only = up_type == 39u && down_type == 39u;
+            routed_req = avg_tok >= (mxfp4_only ? 96u : 16u) ? 2 : 0;
+        }
+    }
+    const bool m3_bm64 = !mpp && avg_tok >= 20u;
+    const uint32_t default_tiles = m3_bm64
+        ? (avg_tok >= 96u ? 4u : avg_tok >= 48u ? 2u : 1u)
+        : (n_tokens >= 1024u ? 4u : n_tokens >= 256u ? 2u : 1u);
+    const uint32_t tiles = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_RELU2_TILES", default_tiles, 1u, 16u);
+    const uint32_t exp_major = core_moe_mm_expert_major();
+    const NSUInteger tg_mem = mpp
+        ? (2u * 64u * 72u * sizeof(uint16_t))
+        : (m3_bm64 ? ((64u + 64u) * 36u * sizeof(float)) : ((64u + 32u) * 36u * sizeof(float)));
+    const NSUInteger tg_threads = m3_bm64 ? 256u : 128u;
+
+    core_moe_mm_args gargs = {
+        n_tokens, n_slots, n_slots, in_dim, ff_dim, up_type, up_rb, list_cap,
+        up_exp_bytes, n_total_expert, tiles, 0u, exp_major, own_first, 0u
+    };
+    ds4_core_bind gb[5];
+    if (!ds4_core_bind_tensor(&gb[0], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
+        !ds4_core_bind_tensor(&gb[1], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts") ||
+        !ds4_core_bind_tensor(&gb[2], x, (uint64_t)n_tokens * in_dim * sizeof(float), "moe input") ||
+        !ds4_core_bind_tensor(&gb[3], xs, xs_bytes, "moe sorted bf16 input") ||
+        !ds4_core_bind_tensor(&gb[4], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "moe sorted offsets")) {
+        return 0;
+    }
+    if (!core_moe_dispatch(DS4_CORE_MOE_K_MOE_GATHER_SORTED_BF16, &gargs, sizeof(gargs), gb, 5,
+                           MTLSizeMake((n_tokens + 63u) / 64u, own_count, 1),
+                           MTLSizeMake(256, 1, 1), 0)) {
+        return 0;
+    }
+
+    if (!ds4_core_bind_tensor(&ub[1], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts") ||
+        !ds4_core_bind_tensor(&ub[2], xs, xs_bytes, "moe sorted bf16 input") ||
+        !ds4_core_bind_tensor(&ub[3], mids, mids_bytes, "moe sorted bf16 mid") ||
+        !ds4_core_bind_tensor(&ub[4], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "moe sorted offsets")) {
+        return 0;
+    }
+    const int up_q_idx = up_type == 16u ? 0 : up_type == 10u ? 1 : 2;
+    core_moe_mm_args dargs = {
+        n_tokens, n_slots, n_slots, ff_dim, out_dim, down_type, dn_rb, list_cap,
+        dn_exp_bytes, n_total_expert, tiles, 0u, exp_major, own_first, 0u
+    };
+    if (!ds4_core_bind_tensor(&db[1], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
+        !ds4_core_bind_tensor(&db[2], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts") ||
+        !ds4_core_bind_tensor(&db[3], mids, mids_bytes, "moe sorted bf16 mid") ||
+        !ds4_core_bind_tensor(&db[4], part, part_bytes, "moe partial") ||
+        !ds4_core_bind_tensor(&db[5], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "moe sorted offsets")) {
+        return 0;
+    }
+    const int dn_q_idx = down_type == 16u ? 0 : down_type == 10u ? 1 : 2;
+    const uint32_t up_off_align = up_type == 10u ? 3u : up_type == 16u ? 1u : 0u;
+    const uint32_t dn_off_align = down_type == 10u ? 3u : down_type == 16u ? 1u : 0u;
+    if (mpp && routed_req > 0 && ff_dim % 64u == 0u && out_dim % 64u == 0u && n_total_expert <= 1024u &&
+        (ub[0].off & up_off_align) == 0u && (db[0].off & dn_off_align) == 0u) {
+        const int big = routed_req == 2 && in_dim % 128u == 0u && ff_dim % 128u == 0u;
+        const uint32_t bm = big ? 128u : 64u;
+        if (in_dim % bm == 0u && ff_dim % bm == 0u) {
+            const uint32_t max_tiles = (uint32_t)((slots + bm - 1u) / bm) + n_total_expert;
+            id<MTLComputePipelineState> pt = core_moe_routed_pipeline(big ? 1 : 0);
+            id<MTLComputePipelineState> pu = core_moe_routed_pipeline(10 + up_q_idx * 2 + big);
+            id<MTLComputePipelineState> pd = core_moe_routed_pipeline(16 + dn_q_idx * 2 + big);
+            ds4_gpu_tensor *tl = core_moe_nax_scratch(&g_core_moe_routed_tiles, &g_core_moe_routed_tiles_bytes, (uint64_t)max_tiles * 16u);
+            ds4_gpu_tensor *tc = core_moe_nax_scratch(&g_core_moe_routed_tile_count, &g_core_moe_routed_tile_count_bytes, 16u);
+            if (pt && pu && pd && tl && tc) {
+                ds4_core_bind tb[4], rb_up[7], rb_dn[8];
+                tb[0] = ub[1]; tb[1] = ub[4];
+                if (!ds4_core_bind_tensor(&tb[2], tl, (uint64_t)max_tiles * 16u, "routed tiles") ||
+                    !ds4_core_bind_tensor(&tb[3], tc, 16u, "routed tile count")) return 0;
+                if (!ds4_core_dispatch_pipe(pt, "ergo routed tiles", &gargs, sizeof(gargs), tb, 4,
+                                            MTLSizeMake(1, 1, 1), MTLSizeMake(1024, 1, 1))) return 0;
+                for (int i = 0; i < 5; i++) rb_up[i] = ub[i];
+                rb_up[5] = tb[2]; rb_up[6] = tb[3];
+                const uint32_t up_cols = ff_dim / 64u;
+                const MTLSize up_grid = big ? MTLSizeMake(32, ((max_tiles + 31u) / 32u) * up_cols, 1)
+                                            : MTLSizeMake(up_cols, max_tiles, 1);
+                if (!ds4_core_dispatch_pipe(pu, "ergo routed up", &gargs, sizeof(gargs), rb_up, 7,
+                                            up_grid, MTLSizeMake(32, 2, bm / 32u))) return 0;
+                for (int i = 0; i < 6; i++) rb_dn[i] = db[i];
+                rb_dn[6] = tb[2]; rb_dn[7] = tb[3];
+                const uint32_t dn_cols = out_dim / 64u;
+                const MTLSize dn_grid = big ? MTLSizeMake(32, ((max_tiles + 31u) / 32u) * dn_cols, 1)
+                                            : MTLSizeMake(dn_cols, max_tiles, 1);
+                return ds4_core_dispatch_pipe(pd, "ergo routed down", &dargs, sizeof(dargs), rb_dn, 8,
+                                              dn_grid, MTLSizeMake(32, 2, bm / 32u));
+            }
+        }
+    }
+    const int uk = mpp
+        ? (DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAXSG_DB_BF16_IQ2 + up_q_idx)
+        : m3_bm64
+        ? (DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_BM64_IQ2 + up_q_idx)
+        : (DS4_CORE_MOE_K_MOE_MM_UP_RELU2_M3_BF16_IQ2 + up_q_idx);
+    if (!core_moe_dispatch(uk, &gargs, sizeof(gargs), ub, 5,
+                           core_moe_mm_grid((ff_dim + 63u) / 64u, own_count, tiles, exp_major),
+                           MTLSizeMake(tg_threads, 1, 1), tg_mem)) {
+        return 0;
+    }
+
+    const int dk = mpp
+        ? (DS4_CORE_MOE_K_MOE_MM_DOWN_NAXSG_DB_BF16_IQ2 + dn_q_idx)
+        : m3_bm64
+        ? (DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_BM64_IQ2 + dn_q_idx)
+        : (DS4_CORE_MOE_K_MOE_MM_DOWN_M3_BF16_IQ2 + dn_q_idx);
+    return core_moe_dispatch(dk, &dargs, sizeof(dargs), db, 6,
+                             core_moe_mm_grid((out_dim + 63u) / 64u, own_count, tiles, exp_major),
+                             MTLSizeMake(tg_threads, 1, 1), tg_mem);
 }
 
 static bool core_moe_model_vector(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes,

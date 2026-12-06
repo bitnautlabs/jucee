@@ -12,6 +12,8 @@ SIGN_KEYCHAIN ?=
 HARDENED ?=
 RELEASE_REPO ?=
 APP_VERSION ?=
+MACOS_MIN ?= 15.0
+NATIVE_CPU_FLAG ?= -mcpu=apple-m1
 KEYCHAIN_ARG := $(if $(SIGN_KEYCHAIN),--keychain "$(SIGN_KEYCHAIN)",)
 ifeq ($(SIGN_ID),-)
 CODESIGN := codesign -f -s - $(if $(HARDENED),--options runtime,)
@@ -28,6 +30,7 @@ DS4_ENGINE ?= $(abspath $(CURDIR)/../ds4)
 ENGINE_PROBE_FLAGS := --model /nonexistent.gguf --ctx 32768 --port 65535
 DS4_SERVER ?= $(DS4_ENGINE)/ds4-server
 DS4_CLI ?= $(DS4_ENGINE)/ds4
+DS4_JOINER ?= $(DS4_ENGINE)/ds4-gguf-join
 CLI_PROBE_FLAGS := --model /nonexistent.gguf --ctx 32768 --role worker \
 	--coordinator 127.0.0.1 9911 --transport auto --tensor-parallel
 DS4_CONSOLE ?= $(abspath $(CURDIR)/../console)
@@ -167,7 +170,7 @@ app: omp build
 	@# with DS4_SKIP_ENGINE=1, which then requires an existing binary.
 	@if [ -z "$(DS4_SKIP_ENGINE)" ]; then \
 		echo "Building the engine in $(DS4_ENGINE)"; \
-		$(MAKE) -s -C $(DS4_ENGINE) ds4-server ds4 || exit 1; \
+		$(MAKE) -s -C $(DS4_ENGINE) MACOS_MIN='$(MACOS_MIN)' NATIVE_CPU_FLAG='$(NATIVE_CPU_FLAG)' ds4-server ds4 ds4-gguf-join || exit 1; \
 	fi
 	@# Every input is checked before anything is copied: a bundle that
 	@# half-works is worse than a build that stops here.
@@ -178,6 +181,7 @@ app: omp build
 	@[ -f "$(DS4_DOWNLOADER)" ] || { echo "No downloader at $(DS4_DOWNLOADER) — set DS4_DOWNLOADER=/path/to/download_model.sh"; exit 1; }
 	@[ -x "$(DS4_SERVER)" ] || { echo "No built ds4-server at $(DS4_SERVER) — run make -C $(DS4_ENGINE) ds4-server (or make ds4-server from the repo root) and re-run"; exit 1; }
 	@[ -x "$(DS4_CLI)" ] || { echo "No built ds4 at $(DS4_CLI) — run make -C $(DS4_ENGINE) ds4 and re-run"; exit 1; }
+	@[ -x "$(DS4_JOINER)" ] || { echo "No built ds4-gguf-join at $(DS4_JOINER): run make -C $(DS4_ENGINE) ds4-gguf-join and re-run"; exit 1; }
 	@[ -x "$(OMP_BIN)" ] || { echo "No OMP binary at $(OMP_BIN)"; exit 1; }
 	@[ -f "$(OMP_LICENSE)" ] || { echo "No OMP license at $(OMP_LICENSE)"; exit 1; }
 	@# The engine's `make cpu` writes the same two names without Metal, and
@@ -231,10 +235,11 @@ app: omp build
 	@cp $(OMP_BIN) $(APP_NAME)/Contents/Resources/omp/omp
 	@cp $(DS4_SERVER) $(APP_NAME)/Contents/Resources/ds4-server
 	@cp $(DS4_CLI) $(APP_NAME)/Contents/Resources/ds4
+	@cp $(DS4_JOINER) $(APP_NAME)/Contents/Resources/ds4-gguf-join
 	@# The supervisor: the registry, launches, peers, transfers and the app
 	@# update. This repository's own program, compiled here and copied in as a
 	@# binary — the bundle runs it directly, with no interpreter in between.
-	@$(MAKE) -s -C $(DS4_SUPERVISOR)
+	@$(MAKE) -s -C $(DS4_SUPERVISOR) MACOS_MIN='$(MACOS_MIN)'
 	@[ -x "$(DS4_SUPERVISOR)/jucee-supervisor" ] || { echo "No supervisor at $(DS4_SUPERVISOR) — set DS4_SUPERVISOR=/path/to/supervisor"; exit 1; }
 	@mkdir -p $(APP_NAME)/Contents/Resources/supervisor
 	@cp $(DS4_SUPERVISOR)/jucee-supervisor $(APP_NAME)/Contents/Resources/supervisor/
@@ -278,7 +283,30 @@ app: omp build
 	@rm -rf $(APP_NAME)/Contents/Resources/gguf-tools
 	@mkdir -p $(APP_NAME)/Contents/Resources/gguf-tools
 	@cp $(dir $(DS4_DOWNLOADER))gguf-tools/*.py $(APP_NAME)/Contents/Resources/gguf-tools/
-	@chmod +x $(APP_NAME)/Contents/Resources/ds4-server $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/download_model.sh $(APP_NAME)/Contents/Resources/omp/omp
+	@chmod +x $(APP_NAME)/Contents/Resources/ds4-server $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/ds4-gguf-join $(APP_NAME)/Contents/Resources/download_model.sh $(APP_NAME)/Contents/Resources/omp/omp
+	@printf '%s\n' \
+	  'import plistlib, subprocess, sys' \
+	  'ver = lambda s: tuple(([int(x) for x in s.strip().split(".")] + [0, 0, 0])[:3])' \
+	  'lim_s, plist_p, *bins = sys.argv[1:]' \
+	  'lim = ver(lim_s)' \
+	  'pmin = plistlib.load(open(plist_p, "rb")).get("LSMinimumSystemVersion", "")' \
+	  'if not pmin or ver(pmin) > lim: sys.exit(f"{plist_p} LSMinimumSystemVersion={pmin!r} exceeds {lim_s}")' \
+	  'for b in bins:' \
+	  '    hdr = subprocess.check_output(["otool", "-h", "-arch", "all", b], text=True)' \
+	  '    sl = sum(1 for l in hdr.splitlines() if l.strip() == "Mach header")' \
+	  '    if sl < 1: sys.exit(f"{b}: no Mach-O slices found")' \
+	  '    out = subprocess.check_output(["otool", "-l", "-arch", "all", b], text=True)' \
+	  '    found = [x.split()[1] for blk in out.split("Load command ")[1:] for ls in [[y.strip() for y in blk.splitlines()]] for x in ls if ("cmd LC_BUILD_VERSION" in ls and x.startswith("minos ")) or ("cmd LC_VERSION_MIN_MACOSX" in ls and x.startswith("version "))]' \
+	  '    if len(found) != sl: sys.exit(f"{b}: found {len(found)} macOS version tags across {sl} Mach-O slices")' \
+	  '    for v in found:' \
+	  '        if ver(v) > lim: sys.exit(f"{b} requires macOS {v} (expected <= {lim_s}): rebuild with MACOS_MIN={lim_s}")' \
+	| python3 - "$(MACOS_MIN)" "$(APP_NAME)/Contents/Info.plist" \
+	  "$(APP_NAME)/Contents/MacOS/$(BINARY_NAME)" \
+	  "$(APP_NAME)/Contents/Resources/ds4-server" \
+	  "$(APP_NAME)/Contents/Resources/ds4" \
+	  "$(APP_NAME)/Contents/Resources/ds4-gguf-join" \
+	  "$(APP_NAME)/Contents/Resources/supervisor/jucee-supervisor" \
+	  "$(APP_NAME)/Contents/Resources/omp/omp"
 	@[ -z "$(PROVISION_PROFILE)" ] || { \
 	   [ "$(SIGN_ID)" != "-" ] && [ -n "$(TEAM_ID)" ] \
 	     || { echo "PROVISION_PROFILE needs SIGN_ID and TEAM_ID: iCloud is granted to a Developer ID signature under its team"; exit 1; }; \
@@ -293,7 +321,7 @@ app: omp build
 	@rm -rf $(APP_NAME)/Contents/Resources/app
 	@mkdir -p $(APP_NAME)/Contents/Resources/app
 	@[ "$(SIGN_ID)" = "-" ] && [ -z "$(HARDENED)" ] || $(CODESIGN) $(APP_NAME)/Contents/Resources/ds4-server \
-	   $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/supervisor/jucee-supervisor
+	   $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/ds4-gguf-join $(APP_NAME)/Contents/Resources/supervisor/jucee-supervisor
 	@[ "$(SIGN_ID)" = "-" ] && [ -z "$(HARDENED)" ] || $(CODESIGN) --preserve-metadata=entitlements \
 	   $(APP_NAME)/Contents/Resources/omp/omp
 	@$(CODESIGN) $(APP_ENTITLEMENT_ARG) $(APP_NAME)
@@ -306,12 +334,23 @@ app: omp build
 	@echo "$(APP_NAME) assembled."
 
 dmg: app
-	@# A release: the app notarized and its ticket stapled before it goes in
-	@# the disk image (a ZIP, the form the service takes an app in, cannot
-	@# carry a ticket itself), then the disk image signed, notarized, stapled.
 	@if [ -n "$(NOTARY_PROFILE)" ]; then \
 	   [ "$(SIGN_ID)" != "-" ] || { echo "NOTARY_PROFILE needs SIGN_ID: the notary service takes a Developer ID signature only"; exit 1; }; \
-	   TMP=$$(mktemp -d); ditto -c -k --keepParent $(APP_NAME) "$$TMP/$(APP_NAME).zip" || exit 1; \
+	   rm -f $(APP_NAME)/Contents/Resources/app/$(APP_NAME).zip; \
+	   $(CODESIGN) $(APP_ENTITLEMENT_ARG) $(APP_NAME) || exit 1; \
+	   TMP=$$(mktemp -d); ditto -c -k --sequesterRsrc --keepParent $(APP_NAME) "$$TMP/$(APP_NAME).zip" || exit 1; \
+	   echo "Notarizing inner $(APP_NAME) (for AirDrop and cluster installs)..."; \
+	   out=$$(xcrun notarytool submit "$$TMP/$(APP_NAME).zip" --keychain-profile "$(NOTARY_PROFILE)" $(KEYCHAIN_ARG) --wait --output-format json); \
+	   rm -rf "$$TMP"; \
+	   echo "$$out" | grep -q '"status" *: *"Accepted"' || { echo "$$out"; echo "inner $(APP_NAME) was not accepted: xcrun notarytool log <id> names why"; exit 1; }; \
+	   xcrun stapler staple $(APP_NAME) || exit 1; \
+	   TMP=$$(mktemp -d); \
+	   ditto -c -k --sequesterRsrc --keepParent $(APP_NAME) "$$TMP/$(APP_NAME).zip" || exit 1; \
+	   mv "$$TMP/$(APP_NAME).zip" $(APP_NAME)/Contents/Resources/app/ || exit 1; \
+	   rmdir "$$TMP"; \
+	   rm -f $(APP_NAME)/Contents/CodeResources; \
+	   $(CODESIGN) $(APP_ENTITLEMENT_ARG) $(APP_NAME) || exit 1; \
+	   TMP=$$(mktemp -d); ditto -c -k --sequesterRsrc --keepParent $(APP_NAME) "$$TMP/$(APP_NAME).zip" || exit 1; \
 	   echo "Notarizing $(APP_NAME)..."; \
 	   out=$$(xcrun notarytool submit "$$TMP/$(APP_NAME).zip" --keychain-profile "$(NOTARY_PROFILE)" $(KEYCHAIN_ARG) --wait --output-format json); \
 	   rm -rf "$$TMP"; \

@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import struct
 import subprocess
@@ -18,12 +19,24 @@ import gguf_fixture as fx  # noqa: E402
 Q2 = "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
 VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
 DS41_DFLY2 = "DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf"
+GLM53_Q2 = "GLM-5.3-Flash-Q2.gguf"
+GLM53_Q4 = "GLM-5.3-Flash-Q4_K-AttnQ8.gguf"
+GLM53_FP8 = "GLM-5.3-Flash-FP8.gguf"
+GLM53_VISION = "GLM-5.3-Flash-Vision-Encoder.gguf"
 GLM53_DFLY2 = "GLM-5.3-Flash-DFly2-Q4_K.gguf"
 QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
+QWEN_VISION = "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
+HY4_VISION = "mmproj-Hy4-flash-bf16.gguf"
 ARTIFACTS = {
     QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
     QWEN_Q4: (177280286720, "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"),
+    QWEN_VISION: (616703104, "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad"),
+    GLM53_Q2: (96505816384, "e81fd6241c6e55a64e1e14e47a3eab61a173fa8d7e4b5c1d1848827119705b32"),
+    GLM53_Q4: (186002597184, "5d4fbd9d633497e1de5557496081bb28c727e1f104353a27ca87d23c12646fce"),
+    GLM53_FP8: (327209059584, "59275e79a5246835226230616b3865fb599c661f242c38316b1cf82869bd14c9"),
+    GLM53_VISION: (1127280960, "ae23e14c6979e889051b2e4a39351abcdafb161e18e606fae4d8c40095a4bf3a"),
+    HY4_VISION: (1044397440, "8c33a48ef57480abf4854126964058a2015b5da3b773b14c847c995cf8899bda"),
     Q2: (365713686528, "5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a"),
     VISION: (970555552, "cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15"),
     DS41_DFLY2: (8089815872, "f00d475c93a5f1ca9f9e7df647c3c2d01e3d2eb488296f31fa019c908972b499"),
@@ -31,9 +44,44 @@ ARTIFACTS = {
 }
 HY4_BASE = "Hy4-flash-Q4_K_M"
 HY4 = HY4_BASE + ".gguf"
+HY4_SHARDS = [f"{HY4_BASE}-{i:05d}-of-00002.gguf" for i in range(1, 3)]
 HY4_Q8_BASE = "Hy4-flash-Q8_0"
 HY4_Q8 = HY4_Q8_BASE + ".gguf"
+HY4_Q8_SHARDS = [f"{HY4_Q8_BASE}-{i:05d}-of-00002.gguf" for i in range(1, 3)]
+ARTIFACTS.update({
+    HY4_SHARDS[0]: (104986517504, "d6f76e5620f949bb50b23d0104786a4d091c487b6bee331facbeb996445ebe14"),
+    HY4_SHARDS[1]: (63360616128, "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839"),
+    HY4_Q8_SHARDS[0]: (165498607232, "3877d75cf739dd9ae4b99850711ab0a67a600809f4f5a624495ae3df4a21c4de"),
+    HY4_Q8_SHARDS[1]: (63360616128, "c3589e8789026f7de689a5bd2258daf018deddcbd903a443713051a6d84351a9"),
+})
 HY4_DFLY2 = "Hy4-flash-DFly2-Q8_0.gguf"
+MUSE_DFLASH2 = "Muse-Spark-Open-DFlash2-Q8_0.gguf"
+ERGO_Q2 = "Ergo-IQ2_XXS-Q2_K.gguf"
+ERGO_DSPARK = "Ergo-DSpark-Q8.gguf"
+ERGO_MX_BASE = "Ergo-MXFP4"
+ERGO_MX = ERGO_MX_BASE + ".gguf"
+ERGO_MX_SHARDS = [f"{ERGO_MX_BASE}-{i:05d}-of-00015.gguf" for i in range(1, 16)]
+ARTIFACTS.update({
+    HY4_DFLY2: (898757760, "561f56fb1d4349be4f3eda8956597ad349314f09c9471267b24bc5ca9d1f9ff2"),
+    MUSE_DFLASH2: (4756414848, "3c48c7cb13fed916f9276cb9564dbc53018d629c26e6241eee0d15b468b17d29"),
+    ERGO_Q2: (368112467968, "5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72"),
+    ERGO_DSPARK: (3566643808, "c4873ba87d13feb5145b7f487e9bd4371da17bd676c853656c70461c4d630619"),
+    ERGO_MX_SHARDS[0]: (25941704704, "447e47caee342fd89c7b2b4f7be05be2a277da23abba3b8401b364c3038b9d9b"),
+    ERGO_MX_SHARDS[1]: (25081380864, "6bf7868c7e331900642d08fbd8717ff4f6ed5f5365ebb27ed19a2722d566521d"),
+    ERGO_MX_SHARDS[2]: (45634043904, "bb08affcc7ef7fa111e95f06aea99bb379edd57af21ad31770026486c69d9284"),
+    ERGO_MX_SHARDS[3]: (45634043904, "be298b26cb8885f5a54bd82b473283d3120f96ee19152b65399775b967c889a1"),
+    ERGO_MX_SHARDS[4]: (45634043904, "42f7b1e9f02a5622f79124980daad2915c43945f4c3f2c4494fcc744166f5f41"),
+    ERGO_MX_SHARDS[5]: (45634043904, "25e15543b8da6da033eaf633198c548d8b21cf2481a3ec9c82315302a00217c5"),
+    ERGO_MX_SHARDS[6]: (45634043904, "b4dd5e9e3b39f2900814e777bfe7a4de14e297872be20284f323d037d3cd7c4f"),
+    ERGO_MX_SHARDS[7]: (45634043904, "0a0decedbacd80047c6066580a27ec5b2efe897d61b52f03bde0b7aa6f95e200"),
+    ERGO_MX_SHARDS[8]: (45634043904, "e244f2fc349cf431a8089e8e654da3984f0b65e1948c0905490293b81b158024"),
+    ERGO_MX_SHARDS[9]: (45634043904, "c81d89437569f0ee024c1603f9410a66a5b9693cd485890d241aea025cfa151f"),
+    ERGO_MX_SHARDS[10]: (45634043904, "94e3a857903ba650918f36fdc00bfc8064209a52dd950f3ab5ab66f582681217"),
+    ERGO_MX_SHARDS[11]: (45634043904, "6f0e0764e373e63df2ca9ef41138729323f16bb6661eeb439a346ccee52150e3"),
+    ERGO_MX_SHARDS[12]: (45634043904, "6f001dd9c55ce019ddfafad5fb015c992c37ee4fbb27ec201046425ad63a9612"),
+    ERGO_MX_SHARDS[13]: (45634043904, "34aa948630e36bf233c2aa3c280ff7ef9fd667a916e64ae656c4ed76c9a2a858"),
+    ERGO_MX_SHARDS[14]: (27380432896, "0d40c988952dead2a7eb081ef006d61f12eee5e92263007636e81bc06b787b28"),
+})
 MUSE_BASE = "Muse-Spark-Open-816B-A42B-UD-IQ2_XXS"
 MUSE_REMOTE = "UD-IQ2_XXS/" + MUSE_BASE
 MUSE = MUSE_BASE + ".gguf"
@@ -91,9 +139,32 @@ _MX_CUTS = [round(i * len(_MX_TENSORS) / 8) for i in range(9)]
 _MX_PATHS = fx.write_split(_MUSE_DIR.name, MX_BASE, _MX_KVS,
                            [_MX_TENSORS[_MX_CUTS[i]:_MX_CUTS[i + 1]] for i in range(8)])
 assert len(_MX_PATHS) == 9
+_ERGO_KVS = [("general.architecture", fx.STR, "ergo")]
+_ERGO_TENSORS = [(f"blk.{i}.weight", [2], 0, f"ergo{i:02d}xx".encode()) for i in range(15)]
+_ERGO_PATHS = []
+for _i, _t in enumerate(_ERGO_TENSORS):
+    _kvs = (_ERGO_KVS if _i == 0 else []) + [
+        ("split.no", fx.U16, _i), ("split.count", fx.U16, 15), ("split.tensors.count", fx.I32, 15),
+    ]
+    _ERGO_PATHS.append(fx.write_gguf(str(Path(_MUSE_DIR.name) / ERGO_MX_SHARDS[_i]), _kvs, [_t]))
+assert len(_ERGO_PATHS) == 15
+_HY4_Q4_PATHS = []
+_HY4_Q8_PATHS = []
+for _base, _dest in ((HY4_BASE, _HY4_Q4_PATHS), (HY4_Q8_BASE, _HY4_Q8_PATHS)):
+    for _i, _data in enumerate((b"abcdefgh", b"ijklmnop")):
+        _kvs = [("general.architecture", fx.STR, "hy4"), ("split.no", fx.U16, _i),
+                ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)]
+        _dest.append(fx.write_gguf(str(Path(_MUSE_DIR.name) / f"{_base}-{_i + 1:05d}-of-00002.gguf"),
+                                   _kvs, [(f"weight.{_i}", [2], 0, _data)]))
 
 
 def payload(name):
+    if name in ERGO_MX_SHARDS:
+        return Path(_ERGO_PATHS[ERGO_MX_SHARDS.index(name)]).read_bytes()
+    if name in HY4_SHARDS:
+        return Path(_HY4_Q4_PATHS[HY4_SHARDS.index(name)]).read_bytes()
+    if name in HY4_Q8_SHARDS:
+        return Path(_HY4_Q8_PATHS[HY4_Q8_SHARDS.index(name)]).read_bytes()
     if name in MX_SHARDS:
         return Path(_MX_PATHS[MX_SHARDS.index(name)]).read_bytes()
     if name in MUSE_SHARDS:
@@ -116,10 +187,13 @@ class DownloadTests(unittest.TestCase):
         text = (ROOT / "download_model.sh").read_text()
         for name, (size, sha) in ARTIFACTS.items():
             data = payload(name)
-            self.assertIn("expected_bytes=" + str(size), text)
-            self.assertIn("expected_sha=" + sha, text)
-            text = text.replace("expected_bytes=" + str(size), "expected_bytes=" + str(len(data)))
-            text = text.replace("expected_sha=" + sha, "expected_sha=" + hashlib.sha256(data).hexdigest())
+            pair = f"expected_bytes={size}\n            expected_sha={sha}"
+            self.assertIn(pair, text, name)
+            text = text.replace(
+                pair,
+                f"expected_bytes={len(data)}\n            expected_sha={hashlib.sha256(data).hexdigest()}",
+                1,
+            )
         self.script.write_text(text)
         hf = self.bin / "hf"
         hf.write_text("""#!/usr/bin/env python3
@@ -133,35 +207,101 @@ assert args[0] == 'download'
 assert '--token' not in args, args
 if os.environ.get('HF_TOKEN_LOG'):
     Path(os.environ['HF_TOKEN_LOG']).write_text(os.environ.get('HF_TOKEN', ''))
-assert args[1] == ('jucee/Qwen3.8-Flash-Next-GGUF' if args[2].startswith('Qwen')
+assert args[1] == ('jucee/Qwen3.8-Flash-Next-GGUF' if args[2].startswith(('Qwen', 'mmproj-Qwen3.8-'))
                    else 'jucee/GLM-5.3-Flash-DFly2' if args[2].startswith('GLM-5.3-Flash-DFly2')
+                   else 'antirez/glm-5.3-flash-gguf' if args[2] == 'GLM-5.3-Flash-FP8.gguf'
+                   else 'jucee/GLM-5.3-Flash-GGUF' if args[2].startswith('GLM-5.3-Flash-')
+                   else 'jucee/Hy4-flash-DFly2' if args[2] == 'Hy4-flash-DFly2-Q8_0.gguf'
+                   else 'jucee/Hy4-flash-GGUF' if args[2].startswith(('Hy4-flash-', 'mmproj-Hy4-'))
+                   else 'jucee/Muse-Spark-Open-DFlash2' if args[2] == 'Muse-Spark-Open-DFlash2-Q8_0.gguf'
                    else 'jucee/Muse-Spark-Open-GGUF' if args[2].startswith('UD-IQ2_XXS/')
                    else 'unsloth/Muse-Spark-Open-816B-A42B-GGUF' if args[2] == 'imatrix_unsloth.gguf'
                    else 'ggml-org/Muse-Spark-Open-816B-A42B-GGUF' if args[2].startswith('Muse-Spark-Open-816B-A42B-Q8_0')
                    else 'jucee/DeepSeek-V4.1-Flash-DFly2' if args[2] == 'DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf'
+                   else 'jucee/Amazon-Ergo-DSpark' if args[2] == 'Ergo-DSpark-Q8.gguf'
+                   else 'jucee/Amazon-Ergo-GGUF' if args[2].startswith('Ergo-')
                    else 'jucee/DeepSeek-V4.1-Flash-GGUF'), args
 if os.environ.get('FAIL_DOWNLOAD'):
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
 (out / args[2]).parent.mkdir(parents=True, exist_ok=True)
-if args[2].startswith(('UD-IQ2_XXS/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4')):
+if args[2].startswith(('UD-IQ2_XXS/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
     (out / args[2]).write_bytes((Path(os.environ['MUSE_REMOTE']) / Path(args[2]).name).read_bytes())
 else:
     (out / args[2]).write_bytes((args[2] + '\\n').encode())
 """)
         hf.chmod(0o755)
+        fake_curl = self.bin / "curl"
+        fake_curl.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+args = sys.argv[1:]
+if args == ['--version']:
+    sys.exit(0)
+assert not any('Bearer' in a for a in args), f'token leaked in curl argv: {args}'
+if os.environ.get('CURL_ARGS_LOG'):
+    Path(os.environ['CURL_ARGS_LOG']).write_text(' '.join(args))
+if '-K' in args:
+    cfg = sys.stdin.read()
+    if os.environ.get('CURL_TOKEN_LOG'):
+        Path(os.environ['CURL_TOKEN_LOG']).write_text(cfg)
+if os.environ.get('FAIL_CURL_RC'):
+    sys.exit(int(os.environ['FAIL_CURL_RC']))
+if os.environ.get('FAIL_DOWNLOAD') or os.environ.get('FAIL_CURL'):
+    sys.exit(22)
+out_path = Path(args[args.index('-o') + 1])
+url = args[-1]
+prefix = 'https://huggingface.co/'
+assert url.startswith(prefix), url
+rest = url[len(prefix):]
+repo, file_path = rest.split('/resolve/main/', 1)
+expected_repo = ('jucee/Qwen3.8-Flash-Next-GGUF' if file_path.startswith(('Qwen', 'mmproj-Qwen3.8-'))
+                 else 'jucee/GLM-5.3-Flash-DFly2' if file_path.startswith('GLM-5.3-Flash-DFly2')
+                 else 'antirez/glm-5.3-flash-gguf' if file_path == 'GLM-5.3-Flash-FP8.gguf'
+                 else 'jucee/GLM-5.3-Flash-GGUF' if file_path.startswith('GLM-5.3-Flash-')
+                 else 'jucee/Hy4-flash-DFly2' if file_path == 'Hy4-flash-DFly2-Q8_0.gguf'
+                 else 'jucee/Hy4-flash-GGUF' if file_path.startswith(('Hy4-flash-', 'mmproj-Hy4-'))
+                 else 'jucee/Muse-Spark-Open-DFlash2' if file_path == 'Muse-Spark-Open-DFlash2-Q8_0.gguf'
+                 else 'jucee/Muse-Spark-Open-GGUF' if file_path.startswith('UD-IQ2_XXS/')
+                 else 'unsloth/Muse-Spark-Open-816B-A42B-GGUF' if file_path == 'imatrix_unsloth.gguf'
+                 else 'ggml-org/Muse-Spark-Open-816B-A42B-GGUF' if file_path.startswith('Muse-Spark-Open-816B-A42B-Q8_0')
+                 else 'jucee/DeepSeek-V4.1-Flash-DFly2' if file_path == 'DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf'
+                 else 'jucee/Amazon-Ergo-DSpark' if file_path == 'Ergo-DSpark-Q8.gguf'
+                 else 'jucee/Amazon-Ergo-GGUF' if file_path.startswith('Ergo-')
+                 else 'jucee/DeepSeek-V4.1-Flash-GGUF')
+assert repo == expected_repo, (repo, expected_repo, file_path)
+if file_path.startswith(('UD-IQ2_XXS/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
+    data = (Path(os.environ['MUSE_REMOTE']) / Path(file_path).name).read_bytes()
+else:
+    data = (file_path + '\\n').encode()
+out_path.parent.mkdir(parents=True, exist_ok=True)
+if '-C' in args and out_path.exists():
+    cur = out_path.read_bytes()
+    assert len(cur) < len(data), f'would trigger HTTP 416: {len(cur)} vs {len(data)}'
+    with out_path.open('ab') as f:
+        f.write(data[len(cur):])
+else:
+    out_path.write_bytes(data)
+""")
+        fake_curl.chmod(0o755)
+        self.joiner = ROOT / "ds4-gguf-join"
+        if self.joiner.is_file():
+            dst = self.root / "ds4-gguf-join"
+            dst.write_bytes(self.joiner.read_bytes())
+            dst.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root / "home"), HF_TOKEN="",
                         HF_HOME=str(self.root / "hf home"), HF_HUB_OFFLINE="1",
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        DS4_HF_CMD=str(hf), DS4_GGUF_DIR=str(self.out),
-                        MUSE_REMOTE=_MUSE_DIR.name)
+                        DS4_HF_CMD=str(hf), DS4_CURL_CMD=str(fake_curl),
+                        DS4_GGUF_DIR=str(self.out), MUSE_REMOTE=_MUSE_DIR.name)
         tools = self.root / "gguf-tools"
         tools.mkdir()
         for name in ("gguf_join_split.py", "muse_spark_validate_gguf.py", "gguf_header.py"):
             (tools / name).write_bytes((ROOT / "gguf-tools" / name).read_bytes())
 
-    def run_download(self, target, *options, ok=True):
-        proc = subprocess.Popen(["sh", str(self.script), target, *options], env=self.env, text=True,
+    def run_download(self, target, *options, ok=True, wrap=()):
+        proc = subprocess.Popen([*wrap, "sh", str(self.script), target, *options], env=self.env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
         try:
@@ -200,12 +340,20 @@ else:
         self.assertIn("Verifying SHA-256", self.run_download("glm53-dfly2"))
         self.assertEqual(link.resolve(), self.out / MX)
         self.assertIn("Already downloaded", self.run_download("glm53-dfly2"))
+        self.assertIn("Verifying SHA-256", self.run_download("hy4-dfly2"))
+        self.assertEqual(link.resolve(), self.out / MX)
+        self.assertIn("Already downloaded", self.run_download("hy4-dfly2"))
+        self.assertIn("Verifying SHA-256", self.run_download("muse-spark-dflash2"))
+        self.assertEqual(link.resolve(), self.out / MX)
+        self.assertIn("Already downloaded", self.run_download("muse-spark-dflash2"))
 
     def test_truncated_and_corrupt_artifacts(self):
         self.out.mkdir()
         for target, name in (("ds41f-q2", Q2), ("ds41f-mxfp4", MX_SHARDS[0]), ("ds41f-vision", VISION),
                              ("ds41f-dfly2", DS41_DFLY2), ("glm53-dfly2", GLM53_DFLY2),
-                             ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4)):
+                             ("hy4-dfly2", HY4_DFLY2), ("muse-spark-dflash2", MUSE_DFLASH2),
+                             ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
+                             ("ergo-q2", ERGO_Q2), ("ergo-mxfp4", ERGO_MX_SHARDS[0]), ("ergo-dspark", ERGO_DSPARK)):
             with self.subTest(target=target):
                 path = self.out / name
                 path.write_bytes(b"short")
@@ -232,11 +380,36 @@ else:
         self.run_download("ds41f-vision", ok=False)
         self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / Q2)
 
-    def test_partial_requires_explicit_cleanup(self):
+    def test_partial_resumes_via_curl_and_completes_full_part(self):
         self.out.mkdir()
-        (self.out / (Q2 + ".part")).write_bytes(b"partial")
-        self.assertIn("cannot resume", self.run_download("ds41f-q2", ok=False))
-        self.assertFalse((self.root / "ds4flash.gguf").exists())
+        data = payload(Q2)
+        part = self.out / (Q2 + ".part")
+        part.write_bytes(data[:5])
+        self.run_download("ds41f-q2", "--check")
+        out = self.run_download("ds41f-q2")
+        self.assertIn("Verifying SHA-256", out)
+        self.assertEqual((self.out / Q2).read_bytes(), data)
+        self.assertFalse(part.exists())
+        (self.out / Q2).unlink()
+        part.write_bytes(data)
+        self.env["FAIL_CURL"] = "1"
+        out = self.run_download("ds41f-q2")
+        self.assertIn("Verifying SHA-256", out)
+        self.assertEqual((self.out / Q2).read_bytes(), data)
+        self.assertFalse(part.exists())
+        (self.out / Q2).unlink()
+        del self.env["FAIL_CURL"]
+        for bad, said in ((b"x" * len(data), "Checksum mismatch"), (b"x" * (len(data) + 5), "Incorrect file size")):
+            with self.subTest(said=said):
+                part.write_bytes(bad)
+                out = self.run_download("ds41f-q2", ok=False)
+                self.assertIn(said, out)
+                self.assertIn("run the same command again", out)
+                self.assertFalse((self.out / Q2).exists())
+                self.assertFalse(part.exists(), "a part that can never verify is kept, so every retry fails the same way")
+                self.assertIn("Verifying SHA-256", self.run_download("ds41f-q2"))
+                self.assertEqual((self.out / Q2).read_bytes(), data)
+                (self.out / Q2).unlink()
 
     def test_mxfp4_refuses_a_corrupt_shard_and_keeps_its_shards_without_room(self):
         self.run_download("ds41f-q2")
@@ -251,10 +424,12 @@ else:
             "import shutil\nfrom collections import namedtuple\n"
             "shutil.disk_usage = lambda _: namedtuple('usage', 'total used free')(1, 1, 0)\n")
         self.env["PYTHONPATH"] = str(self.bin)
+        self.env["DS4_JOIN_FREE_BYTES"] = "0"
         self.assertIn("not enough free space", self.run_download("ds41f-mxfp4", ok=False))
         self.assertEqual({p.name for p in self.out.iterdir()}, {Q2} | set(MX_SHARDS))
         self.assertEqual(link.resolve(), self.out / Q2)
         del self.env["PYTHONPATH"]
+        del self.env["DS4_JOIN_FREE_BYTES"]
         self.env["FAIL_DOWNLOAD"] = "1"
         out = self.run_download("ds41f-mxfp4")
         self.assertNotIn("Downloading", out)
@@ -295,6 +470,32 @@ else:
         self.assertEqual({p.name for p in self.out.iterdir()}, {MUSE})
         self.assertIn("Already downloaded", self.run_download("muse-spark-iq2xxs"))
 
+    def test_ergo_targets_and_fifteen_shard_join(self):
+        self.assertIn("Verifying SHA-256", self.run_download("ergo-q2"))
+        link = self.root / "ds4flash.gguf"
+        self.assertEqual(link.resolve(), self.out / ERGO_Q2)
+        self.assertIn("Already downloaded", self.run_download("ergo"))
+        saved_hf = self.env["DS4_HF_CMD"]
+        saved_curl = self.env["DS4_CURL_CMD"]
+        self.env["DS4_HF_CMD"] = str(self.bin / "no-hf")
+        self.run_download("ergo-mxfp4", "--check")
+        self.env["DS4_CURL_CMD"] = str(self.bin / "no-curl")
+        self.assertIn(ERGO_MX_SHARDS[0], self.run_download("ergo-mxfp4", "--check", ok=False))
+        self.env["DS4_HF_CMD"] = saved_hf
+        self.env["DS4_CURL_CMD"] = saved_curl
+        out = self.run_download("ergo-mxfp4")
+        self.assertEqual(out.count("Verifying SHA-256"), 15, out)
+        self.assertIn("Joining 15 shards", out)
+        self.assertIn("joined 15 shards", out)
+        self.assertEqual(link.resolve(), self.out / ERGO_MX)
+        self.assertEqual(self.joined_tensors(ERGO_MX), self.shard_tensors(_ERGO_PATHS))
+        self.assertEqual({p.name for p in self.out.iterdir()}, {ERGO_Q2, ERGO_MX})
+        self.assertIn("Already downloaded", self.run_download("ergo-mxfp4"))
+        self.assertIn("Verifying SHA-256", self.run_download("ergo-dspark"))
+        self.assertEqual(link.resolve(), self.out / ERGO_MX)
+        self.assertIn("Already downloaded", self.run_download("ergo-dspark"))
+        self.run_download("ergo-mxfp4", "--check")
+
     def test_muse_spark_resumes_a_join_without_refetching_consumed_shards(self):
         self.out.mkdir()
         for i, path in enumerate(_MUSE_PATHS):
@@ -324,12 +525,68 @@ else:
         self.assertEqual(self.joined_tensors(), self.shard_tensors(_MUSE_PATHS))
         self.assertEqual({p.name for p in self.out.iterdir()}, {MUSE})
 
+    def test_resumes_a_join_after_the_models_folder_moved(self):
+        self.assertTrue(self.joiner.is_file(), f"build {self.joiner} first (make -C ds4 ds4-gguf-join)")
+        sys.path.insert(0, str(ROOT / "gguf-tools"))
+        import gguf_header
+        import gguf_join_split as j
+        self.env["FAIL_DOWNLOAD"] = "1"
+        for joiner in ("native", "python"):
+            with self.subTest(joiner=joiner):
+                if self.out.exists():
+                    shutil.rmtree(self.out)
+                before = self.root / "models before the move"
+                before.mkdir()
+                local = []
+                for p in _MUSE_PATHS:
+                    dst = before / Path(p).name
+                    dst.write_bytes(Path(p).read_bytes())
+                    local.append(str(dst))
+                target = str(before / MUSE)
+                plan = j.make_plan(local)
+                with open(target + ".partial", "wb") as f:
+                    f.write(plan["header"])
+                    gguf_header.pad_to(f, plan["alignment"])
+                with open(target + ".partial", "r+b") as f:
+                    for i in range(2):
+                        j.copy_block(plan, i, f)
+                rec = j.plan_record(plan, local, target)
+                rec["done"] = 2
+                with open(target + ".partial.json", "w") as fp:
+                    json.dump(rec, fp)
+                os.unlink(local[0])
+                os.unlink(local[1])
+                before.rename(self.out)
+                if joiner == "python":
+                    (self.root / "ds4-gguf-join").unlink()
+                out = self.run_download("muse-spark-iq2xxs")
+                self.assertIn("copying block 3 of 6", out)
+                self.assertNotIn("Downloading", out)
+                self.assertEqual(self.joined_tensors(), self.shard_tensors(_MUSE_PATHS))
+                self.assertEqual({p.name for p in self.out.iterdir()}, {MUSE})
+
+    def test_native_joiner_restarts_a_stray_partial(self):
+        self.assertTrue(self.joiner.is_file(), f"build {self.joiner} first (make -C ds4 ds4-gguf-join)")
+        work = self.root / "stray"
+        work.mkdir()
+        for p in _MUSE_PATHS:
+            (work / Path(p).name).write_bytes(Path(p).read_bytes())
+        target = work / MUSE
+        Path(str(target) + ".partial").write_bytes(b"left by a join cancelled before its first record")
+        res = subprocess.run([str(self.joiner), str(work / Path(_MUSE_PATHS[0]).name), str(target),
+                              "--delete-shards"], text=True, capture_output=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("copying block 1 of 6", res.stdout)
+        self.assertEqual({p.name for p in work.iterdir()}, {MUSE})
+        self.assertEqual(self.shard_tensors([str(target)]), self.shard_tensors(_MUSE_PATHS))
+
     def test_hy4_join_preflight_uses_unconsumed_shards(self):
         self.env["DS4_HF_CMD"] = str(self.bin / "no-hf")
+        self.env["DS4_CURL_CMD"] = str(self.bin / "no-curl")
         self.env["DS4_PYTHON"] = sys.executable
-        for target_id, base, joined in (
-            ("hy4-flash-q4km", HY4_BASE, HY4),
-            ("hy4-flash-q8", HY4_Q8_BASE, HY4_Q8),
+        for target_id, base, joined, src_paths in (
+            ("hy4-flash-q4km", HY4_BASE, HY4, _HY4_Q4_PATHS),
+            ("hy4-flash-q8", HY4_Q8_BASE, HY4_Q8, _HY4_Q8_PATHS),
         ):
             with self.subTest(target=target_id):
                 if self.out.exists():
@@ -340,11 +597,10 @@ else:
                 self.assertIn(f"{base}-00001-of-00002.gguf",
                               self.run_download(target_id, "--check", ok=False))
                 paths = []
-                for i, data in enumerate((b"abcdefgh", b"ijklmnop")):
-                    kvs = [("general.architecture", fx.STR, "hy4"), ("split.no", fx.U16, i),
-                           ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)]
-                    path = str(self.out / f"{base}-{i + 1:05d}-of-00002.gguf")
-                    paths.append(fx.write_gguf(path, kvs, [(f"weight.{i}", [2], 0, data)]))
+                for p in src_paths:
+                    dst = self.out / Path(p).name
+                    dst.write_bytes(Path(p).read_bytes())
+                    paths.append(str(dst))
                 want = self.shard_tensors(paths)
                 import gguf_header
                 import gguf_join_split as j
@@ -423,6 +679,12 @@ else:
                 f.write(blob)
                 f.write(payload)
 
+        def run_convert(out_path, *extra, ok=True):
+            proc = subprocess.run([sys.executable, str(tools / "dfly2_convert.py"), str(config), str(shard),
+                                   str(out_path), *extra], text=True, capture_output=True, timeout=30)
+            self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
+            return proc.stdout + proc.stderr
+
         gate_start = header[gate]["data_offsets"][0]
         for name, offsets in (
             (gate, [gate_start, gate_start + 2]),
@@ -433,7 +695,7 @@ else:
                 old = header[name]["data_offsets"]
                 header[name]["data_offsets"] = offsets
                 write_shard()
-                self.run_download("hy4-dfly2", ok=False)
+                run_convert(self.out / HY4_DFLY2, ok=False)
                 self.assertFalse((self.out / HY4_DFLY2).exists())
                 self.assertFalse((self.out / (HY4_DFLY2 + ".partial")).exists())
                 header[name]["data_offsets"] = old
@@ -441,11 +703,11 @@ else:
             saved = struct.unpack_from("<H", payload, gate_start)[0]
             struct.pack_into("<H", payload, gate_start, 0x7FC0)
             write_shard()
-            self.run_download("hy4-dfly2", ok=False)
+            run_convert(self.out / HY4_DFLY2, ok=False)
             self.assertFalse((self.out / HY4_DFLY2).exists())
             struct.pack_into("<H", payload, gate_start, saved)
         write_shard()
-        self.run_download("hy4-dfly2")
+        run_convert(self.out / HY4_DFLY2)
 
         def value(tensors, name, row, width, col):
             block = (row * width + col) // 32 * 34
@@ -515,6 +777,9 @@ else:
         self.assertNotIn("ds41f-dspark", help_text)
         self.assertIn("./download_model.sh glm53-dfly2", help_text)
         self.assertIn("./download_model.sh hy4-dfly2", help_text)
+        self.assertIn("./download_model.sh ergo-q2", help_text)
+        self.assertIn("./download_model.sh ergo-mxfp4", help_text)
+        self.assertIn("./download_model.sh ergo-dspark", help_text)
         listed = {l.split("\t")[0] for l in self.run_download("--list-tsv").splitlines()}
         parked = {l.split("\t")[0] for l in self.run_download("--list-tsv-parked").splitlines()}
         self.assertFalse(listed & parked, listed & parked)
@@ -534,6 +799,9 @@ else:
         self.assertIn("ds41f-dfly2", listed)
         self.assertNotIn("ds41f-dspark", listed)
         self.assertIn("hy4-dfly2", listed)
+        self.assertIn("ergo-q2", listed)
+        self.assertIn("ergo-mxfp4", listed)
+        self.assertIn("ergo-dspark", listed)
         self.assertIn("Unknown model", self.run_download("nonexistent", ok=False))
         self.assertFalse(self.out.exists())
 
@@ -547,6 +815,423 @@ else:
         self.env["HF_TOKEN"] = ""
         self.run_download("ds41f-q2", "--token", "hf_from_flag")
         self.assertEqual(log.read_text(), "hf_from_flag")
+
+    def test_native_joiner_parity_resume_and_errors(self):
+        self.assertTrue(self.joiner.is_file(), f"build {self.joiner} first (make -C ds4 ds4-gguf-join)")
+        py_join = ROOT / "gguf-tools" / "gguf_join_split.py"
+        work = self.root / "join-parity"
+        work.mkdir()
+        for label, src_paths, base in (("muse", _MUSE_PATHS, MUSE_BASE), ("ergo", _ERGO_PATHS, ERGO_MX_BASE)):
+            with self.subTest(split=label):
+                sub = work / label
+                sub.mkdir()
+                for p in src_paths:
+                    (sub / Path(p).name).write_bytes(Path(p).read_bytes())
+                first = sub / Path(src_paths[0]).name
+                out_py = sub / f"{base}-py.gguf"
+                out_c = sub / f"{base}-c.gguf"
+                r1 = subprocess.run([sys.executable, str(py_join), str(first), str(out_py)],
+                                    text=True, capture_output=True, timeout=30)
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                r2 = subprocess.run([str(self.joiner), str(first), str(out_c)],
+                                    text=True, capture_output=True, timeout=30)
+                self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+                self.assertEqual(out_c.read_bytes(), out_py.read_bytes())
+
+        cafe = work / "caf\u00e9"
+        cafe.mkdir()
+        local = []
+        for p in _MUSE_PATHS:
+            dst = cafe / Path(p).name
+            dst.write_bytes(Path(p).read_bytes())
+            local.append(str(dst))
+        target = cafe / MUSE
+        sys.path.insert(0, str(ROOT / "gguf-tools"))
+        import gguf_header
+        import gguf_join_split as j
+        plan = j.make_plan(local)
+        with open(str(target) + ".partial", "wb") as f:
+            f.write(plan["header"])
+            gguf_header.pad_to(f, plan["alignment"])
+        with open(str(target) + ".partial", "r+b") as f:
+            for i in range(2):
+                j.copy_block(plan, i, f)
+        rec = j.plan_record(plan, local, str(target))
+        rec["done"] = 2
+        sidecar = Path(str(target) + ".partial.json")
+        sidecar.write_text(json.dumps(rec, ensure_ascii=True))
+        os.unlink(local[0])
+        os.unlink(local[1])
+        done_missing = subprocess.run([str(self.joiner), "--done", str(cafe / "none.json")],
+                                      text=True, capture_output=True, timeout=10)
+        self.assertEqual(done_missing.returncode, 0)
+        self.assertEqual(done_missing.stdout.strip(), "0")
+        done_two = subprocess.run([str(self.joiner), "--done", str(sidecar)],
+                                  text=True, capture_output=True, timeout=10)
+        self.assertEqual(done_two.returncode, 0)
+        self.assertEqual(done_two.stdout.strip(), "2")
+        res = subprocess.run([str(self.joiner), local[0], str(target), "--delete-shards"],
+                             text=True, capture_output=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("copying block 3 of 6", res.stdout)
+        self.assertEqual({p.name for p in cafe.iterdir()}, {MUSE})
+        self.assertEqual(target.read_bytes(), (work / "muse" / f"{MUSE_BASE}-py.gguf").read_bytes())
+
+        err_dir = work / "errors"
+        err_dir.mkdir()
+        for p in _MUSE_PATHS:
+            (err_dir / Path(p).name).write_bytes(Path(p).read_bytes())
+        first_err = err_dir / Path(_MUSE_PATHS[0]).name
+        out_err = err_dir / MUSE
+        low_env = dict(os.environ, DS4_JOIN_FREE_BYTES="0")
+        low = subprocess.run([str(self.joiner), str(first_err), str(out_err), "--delete-shards"],
+                             env=low_env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(low.returncode, 0)
+        self.assertIn("not enough free space", low.stderr)
+        self.assertEqual(len(list(err_dir.iterdir())), 6)
+        (err_dir / Path(_MUSE_PATHS[2]).name).write_bytes(b"NOTG")
+        bad = subprocess.run([str(self.joiner), str(first_err), str(out_err)],
+                             text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse(out_err.exists())
+        (err_dir / Path(_MUSE_PATHS[2]).name).unlink()
+        miss = subprocess.run([str(self.joiner), str(first_err), str(out_err)],
+                              text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(miss.returncode, 0)
+        self.assertIn("missing shard", miss.stderr)
+        out_err.write_bytes(b"existing")
+        dup = subprocess.run([str(self.joiner), str(first_err), str(out_err)],
+                             text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertIn("exists", dup.stderr)
+        bad_esc = work / "bad-esc.json"
+        bad_esc.write_bytes(b'{"done":0,"out":"abc\\')
+        esc_r = subprocess.run([str(self.joiner), "--done", str(bad_esc)],
+                               text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(esc_r.returncode, 0)
+        self.assertIn("unterminated escape", esc_r.stderr)
+
+    def test_python_search_never_starts_apples_python_stub(self):
+        developer = self.root / "developer without tools"
+        (developer / "usr" / "bin").mkdir(parents=True)
+        calls = self.root / "developer tool calls"
+        xcrun = developer / "usr" / "bin" / "xcrun"
+        xcrun.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{calls}"\nexit 1\n')
+        xcrun.chmod(0o755)
+        (self.root / "ds4-gguf-join").unlink(missing_ok=True)
+        self.env.pop("DS4_PYTHON", None)
+        self.env.pop("DS4_JOINER", None)
+        self.env.update(DEVELOPER_DIR=str(developer), DS4_HF_CMD=str(self.bin / "no-hf"),
+                        DS4_CURL_CMD="/usr/bin/curl")
+        hidden = " ".join(f'(literal "{p}")' for p in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3"))
+        stock_mac = ("/usr/bin/sandbox-exec", "-p", f"(version 1)(allow default)(deny file-read* {hidden})")
+        linked = self.root / "folder linking the stub"
+        linked.mkdir()
+        (linked / "python3").symlink_to("/usr/bin/python3")
+        subprocess.run([str(linked / "python3"), "-c", "pass"], env=self.env, capture_output=True, timeout=30)
+        self.assertTrue(calls.exists(), "the recorder must see the stub run, or this test proves nothing")
+        calls.unlink()
+        for spelled in ("/usr/bin:/bin", "/usr/bin/:/bin", "/usr/bin/../bin:/bin", f"{linked}:/usr/bin:/bin"):
+            with self.subTest(path=spelled):
+                calls.unlink(missing_ok=True)
+                self.env["PATH"] = f"{self.bin}{os.pathsep}{spelled}"
+                out = self.run_download("ds41f-mxfp4", "--check", ok=False, wrap=stock_mac)
+                self.assertIn("needs ds4-gguf-join or Python 3", out)
+                self.assertFalse(calls.exists(), calls.read_text() if calls.exists() else "")
+
+    def test_stock_mac_zero_dependencies_download_and_join(self):
+        self.assertTrue(self.joiner.is_file(), f"build {self.joiner} first (make -C ds4 ds4-gguf-join)")
+        self.env["DS4_HF_CMD"] = str(self.bin / "no-hf")
+        self.env["DS4_PYTHON"] = str(self.bin / "no-python")
+        release_targets = (
+            "ds41f-q2", "ds41f-mxfp4", "ds41f-vision", "ds41f-dfly2",
+            "glm53-q2", "glm53-q4", "glm53-vision", "glm53-dfly2",
+            "qwen38-q2", "qwen38-q4k", "qwen38-vision",
+            "hy4-flash-q4km", "hy4-flash-q8", "hy4-vision", "hy4-dfly2",
+            "muse-spark-iq2xxs", "muse-spark-dflash2",
+            "ergo-q2", "ergo-mxfp4", "ergo-dspark",
+        )
+        for t in release_targets:
+            with self.subTest(check=t):
+                self.run_download(t, "--check")
+
+        curl_log = self.root / "curl_token"
+        curl_args_log = self.root / "curl_args"
+        self.env["CURL_TOKEN_LOG"] = str(curl_log)
+        self.env["CURL_ARGS_LOG"] = str(curl_args_log)
+        out_q2 = self.run_download("ds41f-q2", "--token", "hf_curl_secret")
+        self.assertIn("Verifying SHA-256", out_q2)
+        self.assertIn("Authorization: Bearer hf_curl_secret", curl_log.read_text())
+        self.assertIn("-sS", curl_args_log.read_text())
+        self.assertNotIn("--progress-meter", curl_args_log.read_text())
+        self.assertEqual((self.out / Q2).read_bytes(), payload(Q2))
+        self.assertIn("Already downloaded", self.run_download("ds41f-q2"))
+        del self.env["CURL_TOKEN_LOG"]
+        del self.env["CURL_ARGS_LOG"]
+
+        self.assertIn("Verifying SHA-256", self.run_download("hy4-dfly2"))
+        self.assertEqual((self.out / HY4_DFLY2).read_bytes(), payload(HY4_DFLY2))
+        self.assertIn("Verifying SHA-256", self.run_download("muse-spark-dflash2"))
+        self.assertEqual((self.out / MUSE_DFLASH2).read_bytes(), payload(MUSE_DFLASH2))
+
+        out_muse = self.run_download("muse-spark-iq2xxs")
+        self.assertEqual(out_muse.count("Verifying SHA-256"), 6, out_muse)
+        self.assertIn("joined 6 shards", out_muse)
+        self.assertEqual(self.joined_tensors(MUSE), self.shard_tensors(_MUSE_PATHS))
+
+        out_ergo = self.run_download("ergo-mxfp4")
+        self.assertEqual(out_ergo.count("Verifying SHA-256"), 15, out_ergo)
+        self.assertIn("joined 15 shards", out_ergo)
+        self.assertEqual(self.joined_tensors(ERGO_MX), self.shard_tensors(_ERGO_PATHS))
+        self.assertEqual({p.name for p in self.out.iterdir()},
+                         {Q2, HY4_DFLY2, MUSE_DFLASH2, MUSE, ERGO_MX})
+
+        self.env["DS4_PYTHON"] = sys.executable
+        for unusable in (self.bin / "no-joiner", self.bin):
+            with self.subTest(joiner=unusable.name):
+                self.env["DS4_JOINER"] = str(unusable)
+                refused = self.run_download("ds41f-mxfp4", "--check", ok=False)
+                self.assertIn("DS4_JOINER names", refused)
+                self.assertIn("ds4-gguf-join", refused)
+                self.assertIn("DS4_JOINER names", self.run_download("ds41f-mxfp4", ok=False))
+                self.assertFalse((self.out / MX).exists())
+        self.env["DS4_PYTHON"] = str(self.bin / "no-python")
+        del self.env["DS4_JOINER"]
+        self.env["DS4_CURL_CMD"] = str(self.bin / "no-curl")
+        self.assertIn(QWEN_Q2, self.run_download("qwen38-q2", "--check", ok=False))
+
+    def test_native_joiner_all_kv_types_and_alignment64(self):
+        self.assertTrue(self.joiner.is_file(), f"build {self.joiner} first (make -C ds4 ds4-gguf-join)")
+        py_join = ROOT / "gguf-tools" / "gguf_join_split.py"
+        work = self.root / "kv-align64"
+        work.mkdir()
+        kvs = [
+            ("general.architecture", fx.STR, "ergo"),
+            ("general.alignment", fx.U32, 64),
+            ("k.u8", fx.U8, 250),
+            ("k.i8", fx.I8, -42),
+            ("k.u16", fx.U16, 65000),
+            ("k.i16", fx.I16, -12345),
+            ("k.u32", fx.U32, 4000000000),
+            ("k.i32", fx.I32, -123456789),
+            ("k.f32", fx.F32, 3.25),
+            ("k.bool", fx.BOOL, 1),
+            ("k.u64", fx.U64, 1 << 40),
+            ("k.i64", fx.I64, -(1 << 40)),
+            ("k.f64", fx.F64, 2.718281828459045),
+            ("tokenizer.ggml.tokens", fx.ARR, (fx.STR, [f"tok_{i}" for i in range(5000)])),
+            ("tokenizer.ggml.scores", fx.ARR, (fx.F32, [float(i) * 0.25 for i in range(256)])),
+            ("k.nested_arr", fx.ARR, (fx.ARR, [(fx.U16, [1, 2, 3]), (fx.U16, [4, 5])])),
+        ]
+        s1_tensors = [("blk.0.attn_q.weight", [256], fx.Q8_0, None), ("blk.0.ffn_gate.weight", [256], fx.IQ2_XXS, None)]
+        s2_tensors = [("blk.1.ffn_down.weight", [256], fx.Q2_K, None), ("blk.1.norm.weight", [32], fx.BF16, None)]
+        paths = []
+        for idx, (skvs, stensors) in enumerate((
+            (kvs, []),
+            ([("general.architecture", fx.STR, "ergo"), ("general.alignment", fx.U32, 64)], s1_tensors),
+            ([("general.architecture", fx.STR, "ergo"), ("general.alignment", fx.U32, 64)], s2_tensors),
+        )):
+            full_kvs = skvs + [("split.no", fx.U16, idx), ("split.count", fx.U16, 3), ("split.tensors.count", fx.I32, 4)]
+            paths.append(fx.write_gguf(str(work / f"RichSplit-{idx + 1:05d}-of-00003.gguf"), full_kvs, stensors, alignment=64))
+        out_py = work / "out-py.gguf"
+        out_c = work / "out-c.gguf"
+        r1 = subprocess.run([sys.executable, str(py_join), paths[0], str(out_py)],
+                            text=True, capture_output=True, timeout=30)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        r2 = subprocess.run([str(self.joiner), paths[0], str(out_c)],
+                            text=True, capture_output=True, timeout=30)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(out_c.read_bytes(), out_py.read_bytes())
+
+    def test_every_listed_catalog_file_is_pinned(self):
+        real_script = ROOT / "download_model.sh"
+        listed = subprocess.run(["sh", str(real_script), "--list-tsv"], text=True,
+                                capture_output=True, check=True, timeout=15).stdout.splitlines()
+        self.assertGreaterEqual(len(listed), 22)
+        joined_shards = {
+            "ds41f-mxfp4": MX_SHARDS,
+            "ergo-mxfp4": ERGO_MX_SHARDS,
+            "hy4-flash-q4km": HY4_SHARDS,
+            "hy4-flash-q8": HY4_Q8_SHARDS,
+            "muse-spark-iq2xxs": MUSE_SHARDS,
+        }
+        remote_files = []
+        for row in listed:
+            fields = row.split("\t")
+            target_id, model_out, extra = fields[0], fields[4], fields[5]
+            if target_id in joined_shards:
+                remote_files.extend(joined_shards[target_id])
+            else:
+                for rel in [model_out] + extra.split():
+                    if rel:
+                        remote_files.append(Path(rel).name)
+        self.assertGreaterEqual(len(remote_files), 50)
+        for name in remote_files:
+            with self.subTest(artifact=name):
+                self.assertIn(name, ARTIFACTS, f"{name} is offered in --list-tsv without a SHA-256 pin")
+                size, sha = ARTIFACTS[name]
+                self.assertGreater(size, 0)
+                self.assertEqual(len(sha), 64)
+                self.assertTrue(all(c in "0123456789abcdef" for c in sha))
+
+    def test_native_joiner_mid_block_cancel_resume_and_bounds(self):
+        self.assertTrue(self.joiner.is_file(), f"build {self.joiner} first (make -C ds4 ds4-gguf-join)")
+        py_join = ROOT / "gguf-tools" / "gguf_join_split.py"
+        sys.path.insert(0, str(ROOT / "gguf-tools"))
+        import gguf_header
+        import gguf_join_split as j
+        work = self.root / "cancel-resume"
+        work.mkdir()
+        for tool_name, cmd_prefix in (("c", [str(self.joiner)]), ("py", [sys.executable, str(py_join)])):
+            with self.subTest(tool=tool_name):
+                sub = work / tool_name
+                sub.mkdir()
+                local = []
+                for p in _MUSE_PATHS:
+                    dst = sub / Path(p).name
+                    dst.write_bytes(Path(p).read_bytes())
+                    local.append(str(dst))
+                target = sub / MUSE
+                plan = j.make_plan(local)
+                with open(str(target) + ".partial", "wb") as f:
+                    f.write(plan["header"])
+                    gguf_header.pad_to(f, plan["alignment"])
+                with open(str(target) + ".partial", "r+b") as f:
+                    j.copy_block(plan, 0, f)
+                    j.copy_block(plan, 1, f)
+                    f.write(b"\x55" * 19)
+                rec = j.plan_record(plan, local, str(target))
+                rec["done"] = 2
+                sidecar = Path(str(target) + ".partial.json")
+                sidecar.write_text(json.dumps(rec))
+                os.unlink(local[0])
+                self.assertTrue(os.path.exists(local[1]))
+                if tool_name == "c":
+                    wrong = subprocess.run([str(self.joiner), "--done", str(sidecar), str(sub / "other.gguf")],
+                                           text=True, capture_output=True, timeout=10)
+                    self.assertEqual(wrong.returncode, 0)
+                    self.assertEqual(wrong.stdout.strip(), "0")
+                    right = subprocess.run([str(self.joiner), "--done", str(sidecar), str(target)],
+                                           text=True, capture_output=True, timeout=10)
+                    self.assertEqual(right.returncode, 0)
+                    self.assertEqual(right.stdout.strip(), "2")
+                res = subprocess.run(cmd_prefix + [local[0], str(target), "--delete-shards"],
+                                     text=True, capture_output=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("truncating partial", res.stdout)
+                self.assertIn("copying block 3 of 6", res.stdout)
+                self.assertEqual({p.name for p in sub.iterdir()}, {MUSE})
+                self.assertEqual(self.shard_tensors([str(target)]), self.shard_tensors(_MUSE_PATHS))
+
+        oob = work / "oob"
+        oob.mkdir()
+        raw_s1 = Path(_HY4_Q4_PATHS[0]).read_bytes()
+        raw_s2 = Path(_HY4_Q4_PATHS[1]).read_bytes()
+        info_s1 = gguf_header.parse(_HY4_Q4_PATHS[0])
+        trunc_len = info_s1["data_start"] + info_s1["tensors"][0]["bytes"] - 1
+        (oob / HY4_SHARDS[0]).write_bytes(raw_s1[:trunc_len])
+        (oob / HY4_SHARDS[1]).write_bytes(raw_s2)
+        bad_bounds = subprocess.run([str(self.joiner), str(oob / HY4_SHARDS[0]), str(oob / HY4)],
+                                    text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(bad_bounds.returncode, 0)
+        self.assertIn("past end of shard", bad_bounds.stderr)
+
+        ovf = work / "ovf"
+        ovf.mkdir()
+        ovf_s1 = bytearray(raw_s1)
+        name_end = raw_s1.index(b"weight.0") + len(b"weight.0")
+        dims0_pos = name_end + 4
+        struct.pack_into("<Q", ovf_s1, dims0_pos, 1 << 62)
+        (ovf / HY4_SHARDS[0]).write_bytes(bytes(ovf_s1))
+        (ovf / HY4_SHARDS[1]).write_bytes(raw_s2)
+        bad_ovf = subprocess.run([str(self.joiner), str(ovf / HY4_SHARDS[0]), str(ovf / HY4)],
+                                 text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(bad_ovf.returncode, 0)
+        self.assertIn("overflow", bad_ovf.stderr)
+
+        far = work / "offset-past-2-64"
+        far.mkdir()
+        far_s1 = bytearray(raw_s1)
+        n_dims = struct.unpack_from("<I", raw_s1, name_end)[0]
+        self.assertIn(n_dims, (1, 2, 3, 4))
+        offset_pos = name_end + 4 + 8 * n_dims + 4
+        self.assertEqual(struct.unpack_from("<Q", raw_s1, offset_pos)[0], info_s1["tensors"][0]["offset"])
+        struct.pack_into("<Q", far_s1, offset_pos, (1 << 64) - 32)
+        (far / HY4_SHARDS[0]).write_bytes(bytes(far_s1))
+        (far / HY4_SHARDS[1]).write_bytes(raw_s2)
+        bad_far = subprocess.run([str(self.joiner), str(far / HY4_SHARDS[0]), str(far / HY4)],
+                                 text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(bad_far.returncode, 0)
+        self.assertIn("past end of shard", bad_far.stderr)
+        self.assertFalse((far / HY4).exists())
+
+        nul = work / "nul-in-name"
+        nul.mkdir()
+        nul_s1 = bytearray(raw_s1)
+        nul_s1[name_end - 2] = 0
+        (nul / HY4_SHARDS[0]).write_bytes(bytes(nul_s1))
+        (nul / HY4_SHARDS[1]).write_bytes(raw_s2)
+        bad_nul = subprocess.run([str(self.joiner), str(nul / HY4_SHARDS[0]), str(nul / HY4)],
+                                 text=True, capture_output=True, timeout=10)
+        self.assertGreater(bad_nul.returncode, 0, bad_nul.stderr)
+        self.assertIn("NUL", bad_nul.stderr)
+        self.assertFalse((nul / HY4).exists())
+
+        deep = work / "deep-arrays"
+        deep.mkdir()
+        depth = 300000
+        header = b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 1) + b"x" + struct.pack("<I", 9)
+        header += struct.pack("<IQ", 9, 1) * depth + struct.pack("<IQ", 4, 0)
+        for shard in ("deep-00001-of-00002.gguf", "deep-00002-of-00002.gguf"):
+            (deep / shard).write_bytes(header)
+        bad_deep = subprocess.run([str(self.joiner), str(deep / "deep-00001-of-00002.gguf"), str(deep / "deep.gguf")],
+                                  text=True, capture_output=True, timeout=30)
+        self.assertGreater(bad_deep.returncode, 0, f"exit {bad_deep.returncode}: {bad_deep.stderr}")
+        self.assertIn("nested too deeply", bad_deep.stderr)
+        self.assertFalse((deep / "deep.gguf").exists())
+
+        huge = work / "huge-done"
+        huge.mkdir()
+        for said in ("4294967298", "99999999999999999999999"):
+            with self.subTest(done=said):
+                record = huge / "x.gguf.partial.json"
+                record.write_text('{"out": "%s", "done": %s}' % (huge / "x.gguf", said))
+                asked = subprocess.run([str(self.joiner), "--done", str(record), str(huge / "x.gguf")],
+                                       text=True, capture_output=True, timeout=10)
+                self.assertGreater(asked.returncode, 0, asked.stdout)
+                self.assertIn("partial.json", asked.stderr)
+
+    def test_disk_space_precheck_and_curl_write_error(self):
+        self.env["DS4_HF_CMD"] = str(self.bin / "no-hf")
+        curl_log = self.root / "curl_args_space"
+        self.env["CURL_ARGS_LOG"] = str(curl_log)
+        self.env["DS4_DOWNLOAD_FREE_BYTES"] = "1"
+        low_single = self.run_download("ds41f-q2", ok=False)
+        self.assertIn("Not enough free disk space", low_single)
+        self.assertFalse(curl_log.exists())
+        self.assertFalse((self.out / (Q2 + ".part")).exists())
+
+        shard1_size = len(payload(MUSE_SHARDS[0]))
+        self.env["DS4_DOWNLOAD_FREE_BYTES"] = str(shard1_size)
+        low_sharded = self.run_download("muse-spark-iq2xxs", ok=False)
+        self.assertIn("Not enough free disk space", low_sharded)
+        self.assertFalse(curl_log.exists())
+
+        del self.env["DS4_DOWNLOAD_FREE_BYTES"]
+        self.env["FAIL_CURL_RC"] = "23"
+        write_err = self.run_download("ds41f-q2", ok=False)
+        self.assertIn("The disk filled while writing", write_err)
+        self.assertIn("curl exit 23", write_err)
+        del self.env["FAIL_CURL_RC"]
+        del self.env["CURL_ARGS_LOG"]
+
+        self.out.mkdir(exist_ok=True)
+        (self.out / HY4).write_bytes(b"done")
+        stale = self.out / (HY4 + ".partial.json")
+        stale.write_text('{"done":2}')
+        out_stale = self.run_download("hy4-flash-q4km")
+        self.assertIn("Already downloaded", out_stale)
+        self.assertFalse(stale.exists())
 
 
 if __name__ == "__main__":

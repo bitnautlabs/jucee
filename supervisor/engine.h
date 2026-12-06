@@ -153,6 +153,7 @@ typedef struct {
     bool restore_check;
     bool beside;
     bool batch_log;
+    bool quiet;
     bool vision;
     char vision_why[192];
 } engine_launch;

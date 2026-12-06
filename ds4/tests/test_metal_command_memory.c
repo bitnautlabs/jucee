@@ -2,7 +2,9 @@
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); goto done; \
@@ -75,6 +77,59 @@ done:
     return rc;
 }
 
+static int check_model_view_overlap(void) {
+    const uint64_t mib = 1024ull * 1024ull;
+    const uint64_t map_bytes = 1792ull * mib;
+    const uint64_t span0_bytes = 1536ull * mib;
+    const uint64_t span1_off = 1664ull * mib;
+    const uint64_t span1_bytes = 128ull * mib;
+    const uint64_t max_tensor = 512ull * mib;
+    const uint64_t second_bytes = 128ull * mib;
+    const uint64_t slack = 64ull * mib;
+    void *map = MAP_FAILED, *map2 = MAP_FAILED;
+    int rc = 1;
+    setenv("DS4_METAL_MODEL_VIEW_MAX_GIB", "1", 1);
+    setenv("DS4_METAL_NO_RESIDENCY", "1", 1);
+    setenv("DS4_METAL_NO_MODEL_WARMUP", "1", 1);
+    map = mmap(NULL, (size_t)map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    map2 = mmap(NULL, (size_t)second_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(map != MAP_FAILED && map2 != MAP_FAILED);
+    CHECK(ds4_gpu_init());
+    const uint64_t before = ds4_gpu_current_allocated_size();
+    CHECK(ds4_gpu_set_model_map_range(map, map_bytes, 0, span0_bytes, max_tensor));
+    const uint64_t after_range = ds4_gpu_current_allocated_size();
+    const uint64_t delta_range = after_range > before ? after_range - before : 0;
+    fprintf(stderr, "Metal overlapping range: unique %.1f MiB, reported delta %.1f MiB\n",
+            (double)span0_bytes / (double)mib, (double)delta_range / (double)mib);
+    CHECK(delta_range + slack >= span0_bytes && delta_range <= span0_bytes + slack);
+    const uint64_t offs[2] = { 0, span1_off };
+    const uint64_t sizes[2] = { span0_bytes, span1_bytes };
+    CHECK(ds4_gpu_set_model_map_spans(map, map_bytes, offs, sizes, 2u, max_tensor));
+    const uint64_t after_spans = ds4_gpu_current_allocated_size();
+    const uint64_t delta_spans = after_spans > before ? after_spans - before : 0;
+    const uint64_t unique_spans = span0_bytes + span1_bytes;
+    fprintf(stderr, "Metal overlapping spans: unique %.1f MiB, reported delta %.1f MiB\n",
+            (double)unique_spans / (double)mib, (double)delta_spans / (double)mib);
+    CHECK(delta_spans + slack >= unique_spans && delta_spans <= unique_spans + slack);
+    CHECK(ds4_gpu_set_model_map_range(map2, second_bytes, 0, second_bytes, second_bytes));
+    const uint64_t after_two = ds4_gpu_current_allocated_size();
+    const uint64_t delta_two = after_two > before ? after_two - before : 0;
+    const uint64_t unique_two = unique_spans + second_bytes;
+    fprintf(stderr, "Metal two maps: unique %.1f MiB, reported delta %.1f MiB\n",
+            (double)unique_two / (double)mib, (double)delta_two / (double)mib);
+    CHECK(delta_two > delta_spans && delta_two + slack >= unique_two && delta_two <= unique_two + slack);
+    puts("Metal overlapping model views allocated size: PASS");
+    rc = 0;
+done:
+    ds4_gpu_cleanup();
+    unsetenv("DS4_METAL_MODEL_VIEW_MAX_GIB");
+    unsetenv("DS4_METAL_NO_RESIDENCY");
+    unsetenv("DS4_METAL_NO_MODEL_WARMUP");
+    if (map2 != MAP_FAILED) munmap(map2, (size_t)second_bytes);
+    if (map != MAP_FAILED) munmap(map, (size_t)map_bytes);
+    return rc;
+}
+
 static int check_tp_memory(int mode) {
     ds4_gpu_tensor *a = NULL, *slab = NULL, *out = NULL, *in = NULL;
     uint64_t exchanges = 0;
@@ -130,13 +185,14 @@ done:
 
 int main(int argc, char **argv) {
     if (argc == 2) {
-        if (!strcmp(argv[1], "buffers")) return check_tensor_memory();
+        if (!strcmp(argv[1], "buffers")) return check_tensor_memory() || check_model_view_overlap();
+        if (!strcmp(argv[1], "overlap")) return check_model_view_overlap();
         const char *modes[] = {"row", "session", "batch", "big"};
         for (int i = 0; i < 4; i++)
             if (!strcmp(argv[1], modes[i])) return check_tp_memory(i);
     }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [buffers|row|session|batch|big]\n", argv[0]);
+        fprintf(stderr, "usage: %s [buffers|overlap|row|session|batch|big]\n", argv[0]);
         return 2;
     }
     ds4_gpu_tensor *a = NULL, *b = NULL;

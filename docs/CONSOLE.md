@@ -133,7 +133,7 @@ behaviour, found in the engine's source before it is written down anywhere, and
 the GGUF's `general.architecture` is what the page keys on because it is what the
 engine keys on. What the page *says* is written for the person at the screen, not
 quoted from the engine: what cannot happen, in their words, and what they can do
-about it (`Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark and HY4-Flash.`). A
+about it (`Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark, HY4-Flash and Amazon Ergo.`). A
 sentence the user reads names no flag, function, log line or engine term
 (hand-back, world, rank, slice, coordinator, wired limit, prefill rows); a
 command the user can run to fix it is the one exception, given whole. When the
@@ -463,10 +463,10 @@ t_leader) or L * r_helper / (r_helper + r_leader), rounded to a layer (for
 DeepSeek V4.1 Flash, any layer from 2 to 20, L its 20 encoder layers plus one for
 the main machine's decoder pass, since alone V4.1 already trims its decoder), and never
 above K* when K* does not fit. Co-Prefill is offered for DeepSeek V4.1 Flash,
-Qwen3.8, GLM-5.3 Flash, Muse Spark and HY4-Flash, the families whose engine hands back its
+Qwen3.8, GLM-5.3 Flash, Muse Spark, HY4-Flash and Amazon Ergo, the families whose engine hands back its
 first layers; another model's plan refuses it in one plain sentence that names
-those five (`Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3
-Flash, Muse Spark and HY4-Flash.`). A machine
+those six (`Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3
+Flash, Muse Spark, HY4-Flash and Amazon Ergo.`). A machine
 too small to run the model alone has no Single rate, so its first Co-Prefill
 benchmark is what measures it.
 
@@ -2216,14 +2216,16 @@ The leader is the operator's, and the weights ride to it. A chosen leader
 without them keeps the lead in Single, Pipeline, Tensor and Co-Prefill alike, the blue ring
 on it, and its press asks first: `Copy and launch?`, saying what moves, how
 large, and from where to where (`… is currently on Mac Studio. It will be copied
-to this machine and launch automatically once the transfer is complete.`);
+to this machine and launch automatically once the transfer is complete.`, or for
+a resident Pipeline leader, naming its layers and stage slice size);
 Cancel launches nothing. A machine that held them used to take the lead in the
 same press (`holdingLeader`), so on a cluster whose file sat on the Studio no
 click could lead from the MacBook (2026-10-21). **A pipeline whose split fits
 only under a machine without them is led from it all the same** (`fittingLeader`
 orders the holders first, then the rest): the machine of the plan that holds
-them sends them before the leader starts, and the plan says so once — `Mac
-Studio 1 sends this machine the model, 467 GiB, before the run starts.` The press goes
+them sends the leader's stage layers as a slice (or the full model when SSD
+streaming is on) before the leader starts, and the plan says so once — `Mac
+Studio 1 sends this machine its layers, 193 GiB, before the run starts.` The press goes
 through that machine (`/cluster/launch` with `viaHost`), and a benchmark's does
 too. V4.1 MXFP4 sat on the Studio alone, only the MacBook Pro's split fitted, and
 the plan refused a launch the app could run. The plan used to refuse a
@@ -2333,8 +2335,10 @@ machine's memory allows, and the plan draws it like a measured one (`239/256`,
 launch would refuse by (`short`), and the plan's sentence is made of those, so
 the plan and the launch refuse together: `Tensor needs 4.2 GiB on Mac mini. Mac
 mini can hold 3.0 GiB.` — one expert beside the weights every rank maps whole,
-against what the machine can give — or, when the machines together cannot hold
-the experts, the even share `on every machine`.
+against what the machine can give; when the other machines together leave at
+most an even share for the tightest machine (with at least one other machine
+holding an even share when equal), that remaining share on that machine; or
+otherwise the even share `on every machine`.
 
 **A running tensor split is drawn as it stands, not as it was launched.** A
 model whose split follows the machines (`tpFollow`, `supervisor/README.md`)
@@ -3671,7 +3675,13 @@ page's; the page prints the layers and rates the plan reports.
   limit is not offered where the ceiling is below it, because the limit is not
   what caps the machine then. The engine is handed the same ceiling and refuses
   a launch planned past it before mapping the model (`docs/ENGINE.md`), so a
-  launch body built by hand meets the same limit.
+  launch body built by hand meets the same limit. When a resident plan does not
+  fit under a balanced guard, and switching one or more participating machines
+  to `Aggressive memory guard` (computed from each machine's `memoryUsableBytes`,
+  `systemWiredBytes`, `systemAppBytes`, and wired limit) would let the launch
+  fit in RAM, the plan adds a note naming the minimal set of machines right
+  beside the SSD streaming switch; when Aggressive would still fall short, no
+  note is shown.
   **What macOS could give now is a warning.** A machine whose share is more
   than it has available now — its free memory and the part of other apps'
   memory the guard counts as reclaimable (half balanced, eight tenths

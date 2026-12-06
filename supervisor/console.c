@@ -141,6 +141,93 @@ static void payload_replaced_fields(buf *b) {
     buf_puts(b, app_bundle ? "true" : "false");
 }
 
+static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t models_slice_cache_bytes(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    uint64_t fp_sum = 0, fp_xor = 0;
+    size_t count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const size_t len = strlen(de->d_name);
+        if (len < 7 || strcmp(de->d_name + len - 6, ".slice") != 0) continue;
+        char path[MAX_PATH_LEN], mpath[MAX_PATH_LEN];
+        const int n = snprintf(path, sizeof(path), "%s/%.*s", dir, (int)(len - 6), de->d_name);
+        const int mn = snprintf(mpath, sizeof(mpath), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n + 6 >= sizeof(path) || mn <= 0 || (size_t)mn >= sizeof(mpath)) continue;
+        struct stat st, mst;
+        if (stat(mpath, &mst) != 0 || stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_blocks <= 0) continue;
+        uint64_t h = 14695981039346656037ULL;
+        h = fnv1a_mix(h, de->d_name, len);
+        h = fnv1a_mix(h, &mst.st_ino, sizeof(mst.st_ino));
+        h = fnv1a_mix(h, &mst.st_mtimespec, sizeof(mst.st_mtimespec));
+        h = fnv1a_mix(h, &mst.st_size, sizeof(mst.st_size));
+        h = fnv1a_mix(h, &st.st_ino, sizeof(st.st_ino));
+        h = fnv1a_mix(h, &st.st_mtimespec, sizeof(st.st_mtimespec));
+        h = fnv1a_mix(h, &st.st_blocks, sizeof(st.st_blocks));
+        fp_sum += h;
+        fp_xor ^= h;
+        count++;
+    }
+    closedir(d);
+    if (count == 0) return 0;
+
+    static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
+    static char cache_dir[MAX_PATH_LEN];
+    static uint64_t cache_sum = 0, cache_xor = 0, cache_total = 0;
+    static size_t cache_count = 0;
+    static bool cache_valid = false;
+
+    pthread_mutex_lock(&cache_mu);
+    if (cache_valid && cache_count == count && cache_sum == fp_sum && cache_xor == fp_xor &&
+        strcmp(cache_dir, dir) == 0) {
+        const uint64_t hit = cache_total;
+        pthread_mutex_unlock(&cache_mu);
+        return hit;
+    }
+    pthread_mutex_unlock(&cache_mu);
+
+    d = opendir(dir);
+    if (!d) return 0;
+    slice_manifest *m = calloc(1, sizeof(*m));
+    uint64_t total = 0;
+    while (m && (de = readdir(d)) != NULL) {
+        const size_t len = strlen(de->d_name);
+        if (len < 7 || strcmp(de->d_name + len - 6, ".slice") != 0) continue;
+        char path[MAX_PATH_LEN];
+        const int n = snprintf(path, sizeof(path), "%s/%.*s", dir, (int)(len - 6), de->d_name);
+        if (n <= 0 || (size_t)n + 6 >= sizeof(path)) continue;
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_blocks <= 0) continue;
+        if (!slice_load(path, m)) continue;
+        bool has_layer = false;
+        for (int i = 0; i < m->count && !has_layer; i++)
+            if (strcmp(m->r[i].label, "header") != 0) has_layer = true;
+        if (has_layer) total += (uint64_t)st.st_blocks * 512ULL;
+    }
+    free(m);
+    closedir(d);
+
+    pthread_mutex_lock(&cache_mu);
+    snprintf(cache_dir, sizeof(cache_dir), "%s", dir);
+    cache_sum = fp_sum;
+    cache_xor = fp_xor;
+    cache_count = count;
+    cache_total = total;
+    cache_valid = true;
+    pthread_mutex_unlock(&cache_mu);
+    return total;
+}
+
 void payload_supervisor(buf *b) {
     host_metrics m;
     host_read_cached(&m);
@@ -299,8 +386,9 @@ void payload_supervisor(buf *b) {
     {
         struct statvfs models_vfs;
         if (g_cfg.models_dir[0] && statvfs(g_cfg.models_dir, &models_vfs) == 0)
-            buf_printf(b, ",\"modelsDiskFreeBytes\":%llu",
-                       (unsigned long long)models_vfs.f_bavail * (unsigned long long)models_vfs.f_frsize);
+            buf_printf(b, ",\"modelsDiskFreeBytes\":%llu,\"modelsSliceCacheBytes\":%llu",
+                       (unsigned long long)models_vfs.f_bavail * (unsigned long long)models_vfs.f_frsize,
+                       (unsigned long long)models_slice_cache_bytes(g_cfg.models_dir));
     }
     {
         const uint64_t ceiling = memory_ceiling_bytes(&m);
@@ -431,6 +519,7 @@ void payload_download(buf *b) {
     pthread_mutex_lock(&g_dl.mu);
     const bool fetching = g_dl.active;
     const pid_t fetch_pid = g_dl.pid;
+    const int fetch_gen = g_dl.generation;
     char fetch_id[128];
     snprintf(fetch_id, sizeof(fetch_id), "%s", g_dl.id);
     pthread_mutex_unlock(&g_dl.mu);
@@ -438,19 +527,24 @@ void payload_download(buf *b) {
         int count = 0;
         const catalog_item *items = catalog_lock(&count);
         const catalog_item *it = catalog_find(items, count, fetch_id);
-        if (it) total = human_bytes(it->size);
-        const long long named = it ? partial_file_bytes(it) : 0;
+        const long long named = it ? download_package_bytes(items, count, it, &total) : 0;
         catalog_unlock();
-        const long long writing = download_bytes_written(fetch_pid);
-        have = writing > named ? writing : named;
+        long long cache_writing = 0;
+        const long long writing = download_bytes_written(fetch_pid, &cache_writing);
+        const long long combined = named + cache_writing;
+        have = writing > combined ? writing : combined;
         if (total > 0 && have > total) have = total;
     }
     pthread_mutex_lock(&g_dl.mu);
-    if (g_dl.active) {
-        if (have > 0) g_dl.have_seen = have;
+    const bool same_fetch = g_dl.active && g_dl.generation == fetch_gen;
+    if (same_fetch) {
+        if (have > g_dl.have_seen) g_dl.have_seen = have;
         else have = g_dl.have_seen;
+    } else if (g_dl.generation != fetch_gen) {
+        have = g_dl.active ? g_dl.have_seen : 0;
+        total = 0;
     }
-    if (g_dl.active && have > 0) {
+    if (same_fetch && have > 0) {
         const double at = now_sec();
         if (g_dl.sample_at > 0) {
             const double span = at - g_dl.sample_at;

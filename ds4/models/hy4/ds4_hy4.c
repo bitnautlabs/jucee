@@ -2566,17 +2566,72 @@ static bool hy4_xin_take(struct ds4_hy4_graph *g, uint32_t il, uint32_t T, bool 
     return false;
 }
 
+static uint32_t hy4_tp_xin_rows(uint32_t T) {
+    const uint64_t vec = (uint64_t)DS4_N_EMBD * sizeof(float);
+    return (uint32_t)((hy4_xin_bytes(T, vec) + vec - 1u) / vec);
+}
+
 static bool hy4_tp_xin_gate(struct ds4_hy4_graph *g, uint32_t il, uint32_t T) {
     const uint32_t role = g->tp_rank == 0u ? DS4_TP_ROLE_SEND : DS4_TP_ROLE_RECV;
     if (T == 1u) return ds4_gpu_tp_gate_encode_role(il - 1u, DS4_TP_GATE_SELECT, role, il) != 0;
     if (hy4_tp_batch_rows(g, T)) {
-        const uint64_t vec = (uint64_t)DS4_N_EMBD * sizeof(float);
-        const uint32_t rows = (uint32_t)((hy4_xin_bytes(T, vec) + vec - 1u) / vec);
-        return ds4_gpu_tp_batch_gate_encode_role(il - 1u, DS4_TP_GATE_SELECT, rows, role, il) != 0;
+        return ds4_gpu_tp_batch_gate_encode_role(il - 1u, DS4_TP_GATE_SELECT, hy4_tp_xin_rows(T), role, il) != 0;
     }
     return T <= g->cap &&
            ds4_gpu_tp_big_gate_encode(il - 1u, T, g->tp_xin_out, g->tp_xin_in, hy4_xin_bytes(T, 0),
                                       DS4_TP_BIG_SHAPE_SELECT) != 0;
+}
+
+static uint32_t hy4_tp_window_slots(const struct ds4_hy4_graph *g, uint32_t T, uint32_t layer_start,
+                                    uint32_t layer_end, uint32_t *slots, uint32_t *slot_rows) {
+    uint32_t n = 0;
+    const bool heads = !g->tp_experts_only && g->tp_attn;
+    const bool experts = hy4_tp_expert_servers(g);
+    const uint32_t xin_rows = experts ? hy4_tp_xin_rows(T) : 0u;
+    for (uint32_t il = layer_start; il <= layer_end && il < HY4_N_TRUNK; il++) {
+        if (heads) {
+            slots[n] = ds4_tp_batch_slot(il, DS4_TP_GATE_ATTN);
+            slot_rows[n++] = T;
+        }
+        if (il >= HY4_N_LEADING_DENSE) {
+            if (experts) {
+                slots[n] = hy4_tp_select_slot(il);
+                slot_rows[n++] = xin_rows;
+            }
+            slots[n] = ds4_tp_batch_slot(il, DS4_TP_GATE_FFN);
+            slot_rows[n++] = T;
+        }
+    }
+    return n;
+}
+
+static bool hy4_tp_window_wanted(const struct ds4_hy4_graph *g, uint32_t T, uint32_t layer_start,
+                                 uint32_t layer_end) {
+    if (g->tp_world < 2u || !g_tp_block_ctx || !hy4_tp_batch_rows(g, T)) return false;
+    const bool heads = !g->tp_experts_only && g->tp_attn;
+    for (uint32_t il = layer_start; il <= layer_end && il < HY4_N_TRUNK; il++)
+        if (heads || il >= HY4_N_LEADING_DENSE) return true;
+    return false;
+}
+
+static bool hy4_tp_window_begin(const struct ds4_hy4_graph *g, uint32_t T, uint32_t layer_start,
+                                uint32_t layer_end) {
+    uint32_t slots[DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER];
+    uint32_t slot_rows[DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER];
+    const uint32_t n = hy4_tp_window_slots(g, T, layer_start, layer_end, slots, slot_rows);
+    if (!n) return false;
+    const uint32_t *per_slot = hy4_tp_expert_servers(g) ? slot_rows : NULL;
+    if (!ds4_tp_batch_block_begin_slot_rows(g_tp_block_ctx, T, slots, per_slot, n, DS4_TP_BLOCK_WHOLE_ROWS)) {
+        fprintf(stderr, "ds4: HY4-Flash tensor window could not arm (%u rows)\n", T);
+        return false;
+    }
+    return true;
+}
+
+static bool hy4_tp_window_end(void) {
+    if (ds4_tp_batch_block_end(g_tp_block_ctx)) return true;
+    fprintf(stderr, "ds4: HY4-Flash tensor window did not close\n");
+    return false;
 }
 
 typedef struct {
@@ -3338,20 +3393,22 @@ static bool hy4_encode_experts(struct ds4_hy4_graph *g, const ds4_engine *e, uin
 
 static bool hy4_forward_experts(struct ds4_hy4_graph *g, ds4_engine *e, uint32_t rows, uint32_t pos0,
                                 uint32_t layer_start, uint32_t layer_end) {
+    const bool tp_window = hy4_tp_window_wanted(g, rows, layer_start, layer_end);
+    if (tp_window && !hy4_tp_window_begin(g, rows, layer_start, layer_end)) return false;
     if (!ds4_gpu_begin_commands()) {
         fprintf(stderr, "ds4: HY4-Flash could not open a command batch\n");
+        if (tp_window) (void)hy4_tp_window_end();
         return false;
     }
     g->rows_exact = rows == 1u;
     bool ok = hy4_encode_experts(g, e, rows, pos0, layer_start, layer_end);
-    if (ok && !ds4_gpu_end_commands()) {
-        fprintf(stderr, "ds4: HY4-Flash's expert command batch failed at layer %u\n", layer_end);
+    if (!ds4_gpu_end_commands()) {
+        if (ok) fprintf(stderr, "ds4: HY4-Flash's expert command batch failed at layer %u\n", layer_end);
         ok = false;
     }
-    if (!ok) {
-        (void)ds4_gpu_synchronize();
-        return false;
-    }
+    if (!ok) (void)ds4_gpu_synchronize();
+    if (tp_window && !hy4_tp_window_end()) ok = false;
+    if (!ok) return false;
     g->pos = pos0 + rows;
     g->tp_last_rows = rows;
     g->valid = true;
@@ -3453,8 +3510,14 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
         return false;
     }
     ds4_gpu_hy4_attention_counters_reset();
+    const bool tp_window = hy4_tp_window_wanted(g, rows, layer_start, layer_end);
+    if (tp_window && !hy4_tp_window_begin(g, rows, layer_start, layer_end)) {
+        hy4_engram_early_drop(g->eng_early);
+        return false;
+    }
     if (!ds4_gpu_begin_commands()) {
         fprintf(stderr, "ds4: HY4-Flash could not open a command batch\n");
+        if (tp_window) (void)hy4_tp_window_end();
         hy4_engram_early_drop(g->eng_early);
         return false;
     }
@@ -3506,10 +3569,12 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
         }
     }
     if (ok && want_logits && !hy4_head_steps(g, e, rows, n_out)) ok = false;
-    if (ok && !ds4_gpu_end_commands()) {
-        fprintf(stderr, "ds4: HY4-Flash's command batch failed at layer %u\n", layer_end);
+    if (!ds4_gpu_end_commands()) {
+        if (ok) fprintf(stderr, "ds4: HY4-Flash's command batch failed at layer %u\n", layer_end);
         ok = false;
     }
+    if (!ok) (void)ds4_gpu_synchronize();
+    if (tp_window && !hy4_tp_window_end()) ok = false;
     if (df) {
         df->snap_pos0 = pos0 + rows - df->snap;
         df->snap_rows = ok ? df->snap : 0u;
@@ -3517,7 +3582,6 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
     }
     if (!ok) {
         hy4_engram_early_drop(g->eng_early);
-        (void)ds4_gpu_synchronize();
         return false;
     }
     g->pos = pos0 + rows;
@@ -5131,11 +5195,24 @@ static bool hy4_batch_encode_groups(ds4_decode_item *items, int count, const ds4
     uint32_t group = o->cap < HY4_BATCH_MAX ? o->cap : HY4_BATCH_MAX;
     if (group > (uint32_t)count) group = (uint32_t)count;
     if (e->tp.active && count > (int)(HY4_ROWS_MIN / 2u) && !ds4_gpu_tp_agree_min_u32(&group)) return false;
+    bool prev_ended = false;
     for (uint32_t off = 0; off < (uint32_t)count;) {
-        if (off && !(ds4_gpu_end_commands() && ds4_gpu_wait_committed() && ds4_gpu_begin_commands())) return false;
+        if (off && !prev_ended && !(ds4_gpu_end_commands() && ds4_gpu_wait_committed() && ds4_gpu_begin_commands()))
+            return false;
         const uint32_t remain = (uint32_t)count - off;
         const uint32_t n = remain < group ? remain : group;
-        if (!encode_group(o, items + off, n, e)) return false;
+        const bool tp_window = hy4_tp_window_wanted(o, n, o->layer_start, o->layer_end);
+        if (tp_window && !hy4_tp_window_begin(o, n, o->layer_start, o->layer_end)) return false;
+        bool ok = encode_group(o, items + off, n, e);
+        prev_ended = false;
+        if (tp_window) {
+            if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+            if (!ok) (void)ds4_gpu_synchronize();
+            if (!hy4_tp_window_end()) ok = false;
+            if (ok && !ds4_gpu_begin_commands()) ok = false;
+            prev_ended = true;
+        }
+        if (!ok) return false;
         off += n;
     }
     return true;

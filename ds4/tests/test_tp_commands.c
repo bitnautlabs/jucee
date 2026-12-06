@@ -888,6 +888,208 @@ static void check_select_schedules(void) {
     puts("TP select gates settle on the heads, cube and ring schedules over RDMA links: ok");
 }
 
+typedef struct {
+    int fd;
+    const uint8_t *data;
+    uint64_t declared_bytes;
+    uint64_t send_bytes;
+    bool send_ping;
+    uint64_t ping_seq;
+    bool close_after;
+    int ok;
+} state_stream_sender;
+
+static void *state_stream_send_thread(void *arg) {
+    state_stream_sender *s = arg;
+    const uint64_t sid = 77;
+    s->ok = tp_send_frame2(s->fd, DS4_TP_FRAME_STATE_PUSH, &sid, sizeof(sid),
+                           &s->declared_bytes, sizeof(s->declared_bytes)) &&
+            (s->send_bytes == 0 || tp_write_state_bytes(s->fd, s->data, s->send_bytes));
+    if (s->ok && s->send_ping)
+        s->ok = tp_send_frame(s->fd, DS4_TP_FRAME_PING, &s->ping_seq, sizeof(s->ping_seq));
+    if (s->close_after) shutdown(s->fd, SHUT_WR);
+    return NULL;
+}
+
+typedef struct {
+    const uint8_t *expected;
+    uint64_t stop_after;
+    int return_rc;
+    uint64_t read_total;
+    bool matched;
+} state_stream_loader;
+
+static int state_stream_load_cb(void *vctx, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
+    state_stream_loader *l = vctx;
+    l->read_total = 0;
+    l->matched = true;
+    uint8_t buf[32768];
+    const uint64_t limit = l->stop_after < bytes ? l->stop_after : bytes;
+    while (l->read_total < limit) {
+        const size_t want = (size_t)((limit - l->read_total) < sizeof(buf) ? (limit - l->read_total) : sizeof(buf));
+        const size_t got = fread(buf, 1, want, fp);
+        if (got == 0) {
+            tp_set_err(err, errlen, "short read");
+            l->matched = false;
+            return 1;
+        }
+        if (l->expected && memcmp(buf, l->expected + l->read_total, got) != 0) l->matched = false;
+        l->read_total += got;
+    }
+    return l->return_rc;
+}
+
+static void check_state_push_stream(void) {
+    const uint64_t big = 1536u * 1024u + 137u;
+    uint8_t *payload = malloc((size_t)big);
+    assert(payload);
+    for (uint64_t i = 0; i < big; i++) payload[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    ds4_tp worker = {.control_fd = fd[1], .data_fd = -1, .rank = 1};
+    char err[256] = "";
+
+    for (int mode = 0; mode < 3; mode++) {
+        const uint64_t decl = mode == 2 ? 0u : big;
+        state_stream_sender sender = {
+            .fd = fd[0], .data = payload, .declared_bytes = decl, .send_bytes = decl,
+            .send_ping = true, .ping_seq = 0x5500u + (uint64_t)mode, .close_after = false,
+        };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, state_stream_send_thread, &sender) == 0);
+
+        ds4_tp_command cmd;
+        assert(tp_recv_command(&worker, &cmd, DS4_TP_NATIVE_BATCH_MAX_ITEMS, NULL, NULL, true, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_STATE_PUSH && cmd.session_id == 77);
+        assert(cmd.blob == NULL && cmd.blob_bytes == decl);
+        ds4_tp_command_free(&cmd);
+
+        state_stream_loader loader = {
+            .expected = payload,
+            .stop_after = mode == 1 ? 64u : decl,
+            .return_rc = mode == 0 ? 0 : 1,
+        };
+        int load_rc = -1;
+        assert(tp_worker_recv_state_push_stream(worker.control_fd, decl, state_stream_load_cb,
+                                                &loader, &load_rc, err, sizeof(err)) == 1);
+        assert(load_rc == (mode == 0 ? 0 : 1));
+        assert(loader.matched && loader.read_total == (mode == 1 ? 64u : decl));
+
+        assert(tp_recv_command(&worker, &cmd, DS4_TP_NATIVE_BATCH_MAX_ITEMS, NULL, NULL, true, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_PING && cmd.seq == 0x5500u + (uint64_t)mode);
+        ds4_tp_command_free(&cmd);
+
+        assert(pthread_join(th, NULL) == 0);
+        assert(sender.ok);
+    }
+    close(fd[0]);
+    close(fd[1]);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    worker.control_fd = fd[1];
+    state_stream_sender trunc = {
+        .fd = fd[0], .data = payload, .declared_bytes = big, .send_bytes = 100u * 1024u,
+        .send_ping = false, .close_after = true,
+    };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, state_stream_send_thread, &trunc) == 0);
+    ds4_tp_command cmd;
+    assert(tp_recv_command(&worker, &cmd, DS4_TP_NATIVE_BATCH_MAX_ITEMS, NULL, NULL, true, err, sizeof(err)));
+    assert(cmd.type == DS4_TP_FRAME_STATE_PUSH && cmd.blob == NULL && cmd.blob_bytes == big);
+    ds4_tp_command_free(&cmd);
+    state_stream_loader loader = { .expected = payload, .stop_after = big, .return_rc = 0 };
+    int load_rc = 0;
+    assert(tp_worker_recv_state_push_stream(worker.control_fd, big, state_stream_load_cb,
+                                            &loader, &load_rc, err, sizeof(err)) == 0);
+    assert(load_rc != 0);
+    assert(pthread_join(th, NULL) == 0);
+    assert(trunc.ok);
+    close(fd[0]);
+    close(fd[1]);
+    free(payload);
+}
+
+typedef struct {
+    ds4_tp *tp;
+    useconds_t delay_us;
+} stop_trigger_arg;
+
+static void *stop_trigger_thread(void *arg) {
+    stop_trigger_arg *a = arg;
+    if (a->delay_us) usleep(a->delay_us);
+    ds4_tp_request_stop(a->tp);
+    return NULL;
+}
+
+static int bind_loopback_listener(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int yes = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    assert(bind(lfd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    assert(listen(lfd, 4) == 0);
+    return lfd;
+}
+
+static void check_stop_aborts_rehome(void) {
+    int ctrl[2], data[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, data) == 0);
+    close(ctrl[1]);
+    close(data[1]);
+    int lfd = bind_loopback_listener();
+    ds4_tp leader = {
+        .rank = 0,
+        .world = 2,
+        .self_rank = 0,
+        .peer_rank = 1,
+        .control_fd = ctrl[0],
+        .data_fd = data[0],
+        .reconnect_lfd = lfd,
+    };
+    for (int i = 0; i < 8; i++) {
+        leader.pending_reconnect_ctrl[i] = -1;
+        leader.pending_reconnect_data[i] = -1;
+    }
+    stop_trigger_arg arg = { .tp = &leader, .delay_us = 100000 };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, stop_trigger_thread, &arg) == 0);
+    const double t0 = tp_now_sec();
+    assert(!ds4_tp_leader_health_check(&leader));
+    const double dt = tp_now_sec() - t0;
+    assert(pthread_join(th, NULL) == 0);
+    assert(dt < 2.0);
+    close(ctrl[0]);
+    close(data[0]);
+    close(lfd);
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl) == 0);
+    ds4_tp wedged = {
+        .rank = 0,
+        .world = 2,
+        .self_rank = 0,
+        .peer_rank = 1,
+        .control_fd = ctrl[0],
+        .data_fd = -1,
+        .reconnect_lfd = -1,
+    };
+    ds4_tp_request_stop(&wedged);
+    const double t1 = tp_now_sec();
+    int status = 0;
+    char err[128] = "";
+    assert(!ds4_tp_wait_command_status(&wedged, 1, &status, "session destroy", err, sizeof(err)));
+    assert(tp_now_sec() - t1 < 2.0);
+    close(ctrl[0]);
+    close(ctrl[1]);
+    puts("TP stop aborts rehome and bounds shutdown ack wait: ok");
+}
+
 int main(void) {
     check_backend_options();
     check_big_gate_select(2, DS4_TP_SCHED_MESH);
@@ -978,6 +1180,8 @@ int main(void) {
     assert(!ds4_tp_wait_command_ack(&leader, 42, "GLM MTP", err, sizeof(err)));
     close(fd[0]);
     close(fd[1]);
+    check_state_push_stream();
+    check_stop_aborts_rehome();
     puts("TP command tests: ok");
     return 0;
 }

@@ -1186,6 +1186,66 @@ static void ds4q_write_iq2_xxs_block(const float *x, uint8_t *y, const float *qu
     memcpy(y + qs_off, q2, QK_K / 4);
 }
 
+static const float ds4q_mxfp4_values[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+static float ds4q_e8m0_to_f32(uint8_t e) {
+    const uint32_t bits = e == 0 ? UINT32_C(0x00400000) : ((uint32_t)e << 23);
+    return ds4q_f32_from_bits(bits);
+}
+
+static uint8_t ds4q_f32_to_e2m1(float v) {
+    const uint8_t sign = v < 0.0f ? 8u : 0u;
+    const float a = fabsf(v);
+    uint8_t q;
+    if (a < 0.25f) q = 0u;
+    else if (a < 0.75f) q = 1u;
+    else if (a < 1.25f) q = 2u;
+    else if (a < 1.75f) q = 3u;
+    else if (a < 2.5f) q = 4u;
+    else if (a < 3.5f) q = 5u;
+    else if (a < 5.0f) q = 6u;
+    else q = 7u;
+    return q == 0u ? 0u : (uint8_t)(sign | q);
+}
+
+static size_t ds4q_quantize_mxfp4(const float *src, void *dst, int64_t start,
+                                  int64_t nrows, int64_t ncols) {
+    const size_t row_size = ds4q_row_size(DS4Q_TYPE_MXFP4, ncols);
+    const int64_t start_row = start / ncols;
+    uint8_t *out = (uint8_t *)dst + (size_t)start_row * row_size;
+    const int64_t blocks_per_row = ncols / 32;
+    for (int64_t row = 0; row < nrows; row++) {
+        const float *xrow = src + start + (size_t)row * (size_t)ncols;
+        for (int64_t b = 0; b < blocks_per_row; b++) {
+            const float *xb = xrow + (size_t)b * 32u;
+            uint8_t *blk = out + (size_t)row * row_size + (size_t)b * 17u;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                const float a = fabsf(xb[j]);
+                if (a > amax) amax = a;
+            }
+            if (amax == 0.0f) {
+                memset(blk, 0, 17u);
+                continue;
+            }
+            int exp = (int)ceilf(log2f(amax / 6.0f)) + 127;
+            if (exp < 1) exp = 1;
+            if (exp > 254) exp = 254;
+            blk[0] = (uint8_t)exp;
+            const float inv = 1.0f / ds4q_e8m0_to_f32(blk[0]);
+            for (int j = 0; j < 16; j++) {
+                const uint8_t lo = ds4q_f32_to_e2m1(xb[j] * inv);
+                const uint8_t hi = ds4q_f32_to_e2m1(xb[j + 16] * inv);
+                blk[1 + j] = (uint8_t)(lo | (hi << 4));
+            }
+        }
+    }
+    return (size_t)nrows * row_size;
+}
+
 static size_t ds4q_quantize_iq2_xxs(const float *src, void *dst, int64_t start,
                                     int64_t nrows, int64_t ncols, const float *quant_weights) {
     assert(quant_weights);
@@ -1266,6 +1326,10 @@ size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
     }
     if (type == DS4Q_TYPE_IQ2_XXS) {
         return ds4q_quantize_iq2_xxs(src, dst, start, nrows, ncols, imatrix);
+    }
+    if (type == DS4Q_TYPE_MXFP4) {
+        (void)imatrix;
+        return ds4q_quantize_mxfp4(src, dst, start, nrows, ncols);
     }
     (void)src;
     (void)dst;
@@ -1493,6 +1557,15 @@ static void ds4q_deq_iq2_xxs_block(const uint8_t *b, float *y) {
     }
 }
 
+static void ds4q_deq_mxfp4_block(const uint8_t *b, float *y) {
+    const float d = ds4q_e8m0_to_f32(b[0]);
+    for (int j = 0; j < 16; j++) {
+        const uint8_t q = b[1 + j];
+        y[j] = d * ds4q_mxfp4_values[q & 0x0fu];
+        y[j + 16] = d * ds4q_mxfp4_values[q >> 4];
+    }
+}
+
 bool ds4q_dequantize_row(ds4q_type type, const void *src, float *dst, int64_t ncols) {
     void (*deq)(const uint8_t *, float *) = NULL;
     switch (type) {
@@ -1501,6 +1574,7 @@ bool ds4q_dequantize_row(ds4q_type type, const void *src, float *dst, int64_t nc
         case DS4Q_TYPE_Q4_K: deq = ds4q_deq_q4_k_block; break;
         case DS4Q_TYPE_Q6_K: deq = ds4q_deq_q6_k_block; break;
         case DS4Q_TYPE_IQ2_XXS: deq = ds4q_deq_iq2_xxs_block; break;
+        case DS4Q_TYPE_MXFP4: deq = ds4q_deq_mxfp4_block; break;
         default: return false;
     }
     const int64_t bs = ds4q_block_size(type);

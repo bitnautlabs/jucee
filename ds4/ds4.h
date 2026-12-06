@@ -350,6 +350,8 @@ char *ds4_muse_escape(const char *text);
 uint64_t ds4_qwen4_payload_layer_bytes(uint32_t il, uint32_t rows, uint32_t mtp_rows);
 #define DS4_STAGE_PAYLOAD_U32_FIELDS 9u
 bool ds4_engine_is_hy4(ds4_engine *e);
+bool ds4_engine_is_ergo(ds4_engine *e);
+const char *ds4_ergo_default_system(void);
 struct ds4_marker_list;
 const struct ds4_marker_list *ds4_engine_marker_list(ds4_engine *e);
 const char *ds4_engine_tokenizer_split(ds4_engine *e);
@@ -518,6 +520,10 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
                                int max_tokens,
                                int min_expert_samples);
 void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *tokens);
+bool ds4_cli_prompt_is_rendered(const char *prompt);
+const char *ds4_cli_default_system_prompt(void);
+int ds4_dump_cli_tokenization(const char *model_path, const char *system, const char *prompt,
+                              bool raw, ds4_think_mode think_mode, int ctx_size, FILE *fp);
 int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp);
 int ds4_dump_chat_tokenization(const char *model_path,
                                const char *system,
@@ -663,7 +669,10 @@ ds4_session *ds4_session_new_test_checkpoint(const int *tokens, int n);
 void ds4_session_free_test_checkpoint(ds4_session *s);
 void ds4_session_test_set_engine(ds4_session *s, ds4_engine *e);
 void ds4_session_test_set_checkpoint_valid(ds4_session *s, bool valid);
+void ds4_session_test_set_rewind_floor(ds4_session *s, int floor);
 ds4_engine *ds4_engine_new_test_dummy(void);
+void ds4_engine_test_set_tokens(ds4_engine *e, const char *const *pieces, int n);
+void ds4_engine_free_test_dummy(ds4_engine *e);
 void ds4_session_set_test_images(ds4_session *s,
                                  const ds4_vision_span *images, size_t n);
 int ds4_session_argmax(ds4_session *s);
@@ -726,6 +735,8 @@ int ds4_session_tp_copy_own_logits(ds4_session *s, float *out, int cap);
 int ds4_session_tp_send_vocab_slice(ds4_session *s, char *err, size_t errlen);
 int ds4_session_tp_load_state(ds4_session *s, const uint8_t *payload, uint64_t bytes,
                               bool *target_only, char *err, size_t errlen);
+int ds4_session_tp_load_state_stream(ds4_session *s, FILE *fp, uint64_t bytes,
+                                     bool *target_only, char *err, size_t errlen);
 void ds4_session_tp_set_restore_target_only(ds4_session *s);
 int ds4_session_tp_local_state(ds4_session *s, uint8_t **out, uint64_t *out_bytes,
                                char *err, size_t errlen);
@@ -820,6 +831,7 @@ typedef enum {
 } ds4_rewind_outcome;
 
 ds4_rewind_outcome ds4_session_rewind(ds4_session *s, int pos);
+bool ds4_session_can_rewind_to(const ds4_session *s, int pos);
 bool ds4_session_rewind_supported(const ds4_session *s);
 bool ds4_session_rewinds_in_place(const ds4_session *s);
 typedef int (*ds4_block_limit_fn)(void *ud, const int *toks, int n);
@@ -916,6 +928,7 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_PAYLOAD_U32_FIELDS 13u
 #define DS4_QWEN4_PAYLOAD_TAG 0x51573802u
 #define DS4_MUSE_PAYLOAD_TAG 0x4d555301u
+#define DS4_ERGO_PAYLOAD_TAG 0x45524701u
 #define DS4_SESSION_LAYER_PAYLOAD_MAGIC UINT32_C(0x4c565344)
 #define DS4_SESSION_LAYER_PAYLOAD_VERSION UINT32_C(1)
 #define DS4_SESSION_LAYER_PAYLOAD_VERSION_PACKED UINT32_C(2)

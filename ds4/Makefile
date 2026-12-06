@@ -17,10 +17,20 @@ SAMPLING_TEST := tests/test_sampling
 GLM53_KDA_TEST := tests/test_glm53_kda
 QWEN4_KERNEL_TEST := tests/test_qwen4_kernels
 
+MACOS_MIN ?= 15.0
 DEBUG_FLAGS ?= -g
-CFLAGS ?= -O3 -ffast-math $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c99 -I.
-OBJCFLAGS ?= -O3 -ffast-math $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -Wall -Wextra -fobjc-arc -I.
-QUALITY_CFLAGS ?= -O3 $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -Wall -Wextra -std=c11
+CFLAGS ?= -O3 -ffast-math $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -mmacosx-version-min=$(MACOS_MIN) -Wall -Wextra -std=c99 -I.
+OBJCFLAGS ?= -O3 -ffast-math $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -mmacosx-version-min=$(MACOS_MIN) -Wall -Wextra -fobjc-arc -I.
+QUALITY_CFLAGS ?= -O3 $(DEBUG_FLAGS) $(NATIVE_CPU_FLAG) -mmacosx-version-min=$(MACOS_MIN) -Wall -Wextra -std=c11
+
+BUILD_FLAGS_STAMP := .build-flags
+BUILD_FLAGS = $(CC) | $(CFLAGS) | $(OBJCFLAGS) | $(QUALITY_CFLAGS)
+MAKE_FLAG_LETTERS := $(patsubst -%,%,$(firstword $(filter-out --% %=%,$(MAKEFLAGS))))
+ifeq ($(findstring n,$(MAKE_FLAG_LETTERS))$(findstring q,$(MAKE_FLAG_LETTERS))$(findstring p,$(MAKE_FLAG_LETTERS)),)
+BUILD_FLAGS_REFRESH := $(shell new='$(subst ','\'',$(BUILD_FLAGS))'; f='$(BUILD_FLAGS_STAMP)'; if [ -f "$$f" ] && [ "$$(cat "$$f")" = "$$new" ]; then exit 0; fi; [ -f "$$f" ] && sleep 1; printf '%s\n' "$$new" > "$$f.$$$$" && mv -f "$$f.$$$$" "$$f")
+endif
+$(BUILD_FLAGS_STAMP):
+$(wildcard *.o */*.o */*/*.o) ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4-gguf-join: $(BUILD_FLAGS_STAMP)
 
 LDLIBS ?= -lm -pthread
 METAL_SRCS := $(wildcard models/*/*.metal) $(wildcard core/*.metal)
@@ -33,8 +43,8 @@ DS4_DSPARK_SUPPORT ?= gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf
 METAL_LDLIBS := $(LDLIBS) -framework Foundation -framework Metal \
                  -framework ImageIO -framework CoreGraphics
 CPU_LDLIBS := $(LDLIBS) -framework CoreFoundation -framework ImageIO -framework CoreGraphics
-ENGINE_SRCS = ds4.c models/dsv4/ds4_dsv4.c models/dsv41/ds4_dsv41.c models/glm53/ds4_glm53.c models/qwen4/ds4_qwen4.c models/muse/ds4_muse.c models/hy4/ds4_hy4.c models/hy4/ds4_hy4_gpu.h ds4_internal.h ds4_dflash_proof.h core/ds4_core_moe_exact.h core/ds4_core_indexer_scratch.h
-FAMILY_OBJS = models/dsv4/ds4_dsv4.o models/dsv41/ds4_dsv41.o models/glm53/ds4_glm53.o models/qwen4/ds4_qwen4.o models/muse/ds4_muse.o models/hy4/ds4_hy4.o
+ENGINE_SRCS = ds4.c models/dsv4/ds4_dsv4.c models/dsv41/ds4_dsv41.c models/glm53/ds4_glm53.c models/qwen4/ds4_qwen4.c models/muse/ds4_muse.c models/hy4/ds4_hy4.c models/hy4/ds4_hy4_gpu.h models/ergo/ds4_ergo.c models/ergo/ds4_ergo_gpu.h ds4_internal.h ds4_dflash_proof.h core/ds4_core_moe_exact.h core/ds4_core_indexer_scratch.h
+FAMILY_OBJS = models/dsv4/ds4_dsv4.o models/dsv41/ds4_dsv41.o models/glm53/ds4_glm53.o models/qwen4/ds4_qwen4.o models/muse/ds4_muse.o models/hy4/ds4_hy4.o models/ergo/ds4_ergo.o
 CORE_OBJS = ds4.o $(FAMILY_OBJS) core/ds4_core_spec.o core/ds4_core_dflash.o core/ds4_core_segments.o core/ds4_core_rows.o core/ds4_core_rows_follow.o core/ds4_core_decode_follow.o core/ds4_core_kvpack.o core/ds4_core_disk_rows.o core/ds4_core_stage_shard.o ds4_image.o ds4_distributed.o ds4_coprefill.o ds4_tp.o ds4_ssd.o ds4_metal.o ds4_layer_pack.o ds4_engram.o ds4_status.o ds4_request_stats.o ds4_dflash_proof.o
 CPU_CORE_OBJS = ds4_cpu.o core/ds4_core_disk_rows.o core/ds4_core_stage_shard.o core/ds4_core_rows_follow.o core/ds4_core_decode_follow.o ds4_image.o ds4_distributed.o ds4_coprefill.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_engram.o ds4_status.o ds4_request_stats.o ds4_dflash_proof.o
 
@@ -43,7 +53,7 @@ CPU_CORE_OBJS = ds4_cpu.o core/ds4_core_disk_rows.o core/ds4_core_stage_shard.o 
 .PHONY: metal-decode-schedule-bench metal-speculative-variant-bench metal-prefill-variant-bench metal-dense-quant-bench session-concurrency-bench check-mxfp4-half-lut
 .PHONY: test-metal-moe-prefill test-metal-dense-mpp
 
-all: ds4 ds4-server ds4-bench ds4-eval ds4-agent
+all: ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4-gguf-join
 
 help:
 	@echo "DS4 build targets:"
@@ -80,6 +90,9 @@ ds4-eval: ds4_eval.o ds4_eval_cases.o ds4_help.o ds4_spec_prefill.o $(CORE_OBJS)
 
 ds4-agent: ds4_agent.o ds4_help.o ds4_prompt_prefix.o ds4_spec_prefill.o ds4_web.o ds4_kvstore.o linenoise.o $(QWEN_OBJS) $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_agent.o ds4_help.o ds4_prompt_prefix.o ds4_spec_prefill.o ds4_web.o ds4_kvstore.o linenoise.o $(QWEN_OBJS) $(CORE_OBJS) $(METAL_LDLIBS)
+
+ds4-gguf-join: gguf-tools/gguf_join_split.c
+	$(CC) $(QUALITY_CFLAGS) -o $@ gguf-tools/gguf_join_split.c
 
 gguf-tools/quality-testing/score_official: gguf-tools/quality-testing/score_official.c ds4.h ds4_distributed.h ds4_tp.h $(CORE_OBJS) rax.o
 ifeq ($(QUALITY_FROM_GGUF_TOOLS),1)
@@ -393,6 +406,8 @@ tests/family_graph_bytes: tests/family_graph_bytes.c tests/model_header.h ds4_un
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/family_graph_bytes.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
 tests/hy4_graph_bytes: tests/hy4_graph_bytes.c tests/model_header.h ds4_unity.c $(ENGINE_SRCS) $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/hy4_graph_bytes.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
+tests/ergo_graph_bytes: tests/ergo_graph_bytes.c tests/model_header.h ds4_unity.c $(ENGINE_SRCS) $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/ergo_graph_bytes.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
 tests/test_hy4_chat: tests/test_hy4_chat.c tests/model_header.h ds4_unity.c $(ENGINE_SRCS) $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/test_hy4_chat.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
 tests/test_hy4_batch: tests/test_hy4_batch.c tests/muse_arena.h ds4_unity.c $(ENGINE_SRCS) $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
@@ -590,6 +605,9 @@ models/qwen4/ds4_qwen4.o: models/qwen4/ds4_qwen4.c $(ENGINE_HDRS)
 models/hy4/ds4_hy4.o: models/hy4/ds4_hy4.c models/hy4/ds4_hy4_gpu.h core/ds4_core_moe_exact.h core/ds4_core_indexer_scratch.h $(ENGINE_HDRS)
 	$(CC) $(CFLAGS) -I. -c -o $@ models/hy4/ds4_hy4.c
 
+models/ergo/ds4_ergo.o: models/ergo/ds4_ergo.c models/ergo/ds4_ergo_gpu.h $(ENGINE_HDRS)
+	$(CC) $(CFLAGS) -I. -c -o $@ models/ergo/ds4_ergo.c
+
 core/ds4_core_spec.o: core/ds4_core_spec.c $(ENGINE_HDRS)
 	$(CC) $(CFLAGS) -I. -c -o $@ core/ds4_core_spec.c
 
@@ -652,7 +670,7 @@ ds4_eval_cpu.o: ds4_eval.c ds4_eval_cases.h ds4.h ds4_ssd.h ds4_distributed.h ds
 ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt_prefix.h ds4_spec_prefill.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_agent.c
 
-ds4_metal.o: ds4_metal.m $(METAL_HOST_SRCS) ds4.h ds4_gpu.h ds4_gpu_tp.h ds4_tp.h models/dsv41/ds4_deepseek41_gpu.h models/hy4/ds4_hy4_gpu.h ds4_image.h core/ds4_core_moe_exact.h core/ds4_core_indexer_scratch.h $(METAL_SRCS)
+ds4_metal.o: ds4_metal.m $(METAL_HOST_SRCS) ds4.h ds4_gpu.h ds4_gpu_tp.h ds4_tp.h models/dsv41/ds4_deepseek41_gpu.h models/hy4/ds4_hy4_gpu.h models/ergo/ds4_ergo_gpu.h ds4_image.h core/ds4_core_moe_exact.h core/ds4_core_indexer_scratch.h $(METAL_SRCS)
 	$(CC) $(OBJCFLAGS) -I. -c -o $@ ds4_metal.m
 
 tests/test_glm53_kda.o: tests/test_glm53_kda.c ds4_gpu.h
@@ -1106,6 +1124,36 @@ tests/test_hy4_kernels: tests/test_hy4_kernels.o ds4_metal.o ds4_image.o ds4_sta
 .PHONY: test-hy4-kernels
 test-hy4-kernels: tests/test_hy4_kernels
 	./tests/test_hy4_kernels
+
+tests/test_ergo_gpu.o: tests/test_ergo_gpu.c models/ergo/ds4_ergo_gpu.h ds4_gpu.h gguf-tools/quants.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -c -o $@ tests/test_ergo_gpu.c
+
+tests/test_ergo_gpu: tests/test_ergo_gpu.o gguf-tools/quants.c ds4_metal.o ds4_image.o ds4_status.o
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-ergo-gpu
+test-ergo-gpu: tests/test_ergo_gpu
+	./tests/test_ergo_gpu
+
+tests/test_ergo_cli.o: tests/test_ergo_cli.c tests/ergo_fixture.h ds4_cli.c ds4.h ds4_distributed.h ds4_image.h ds4_dflash_proof.h gguf-tools/quants.h
+	$(CC) $(CFLAGS) -Wno-unused-function -I. -c -o $@ tests/test_ergo_cli.c
+
+tests/test_ergo_cli: tests/test_ergo_cli.o gguf-tools/quants.c ds4_help.o ds4_prompt_prefix.o ds4_spec_prefill.o linenoise.o $(QWEN_OBJS) $(CORE_OBJS)
+	$(CC) $(CFLAGS) -I. -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-ergo-cli
+test-ergo-cli: tests/test_ergo_cli
+	./tests/test_ergo_cli
+
+tests/test_ergo_session.o: tests/test_ergo_session.c tests/ergo_fixture.h ds4.h ds4_distributed.h ds4_tp.h gguf-tools/quants.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ tests/test_ergo_session.c
+
+tests/test_ergo_session: tests/test_ergo_session.o gguf-tools/quants.c $(QWEN_OBJS) $(CORE_OBJS)
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-ergo-session
+test-ergo-session: tests/test_ergo_session
+	./tests/test_ergo_session
 
 tests/test_qwen4_vision.o: tests/test_qwen4_vision.c ds4.h
 	$(CC) $(CFLAGS) -I. -c -o $@ tests/test_qwen4_vision.c
@@ -1893,7 +1941,7 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 	./tests/test_mxfp4_dot
 
 .PHONY: test-download-model
-test-download-model:
+test-download-model: ds4-gguf-join
 	python3 tests/test_model_download.py
 
 .PHONY: test-quality-api
@@ -1911,6 +1959,7 @@ tests/test_session_state_gpu.o: ds4_tool_text.h
 ds4_server.o ds4_server_cpu.o ds4_test.o ds4_server_test.o: ds4_sha256.h
 
 clean:
+	rm -f $(BUILD_FLAGS_STAMP)
 	rm -f ../tests/out/test_dflash_proof
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_ngram_state
@@ -1921,7 +1970,7 @@ clean:
 	rm -f tests/test_deepseek41_metal
 	rm -f tests/test_deepseek41_gguf
 	rm -f tests/test_deepseek41_graph tests/test_deepseek41_cli tests/test_coprefill_slice tests/test_deepseek41_batch_rows
-	rm -f tests/test_deepseek41_prefill tests/test_deepseek41_pipeline tests/deepseek41_graph_bytes tests/muse_graph_bytes tests/family_graph_bytes tests/hy4_graph_bytes tests/test_muse_tokenizer tests/test_joyai_tokenizer tests/test_hy4_escape tests/test_hy4_dfly2_gguf tests/test_hy4_dfly2 tests/test_glm53_dfly2_gguf tests/test_glm53_dfly2
+	rm -f tests/test_deepseek41_prefill tests/test_deepseek41_pipeline tests/deepseek41_graph_bytes tests/muse_graph_bytes tests/family_graph_bytes tests/hy4_graph_bytes tests/ergo_graph_bytes tests/test_ergo_gpu tests/test_ergo_cli tests/test_ergo_session tests/test_muse_tokenizer tests/test_joyai_tokenizer tests/test_hy4_escape tests/test_hy4_dfly2_gguf tests/test_hy4_dfly2 tests/test_glm53_dfly2_gguf tests/test_glm53_dfly2
 	rm -f tests/test_metal_tp_bulk
 	rm -f tests/test_quality_api
 	rm -f tests/test_glm_attention
@@ -1930,7 +1979,7 @@ clean:
 	rm -f tests/test_tp_rdma tests/test_tp_link tests/test_tp_tcp tests/test_tp_rdma_stub tests/test_rows_follow tests/test_decode_follow
 	rm -f tests/test_metal_tp_spec
 	rm -f tests/test_metal_tp_cancel
-	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_speculative_variant_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_sampling tests/*.o *.o models/*/*.o core/*.o
+	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4-gguf-join ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_speculative_variant_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_sampling tests/*.o *.o models/*/*.o core/*.o
 	rm -f tests/test_image_decode
 	rm -f tests/test_qwen4_kernels tests/test_qwen4_vision tests/test_qwen4_prefill
 	rm -f speed-bench/session_concurrency_bench

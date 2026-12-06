@@ -83,8 +83,8 @@ typedef struct {
 
 enum {
     DS4_MAX_LAYER            = 79,
-    DS4_MAX_EMBD             = 7168,
-    DS4_MAX_VOCAB            = 248320,
+    DS4_MAX_EMBD             = 8192,
+    DS4_MAX_VOCAB            = 262144,
     DS4_MAX_HEAD             = 128,
     DS4_MAX_HEAD_KV          = 16,
     DS4_MAX_HEAD_DIM         = 576,
@@ -118,6 +118,7 @@ typedef enum {
     DS4_MODEL_FAMILY_QWEN4_EXP = 3,
     DS4_MODEL_FAMILY_MUSE_SPARK = 4,
     DS4_MODEL_FAMILY_HY4 = 5,
+    DS4_MODEL_FAMILY_ERGO = 6,
 } ds4_model_family;
 
 typedef enum {
@@ -130,6 +131,7 @@ typedef enum {
     DS4_VARIANT_QWEN4_MINI = 6,
     DS4_VARIANT_MUSE_SPARK_OPEN = 7,
     DS4_VARIANT_HY4 = 8,
+    DS4_VARIANT_ERGO = 9,
 } ds4_variant;
 
 typedef struct {
@@ -152,6 +154,7 @@ typedef struct {
     uint32_t n_expert_shared;
     uint32_t n_ff_exp;
     uint32_t n_ff_dense;
+    uint32_t n_ff_shared;
     uint32_t n_hash_layer;
     uint32_t n_swa;
     uint32_t n_indexer_head;
@@ -560,6 +563,8 @@ typedef struct ds4_model {
     const uint8_t *ngram_map;
     uint64_t ngram_map_bytes;
     uint32_t ngram_map_delta;
+    bool ngram_configured;
+    bool ngram_warm_wanted;
 } ds4_model;
 
 typedef struct {
@@ -726,6 +731,11 @@ typedef struct {
 
 typedef struct {
     bool ready;
+    bool is_dspark;
+    bool causal;
+    bool sample_from_anchor;
+    bool has_conv;
+    bool conf_with_markov;
     uint32_t n_layer;
     uint32_t n_embd;
     uint32_t n_ff;
@@ -743,16 +753,22 @@ typedef struct {
     uint32_t sel_rank;
     uint32_t sel_top_k;
     uint32_t conv_group;
+    uint32_t markov_rank;
     float eps;
     float rope_theta;
     float out_scale;
     float out_softcap;
+    float conf_bias_val;
     const ds4_tensor *fc;
     const ds4_tensor *hidden_norm;
     const ds4_tensor *output_norm;
     const ds4_tensor *sel_hidden;
     const ds4_tensor *sel_pred;
     const ds4_tensor *sel_succ;
+    const ds4_tensor *markov_w1;
+    const ds4_tensor *markov_w2;
+    const ds4_tensor *conf_proj;
+    const ds4_tensor *conf_bias;
     ds4_dflash_layer_weights layer[DS4_DFLASH_MAX_LAYERS];
 } ds4_dflash_weights;
 
@@ -771,11 +787,14 @@ typedef struct {
     uint32_t layer_start;
     uint32_t layer_end;
     int defer_commit;
+    bool use_flash;
+    bool kv_bf16;
     uint32_t capture_row;
     uint32_t held, held_pos;
     ds4_gpu_tensor *ctx_h, *ctx_hn, *ctx_k, *ctx_v;
     ds4_gpu_tensor *tokens, *x, *xn, *xc, *dyn, *q, *bk, *bv, *attn, *sub;
     ds4_gpu_tensor *gate, *up, *mid, *scores, *logits, *topv, *topi, *sel;
+    ds4_gpu_tensor *dspark_state, *dspark_partials;
 } ds4_dflash_draft;
 
 static inline uint32_t ds4_dflash_context_start(const ds4_dflash_draft *d, uint32_t pos) {
@@ -797,9 +816,14 @@ uint64_t ds4_dflash_capture_slice_bytes(const ds4_dflash_weights *dw, uint32_t f
 bool ds4_dflash_capture_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw,
                                uint32_t feat_cap, uint32_t layer_start, uint32_t layer_end);
 uint64_t ds4_dflash_draft_bytes(const ds4_dflash_weights *dw, uint32_t feat_cap);
+uint64_t ds4_dflash_draft_bytes_ring(const ds4_dflash_weights *dw, uint32_t feat_cap, uint32_t ring_cap);
 bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, const ds4_model *dm,
                              uint32_t feat_cap, uint32_t layer_start, uint32_t layer_end,
                              const char **failed, uint64_t *failed_bytes);
+bool ds4_dflash_draft_attach_ring(ds4_dflash_draft *d, const ds4_dflash_weights *dw, const ds4_model *dm,
+                                  uint32_t feat_cap, uint32_t ring_cap,
+                                  uint32_t layer_start, uint32_t layer_end,
+                                  const char **failed, uint64_t *failed_bytes);
 void ds4_dflash_draft_free(ds4_dflash_draft *d);
 bool ds4_dflash_draft_capture(ds4_dflash_draft *d, uint32_t il, const ds4_gpu_tensor *hidden,
                               uint32_t streams, uint32_t row0, uint32_t rows);
@@ -810,6 +834,9 @@ bool ds4_dflash_draft_hold(ds4_dflash_draft *d, uint32_t pos);
 bool ds4_dflash_draft_settle(ds4_dflash_draft *d);
 bool ds4_dflash_draft_pass(ds4_dflash_draft *d, const ds4_dflash_target *target, int first_token,
                            uint32_t pos, uint32_t n, float *topv, int32_t *topi, float *sel);
+bool ds4_dspark_draft_pass(ds4_dflash_draft *d, const ds4_dflash_target *target, int first_token,
+                           uint32_t pos, uint32_t n_draft, float conf_min, uint32_t min_len,
+                           int *out_tokens, uint32_t *out_n);
 void ds4_dflash_draft_select(const ds4_dflash_draft *d, int first_token, uint32_t positions,
                              const float *topv, const int32_t *topi, const float *sel,
                              int *out, float *conf);
@@ -944,6 +971,11 @@ typedef struct {
     ds4_tensor *engram_lookup_norm;
     ds4_tensor *engram_pre_gamma;
     ds4_tensor *engram_hc_scale;
+    ds4_tensor *attn_qkv;
+    ds4_tensor *attn_residual;
+    ds4_tensor *ffn_residual;
+    ds4_tensor *ffn_exp_norm;
+    ds4_tensor *ffn_shexp_norm;
 } ds4_layer_weights;
 
 #define DS41_DSPARK_TARGETS 3u
@@ -1019,7 +1051,7 @@ typedef enum {
 } ds4_batch_logits;
 
 typedef struct ds4_batch_paths {
-    bool ds41, glm53, qwen4, v4_rows, muse_rows, hy4_rows;
+    bool ds41, glm53, qwen4, v4_rows, muse_rows, hy4_rows, ergo_rows;
     ds4_batch_logits decode_logits, prefill_logits;
     uint8_t tp_exec;
     uint32_t indexed_rows;
@@ -1064,6 +1096,8 @@ typedef struct ds4_stage_payload_shape {
 typedef int (*ds4_session_payload_reader)(ds4_session *s, FILE *fp, uint32_t *h, uint64_t remaining,
                                           char *err, size_t errlen);
 
+struct ds4_model_map_span_vec;
+
 typedef struct ds4_family_ops {
     const char *name;
     struct {
@@ -1092,6 +1126,7 @@ typedef struct ds4_family_ops {
         const char *(*display_name)(const ds4_engine *e);
         bool no_cuda_derived_artifacts;
         bool ssd_static_decode_spans;
+        bool disk_token_embd;
         void (*narrow_each)(const ds4_engine *e, void (*fn)(const ds4_tensor *t, void *ud), void *ud);
     } load;
     struct {
@@ -1247,6 +1282,7 @@ typedef struct ds4_family_ops {
         void (*sync_images)(ds4_session *s, const ds4_vision_span *images, size_t image_count);
         int (*device_logits)(ds4_session *s, float *row);
         bool rewinds;
+        bool (*can_rewind_to)(const ds4_session *s, int pos);
         bool (*rewind_state)(ds4_session *s, int pos);
         bool (*drafts_rewind_in_place)(const ds4_session *s);
         int (*prefill_frontier)(ds4_session *s, int start, int end);
@@ -1327,6 +1363,11 @@ typedef struct ds4_family_ops {
         bool (*open)(ds4_engine *e, const ds4_engine_options *opt, bool tp_shard);
         uint32_t (*own_shard)(const ds4_engine *e, const ds4_engine_options *opt,
                               uint32_t planned_rank, uint32_t *rank);
+        bool (*shard_spans)(const ds4_weights *w, const ds4_model *m, int rank, uint32_t world,
+                            struct ds4_model_map_span_vec *spans);
+        uint64_t (*packed_bytes)(const ds4_engine *e, int rank, uint32_t world);
+        bool (*pack)(ds4_engine *e, int rank, uint32_t world);
+        void (*free_pack)(ds4_engine *e);
         int (*prepare)(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errlen);
         int (*bind)(ds4_engine *e, struct ds4_tp *tp, char *splits, size_t splits_cap,
                     char *err, size_t errlen);
@@ -1432,7 +1473,7 @@ typedef struct {
     bool isolate;
 } ds4_model_map_span;
 
-typedef struct {
+typedef struct ds4_model_map_span_vec {
     ds4_model_map_span *v;
     uint32_t len;
     uint32_t cap;
@@ -3014,6 +3055,9 @@ struct ds4_vocab {
     ds4_marker_list markers;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
+    int ergo_added_count;
+    int ergo_byte_id[256];
+    int ergo_added_start[256];
 };
 
 void vocab_build_marker_list(ds4_vocab *vocab);
@@ -3053,6 +3097,8 @@ typedef struct {
     bool planned_worker;
     uint32_t qwen4_shard_world;
     uint32_t qwen4_shard_rank;
+    uint64_t packed_bytes;
+    void *pack;
 #ifdef DS4_HAS_QWEN4_GPU
     ds4_qwen4_draft_choice qwen4_draft_heads[2];
     uint64_t qwen4_draft_ids_hash;
@@ -3958,6 +4004,7 @@ struct ds4_session {
 #endif
     struct ds4_muse_graph *muse_graph;
     struct ds4_hy4_graph *hy4_graph;
+    struct ds4_ergo_graph *ergo_graph;
     ds4_gpu_graph graph;
     ds4_glm_gpu_graph glm_graph;
     bool glm_graph_ready;
@@ -4073,6 +4120,7 @@ struct ds4_session {
     token_vec checkpoint;
     ds4_vision_identity *checkpoint_images;
     size_t checkpoint_image_count;
+    int test_rewind_floor;
     const ds4_vision_span *sync_images;
     size_t sync_image_count;
     ds4_vision_replay_fn vision_replay;
@@ -4413,12 +4461,15 @@ bool ds4_model_is_qwen4(void);
 bool ds4_model_is_muse(void);
 bool ds4_muse_layer_is_sliding(uint32_t il);
 void ds4_muse_set_vocab_slice(ds4_session *s, bool on);
+void ds4_ergo_set_vocab_slice(ds4_session *s, bool on);
 extern int g_tp_dense_phase_prefill;
 __attribute__((unused)) void ds4_tp_dense_split(uint32_t rank, uint32_t world,
                                                        uint32_t units, uint32_t align,
                                                       uint32_t *first, uint32_t *count);
 void ds4_tp_dense_split_every_rank(uint32_t rank, uint32_t world, uint32_t units, uint32_t align,
                                    uint32_t *first, uint32_t *count);
+void ds4_tp_dense_split_by_shares(uint32_t rank, uint32_t world, uint32_t units, uint32_t align,
+                                  uint32_t *first, uint32_t *count);
 bool ds4_tp_decode_heads(uint32_t rank, uint32_t world, uint32_t *head0, uint32_t *n_heads);
 bool ds4_tp_decode_experts(uint32_t rank, uint32_t world, uint32_t *first, uint32_t *count);
 void ds4_tp_expert_range(uint32_t rank, uint32_t world, uint32_t n_expert,
@@ -5731,6 +5782,10 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill(
         uint32_t    prefill_chunk);
 #endif
 void token_vec_push(token_vec *tv, int token);
+void token_vec_push_off(token_vec *tv, int token, uint64_t start, uint64_t end);
+bool table_get(const str_i32_table *t, const char *ptr, uint64_t len, int *value);
+int utf8_len_from_first_byte(uint8_t c);
+int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b);
 void token_vec_free(token_vec *tv);
 void ds4_tokens_push(ds4_tokens *tv, int token);
 void ds4_tokens_free(ds4_tokens *tv);
@@ -6487,6 +6542,8 @@ extern const ds4_family_ops ds4_family_qwen4;
 extern const ds4_family_ops ds4_family_qwen35;
 extern const ds4_family_ops ds4_family_muse;
 extern const ds4_family_ops ds4_family_hy4;
+extern const ds4_family_ops ds4_family_ergo;
+bool ds4_model_is_ergo(void);
 
 static inline float f16_to_f32(uint16_t h) {
 #if defined(__ARM_NEON)

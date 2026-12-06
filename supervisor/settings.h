@@ -23,6 +23,7 @@ bool register_model(const char *id, const char *path, const char *settings);
 bool setting_is_off(const char *v);
 void setting_value(const char *body, const setting_def *d, char *out, size_t cap);
 char *support_beside(const char *model_path);
+char *dspark_beside(const char *model_path, const char *arch);
 char *dflash_beside(const char *model_path, const char *arch);
 bool blend_mode_ok(const char *v);
 bool blend_entry_p(const reg_entry *e);

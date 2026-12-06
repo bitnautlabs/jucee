@@ -614,7 +614,13 @@ tensor world's leader, and through `ds4_spec_dflash_pipeline_cycle` on a pipelin
 `kernel_dflash_attn_out_fast` (`DS4_DFLASH_ATTN_OUT_FAST`, default on) tiles `exp(score - max)` cooperatively across
 the head-dim threads and steps ring slots without per-key modulo divides (0-ULP bit-exact), and
 `kernel_dflash_topk_split` + `kernel_dflash_topk_merge` (`DS4_DFLASH_TOPK_FAST`, default on for `n >= 4096`) split
-vocabulary top-k across 32 threadgroups per row (0-ULP bit-exact including index ties).
+vocabulary top-k across 32 threadgroups per row (0-ULP bit-exact including index ties). For `head_dim` 64 and 128,
+`ds4_dflash_draft_pass` (Muse Spark, GLM-5.3) and `ds4_dspark_draft_pass` (Ergo) use fused GQA-grouped Split-K
+FlashDecoding (`ds4_gpu_dflash_attention_flash_tensor`, `DS4_DFLASH_ATTN_FLASH`, default on): `kernel_dflash_attn_flash_part`
+and `kernel_dflash_attn_flash_reduce` drop the materialized scores buffer and share each KV ring tile across all GQA
+query heads and block rows, while wide-window DSpark (`dw->is_dspark`) stores its KV ring head-major in BF16 via
+`ds4_gpu_dflash_store_kv_bf16_tensor` (`DS4_DFLASH_KV_BF16`, default on) and dispatches `kernel_dflash_attn_flash_nax_part`
+(`DS4_DFLASH_ATTN_NAX`, default on) on M5 tensor units when `rows * gqa >= 16`.
 
 Head-major `D=64` unmasked causal decode and multi-row verify attention (`core_attention_head_major` in
 `ds4_core_attention.m`, for `pos0 >= 4096`) runs `kernel_core_attn_decode_nax_d64_t{1..4}` +
@@ -2018,7 +2024,13 @@ What phases 1 and 2 found (2026-10-18):
   over our separate gate and up tensors, with the engine's SwiGLU on the
   float accumulators in place of dev2's half-precision one, so the bits stay
   the engine's. Then Qwen3.8's MXFP4 down rows, with a loader of dev2's kind
-  (MxQ) over our 17-byte blocks.
+  (MxQ) over our 17-byte blocks. Amazon Ergo (Q2 `IQ2_XXS`/`Q2_K` and `MXFP4`
+  with `bfloat` ReLU² `up` and `down`, `kernel_core_moe_routed_up_relu2_*` /
+  `kernel_core_moe_routed_down_bf16_*`, switched via `DS4_CORE_MOE_RELU2_NAX_MODE`)
+  and `half` SwiGLU `IQ2_XXS`/`Q2_K` callers (DeepSeek V4.1 Q2 and Muse Spark,
+  `kernel_core_moe_routed_mid_{iq2,q2k}_*_all` / `kernel_core_moe_routed_down_{iq2,q2k}_*`,
+  switched via `DS4_CORE_MOE_ROUTED_IQ2`) share the same `core_moe_routed.metal`
+  tile loaders (`IQ2QT`, `Q2KQT`, `MxQT<DT>`).
 - The bench behind those figures read its outputs back between timed
   passes, so the pass after each read ran on an idle GPU: an A/A on the M5
   Ultra read -10.8% at 4K tokens, twice. Re-measured with the read-back
@@ -2431,3 +2443,8 @@ embeddings. V4.1, Qwen3.8 and Muse Spark do not use this entry point.
   skips the argmax/probability scan when a GPU confidence-stop flag is set. Callers: DeepSeek V4.1 DFly2
   (`ds41_dfly_draft`). Verified with poisoned buffers bit for bit against `kernel_core_argmax_prob` in
   `tests/test_deepseek41_metal --dfly2`.
+- `kernel_core_f32_to_bf16_rne` (`core_cpy.metal`, `ds4_gpu_tensor_copy_f32_bf16_rne` in `ds4_core_elementwise.m`)
+  and `kernel_add2_bf16_f32` (`core_bin.metal`, `ds4_gpu_add_bf16_tensor` in `ds4_core_elementwise.m`): round F32
+  partials to BF16 ties-to-even (matching `tp_f32_to_bf16_rne` in `ds4_tp.c` for N>=3 mesh reduction) and sum two BF16
+  buffers directly into F32 without an unpack buffer. Callers: Amazon Ergo TP prefill big gates
+  (`DS4_ERGO_TP_BIG_GATE_BF16`). Verified bit for bit with poisoned buffers in `tests/test_core_bf16_copy`.

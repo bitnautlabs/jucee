@@ -1,6 +1,7 @@
 #include "../ds4_tp.c"
 #include "core/ds4_core_rows_follow.h"
 #include <assert.h>
+#include <sys/wait.h>
 #include "tp_select_world.h"
 
 #ifdef DS4_TP_HAVE_VERBS
@@ -767,6 +768,359 @@ static void check_cable0_status(void) {
     fake_open_fail_pd = false;
     puts("RDMA cable 0 status frame emitted on open (with/without peer addr) and omitted on queue setup failure: PASS");
 }
+
+static struct ibv_mr fake_ergo_mr = {.lkey = 1, .rkey = 1};
+
+static struct ibv_mr *fake_ergo_reg_mr(struct ibv_pd *pd, void *addr, size_t len, int access) {
+    (void)pd; (void)addr; (void)len; (void)access;
+    return &fake_ergo_mr;
+}
+
+static int fake_ergo_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask) {
+    (void)qp; (void)attr; (void)mask;
+    return 0;
+}
+
+static void *echo_rdma_handshake(void *arg) {
+    int fd = *(int *)arg;
+    uint32_t type = 0, bytes = 0;
+    while (tp_read_frame_header(fd, &type, &bytes)) {
+        uint8_t buf[256];
+        assert(bytes <= sizeof(buf));
+        if (bytes > 0) assert(tp_read_full(fd, buf, bytes));
+        assert(tp_send_frame(fd, type, bytes ? buf : NULL, bytes));
+    }
+    return NULL;
+}
+
+static void check_ergo_dual_ffn_rdma(void) {
+    const uint64_t bytes = 1024u * 1024u;
+    uint8_t *out = malloc(bytes);
+    assert(out);
+    for (uint64_t i = 0; i < bytes; i++) out[i] = (uint8_t)(i * 29u + (i >> 7));
+
+    int hs_fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, hs_fd) == 0);
+    pthread_t hs_thread;
+    assert(pthread_create(&hs_thread, NULL, echo_rdma_handshake, &hs_fd[1]) == 0);
+
+    setenv("DS4_TP_DISABLE_RDMA_WARMUP", "1", 1);
+    struct ibv_qp hs_qp = {.qp_num = 7};
+    ds4_tp hs_tp = {0};
+    hs_tp.control_fd = hs_fd[0];
+    hs_tp.vec_bytes = 8192u * sizeof(float);
+    hs_tp.ffn_bytes = 2u * 8192u * sizeof(float);
+    hs_tp.slab = out;
+    hs_tp.slab_bytes = bytes;
+    hs_tp.rdma.qp = &hs_qp;
+    hs_tp.rdma.port.active_mtu = IBV_MTU_4096;
+    hs_tp.rdma.port.link_layer = IBV_LINK_LAYER_THUNDERBOLT;
+    hs_tp.rdma.api.reg_mr = fake_ergo_reg_mr;
+    hs_tp.rdma.api.modify_qp = fake_ergo_modify_qp;
+    char err[256] = "";
+    assert(tp_rdma_register_and_exchange(&hs_tp, &hs_tp.rdma, err, sizeof(err)) == 1);
+
+    hs_tp.ffn_bytes = 4u * DS4_TP_RDMA_MAX_MSG + 4u;
+    err[0] = '\0';
+    assert(tp_rdma_register_and_exchange(&hs_tp, &hs_tp.rdma, err, sizeof(err)) == 0);
+    assert(strstr(err, "exceeds four times") != NULL);
+    unsetenv("DS4_TP_DISABLE_RDMA_WARMUP");
+
+    shutdown(hs_fd[0], SHUT_RDWR);
+    assert(pthread_join(hs_thread, NULL) == 0);
+    close(hs_fd[0]);
+    close(hs_fd[1]);
+
+    fake_rdma f = {.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+    struct ibv_context ctx = {.ops = {.post_recv = fake_recv, .post_send = fake_send, .poll_cq = fake_poll}};
+    struct ibv_qp qp = {.context = &ctx, .qp_context = &f};
+    struct ibv_cq cq = {.context = &ctx, .cq_context = &f};
+    ds4_tp tp = {
+        .n_layer = 4, .n_slots = 12, .vec_bytes = 8192u * sizeof(float),
+        .ffn_bytes = 2u * 8192u * sizeof(float), .gate_timeout_ms = 1000,
+        .gates_per_token = 12, .gate_slot_step = 1,
+    };
+    tp_slab_layout(&tp);
+    tp.slab = calloc(1, tp.slab_bytes);
+    assert(tp.slab);
+    tp.rdma.qp = &qp; tp.rdma.cq = &cq; tp.rdma.mr = &fake_ergo_mr;
+    tp.rdma.recv_depth = tp.rdma.send_depth = 1024;
+    assert(pthread_mutex_init(&tp.rdma.post_lock, NULL) == 0);
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    tp.control_fd = tp.data_fd = fd[0];
+    assert(tp_socket_set_gate_timeout(fd[0], 1000));
+    pthread_t echo;
+    assert(pthread_create(&echo, NULL, echo_barriers, &fd[1]) == 0);
+
+    const uint32_t gate_msgs[2] = { 262144u, DS4_TP_RDMA_MAX_MSG };
+    for (unsigned m = 0; m < 2; m++) {
+        tp.gate_msg = gate_msgs[m];
+        tp.rdma.recv_done = tp.rdma.last_gate_seq = 0;
+        f = (fake_rdma){.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+        assert(tp_rdma_gate_exchange(&tp, 0, DS4_TP_GATE_ATTN, 1));
+        assert(tp_rdma_gate_exchange(&tp, 0, DS4_TP_GATE_FFN, 2));
+        if (m == 0) {
+            assert(f.ns == 2u && f.send_len[0] == 32768u && f.send_len[1] == 65536u);
+        } else {
+            assert(f.ns == 6u);
+            for (unsigned i = 0; i < 6u; i++) assert(f.send_len[i] == DS4_TP_RDMA_MAX_MSG);
+        }
+        assert(tp_rdma_drain_decode_window(&tp));
+        assert(f.ns == f.nr && f.dr == f.nr && f.ds == f.ns);
+        for (unsigned i = 0; i < f.ns; i++) assert(f.send_len[i] == f.recv[i].byte_len);
+    }
+
+    tp.gate_msg = 262144u;
+    const uint32_t slots[2] = { DS4_TP_GATE_ATTN, DS4_TP_GATE_FFN };
+    const uint32_t rows_list[2] = { 4u, 8u };
+    for (unsigned r = 0; r < 2; r++) {
+        const uint32_t rows = rows_list[r];
+        f = (fake_rdma){.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+        assert(tp_batch_block_begin_rdma(&tp, rows, slots, 2, DS4_TP_BLOCK_WHOLE_ROWS));
+        assert(tp_rdma_block_gate_exchange_rows(&tp, DS4_TP_GATE_ATTN, 0, rows));
+        assert(tp_rdma_block_gate_exchange_rows(&tp, DS4_TP_GATE_FFN, 0, rows));
+        assert(ds4_tp_batch_block_end(&tp));
+        const unsigned expect_msgs = rows == 4u ? 2u : (1u + 4u * rows);
+        assert(f.nr == expect_msgs && f.ns == expect_msgs && f.dr == expect_msgs && f.ds == expect_msgs);
+    }
+
+    shutdown(fd[0], SHUT_RDWR);
+    assert(pthread_join(echo, NULL) == 0);
+    close(fd[0]); close(fd[1]);
+    pthread_mutex_destroy(&tp.rdma.post_lock);
+    free(tp.rdma.block_slots);
+    free(tp.rdma.win_sge); free(tp.rdma.win_rwr); free(tp.rdma.win_swr);
+    free(tp.slab);
+    free(out);
+    puts("Ergo 65536-byte dual-FFN RDMA handshake, 1- and 4-message decode/drain, and verify blocks (rows 4, 8): PASS");
+}
+
+static void *echo_batch_headers_and_barriers(void *arg) {
+    int fd = *(int *)arg;
+    uint8_t b0;
+    while (read(fd, &b0, 1) == 1) {
+        if (b0 == (uint8_t)(DS4_TP_BATCH_MAGIC & 0xffu)) {
+            ds4_tp_gate_header h;
+            uint8_t *p = (uint8_t *)&h;
+            p[0] = b0;
+            echo_read(fd, p + 1, sizeof(h) - 1);
+            assert(h.magic == DS4_TP_BATCH_MAGIC);
+            assert(write(fd, &h, sizeof(h)) == (ssize_t)sizeof(h));
+            continue;
+        }
+        assert(write(fd, &b0, 1) == 1);
+        if (b0 == 0xD1u) {
+            uint32_t epoch = 0;
+            echo_read(fd, &epoch, sizeof(epoch));
+            assert(write(fd, &epoch, sizeof(epoch)) == (ssize_t)sizeof(epoch));
+        } else if (b0 == 0xB5u) {
+            uint32_t shape[6];
+            echo_read(fd, shape, sizeof(shape));
+            shape[4] += atomic_load(&verify_msgs_skew);
+            assert(write(fd, shape, sizeof(shape)) == (ssize_t)sizeof(shape));
+        }
+    }
+    return NULL;
+}
+
+static void check_slot_rows_and_unblocked_warning(void) {
+    const uint64_t bytes = 1024u * 1024u;
+    uint8_t *out = malloc(bytes);
+    assert(out);
+    for (uint64_t i = 0; i < bytes; i++) out[i] = (uint8_t)(i * 19u + (i >> 5));
+
+    fake_rdma f = {.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+    struct ibv_context ctx = {.ops = {.post_recv = fake_recv, .post_send = fake_send, .poll_cq = fake_poll}};
+    struct ibv_qp qp = {.context = &ctx, .qp_context = &f};
+    struct ibv_cq cq = {.context = &ctx, .cq_context = &f};
+    ds4_tp tp = {
+        .n_layer = 20, .n_slots = 60, .vec_bytes = 3072u * sizeof(float),
+        .ffn_bytes = 13824u, .gate_timeout_ms = 1000,
+        .gates_per_token = 60, .gate_slot_step = 1, .world = 2, .rdma_active = true, .gate_msg = 262144u,
+    };
+    tp_slab_layout(&tp);
+    tp.slab = calloc(1, tp.slab_bytes);
+    assert(tp.slab);
+    tp.rdma.qp = &qp; tp.rdma.cq = &cq; tp.rdma.mr = &fake_ergo_mr;
+    tp.rdma.recv_depth = tp.rdma.send_depth = 1024;
+    assert(pthread_mutex_init(&tp.rdma.post_lock, NULL) == 0);
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    tp.control_fd = tp.data_fd = fd[0];
+    assert(tp_socket_set_gate_timeout(fd[0], 1000));
+    pthread_t echo;
+    assert(pthread_create(&echo, NULL, echo_batch_headers_and_barriers, &fd[1]) == 0);
+
+    const uint32_t hy4_slots[4] = {
+        0u * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_SELECT,
+        1u * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_FFN,
+        1u * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_SELECT,
+        2u * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_FFN,
+    };
+    const uint32_t hy4_rows[4] = { 5u, 8u, 5u, 8u };
+    const uint32_t bad_zero[4] = { 0u, 8u, 5u, 8u };
+    const uint32_t bad_high[4] = { 5u, DS4_TP_BATCH_MAX_ROWS + 1u, 5u, 8u };
+    assert(!ds4_tp_batch_block_begin_slot_rows(&tp, 8u, hy4_slots, bad_zero, 4u, DS4_TP_BLOCK_WHOLE_ROWS));
+    atomic_store(&tp.failed, false);
+    assert(!ds4_tp_batch_block_begin_slot_rows(&tp, 8u, hy4_slots, bad_high, 4u, DS4_TP_BLOCK_WHOLE_ROWS));
+    atomic_store(&tp.failed, false);
+
+    f = (fake_rdma){.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+    assert(ds4_tp_batch_block_begin_slot_rows(&tp, 8u, hy4_slots, hy4_rows, 4u, DS4_TP_BLOCK_WHOLE_ROWS));
+    assert(!tp_rdma_block_gate_exchange_rows(&tp, hy4_slots[0], 0u, 8u));
+    assert(!tp_rdma_block_gate_exchange_rows(&tp, hy4_slots[0], 0u, 4u));
+    assert(f.ns == 0u);
+    for (uint32_t i = 0; i < 4u; i++)
+        assert(tp_rdma_block_gate_exchange_rows(&tp, hy4_slots[i], 0u, hy4_rows[i]));
+    assert(ds4_tp_batch_block_end(&tp));
+    assert(f.ns == 4u && f.nr == 4u && f.ds == 4u && f.dr == 4u);
+    assert(f.send_len[0] == 5u * 12288u && f.recv[0].byte_len == 5u * 12288u);
+    assert(f.send_len[1] == 8u * 13824u && f.recv[1].byte_len == 8u * 13824u);
+    assert(f.send_len[2] == 5u * 12288u && f.recv[2].byte_len == 5u * 12288u);
+    assert(f.send_len[3] == 8u * 13824u && f.recv[3].byte_len == 8u * 13824u);
+
+    atomic_store(&verify_msgs_skew, 1u);
+    assert(!ds4_tp_batch_block_begin_slot_rows(&tp, 8u, hy4_slots, hy4_rows, 4u, DS4_TP_BLOCK_WHOLE_ROWS));
+    assert(!tp.rdma.block_active);
+    atomic_store(&tp.failed, false);
+    atomic_store(&verify_msgs_skew, 0u);
+
+    fake_rdma mf0 = {.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+    fake_rdma mf1 = {.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+    struct ibv_qp mqp0 = {.context = &ctx, .qp_context = &mf0}, mqp1 = {.context = &ctx, .qp_context = &mf1};
+    struct ibv_cq mcq0 = {.context = &ctx, .cq_context = &mf0}, mcq1 = {.context = &ctx, .cq_context = &mf1};
+    int mfd0[2], mfd1[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, mfd0) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, mfd1) == 0);
+    pthread_t mecho0, mecho1;
+    assert(pthread_create(&mecho0, NULL, echo_batch_headers_and_barriers, &mfd0[1]) == 0);
+    assert(pthread_create(&mecho1, NULL, echo_batch_headers_and_barriers, &mfd1[1]) == 0);
+    ds4_tp mesh = {
+        .n_layer = 20, .n_slots = 60, .vec_bytes = 3072u * sizeof(float), .ffn_bytes = 13824u,
+        .gate_timeout_ms = 1000, .world = 3, .rank = 1, .self_rank = 1, .peer_rank = 0,
+        .mesh = true, .rdma_active = true, .gate_msg = 262144u, .slab = tp.slab, .slab_bytes = tp.slab_bytes,
+        .control_fd = mfd0[0], .data_fd = mfd0[0],
+    };
+    ds4_tp link1 = mesh;
+    link1.mesh = false;
+    link1.peer_rank = 2;
+    link1.control_fd = link1.data_fd = mfd1[0];
+    tp_slab_layout(&mesh);
+    tp_slab_layout(&link1);
+    mesh.rdma.qp = &mqp0; mesh.rdma.cq = &mcq0; mesh.rdma.mr = &fake_ergo_mr;
+    mesh.rdma.recv_depth = mesh.rdma.send_depth = 1024;
+    link1.rdma.qp = &mqp1; link1.rdma.cq = &mcq1; link1.rdma.mr = &fake_ergo_mr;
+    link1.rdma.recv_depth = link1.rdma.send_depth = 1024;
+    assert(pthread_mutex_init(&mesh.rdma.post_lock, NULL) == 0);
+    assert(pthread_mutex_init(&link1.rdma.post_lock, NULL) == 0);
+    mesh.mesh_link[2] = &link1;
+    assert(ds4_tp_batch_block_begin_slot_rows(&mesh, 8u, hy4_slots, hy4_rows, 4u, DS4_TP_BLOCK_WHOLE_ROWS));
+    assert(mesh.rdma.block_layers == 4u && link1.rdma.block_layers == 2u);
+    assert(!tp_rdma_link_batch_send_rows(&mesh, hy4_slots[0], 8u));
+    for (uint32_t i = 0; i < 4u; i++) {
+        assert(tp_rdma_link_batch_send_rows(&mesh, hy4_slots[i], hy4_rows[i]));
+        assert(tp_rdma_link_batch_wait_rows(&mesh, hy4_slots[i], hy4_rows[i]));
+    }
+    assert(!tp_rdma_link_batch_send_rows(&link1, hy4_slots[1], 5u));
+    assert(tp_rdma_link_batch_send_rows(&link1, hy4_slots[1], 8u));
+    assert(tp_rdma_link_batch_wait_rows(&link1, hy4_slots[1], 8u));
+    assert(tp_rdma_link_batch_send_rows(&link1, hy4_slots[3], 8u));
+    assert(tp_rdma_link_batch_wait_rows(&link1, hy4_slots[3], 8u));
+    assert(ds4_tp_batch_block_end(&mesh));
+    assert(mf0.ns == 4u && mf0.send_len[0] == 5u * 12288u && mf0.send_len[1] == 8u * 13824u);
+    assert(mf1.ns == 2u && mf1.send_len[0] == 8u * 13824u && mf1.send_len[1] == 8u * 13824u);
+    shutdown(mfd0[0], SHUT_RDWR); shutdown(mfd1[0], SHUT_RDWR);
+    assert(pthread_join(mecho0, NULL) == 0 && pthread_join(mecho1, NULL) == 0);
+    close(mfd0[0]); close(mfd0[1]); close(mfd1[0]); close(mfd1[1]);
+    pthread_mutex_destroy(&mesh.rdma.post_lock);
+    pthread_mutex_destroy(&link1.rdma.post_lock);
+    free(mesh.rdma.block_slots); free(mesh.rdma.block_slot_rows);
+    free(mesh.rdma.win_sge); free(mesh.rdma.win_rwr); free(mesh.rdma.win_swr);
+    free(link1.rdma.block_slots); free(link1.rdma.block_slot_rows);
+    free(link1.rdma.win_sge); free(link1.rdma.win_rwr); free(link1.rdma.win_swr);
+
+    int errp[2];
+    assert(pipe(errp) == 0);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(errp[0]);
+        assert(dup2(errp[1], STDERR_FILENO) >= 0);
+        close(errp[1]);
+        unsetenv("DS4_TP_DISABLE_VERIFY_WINDOW");
+        int cfd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, cfd) == 0);
+        pthread_t cecho;
+        assert(pthread_create(&cecho, NULL, echo_batch_headers_and_barriers, &cfd[1]) == 0);
+        fake_rdma cf = {.expected = out, .expected_bytes = bytes, .poll_batch = 1, .keep_counts = true};
+        struct ibv_qp cqp = {.context = &ctx, .qp_context = &cf};
+        struct ibv_cq ccq = {.context = &ctx, .cq_context = &cf};
+        ds4_tp ctp = {
+            .n_layer = 20, .n_slots = 60, .vec_bytes = 3072u * sizeof(float), .ffn_bytes = 13824u,
+            .gate_timeout_ms = 1000, .gates_per_token = 1u, .gate_slot_step = 1u,
+            .world = 2, .rdma_active = true, .gate_msg = 262144u,
+            .slab = tp.slab, .slab_bytes = tp.slab_bytes, .control_fd = cfd[0], .data_fd = cfd[0],
+        };
+        const uint32_t nextn_slot = 18u * DS4_TP_GATES_PER_LAYER + DS4_TP_GATE_FFN;
+        ctp.gate_slot_mask[hy4_slots[1] / 64u] = UINT64_C(1) << (hy4_slots[1] % 64u);
+        tp_slab_layout(&ctp);
+        ctp.rdma.qp = &cqp; ctp.rdma.cq = &ccq; ctp.rdma.mr = &fake_ergo_mr;
+        ctp.rdma.recv_depth = ctp.rdma.send_depth = 1024;
+        assert(pthread_mutex_init(&ctp.rdma.post_lock, NULL) == 0);
+        assert(ds4_tp_batch_gate_exchange_rows(&ctp, hy4_slots[1], 0u, 1u, 1u));
+        assert(ds4_tp_batch_gate_exchange_rows(&ctp, nextn_slot, 0u, 2u, 2u));
+        fprintf(stderr, "MARK_AFTER_EXEMPT\n");
+        fflush(stderr);
+        assert(ds4_tp_batch_gate_exchange_rows(&ctp, hy4_slots[1], 0u, 2u, 3u));
+        fflush(stderr);
+        shutdown(cfd[0], SHUT_RDWR);
+        assert(pthread_join(cecho, NULL) == 0);
+        _exit(0);
+    }
+    close(errp[1]);
+    char ebuf[4096];
+    size_t egot = 0;
+    for (;;) {
+        const ssize_t n = read(errp[0], ebuf + egot, sizeof(ebuf) - 1u - egot);
+        if (n <= 0) break;
+        egot += (size_t)n;
+    }
+    close(errp[0]);
+    ebuf[egot] = '\0';
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    char *mark = strstr(ebuf, "MARK_AFTER_EXEMPT");
+    assert(mark != NULL);
+    *mark = '\0';
+    assert(strstr(ebuf, "without an armed verify window") == NULL);
+    assert(strstr(mark + 1, "without an armed verify window") != NULL);
+
+    ds4_tp sched = { .n_slots = 150u };
+    assert(tp_slot_in_decode_schedule(&sched, 0u) && tp_slot_in_decode_schedule(&sched, 149u) &&
+           !tp_slot_in_decode_schedule(&sched, 150u));
+    sched.gate_slot_start = 4u;
+    sched.gate_slot_step = 3u;
+    sched.gates_per_token = 44u;
+    assert(!tp_slot_in_decode_schedule(&sched, 1u) && tp_slot_in_decode_schedule(&sched, 4u) &&
+           !tp_slot_in_decode_schedule(&sched, 5u) && tp_slot_in_decode_schedule(&sched, 133u) &&
+           !tp_slot_in_decode_schedule(&sched, 136u));
+    sched.gate_slot_step = 0u;
+    assert(tp_slot_in_decode_schedule(&sched, 4u) && !tp_slot_in_decode_schedule(&sched, 7u));
+    sched.gate_slot_mask[145u / 64u] = UINT64_C(1) << (144u % 64u);
+    assert(tp_slot_in_decode_schedule(&sched, 144u) && !tp_slot_in_decode_schedule(&sched, 145u) &&
+           !tp_slot_in_decode_schedule(&sched, 4u));
+
+    shutdown(fd[0], SHUT_RDWR);
+    assert(pthread_join(echo, NULL) == 0);
+    close(fd[0]); close(fd[1]);
+    pthread_mutex_destroy(&tp.rdma.post_lock);
+    free(tp.rdma.block_slots); free(tp.rdma.block_slot_rows);
+    free(tp.rdma.win_sge); free(tp.rdma.win_rwr); free(tp.rdma.win_swr);
+    free(tp.slab);
+    free(out);
+    puts("RDMA per-slot row counts (N=2 and N=3 mesh SELECT/FFN) and 1-row vs multi-row unblocked warning: PASS");
+}
 #endif
 
 int main(void) {
@@ -777,6 +1131,8 @@ int main(void) {
     check_rdma();
     check_select_on_schedule();
     check_cable0_status();
+    check_ergo_dual_ffn_rdma();
+    check_slot_rows_and_unblocked_warning();
 #else
     puts("SKIP: RDMA completion tests require verbs headers");
 #endif

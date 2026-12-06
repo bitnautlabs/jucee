@@ -9,24 +9,26 @@ broke unseen four times (4a68950, 0e53a44, 066e554, a2c4476). One prompt of
 11-12.5k tokens (tests/long_path_gate_prompt.txt) reaches them, in two
 launches a model:
 
-  the speculative prefill off: the whole prompt goes through the target, and
-      the request's record must say so (`prompt.raw` = `prompt.evaluated`, from
-      the answer's `timings`, asked for with `X-Jucee-Timings: 1`); a chat
-      request answers HTTP 200 with content or reasoning, and the score of the
-      model's stored continuation is read beside the leading machine alone's,
-      made the same way, and the model's anchor. It is not a quality budget:
-      64 tokens of one prompt move ~12% with the prompt's first line alone, so
-      it fails only a score more than 25% from either, which is a broken long
-      path (the halves' wrong rows read 1.075 against 0.581). Quality is
-      CONTRIBUTING.md's budget, read on each family's large official set. On the
-      pair the same launch then
-      sends a conversation, another conversation, and the first one's
-      follow-up: the follow-up must prefill only its new turn, its checkpoint
-      restored from the memory cache on every rank or still held in its own
-      session (a launch with two sessions keeps it there), read from the
-      record's `prompt.cached` and `prompt.evaluated`, and decode at 15 t/s or
-      more by its record's `decode.tps` (a rewind past a stop token once
-      rebuilt the whole context inside the decode: 32 tokens in 8 s). Every
+  the speculative prefill off: the whole prompt goes through the target with
+      `prompt_cache: false` (so cold KV checkpoints never split the prompt across
+      ranks or truncate `engine.tp.gates`), and the request's record must say so
+      (`prompt.raw` = `prompt.evaluated`, from the answer's `timings`, asked for
+      with `X-Jucee-Timings: 1`); a chat request answers HTTP 200 with content or
+      reasoning, and the score of the model's stored continuation is read beside
+      the leading machine alone's, made the same way, and the model's anchor. It
+      is not a quality budget: 64 tokens of one prompt move ~12% with the
+      prompt's first line alone, so it fails only a score more than 25% from
+      either, which is a broken long path (the halves' wrong rows read 1.075
+      against 0.581). Quality is CONTRIBUTING.md's budget, read on each family's
+      large official set. On the pair the same launch then sends a conversation,
+      another conversation, and the first one's follow-up (with prompt caching
+      on): the follow-up must prefill only its new turn, its checkpoint restored
+      from the memory cache on every rank or still held in its own session (a
+      launch with two sessions keeps it there), read from the record's
+      `prompt.cached` and `prompt.evaluated`, decode above its baseline-relative
+      floor (half of conversation A's rate, clamped to 5..15 t/s) by its record's
+      `decode.tps`, and log no speculative rewind rebuild (a rewind past a stop
+      token once rebuilt the whole context inside the decode: 32 tokens in 8 s). Every
       rank of the pair reports its gate waits for the long prompt
       (`/state`'s `engine.tp.gates`, from each machine's own supervisor): a rank's
       longest wait past a quarter of a gate's bound fails, and so does one
@@ -190,12 +192,71 @@ def peer_by_node(node):
     return ("127.0.0.1" if row.get("self") else ((row.get("route") or {}).get("addr") or row.get("host"))), row
 
 
-COPREFILL_ARCHES = ("deepseek41", "qwen4exp", "glm5-next", "muse-spark", "hy_v4_flash", "hy4")
+COPREFILL_ARCHES = ("deepseek41", "qwen4exp", "glm5-next", "muse-spark", "hy_v4_flash", "hy4", "ergo")
 COPREFILL_DROP_LINES = ("no co-prefill helper", "co-prefill helper dropped", "run lost its co-prefill helper")
 COPREFILL_CHUNKS = re.compile(
     r"ds4: co-prefill: (\d+) chunks of up to (\d+) rows in ([\d.]+) ms: the helper ([\d.]+) ms a chunk on layers "
     r"(0:\d+), this machine ([\d.]+) ms a chunk on layers (\d+:\d+)"
 )
+SPEC_REWIND_REBUILD_PHRASE = "rewinding a speculative block"
+PAIR_TP_FAILURE_LINES = (
+    "without an armed verify window",
+    "TP gate exchange failed",
+    "striped big gate window barrier failed",
+    "the barrier with the peer failed",
+    "the tensor-parallel world failed",
+    SPEC_REWIND_REBUILD_PHRASE,
+)
+PAIR_GPU_STALL = re.compile(r"ds4: waited ([\d.]+) ms on '([^']+)' \(command batch\)")
+PAIR_GPU_STALL_MS = 5000.0
+CHECKPOINT_RESTORE = re.compile(
+    r"ds4: tensor checkpoint restored on (\d+) ranks: (\d+) tokens, ([\d.]+) MiB, "
+    r"sent in ([\d.]+) ms, loaded and acknowledged in ([\d.]+) ms"
+)
+CHECKPOINT_RESTORE_MAX_MS = 10000.0
+
+
+def pair_logs_check(failures, what, logs_by_host):
+    for host, lines in logs_by_host.items():
+        seen_tp = set()
+        worst_stall = None
+        for line in lines:
+            for phrase in PAIR_TP_FAILURE_LINES:
+                if phrase in line and phrase not in seen_tp:
+                    seen_tp.add(phrase)
+                    failures.append(f"{what} ({host}): {line.strip()}")
+            m = PAIR_GPU_STALL.search(line)
+            if m:
+                ms = float(m.group(1))
+                if ms > PAIR_GPU_STALL_MS and (worst_stall is None or ms > worst_stall[0]):
+                    worst_stall = (ms, m.group(2))
+            r = CHECKPOINT_RESTORE.search(line)
+            if r:
+                tokens, mib = int(r.group(2)), float(r.group(3))
+                sent, loaded = float(r.group(4)), float(r.group(5))
+                total = sent + loaded
+                print(
+                    f"{what} ({host}): checkpoint restore {tokens} tokens ({mib:.1f} MiB): "
+                    f"sent {sent:.1f} ms, loaded {loaded:.1f} ms",
+                    flush=True,
+                )
+                if total > CHECKPOINT_RESTORE_MAX_MS:
+                    failures.append(
+                        f"{what} ({host}): checkpoint restore took {total:.1f} ms "
+                        f"(sent {sent:.1f} ms, loaded {loaded:.1f} ms), over {CHECKPOINT_RESTORE_MAX_MS:.0f} ms"
+                    )
+        if worst_stall is not None:
+            failures.append(
+                f"{what} ({host}): GPU stalled {worst_stall[0]:.1f} ms on '{worst_stall[1]}' (command batch), "
+                f"over {PAIR_GPU_STALL_MS:.0f} ms"
+            )
+
+
+def rewind_rebuild_check(failures, what, host, lines):
+    for line in lines:
+        if SPEC_REWIND_REBUILD_PHRASE in line:
+            failures.append(f"{what} ({host}): {line.strip()}")
+            return
 
 
 def coprefill_dropped(lines):
@@ -213,6 +274,21 @@ def planner_busy_refusal(plan):
     if not isinstance(plan, dict): return False
     msg = str(plan.get("refusal") or "")
     return "already serving" in msg or "already running" in msg
+
+
+def launch_with_sender(lead, row, body, plan):
+    sender = plan.get("weightsSender") if isinstance(plan, dict) else None
+    if isinstance(sender, dict) and sender.get("id"):
+        shost, srow = peer_by_node(sender.get("id"))
+        if shost and shost != "127.0.0.1":
+            via_port = (srow or {}).get("port") or sender.get("port") or jucee_port()
+            return call("127.0.0.1", "/cluster/launch", {
+                "host": "" if lead == "127.0.0.1" else lead,
+                "port": 0 if lead == "127.0.0.1" else row.get("port", jucee_port()),
+                "viaHost": shost, "viaPort": via_port, **body,
+            })
+    if lead == "127.0.0.1": return call(lead, "/instance", body)
+    return call("127.0.0.1", "/cluster/launch", {"host": lead, "port": row.get("port", jucee_port()), **body})
 
 
 def coprefill_launch(mid):
@@ -233,8 +309,7 @@ def coprefill_launch(mid):
     helper_host, _ = peer_by_node(workers[0].get("node"))
     if not helper_host: helper_host = workers[0].get("host")
     before_lead = log_text(lead).splitlines()
-    if lead == "127.0.0.1": s, d = call(lead, "/instance", body)
-    else: s, d = call("127.0.0.1", "/cluster/launch", {"host": lead, "port": row.get("port", jucee_port()), **body})
+    s, d = launch_with_sender(lead, row, body, plan)
     if s not in (200, 202): return None, f"the launch (helper {helper_layers}) was refused, HTTP {s}: {str(d)[:300]}"
     if wait(lead, SERVING, 1200) not in SERVING: return None, f"the launch (helper {helper_layers}) did not serve"
     if helper_host:
@@ -265,8 +340,7 @@ def pipeline_launch(mid):
     if not lead: return None, f"the plan's leader {plan.get('leader')} is not among this Mac's peers"
     body = {"modelId": mid, **plan["body"]}
     layers = " | ".join([body.get("layers", "?")] + [w.get("layers", "?") for w in body.get("workers", [])])
-    if lead == "127.0.0.1": s, d = call(lead, "/instance", body)
-    else: s, d = call("127.0.0.1", "/cluster/launch", {"host": lead, "port": row.get("port", jucee_port()), **body})
+    s, d = launch_with_sender(lead, row, body, plan)
     if s not in (200, 202): return None, f"the launch ({layers}) was refused, HTTP {s}: {str(d)[:300]}"
     if wait(lead, SERVING, 1200) not in SERVING: return None, f"the launch ({layers}) did not serve"
     return (lead, layers), None
@@ -456,24 +530,28 @@ def gate_waits(host):
 
 
 def gate_waits_check(failures, what, hosts, tokens):
-    ranks, world = {}, None
+    ranks, world, seen = {}, None, {}
     deadline = time.time() + GATE_WAITS_POLL_S
     while True:
         for h in hosts:
             g = gate_waits(h)
-            if g and g.get("tokens") == tokens:
-                ranks[int(g["rank"])] = g
-                world = int(g["world"])
+            if g:
+                seen[h] = g.get("tokens")
+                if g.get("tokens") == tokens:
+                    ranks[int(g["rank"])] = g
+                    world = int(g["world"])
         if world and len(ranks) >= world:
             break
         if time.time() >= deadline:
             break
         time.sleep(0.1)
     if not world:
-        failures.append(f"{what}: no rank reported its gate waits for the prompt"); return
+        detail = f" (expected {tokens} tokens, saw " + ", ".join(f"{h}={t}" for h, t in sorted(seen.items())) + ")" if seen else ""
+        failures.append(f"{what}: no rank reported its gate waits for the prompt{detail}"); return
     missing = [r for r in range(world) if r not in ranks]
     if missing:
-        failures.append(f"{what}: rank {', '.join(map(str, missing))} reported no gate waits for the prompt"); return
+        detail = f" (expected {tokens} tokens, saw " + ", ".join(f"{h}={t}" for h, t in sorted(seen.items())) + ")" if seen else ""
+        failures.append(f"{what}: rank {', '.join(map(str, missing))} reported no gate waits for the prompt{detail}"); return
     shares = {}
     for r in range(world):
         g = ranks[r]
@@ -512,7 +590,8 @@ def drafter_check(failures, what, arch, mode, record, launch):
 
 def chat(leader, mid):
     t0 = time.time()
-    s, d = call(leader, "/v1/chat/completions", body(mid, "200001", max_tokens=64, temperature=0, stream=False),
+    s, d = call(leader, "/v1/chat/completions",
+                body(mid, "200001", max_tokens=64, temperature=0, stream=False, prompt_cache=False),
                 timeout=1800, headers={"X-Jucee-Timings": "1"})
     msg = ((d or {}).get("choices") or [{}])[0].get("message", {}) if isinstance(d, dict) else {}
     record = (d or {}).get("timings") if isinstance(d, dict) else None
@@ -548,12 +627,22 @@ def answered(failures, what, s, text, reasoning, d):
 
 
 FOLLOWUP = "Name one function the code above defines, in one line."
+FOLLOWUP_DECODE_FLOOR_MAX = 15.0
+FOLLOWUP_DECODE_FLOOR_MIN = 5.0
+FOLLOWUP_DECODE_FLOOR_SHARE = 0.5
+
+
+def followup_decode_floor(base_rate):
+    if base_rate is None or float(base_rate) <= 0.0:
+        return FOLLOWUP_DECODE_FLOOR_MAX
+    return max(FOLLOWUP_DECODE_FLOOR_MIN,
+               min(FOLLOWUP_DECODE_FLOOR_MAX, FOLLOWUP_DECODE_FLOOR_SHARE * float(base_rate)))
 
 
 def followup(ask, text, what, failures):
     nonce = "300001"
     a = [{"role": "user", "content": f"Conversation {nonce}-A.\n" + text + QUESTION}]
-    s, reply, thought, _ = ask(a, 256)
+    s, reply, thought, record_a = ask(a, 256)
     if s != 200 or not (reply.strip() or thought.strip()):
         failures.append(f"{what}, the follow-up: conversation A answered HTTP {s} with {len(reply)} chars of content "
                         f"and {len(thought)} of reasoning"); return
@@ -568,6 +657,8 @@ def followup(ask, text, what, failures):
     prompt = record.get("prompt") or {}
     cached, evaluated = prompt.get("cached"), prompt.get("evaluated")
     rate = (record.get("decode") or {}).get("tps")
+    base_rate = ((record_a or {}).get("decode") or {}).get("tps")
+    floor = followup_decode_floor(base_rate)
     print(f"{what}, the follow-up after another conversation: HTTP {s} in {dt:.1f}s, "
           + (f"prefilled {evaluated} tokens from {cached}" if evaluated is not None else "no prompt record")
           + (f", decoded at {rate:.1f} t/s" if rate else ""), flush=True)
@@ -578,9 +669,10 @@ def followup(ask, text, what, failures):
     elif int(cached) == 0 or int(evaluated) > 256:
         failures.append(f"{what}, the follow-up prefilled {evaluated} tokens from {cached}: the first "
                         f"conversation's checkpoint did not come back")
-    elif rate is not None and rate < 15.0:
-        failures.append(f"{what}, the follow-up decoded at {rate:.1f} t/s: something rebuilt the context inside "
-                        f"the decode (a rewind past a stop token took ~8 s once)")
+    elif rate is not None and rate < floor:
+        base_note = f" from {float(base_rate):.1f} t/s baseline" if base_rate is not None and float(base_rate) > 0.0 else ""
+        failures.append(f"{what}, the follow-up decoded at {rate:.1f} t/s (under {floor:.1f} t/s floor{base_note}): "
+                        f"something rebuilt the context inside the decode (a rewind past a stop token took ~8 s once)")
 
 def pipeline_check(hosts, mid, ref, failures):
     what = f"{mid} as a pipeline, the speculative prefill off"
@@ -588,6 +680,7 @@ def pipeline_check(hosts, mid, ref, failures):
     if not got:
         failures.append(f"{what}: {why}"); stop(hosts, mid); return
     lead, layers = got
+    before_lead = log_text(lead).splitlines()
     what = f"{mid} as a pipeline ({layers}), the speculative prefill off"
     s, text, reasoning, raw, ev, dt, d, record = chat(lead, mid)
     drafter_check(failures, what, arch_of(lead, mid), "pipeline", record, last_launch(lead))
@@ -622,6 +715,7 @@ def pipeline_check(hosts, mid, ref, failures):
         return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
                 record if isinstance(record, dict) else {})
     followup(ask, open(PROMPT).read(), what, failures)
+    rewind_rebuild_check(failures, what, lead, log_new(before_lead, log_text(lead).splitlines()))
     stop(hosts, mid)
 
 
@@ -687,6 +781,7 @@ def coprefill_check(hosts, mid, ref, failures):
                 record if isinstance(record, dict) else {})
     followup(ask, open(PROMPT).read(), what, failures)
     after_followup = log_new(before_lead, log_text(lead).splitlines())
+    rewind_rebuild_check(failures, what, lead, after_followup)
     if not dropped:
         dropped = coprefill_dropped(after_followup)
         if dropped:
@@ -699,6 +794,7 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
     where = "the pair" if pair else "the leading machine alone"
     what = f"{mid} on {where}, the speculative prefill off"
     settings(hosts, mid, False)
+    before_logs = {h: log_text(h).splitlines() for h in hosts} if pair else {}
     if not launch(leader, mid, pair, refs.get(mid, {}).get("pairSplit")):
         failures.append(f"{what}: the launch did not serve"); stop(hosts, mid); return
     s, text, reasoning, raw, ev, dt, d, record = chat(leader, mid)
@@ -757,6 +853,8 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
             return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
                     record if isinstance(record, dict) else {})
         followup(ask, open(PROMPT).read(), what, failures)
+        new_logs = {h: log_new(before_logs.get(h, []), log_text(h).splitlines()) for h in hosts}
+        pair_logs_check(failures, what, new_logs)
     stop(hosts, mid)
     if not pair: return
     pipeline_check(hosts, mid, ref, failures)

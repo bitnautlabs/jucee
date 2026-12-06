@@ -10,6 +10,7 @@ struct ds4_dspark_draft_args {
     float    cal_a;
     float    cal_b;
     float    cal_tau;
+    float    conf_bias;
 };
 
 struct ds4_dspark_draft_state {
@@ -97,8 +98,8 @@ kernel void kernel_dspark_draft_confidence(
     if (tid < 8u) cpart[tid] = ds4_dspark_dot_q8_0_lane(conf_proj, fq, fs, feat_blocks, tid & 3u, tid >> 2);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        const float conf = ((cpart[0] + cpart[4]) + (cpart[1] + cpart[5])) +
-                           ((cpart[2] + cpart[6]) + (cpart[3] + cpart[7]));
+        const float conf = (((cpart[0] + cpart[4]) + (cpart[1] + cpart[5])) +
+                            ((cpart[2] + cpart[6]) + (cpart[3] + cpart[7]))) + args.conf_bias;
         st->confs[args.draft] = conf;
         if (args.draft == 0u) {
             st->conf0 = conf;
@@ -255,7 +256,7 @@ kernel void kernel_dspark_draft_confidence_bf16(
     if (sl == 0u) part[sgi] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float conf = 0.0f;
+        float conf = args.conf_bias;
         for (uint k = 0; k < ntg / 32u; k++) conf += part[k];
         st->confs[args.draft] = conf;
         if (args.draft == 0u) {

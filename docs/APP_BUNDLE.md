@@ -64,15 +64,16 @@ Jucee.app/Contents/
                                 (ATTRIBUTION.md); the supervisor finds it
                                 beside console/, and bench/make-data.py in
                                 the repository makes it again
+    ds4-gguf-join               the native C split GGUF joiner; download_model.sh
+                                runs it directly with no Python dependency
     download_model.sh           the catalogue and the fetcher; run from
                                 here it links no model beside itself, since
                                 a file added to the bundle breaks its seal
-    gguf-tools/                 the Python the fetcher runs beside itself:
-                                the split join (gguf_join_split.py, for
-                                V4.1 MXFP4 and Muse Spark) and the models'
-                                validators; the scripts only, and the
-                                fetcher keeps Python from writing bytecode
-                                into the sealed bundle
+    gguf-tools/                 optional Python tools beside the fetcher
+                                (fallback gguf_join_split.py and validators
+                                when Python 3 is installed); the fetcher
+                                keeps Python from writing bytecode into the
+                                sealed bundle
     installer/                  jucee-install-update.sh (the update path) and
                                 jucee-thunderbolt-setup.sh (below)
     licenses/                   LICENSE (Apache 2.0), NOTICE, ds4-LICENSE,
@@ -306,9 +307,11 @@ launcher dmg` with two settings: `SIGN_ID`, the identity's name in the building
 Mac's keychain, and `NOTARY_PROFILE`, a notarytool profile its owner stores there
 once (`xcrun notarytool store-credentials`); the build never sees the account's
 password. Every executable in the bundle is then signed in its own right, with the
-hardened runtime and a secure timestamp, as the notary service requires; the app is
-notarized and its ticket stapled before it goes in the disk image, and the disk image
-is signed, notarized and stapled after. A stapled ticket is what lets Gatekeeper pass
+hardened runtime and a secure timestamp, as the notary service requires. The app is
+notarized and its ticket stapled before it is archived into its own
+`Resources/app/Jucee.app.zip`, so a copy a peer installs from that archive carries the
+ticket too; the outer app is then sealed again, notarized and stapled before it goes in
+the disk image, and the disk image is signed, notarized and stapled after. A stapled ticket is what lets Gatekeeper pass
 the app on a Mac with no network, which a LAN of Macs may be. Without the two
 settings every build is signed ad hoc, as before, and a Mac that downloads one asks
 for Privacy & Security's "Open Anyway" once. The update path and the cluster wizard
@@ -331,10 +334,12 @@ provisioning profile with iCloud (`DEVELOPER_ID_PROVISION_PROFILE`, base64) and
 the team's identifier (`APPLE_TEAM_ID`), the job hands both to the build as
 `PROVISION_PROFILE` and `TEAM_ID`, and the release carries the Apple Account
 path (docs/CLUSTER.md, *Your Apple Account*); without them it is built as before.
-The runner's engine is built with
-`NATIVE_CPU_FLAG=-mcpu=apple-m1`, not the engine's own `-mcpu=native`: a release runs
-on every Apple Silicon Mac, and a binary tuned for the chip that built it may use an
-instruction an older chip does not have.
+`launcher/Makefile` builds the engine with
+`NATIVE_CPU_FLAG=-mcpu=apple-m1`, not the engine's own `-mcpu=native`, in every app
+it builds, the runner's included: a release runs on every Apple Silicon Mac, a peer
+may pull a local build made on a newer chip, and a binary tuned for the chip that
+built it may use an instruction an older chip does not have. The release job passes
+no CPU flag of its own, so a release ships the code generation the gates measured.
 
 Why not let the app install itself: replacing a running bundle's files in place
 breaks its code signature and leaves the app unable to relaunch cleanly. A

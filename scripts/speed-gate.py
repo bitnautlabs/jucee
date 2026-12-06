@@ -257,11 +257,12 @@ def log_lines(host, pattern):
     return [l for l in text.split("\n") if re.search(pattern, l)]
 
 
-def chat(host, mid, prompt, out):
-    s, d = call(host, "/v1/chat/completions",
-                {"model": mid, "messages": [{"role": "user", "content": prompt}],
-                 "max_tokens": out, "temperature": 0, "stream": False},
-                timeout=1800, headers={"X-Jucee-Timings": "1"})
+def chat(host, mid, prompt, out, prompt_cache=False):
+    body = {"model": mid, "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": out, "temperature": 0, "stream": False}
+    if not prompt_cache:
+        body["prompt_cache"] = False
+    s, d = call(host, "/v1/chat/completions", body, timeout=1800, headers={"X-Jucee-Timings": "1"})
     record = d.get("timings") if isinstance(d, dict) else None
     return s, record if isinstance(record, dict) else {}
 
@@ -303,7 +304,7 @@ def measure_long(host, mid):
     head = f"Speed gate long {time.time()}.\n" + text[:chars] + "\n\n"
     dec, steps, rate, raw = [], [], None, 0
     for ask in LONG_ASKS:
-        s, record = chat(host, mid, head + ask, 128)
+        s, record = chat(host, mid, head + ask, 128, prompt_cache=True)
         r = decode_rate(record)
         if s != 200 or r is None:
             return None, f"{mid}: a question on the long prompt answered HTTP {s} with no record"
@@ -549,6 +550,24 @@ def save(path, store):
     os.replace(path + ".new", path)
 
 
+def kv_mem_cache_of(sup_info):
+    if not isinstance(sup_info, dict):
+        return ""
+    val = sup_info.get("kvMemCache")
+    return str(val).strip() if val is not None else ""
+
+
+def kv_mem_cache_mismatch(host, mid, rec, sup_ok, sup_info):
+    if not sup_ok or not isinstance(rec, dict) or "kvMemCache" not in rec:
+        return None
+    want = str(rec.get("kvMemCache") or "").strip()
+    got = kv_mem_cache_of(sup_info)
+    if want.lower() == got.lower():
+        return None
+    return (f"{mid}: {host} has kvMemCache={got or 'off'} (baseline expects {want or 'off'}); "
+            f"restore {host}'s engine.ini or record a new baseline")
+
+
 def load_store(path):
     if not os.path.exists(path): return {}
     with open(path) as f: store = json.load(f)
@@ -661,11 +680,19 @@ def main(argv):
     clamped = gate_reach.gpu_clamped_error(call, host)
     if clamped:
         print(f"FAILED: {clamped}; nothing measured"); return 1
-    _, sup_info = call(host, "/supervisor", timeout=10)
+    sup_status, sup_info = call(host, "/supervisor", timeout=10)
+    sup_ok = sup_status == 200 and isinstance(sup_info, dict)
     host_build = ((sup_info or {}).get("build") or {}).get("app") if isinstance(sup_info, dict) else None
     if opts["--expect-build"] and not gate_reach.build_matches_expected(gate_reach.REPO, host_build, opts["--expect-build"]):
         print(f"FAILED: {host} runs build {host_build or '?'}, expected {opts['--expect-build']}; nothing measured")
         return 1
+    if mode == "check" and not TRACE:
+        for name in models:
+            mid = name.partition(":")[0]
+            kv_err = kv_mem_cache_mismatch(host, mid, store.get(mid), sup_ok, sup_info)
+            if kv_err:
+                print(f"FAILED: {kv_err}; nothing measured")
+                return 1
     total_ram = ((sup_info or {}).get("host") or {}).get("memoryTotalBytes") if isinstance(sup_info, dict) else None
     for name in models:
         mid, _, how = name.partition(":")
@@ -773,6 +800,8 @@ def main(argv):
         if got.get("stepLongRuns"):
             entry["stepLong"] = round(statistics.mean(got["stepLongRuns"]), 2)
         if mode == "record": entry["recorded"] = True
+        if sup_ok and (mode == "record" or "kvMemCache" not in rec):
+            rec["kvMemCache"] = kv_mem_cache_of(sup_info)
         rec["previous"] = entry
         rec.setdefault("anchor", entry)
         rec["history"] = history + [{k: entry[k] for k in ("decodeTexts", "prefill", "decodeLong", "prefillLong",

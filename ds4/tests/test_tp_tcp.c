@@ -541,6 +541,57 @@ static void *compact_exchange(void *ud) {
         compact_rows(tp->mesh && tp->rank == 0 ? out : in, rows, source, true);
         free(out); free(in);
     }
+    {
+        const uint32_t n = 4096u;
+        const uint64_t bytes = (uint64_t)n * sizeof(uint16_t);
+        uint16_t *bout = malloc((size_t)bytes);
+        uint16_t *bin = malloc((size_t)bytes * (tp->world - 1u));
+        assert(bout && bin);
+        for (uint32_t i = 0; i < n; i++) {
+            const float v = (i & 1u)
+                ? (tp->rank == 0 ? 1.0f : 0.003f)
+                : ((float)(tp->rank + 1) * 0.25f + (float)(i & 31u) * 0.0625f);
+            bout[i] = tp_f32_to_bf16_rne(v);
+        }
+        assert(ds4_tp_big_gate_route(tp, 0, 9u, bout, bytes, bin, bytes,
+                                     DS4_TP_BIG_SHAPE_REDUCE | DS4_TP_BIG_SHAPE_BF16));
+        const uint16_t *got = tp->mesh && tp->rank == 0 ? bout : bin;
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t want = 0u;
+            if (tp->mesh) {
+                if (tp->sched_kind == DS4_TP_SCHED_MESH) {
+                    float acc = 0.0f;
+                    uint16_t chained = 0u;
+                    for (uint32_t r = 0; r < tp->world; r++) {
+                        const float rv = (i & 1u)
+                            ? (r == 0u ? 1.0f : 0.003f)
+                            : ((float)(r + 1u) * 0.25f + (float)(i & 31u) * 0.0625f);
+                        const uint16_t h = tp_f32_to_bf16_rne(rv);
+                        acc += tp_bf16_to_f32(h);
+                        chained = r == 0u ? h : tp_f32_to_bf16_rne(tp_bf16_to_f32(chained) + tp_bf16_to_f32(h));
+                    }
+                    want = tp_f32_to_bf16_rne(acc);
+                    if ((i & 1u) && tp->world >= 3u) assert(want != chained);
+                } else {
+                    for (uint32_t r = 0; r < tp->world; r++) {
+                        const float rv = (i & 1u)
+                            ? (r == 0u ? 1.0f : 0.003f)
+                            : ((float)(r + 1u) * 0.25f + (float)(i & 31u) * 0.0625f);
+                        const uint16_t h = tp_f32_to_bf16_rne(rv);
+                        want = r == 0u ? h : tp_f32_to_bf16_rne(tp_bf16_to_f32(want) + tp_bf16_to_f32(h));
+                    }
+                }
+            } else {
+                const uint32_t peer = tp->rank == 0 ? 1u : 0u;
+                const float pv = (i & 1u)
+                    ? (peer == 0u ? 1.0f : 0.003f)
+                    : ((float)(peer + 1u) * 0.25f + (float)(i & 31u) * 0.0625f);
+                want = tp_f32_to_bf16_rne(pv);
+            }
+            assert(got[i] == want);
+        }
+        free(bout); free(bin);
+    }
     return NULL;
 }
 
@@ -598,7 +649,154 @@ static void check_compact_tcp(uint32_t world, ds4_tp_sched_kind kind) {
     }
 }
 
+typedef struct {
+    int port;
+    int lfd6;
+    bool open_v4;
+    unsigned delay_ms;
+    int accepted;
+    int accepted_family;
+} dial_server_arg;
+
+static void *delayed_accept_thread(void *arg) {
+    dial_server_arg *s = arg;
+    int lfd4 = -1;
+    if (s->lfd6 >= 0) assert(listen(s->lfd6, 4) == 0);
+    if (s->delay_ms && s->open_v4) {
+        struct pollfd p6 = { .fd = s->lfd6, .events = POLLIN };
+        if (s->lfd6 >= 0) {
+            int r0 = poll(&p6, 1, (int)s->delay_ms);
+            if (r0 > 0 && (p6.revents & POLLIN)) {
+                s->accepted = accept(s->lfd6, NULL, NULL);
+                s->accepted_family = AF_INET6;
+                return NULL;
+            }
+        } else {
+            usleep(s->delay_ms * 1000u);
+        }
+    }
+    if (s->open_v4) {
+        int one = 1;
+        lfd4 = socket(AF_INET, SOCK_STREAM, 0);
+        assert(lfd4 >= 0);
+        setsockopt(lfd4, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in sin = {0};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = htons((uint16_t)s->port);
+        assert(bind(lfd4, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+        assert(listen(lfd4, 4) == 0);
+    }
+    struct pollfd pfds[2];
+    int nfds = 0;
+    if (lfd4 >= 0) { pfds[nfds].fd = lfd4; pfds[nfds].events = POLLIN; nfds++; }
+    if (s->lfd6 >= 0) { pfds[nfds].fd = s->lfd6; pfds[nfds].events = POLLIN; nfds++; }
+    int rc;
+    do rc = poll(pfds, (nfds_t)nfds, 8000); while (rc < 0 && errno == EINTR);
+    assert(rc > 0);
+    for (int i = 0; i < nfds; i++) {
+        if (pfds[i].revents & POLLIN) {
+            s->accepted = accept(pfds[i].fd, NULL, NULL);
+            s->accepted_family = pfds[i].fd == lfd4 ? AF_INET : AF_INET6;
+            break;
+        }
+    }
+    if (lfd4 >= 0) close(lfd4);
+    return NULL;
+}
+
+static int pick_free_dual_port(int *lfd6_out) {
+    *lfd6_out = -1;
+    int one = 1;
+    for (int tries = 0; tries < 16; tries++) {
+        int probe4 = socket(AF_INET, SOCK_STREAM, 0);
+        if (probe4 < 0) return -1;
+        struct sockaddr_in sin = {0};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        if (bind(probe4, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+            close(probe4);
+            continue;
+        }
+        socklen_t slen = sizeof(sin);
+        if (getsockname(probe4, (struct sockaddr *)&sin, &slen) != 0) {
+            close(probe4);
+            continue;
+        }
+        const int port = ntohs(sin.sin_port);
+        int lfd6 = socket(AF_INET6, SOCK_STREAM, 0);
+        if (lfd6 < 0) {
+            close(probe4);
+            return -1;
+        }
+        setsockopt(lfd6, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(lfd6, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+        struct sockaddr_in6 sin6 = {0};
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_addr = in6addr_loopback;
+        sin6.sin6_port = htons((uint16_t)port);
+        if (bind(lfd6, (struct sockaddr *)&sin6, sizeof(sin6)) == 0) {
+            close(probe4);
+            *lfd6_out = lfd6;
+            return port;
+        }
+        close(lfd6);
+        close(probe4);
+    }
+    return -1;
+}
+
+static void check_tp_dial_refused_retry(void) {
+    int lfd6 = -1;
+    const int port = pick_free_dual_port(&lfd6);
+    if (port > 0 && lfd6 >= 0) {
+        dial_server_arg srv = {
+            .port = port, .lfd6 = lfd6, .open_v4 = true,
+            .delay_ms = 350u, .accepted = -1, .accepted_family = 0,
+        };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, delayed_accept_thread, &srv) == 0);
+        usleep(50 * 1000);
+
+        char err[256] = "";
+        const double t0 = tp_now_sec();
+        const int cfd = tp_dial("127.0.0.1,::1", port, 12.0, NULL, "test", err, sizeof(err));
+        const double elapsed = tp_now_sec() - t0;
+        assert(cfd >= 0);
+        assert(pthread_join(th, NULL) == 0);
+        assert(srv.accepted >= 0);
+        assert(srv.accepted_family == AF_INET);
+        assert(elapsed < 2.0);
+        close(cfd);
+        close(srv.accepted);
+        close(lfd6);
+    }
+
+    lfd6 = -1;
+    const int port6 = pick_free_dual_port(&lfd6);
+    if (port6 > 0 && lfd6 >= 0) {
+        dial_server_arg srv6 = {
+            .port = port6, .lfd6 = lfd6, .open_v4 = false,
+            .delay_ms = 0u, .accepted = -1, .accepted_family = 0,
+        };
+        pthread_t th;
+        assert(pthread_create(&th, NULL, delayed_accept_thread, &srv6) == 0);
+        usleep(50 * 1000);
+        char err[256] = "";
+        const int cfd6 = tp_dial("127.0.0.1,::1", port6, 6.0, NULL, "test", err, sizeof(err));
+        assert(cfd6 >= 0);
+        assert(pthread_join(th, NULL) == 0);
+        assert(srv6.accepted >= 0);
+        assert(srv6.accepted_family == AF_INET6);
+        close(cfd6);
+        close(srv6.accepted);
+        close(lfd6);
+    }
+}
+
 int main(void) {
+    check_tp_dial_refused_retry();
     for (int tcp = 0; tcp < 2; tcp++) {
         check_exchange(tcp, false);
         check_exchange(tcp, true);

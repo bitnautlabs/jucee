@@ -31043,6 +31043,10 @@ static int glm_family_verify(ds4_session *s, int first_token,
 }
 #endif
 #ifndef DS4_NO_GPU
+static bool glm_family_can_rewind_to(const ds4_session *s, int pos) {
+    return s && s->glm_graph_ready && !s->glm_graph.glm53 &&
+           pos > 0 && pos < s->checkpoint.len;
+}
 static bool glm_family_rewind_state(ds4_session *s, int pos) {
     s->glm_stage_verify_hc = false;
     s->spec_pipe.n = 0;
@@ -31181,6 +31185,7 @@ const ds4_family_ops ds4_family_glm52 = {
     .stage.load_payload = glm_family_stage_load_payload,
 #ifndef DS4_NO_GPU
     .stage.eval = glm_family_stage_eval,
+    .session.can_rewind_to = glm_family_can_rewind_to,
     .session.rewind_state = glm_family_rewind_state,
     .session.drafts_rewind_in_place = glm_family_drafts_rewind_in_place,
 #endif

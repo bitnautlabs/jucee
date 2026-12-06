@@ -971,6 +971,11 @@ static uint64_t kv_budget_payload_cap(const ds4_kvstore *kc,
     return lo;
 }
 
+uint64_t ds4_kvstore_effective_payload_bound(uint64_t cached_bound,
+                                             uint64_t known_payload) {
+    return known_payload > cached_bound ? known_payload : cached_bound;
+}
+
 bool ds4_kvstore_payload_bound_wastes_serialization(const ds4_kvstore *kc,
                                                      uint64_t text_bytes,
                                                      uint64_t payload_bound,
@@ -1431,6 +1436,13 @@ static bool kv_store_prefix_text(ds4_kvstore *kc,
     char sha[41];
     ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
     const uint8_t reason_code = ds4_kvstore_reason_code(reason);
+    if (payload_bound && *payload_bound > 0) {
+        const uint64_t known_payload = *pending ?
+            ds4_session_payload_pending_bytes(*pending) :
+            ds4_session_payload_bytes(session);
+        *payload_bound = ds4_kvstore_effective_payload_bound(*payload_bound,
+                                                             known_payload);
+    }
     if (payload_bound &&
         ds4_kvstore_payload_bound_wastes_serialization(
                 kc, (uint64_t)text_len, *payload_bound, trailer_est_bytes))

@@ -1505,10 +1505,7 @@ static int check_grouped_dspark(const char *path, const char *support) {
             ds41_alone_draft_tokens(engine) > 1);
     REQUIRE(engine->placement_session_count_hint == dspark_join_max_rows);
     const uint64_t graph_bytes = ds41_engine_sessions_bytes(engine, dspark_join_ctx, dspark_join_max_rows);
-    const uint64_t draft_bytes = ds4_mul_sat_u64(
-        ds4_add_sat_u64(ds41_dspark_state_bytes(true), ds41_dfly_state_bytes(&engine->ds41_dfly)),
-        dspark_join_max_rows);
-    REQUIRE(ds41_memory_admit(engine, ds4_add_sat_u64(graph_bytes, draft_bytes), false));
+    REQUIRE(ds41_memory_admit(engine, graph_bytes, false));
     REQUIRE(imatrix_read_text_file("tests/ring_wrap_story_prompt.txt", &text, &text_bytes));
     ds4_tokenize_rendered_chat(engine, text, &prompt);
     REQUIRE(prompt.len > dspark_join_ring + 1);
@@ -2777,9 +2774,33 @@ static int check_memory_plan(const char *path) {
     REQUIRE(!ds41_memory_admit_for_host(&e, graph + expert, false, 128 * gib, 110 * gib, 0));
     REQUIRE(e.ssd_streaming_cache_experts == fitted);
     REQUIRE(!ds41_memory_admit_for_host(&e, graph, true, 8 * gib, 6 * gib, 0));
+    e.ssd_streaming = false;
+    e.ssd_streaming_prefill_headroom_bytes = 0;
+    e.ssd_streaming_cache_experts = 0;
+    e.ssd_streaming_cache_bytes = 0;
+    e.backend = DS4_BACKEND_METAL;
+    ds4_gpu_set_memory_ceiling(110 * gib);
+    REQUIRE(!ds41_memory_admit_for_host(&e, graph, true, 512 * gib, 448 * gib, 448 * gib));
+    ds4_gpu_set_memory_ceiling(0);
+    {
+        ds41_memory_law base_law, q4_law;
+        REQUIRE(ds41_memory_law_for_host(&e, 512 * gib, 448 * gib, 448 * gib, &base_law));
+        e.dflash = true;
+        e.support_kind = DS4_SUPPORT_DFLASH;
+        e.ds41_dfly.ready = true;
+        e.ds41_dfly.block_size = 6u;
+        const uint64_t q4_want = ds41_dfly_q4_bytes(&e);
+        REQUIRE(q4_want > 0u);
+        REQUIRE(ds41_memory_law_for_host(&e, 512 * gib, 448 * gib, 448 * gib, &q4_law));
+        REQUIRE(q4_law.fixed == base_law.fixed + q4_want);
+        e.dflash = false;
+        e.support_kind = DS4_SUPPORT_NONE;
+        e.ds41_dfly.ready = false;
+    }
     puts("V4.1 disk-only Engram, 128/256/512 GiB residency, TP and SSD admission: PASS");
     rc = 0;
 done:
+    ds4_gpu_set_memory_ceiling(0);
     g_tp_shard_model_bytes = saved_shard;
     model_close(&e.model);
     return rc;

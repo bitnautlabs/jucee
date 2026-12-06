@@ -455,5 +455,5 @@ duplicate any of it.
 
 ## Requirements
 
-- macOS 14.0+ (Sonoma), Swift 5.9+ to build
+- macOS 15.0+ (Sequoia), Swift 5.9+ to build
 - The engine repo checked out to build the product (not to run it)

@@ -187,6 +187,8 @@ bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
                                 uint64_t trailer_bytes,
                                 uint64_t *file_bytes_out,
                                 uint64_t *required_bytes_out);
+uint64_t ds4_kvstore_effective_payload_bound(uint64_t cached_bound,
+                                             uint64_t known_payload);
 bool ds4_kvstore_payload_bound_wastes_serialization(const ds4_kvstore *kc,
                                                      uint64_t text_bytes,
                                                      uint64_t payload_bound,

@@ -9,7 +9,7 @@ static uint32_t ds4_dflash_attn_dim(const ds4_dflash_weights *dw) {
 }
 
 static uint32_t ds4_dflash_groups(const ds4_dflash_weights *dw) {
-    return dw->n_embd / dw->conv_group;
+    return dw->has_conv && dw->conv_group ? dw->n_embd / dw->conv_group : 0u;
 }
 
 ds4_gpu_tensor *ds4_dflash_rows(ds4_gpu_tensor *t, uint64_t row0, uint64_t rows, uint64_t width) {
@@ -75,16 +75,44 @@ bool ds4_dflash_capture_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw
     return true;
 }
 
-uint64_t ds4_dflash_draft_bytes(const ds4_dflash_weights *dw, uint32_t feat_cap) {
+static bool dflash_env_disabled(const char *name) {
+    const char *v = getenv(name);
+    return v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 ||
+                 strcmp(v, "no") == 0 || strcmp(v, "off") == 0);
+}
+
+static bool dflash_use_flash(const ds4_dflash_weights *dw) {
+    return (dw->head_dim == 64u || dw->head_dim == 128u) &&
+           !dflash_env_disabled("DS4_DFLASH_ATTN_FLASH");
+}
+
+static bool dflash_use_kv_bf16(const ds4_dflash_weights *dw) {
+    return dw->is_dspark && dflash_use_flash(dw) &&
+           !dflash_env_disabled("DS4_DFLASH_KV_BF16");
+}
+
+uint64_t ds4_dflash_draft_bytes_ring(const ds4_dflash_weights *dw, uint32_t feat_cap, uint32_t ring_cap) {
     const uint64_t f = sizeof(float), E = dw->n_embd, B = dw->block_size, F = dw->n_ff;
     const uint64_t kv = ds4_dflash_kv_dim(dw), groups = ds4_dflash_groups(dw);
-    const uint64_t cap = feat_cap, ring = dw->window ? dw->window : 4096u, V = dw->vocab;
-    uint64_t bytes = ds4_dflash_capture_bytes(dw, feat_cap) + 2u * dw->n_layer * ring * kv * f;
-    bytes += 2u * cap * E * f + 2u * cap * kv * f + B * sizeof(int32_t) + 3u * B * E * f + B * 4u * groups * f;
+    const uint64_t cap = feat_cap, ring = ring_cap ? ring_cap : (dw->window ? dw->window : 4096u), V = dw->vocab;
+    const uint64_t ring_elem = dflash_use_kv_bf16(dw) ? sizeof(uint16_t) : f;
+    const bool need_scores = !(dw->is_dspark && dflash_use_flash(dw));
+    uint64_t bytes = ds4_dflash_capture_bytes(dw, feat_cap) + 2u * dw->n_layer * ring * kv * ring_elem;
+    bytes += 2u * cap * E * f + 2u * cap * kv * f + B * sizeof(int32_t) + 2u * B * E * f;
+    if (dw->has_conv) bytes += B * E * f + B * 4u * groups * f;
     bytes += 2u * B * ds4_dflash_attn_dim(dw) * f + 2u * B * kv * f + B * E * f + 3u * B * F * f;
-    bytes += B * dw->n_head * (ring + B) * f + B * V * f + B * DS4_DFLASH_MAX_TOPK * (f + sizeof(int32_t));
-    bytes += B * dw->sel_rank * f;
+    if (need_scores) bytes += B * dw->n_head * (ring + B) * f;
+    bytes += B * V * f;
+    if (dw->is_dspark) {
+        bytes += 4096u + (uint64_t)ds4_gpu_dspark_draft_bf16_partials(dw->vocab) * 2u * f;
+    } else {
+        bytes += B * DS4_DFLASH_MAX_TOPK * (f + sizeof(int32_t)) + B * dw->sel_rank * f;
+    }
     return bytes;
+}
+
+uint64_t ds4_dflash_draft_bytes(const ds4_dflash_weights *dw, uint32_t feat_cap) {
+    return ds4_dflash_draft_bytes_ring(dw, feat_cap, 0u);
 }
 
 void ds4_dflash_draft_free(ds4_dflash_draft *d) {
@@ -96,6 +124,7 @@ void ds4_dflash_draft_free(ds4_dflash_draft *d) {
         &d->q, &d->bk, &d->bv, &d->attn, &d->sub,
         &d->gate, &d->up, &d->mid, &d->scores,
         &d->logits, &d->topv, &d->topi, &d->sel,
+        &d->dspark_state, &d->dspark_partials,
     };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         ds4_gpu_tensor_free(*all[i]);
@@ -109,14 +138,17 @@ void ds4_dflash_draft_free(ds4_dflash_draft *d) {
     }
     d->dw = NULL;
     d->dm = NULL;
+    d->use_flash = false;
+    d->kv_bf16 = false;
     d->ctx_start = d->ctx_end = 0;
     d->capture_row = 0;
     d->held = 0;
 }
 
-bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, const ds4_model *dm,
-                             uint32_t feat_cap, uint32_t layer_start, uint32_t layer_end,
-                             const char **failed, uint64_t *failed_bytes) {
+bool ds4_dflash_draft_attach_ring(ds4_dflash_draft *d, const ds4_dflash_weights *dw, const ds4_model *dm,
+                                  uint32_t feat_cap, uint32_t ring_cap,
+                                  uint32_t layer_start, uint32_t layer_end,
+                                  const char **failed, uint64_t *failed_bytes) {
     const uint64_t f = sizeof(float);
     const uint64_t E = dw->n_embd, B = dw->block_size, F = dw->n_ff;
     const uint64_t kv = ds4_dflash_kv_dim(dw), groups = ds4_dflash_groups(dw);
@@ -124,8 +156,12 @@ bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, 
     d->first_target = 0;
     d->n_target = dw->n_target;
     d->feat_width = dw->n_target * dw->target_embd;
-    d->ring_cap = dw->window ? dw->window : 4096u;
+    d->ring_cap = ring_cap ? ring_cap : (dw->window ? dw->window : 4096u);
     const uint64_t cap = d->feat_cap, ring = d->ring_cap;
+    const bool use_flash = dflash_use_flash(dw);
+    const bool kv_bf16 = dflash_use_kv_bf16(dw);
+    const uint64_t ring_elem = kv_bf16 ? sizeof(uint16_t) : f;
+    const bool need_scores = !(dw->is_dspark && use_flash);
     bool ok = true;
     *failed = NULL;
     *failed_bytes = 0;
@@ -137,8 +173,8 @@ bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, 
     } while (0)
     DFLASH_ALLOC(d->feat, cap * d->feat_width * f);
     for (uint32_t il = 0; ok && il < dw->n_layer; il++) {
-        DFLASH_ALLOC(d->ring_k[il], ring * kv * f);
-        DFLASH_ALLOC(d->ring_v[il], ring * kv * f);
+        DFLASH_ALLOC(d->ring_k[il], ring * kv * ring_elem);
+        DFLASH_ALLOC(d->ring_v[il], ring * kv * ring_elem);
     }
     DFLASH_ALLOC(d->ctx_h, cap * E * f);
     DFLASH_ALLOC(d->ctx_hn, cap * E * f);
@@ -147,8 +183,10 @@ bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, 
     DFLASH_ALLOC(d->tokens, B * sizeof(int32_t));
     DFLASH_ALLOC(d->x, B * E * f);
     DFLASH_ALLOC(d->xn, B * E * f);
-    DFLASH_ALLOC(d->xc, B * E * f);
-    DFLASH_ALLOC(d->dyn, B * 4u * groups * f);
+    if (dw->has_conv) {
+        DFLASH_ALLOC(d->xc, B * E * f);
+        DFLASH_ALLOC(d->dyn, B * 4u * groups * f);
+    }
     DFLASH_ALLOC(d->q, B * ds4_dflash_attn_dim(dw) * f);
     DFLASH_ALLOC(d->bk, B * kv * f);
     DFLASH_ALLOC(d->bv, B * kv * f);
@@ -157,11 +195,16 @@ bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, 
     DFLASH_ALLOC(d->gate, B * F * f);
     DFLASH_ALLOC(d->up, B * F * f);
     DFLASH_ALLOC(d->mid, B * F * f);
-    DFLASH_ALLOC(d->scores, B * dw->n_head * (ring + B) * f);
+    if (need_scores) DFLASH_ALLOC(d->scores, B * dw->n_head * (ring + B) * f);
     DFLASH_ALLOC(d->logits, B * dw->vocab * f);
-    DFLASH_ALLOC(d->topv, B * DS4_DFLASH_MAX_TOPK * f);
-    DFLASH_ALLOC(d->topi, B * DS4_DFLASH_MAX_TOPK * sizeof(int32_t));
-    DFLASH_ALLOC(d->sel, B * dw->sel_rank * f);
+    if (dw->is_dspark) {
+        DFLASH_ALLOC(d->dspark_state, 4096u);
+        DFLASH_ALLOC(d->dspark_partials, (uint64_t)ds4_gpu_dspark_draft_bf16_partials(dw->vocab) * 2u * f);
+    } else {
+        DFLASH_ALLOC(d->topv, B * DS4_DFLASH_MAX_TOPK * f);
+        DFLASH_ALLOC(d->topi, B * DS4_DFLASH_MAX_TOPK * sizeof(int32_t));
+        DFLASH_ALLOC(d->sel, B * dw->sel_rank * f);
+    }
 #undef DFLASH_ALLOC
     if (!ok) {
         ds4_dflash_draft_free(d);
@@ -169,12 +212,20 @@ bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, 
     }
     d->dw = dw;
     d->dm = dm;
+    d->use_flash = use_flash;
+    d->kv_bf16 = kv_bf16;
     d->ctx_start = d->ctx_end = 0;
     d->capture_row = 0;
     d->held = 0;
     d->layer_start = layer_start;
     d->layer_end = layer_end;
     return true;
+}
+
+bool ds4_dflash_draft_attach(ds4_dflash_draft *d, const ds4_dflash_weights *dw, const ds4_model *dm,
+                             uint32_t feat_cap, uint32_t layer_start, uint32_t layer_end,
+                             const char **failed, uint64_t *failed_bytes) {
+    return ds4_dflash_draft_attach_ring(d, dw, dm, feat_cap, 0u, layer_start, layer_end, failed, failed_bytes);
 }
 
 bool ds4_dflash_draft_capture(ds4_dflash_draft *d, uint32_t il, const ds4_gpu_tensor *hidden,
@@ -275,32 +326,45 @@ bool ds4_dflash_draft_commit(ds4_dflash_draft *d, uint32_t pos0, uint32_t row0, 
     const uint32_t E = dw->n_embd;
     const uint32_t kv = ds4_dflash_kv_dim(dw);
     if (ds4_dflash_dump_dir()) dflash_dump_commit(d, pos, row0, rows);
-    ds4_gpu_tensor *x = ds4_dflash_rows(d->feat, row0, rows, d->feat_width);
-    ds4_gpu_tensor *h = ds4_dflash_rows(d->ctx_h, 0, rows, E);
-    ds4_gpu_tensor *hn = ds4_dflash_rows(d->ctx_hn, 0, rows, E);
-    ds4_gpu_tensor *k = ds4_dflash_rows(d->ctx_k, 0, rows, kv);
-    ds4_gpu_tensor *v = ds4_dflash_rows(d->ctx_v, 0, rows, kv);
-    bool ok = x && h && hn && k && v &&
-              dflash_matmul_rows(h, dm, dw->fc, d->feat_width, E, x, rows) &&
-              ds4_gpu_rms_norm_weight_rows_tensor(hn, h, dm->map, dm->size,
-                                                  dw->hidden_norm->abs_offset,
-                                                  E, rows, dw->eps) != 0;
-    for (uint32_t il = 0; ok && il < dw->n_layer; il++) {
-        const ds4_dflash_layer_weights *l = &dw->layer[il];
-        ok = dflash_matmul_rows(k, dm, l->k, E, kv, hn, rows) &&
-             dflash_matmul_rows(v, dm, l->v, E, kv, hn, rows) &&
-             ds4_gpu_dflash_head_norm_rope_tensor(k, dm->map, dm->size,
-                                                  l->k_norm->abs_offset, rows,
-                                                  dw->n_head_kv, dw->head_dim, pos,
-                                                  dw->rope_theta, dw->eps, true) != 0 &&
-             ds4_gpu_dflash_store_kv_tensor(d->ring_k[il], d->ring_v[il],
-                                            k, v, rows, kv, pos, d->ring_cap) != 0;
+    const uint32_t step_cap = d->feat_width > E ? 512u : rows;
+    bool ok = true;
+    for (uint32_t off = 0u; ok && off < rows; ) {
+        const uint32_t step = rows - off > step_cap ? step_cap : rows - off;
+        const uint32_t p = pos + off;
+        ds4_gpu_tensor *x = ds4_dflash_rows(d->feat, row0 + off, step, d->feat_width);
+        ds4_gpu_tensor *h = ds4_dflash_rows(d->ctx_h, 0, step, E);
+        ds4_gpu_tensor *hn = ds4_dflash_rows(d->ctx_hn, 0, step, E);
+        ds4_gpu_tensor *k = ds4_dflash_rows(d->ctx_k, 0, step, kv);
+        ds4_gpu_tensor *v = ds4_dflash_rows(d->ctx_v, 0, step, kv);
+        ok = x && h && hn && k && v &&
+             dflash_matmul_rows(h, dm, dw->fc, d->feat_width, E, x, step) &&
+             ds4_gpu_rms_norm_weight_rows_tensor(hn, h, dm->map, dm->size,
+                                                 dw->hidden_norm->abs_offset,
+                                                 E, step, dw->eps) != 0;
+        if (ok && step >= 32u) ds4_gpu_core_mm_same_input(1);
+        for (uint32_t il = 0; ok && il < dw->n_layer; il++) {
+            const ds4_dflash_layer_weights *l = &dw->layer[il];
+            ok = dflash_matmul_rows(k, dm, l->k, E, kv, hn, step) &&
+                 dflash_matmul_rows(v, dm, l->v, E, kv, hn, step) &&
+                 ds4_gpu_dflash_head_norm_rope_tensor(k, dm->map, dm->size,
+                                                      l->k_norm->abs_offset, step,
+                                                      dw->n_head_kv, dw->head_dim, p,
+                                                      dw->rope_theta, dw->eps, true) != 0 &&
+                 (d->kv_bf16
+                      ? ds4_gpu_dflash_store_kv_bf16_tensor(d->ring_k[il], d->ring_v[il],
+                                                            k, v, step, dw->n_head_kv, dw->head_dim,
+                                                            p, d->ring_cap)
+                      : ds4_gpu_dflash_store_kv_tensor(d->ring_k[il], d->ring_v[il],
+                                                       k, v, step, kv, p, d->ring_cap)) != 0;
+        }
+        if (step >= 32u) ds4_gpu_core_mm_same_input(0);
+        ds4_gpu_tensor_free(x);
+        ds4_gpu_tensor_free(h);
+        ds4_gpu_tensor_free(hn);
+        ds4_gpu_tensor_free(k);
+        ds4_gpu_tensor_free(v);
+        off += step;
     }
-    ds4_gpu_tensor_free(x);
-    ds4_gpu_tensor_free(h);
-    ds4_gpu_tensor_free(hn);
-    ds4_gpu_tensor_free(k);
-    ds4_gpu_tensor_free(v);
     if (!ok) {
         d->ctx_start = d->ctx_end = 0;
         return false;
@@ -403,11 +467,17 @@ bool ds4_dflash_draft_pass(ds4_dflash_draft *d, const ds4_dflash_target *target,
                                                   l->k_norm->abs_offset, n, dw->n_head_kv,
                                                   dw->head_dim, pos, dw->rope_theta,
                                                   dw->eps, true) != 0 &&
-             ds4_gpu_dflash_attention_tensor(attn, d->scores, q, bk, bv,
-                                             d->ring_k[il], d->ring_v[il],
-                                             n, dw->n_head, dw->n_head_kv, dw->head_dim,
-                                             d->ring_cap, pos, ctx_lo, n_ctx,
-                                             dw->window) != 0 &&
+             (d->use_flash
+                  ? ds4_gpu_dflash_attention_flash_tensor(attn, q, bk, bv,
+                                                          d->ring_k[il], d->ring_v[il],
+                                                          n, dw->n_head, dw->n_head_kv, dw->head_dim,
+                                                          d->ring_cap, pos, ctx_lo, n_ctx,
+                                                          dw->window, false, d->kv_bf16)
+                  : ds4_gpu_dflash_attention_tensor(attn, d->scores, q, bk, bv,
+                                                    d->ring_k[il], d->ring_v[il],
+                                                    n, dw->n_head, dw->n_head_kv, dw->head_dim,
+                                                    d->ring_cap, pos, ctx_lo, n_ctx,
+                                                    dw->window)) != 0 &&
              dflash_matmul_rows(sub, dm, l->o, A, E, attn, n) &&
              ds4_gpu_dflash_conv_tensor(xc, sub, dyn, dm->map, dm->size,
                                         l->attn_conv_base->abs_offset, E,
@@ -500,4 +570,115 @@ void ds4_dflash_draft_select(const ds4_dflash_draft *d, int first_token, uint32_
         out[p] = pick;
         prev = pick;
     }
+}
+
+bool ds4_dspark_draft_pass(ds4_dflash_draft *d, const ds4_dflash_target *target, int first_token,
+                           uint32_t pos, uint32_t n_draft, float conf_min, uint32_t min_len,
+                           int *out_tokens, uint32_t *out_n) {
+    if (out_n) *out_n = 0u;
+    const ds4_dflash_weights *dw = d ? d->dw : NULL;
+    const ds4_model *dm = d ? d->dm : NULL;
+    if (!dw || !dm || !dw->is_dspark || !target || !target->embed || !target->head ||
+        !out_tokens || !out_n || n_draft == 0u || d->ctx_end != pos ||
+        first_token < 0 || (uint32_t)first_token >= dw->vocab) {
+        return false;
+    }
+    const uint32_t n = dw->sample_from_anchor ? n_draft : n_draft + 1u;
+    if (n == 0u || n > dw->block_size || n > DS4_DFLASH_MAX_BLOCK || n_draft > 15u) return false;
+    const uint32_t E = dw->n_embd, kv = ds4_dflash_kv_dim(dw), F = dw->n_ff;
+    const uint32_t A = ds4_dflash_attn_dim(dw);
+    const uint32_t ctx_lo = ds4_dflash_context_start(d, pos);
+    const uint32_t n_ctx = pos - ctx_lo;
+    int32_t toks[DS4_DFLASH_MAX_BLOCK];
+    toks[0] = first_token;
+    for (uint32_t i = 1; i < n; i++) toks[i] = (int32_t)dw->mask_token;
+    ds4_gpu_tensor *x = ds4_dflash_rows(d->x, 0, n, E);
+    ds4_gpu_tensor *xn = ds4_dflash_rows(d->xn, 0, n, E);
+    ds4_gpu_tensor *q = ds4_dflash_rows(d->q, 0, n, A);
+    ds4_gpu_tensor *bk = ds4_dflash_rows(d->bk, 0, n, kv);
+    ds4_gpu_tensor *bv = ds4_dflash_rows(d->bv, 0, n, kv);
+    ds4_gpu_tensor *attn = ds4_dflash_rows(d->attn, 0, n, A);
+    ds4_gpu_tensor *sub = ds4_dflash_rows(d->sub, 0, n, E);
+    ds4_gpu_tensor *gate = ds4_dflash_rows(d->gate, 0, n, F);
+    ds4_gpu_tensor *up = ds4_dflash_rows(d->up, 0, n, F);
+    ds4_gpu_tensor *mid = ds4_dflash_rows(d->mid, 0, n, F);
+    ds4_gpu_tensor *tail = ds4_dflash_rows(d->x, dw->sample_from_anchor ? 0u : 1u, n_draft, E);
+    ds4_gpu_tensor *tail_n = ds4_dflash_rows(d->xn, 0, n_draft, E);
+    ds4_gpu_tensor *logits = ds4_dflash_rows(d->logits, 0, n_draft, dw->vocab);
+    bool ok = x && xn && q && bk && bv && attn && sub && gate && up && mid &&
+              tail && tail_n && logits &&
+              dflash_begin_commands() &&
+              ds4_gpu_tensor_write(d->tokens, 0, toks, (uint64_t)n * sizeof(int32_t)) != 0;
+    if (ok) ok = target->embed(target->ctx, x, d->tokens, n);
+    for (uint32_t il = 0; ok && il < dw->n_layer; il++) {
+        const ds4_dflash_layer_weights *l = &dw->layer[il];
+        ok = ds4_gpu_rms_norm_weight_rows_tensor(xn, x, dm->map, dm->size,
+                                                 l->attn_norm->abs_offset, E, n,
+                                                 dw->eps) != 0 &&
+             dflash_matmul_rows(q, dm, l->q, E, A, xn, n) &&
+             dflash_matmul_rows(bk, dm, l->k, E, kv, xn, n) &&
+             dflash_matmul_rows(bv, dm, l->v, E, kv, xn, n) &&
+             ds4_gpu_dflash_head_norm_rope_tensor(q, dm->map, dm->size,
+                                                  l->q_norm->abs_offset, n, dw->n_head,
+                                                  dw->head_dim, pos, dw->rope_theta,
+                                                  dw->eps, true) != 0 &&
+             ds4_gpu_dflash_head_norm_rope_tensor(bk, dm->map, dm->size,
+                                                  l->k_norm->abs_offset, n, dw->n_head_kv,
+                                                  dw->head_dim, pos, dw->rope_theta,
+                                                  dw->eps, true) != 0 &&
+             (d->use_flash
+                  ? ds4_gpu_dflash_attention_flash_tensor(attn, q, bk, bv,
+                                                          d->ring_k[il], d->ring_v[il],
+                                                          n, dw->n_head, dw->n_head_kv, dw->head_dim,
+                                                          d->ring_cap, pos, ctx_lo, n_ctx,
+                                                          dw->window, dw->causal, d->kv_bf16)
+                  : ds4_gpu_dflash_attention_causal_tensor(attn, d->scores, q, bk, bv,
+                                                           d->ring_k[il], d->ring_v[il],
+                                                           n, dw->n_head, dw->n_head_kv, dw->head_dim,
+                                                           d->ring_cap, pos, ctx_lo, n_ctx,
+                                                           dw->window, dw->causal)) != 0 &&
+             dflash_matmul_rows(sub, dm, l->o, A, E, attn, n) &&
+             ds4_gpu_add_tensor(x, x, sub, n * E) != 0;
+        ok = ok &&
+             ds4_gpu_rms_norm_weight_rows_tensor(xn, x, dm->map, dm->size,
+                                                 l->ffn_norm->abs_offset, E, n,
+                                                 dw->eps) != 0 &&
+             dflash_matmul_rows(gate, dm, l->gate, E, F, xn, n) &&
+             dflash_matmul_rows(up, dm, l->up, E, F, xn, n) &&
+             ds4_gpu_swiglu_tensor(mid, gate, up, n * F, 0.0f, 1.0f) != 0 &&
+             dflash_matmul_rows(sub, dm, l->down, F, E, mid, n) &&
+             ds4_gpu_add_tensor(x, x, sub, n * E) != 0;
+    }
+    ok = ok &&
+         ds4_gpu_rms_norm_weight_rows_tensor(tail_n, tail, dm->map, dm->size,
+                                             dw->output_norm->abs_offset, E, n_draft,
+                                             dw->eps) != 0 &&
+         target->head(target->ctx, logits, tail_n, n_draft);
+    if (ok) {
+        ds4_gpu_dspark_draft_set_rule(0.0f, 0.0f, 0.0f);
+        ds4_gpu_dspark_draft_set_bias(dw->conf_bias_val);
+        ok = ds4_gpu_dspark_draft_markov_bf16_tensor(
+                 d->dspark_state, d->dspark_partials, tail_n, logits,
+                 dm->map, dm->size,
+                 dw->markov_w1->abs_offset, dw->markov_w2->abs_offset,
+                 dw->conf_proj->abs_offset,
+                 E, dw->markov_rank, dw->vocab, n_draft,
+                 first_token, conf_min, min_len, conf_min) != 0;
+        ds4_gpu_dspark_draft_set_bias(0.0f);
+    }
+    if (ok) ok = ds4_gpu_end_commands() != 0;
+    else (void)ds4_gpu_synchronize();
+    if (ok) {
+        ds4_dspark_draft_state_head head;
+        ok = ds4_gpu_tensor_read(d->dspark_state, 0, &head, sizeof(head)) != 0;
+        if (ok) {
+            uint32_t produced = head.produced;
+            if (produced > n_draft) produced = n_draft;
+            for (uint32_t i = 0; i < produced; i++) out_tokens[i] = head.tokens[i];
+            *out_n = produced;
+        }
+    }
+    ds4_gpu_tensor *views[] = { x, xn, q, bk, bv, attn, sub, gate, up, mid, tail, tail_n, logits };
+    for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); i++) ds4_gpu_tensor_free(views[i]);
+    return ok;
 }

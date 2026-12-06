@@ -1457,12 +1457,89 @@ constant float routed_mxfp4_values[16] = {
      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
 };
+static constant uchar routed_ksigns_iq2xs[128] = {
+      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
+    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
+    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
+     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
+    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
+     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
+     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+};
+static constant ulong routed_iq2xxs_grid[256] = {
+    0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
+    0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
+    0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
+    0x0808080819081908, 0x0808080819190808, 0x0808080819192b08, 0x08080808192b0819,
+    0x08080808192b1908, 0x080808082b080808, 0x080808082b08082b, 0x080808082b082b2b,
+    0x080808082b2b082b, 0x0808081908080819, 0x0808081908081908, 0x0808081908190808,
+    0x0808081908191919, 0x0808081919080808, 0x080808192b081908, 0x080808192b192b08,
+    0x0808082b08080808, 0x0808082b0808082b, 0x0808082b082b082b, 0x0808082b2b08082b,
+    0x0808190808080819, 0x0808190808081908, 0x0808190808190808, 0x08081908082b0819,
+    0x08081908082b1908, 0x0808190819080808, 0x080819081908082b, 0x0808190819082b08,
+    0x08081908192b0808, 0x080819082b080819, 0x080819082b081908, 0x080819082b190808,
+    0x080819082b2b1908, 0x0808191908080808, 0x080819190808082b, 0x0808191908082b08,
+    0x08081919082b0808, 0x080819191908192b, 0x08081919192b2b19, 0x080819192b080808,
+    0x080819192b190819, 0x0808192b08082b19, 0x0808192b08190808, 0x0808192b19080808,
+    0x0808192b2b081908, 0x0808192b2b2b1908, 0x08082b0808080808, 0x08082b0808081919,
+    0x08082b0808082b08, 0x08082b0808191908, 0x08082b08082b2b08, 0x08082b0819080819,
+    0x08082b0819081908, 0x08082b0819190808, 0x08082b081919082b, 0x08082b082b082b08,
+    0x08082b1908081908, 0x08082b1919080808, 0x08082b2b0808082b, 0x08082b2b08191908,
+    0x0819080808080819, 0x0819080808081908, 0x0819080808190808, 0x08190808082b0819,
+    0x0819080819080808, 0x08190808192b0808, 0x081908082b081908, 0x081908082b190808,
+    0x081908082b191919, 0x0819081908080808, 0x0819081908082b08, 0x08190819082b0808,
+    0x0819081919190808, 0x0819081919192b2b, 0x081908192b080808, 0x0819082b082b1908,
+    0x0819082b19081919, 0x0819190808080808, 0x0819190808082b08, 0x08191908082b0808,
+    0x08191908082b1919, 0x0819190819082b19, 0x081919082b080808, 0x0819191908192b08,
+    0x08191919192b082b, 0x0819192b08080808, 0x0819192b0819192b, 0x08192b0808080819,
+    0x08192b0808081908, 0x08192b0808190808, 0x08192b0819080808, 0x08192b082b080819,
+    0x08192b1908080808, 0x08192b1908081919, 0x08192b192b2b0808, 0x08192b2b19190819,
+    0x082b080808080808, 0x082b08080808082b, 0x082b080808082b2b, 0x082b080819081908,
+    0x082b0808192b0819, 0x082b08082b080808, 0x082b08082b08082b, 0x082b0819082b2b19,
+    0x082b081919082b08, 0x082b082b08080808, 0x082b082b0808082b, 0x082b190808080819,
+    0x082b190808081908, 0x082b190808190808, 0x082b190819080808, 0x082b19081919192b,
+    0x082b191908080808, 0x082b191919080819, 0x082b1919192b1908, 0x082b192b2b190808,
+    0x082b2b0808082b08, 0x082b2b08082b0808, 0x082b2b082b191908, 0x082b2b2b19081908,
+    0x1908080808080819, 0x1908080808081908, 0x1908080808190808, 0x1908080808192b08,
+    0x19080808082b0819, 0x19080808082b1908, 0x1908080819080808, 0x1908080819082b08,
+    0x190808081919192b, 0x19080808192b0808, 0x190808082b080819, 0x190808082b081908,
+    0x190808082b190808, 0x1908081908080808, 0x19080819082b0808, 0x19080819192b0819,
+    0x190808192b080808, 0x190808192b081919, 0x1908082b08080819, 0x1908082b08190808,
+    0x1908082b19082b08, 0x1908082b1919192b, 0x1908082b192b2b08, 0x1908190808080808,
+    0x1908190808082b08, 0x19081908082b0808, 0x190819082b080808, 0x190819082b192b19,
+    0x190819190819082b, 0x19081919082b1908, 0x1908192b08080808, 0x19082b0808080819,
+    0x19082b0808081908, 0x19082b0808190808, 0x19082b0819080808, 0x19082b0819081919,
+    0x19082b1908080808, 0x19082b1919192b08, 0x19082b19192b0819, 0x19082b192b08082b,
+    0x19082b2b19081919, 0x19082b2b2b190808, 0x1919080808080808, 0x1919080808082b08,
+    0x1919080808190819, 0x1919080808192b19, 0x19190808082b0808, 0x191908082b080808,
+    0x191908082b082b08, 0x1919081908081908, 0x191908191908082b, 0x191908192b2b1908,
+    0x1919082b2b190819, 0x191919082b190808, 0x191919082b19082b, 0x1919191908082b2b,
+    0x1919192b08080819, 0x1919192b19191908, 0x19192b0808080808, 0x19192b0808190819,
+    0x19192b0808192b19, 0x19192b08192b1908, 0x19192b1919080808, 0x19192b2b08082b08,
+    0x192b080808081908, 0x192b080808190808, 0x192b080819080808, 0x192b0808192b2b08,
+    0x192b081908080808, 0x192b081919191919, 0x192b082b08192b08, 0x192b082b192b0808,
+    0x192b190808080808, 0x192b190808081919, 0x192b191908190808, 0x192b19190819082b,
+    0x192b19192b081908, 0x192b2b081908082b, 0x2b08080808080808, 0x2b0808080808082b,
+    0x2b08080808082b2b, 0x2b08080819080819, 0x2b0808082b08082b, 0x2b08081908081908,
+    0x2b08081908192b08, 0x2b08081919080808, 0x2b08082b08190819, 0x2b08190808080819,
+    0x2b08190808081908, 0x2b08190808190808, 0x2b08190808191919, 0x2b08190819080808,
+    0x2b081908192b0808, 0x2b08191908080808, 0x2b0819191908192b, 0x2b0819192b191908,
+    0x2b08192b08082b19, 0x2b08192b19080808, 0x2b08192b192b0808, 0x2b082b080808082b,
+    0x2b082b1908081908, 0x2b082b2b08190819, 0x2b19080808081908, 0x2b19080808190808,
+    0x2b190808082b1908, 0x2b19080819080808, 0x2b1908082b2b0819, 0x2b1908190819192b,
+    0x2b1908192b080808, 0x2b19082b19081919, 0x2b19190808080808, 0x2b191908082b082b,
+    0x2b19190819081908, 0x2b19191919190819, 0x2b192b082b080819, 0x2b192b19082b0808,
+    0x2b2b08080808082b, 0x2b2b080819190808, 0x2b2b08082b081919, 0x2b2b081908082b19,
+    0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
+};
 static inline float routed_e8m0_to_f32(uchar e) {
     const uint bits = e == 0 ? 0x00400000u : (uint)e << 23;
     return as_type<float>(bits);
 }
-struct MxQ {
-  using WT = half;
+template <typename DT = half>
+struct MxQT {
+  using WT = DT;
   STEEL_CONST int kBits = 4;
   STEEL_CONST int kGroup = 32;
   struct P { float s; };
@@ -1471,10 +1548,11 @@ struct MxQ {
   const device uint8_t* up = nullptr;
   const device uint8_t* up_tile = nullptr;
 };
+using MxQ = MxQT<half>;
 
-template <typename G, bool PAIR>
-struct TileLoader<MxQ, G, PAIR> {
-  using WT = half;
+template <typename DT, typename G, bool PAIR>
+struct TileLoader<MxQT<DT>, G, PAIR> {
+  using WT = DT;
   STEEL_CONST int kVPT = G::kVPT;
   STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
   static_assert(kVPT == 32, "a thread takes one 32-value block");
@@ -1485,7 +1563,7 @@ struct TileLoader<MxQ, G, PAIR> {
   uchar qb[16];
   int kbf = 0;
 
-  METAL_FUNC TileLoader(const device uint8_t* w_tile, const int K, thread const MxQ& q, const uint lid, const int half_n = 0) thread
+  METAL_FUNC TileLoader(const device uint8_t* w_tile, const int K, thread const MxQT<DT>& q, const uint lid, const int half_n = 0) thread
       : row(short(lid / G::kTPR)), col(short((lid % G::kTPR) * kVPT)) {
     if (PAIR) {
       const bool is_up = ((row >> 4) & 1) != 0;
@@ -1499,6 +1577,7 @@ struct TileLoader<MxQ, G, PAIR> {
     kbf = kb;
     const device uint8_t* blk = rowp + size_t((kb * G::kBK + col) / 32) * 17;
     sc = blk[0];
+    STEEL_PRAGMA_UNROLL
     for (int i = 0; i < 16; i++) qb[i] = blk[1 + i];
   }
   METAL_FUNC void fetch_tail(const int kb, const int) thread { fetch(kb); }
@@ -1506,15 +1585,221 @@ struct TileLoader<MxQ, G, PAIR> {
   METAL_FUNC void store(threadgroup WT* Ws) const thread {
     const float d = routed_e8m0_to_f32(sc);
     threadgroup uint4* dst = (threadgroup uint4*)(Ws + row * kBKP + col);
+    STEEL_PRAGMA_UNROLL
     for (int p = 0; p < 4; p++) {
-      half v[8];
+      DT v[8];
+      STEEL_PRAGMA_UNROLL
       for (int i = 0; i < 8; i++) {
         const int idx = p * 8 + i;
         const uint byte = qb[idx & 15];
-        v[i] = half(d * routed_mxfp4_values[idx < 16 ? (byte & 0xfu) : (byte >> 4)]);
+        v[i] = DT(d * routed_mxfp4_values[idx < 16 ? (byte & 0xfu) : (byte >> 4)]);
       }
-      dst[p] = uint4(as_type<uint>(half2(v[0], v[1])), as_type<uint>(half2(v[2], v[3])),
-                     as_type<uint>(half2(v[4], v[5])), as_type<uint>(half2(v[6], v[7])));
+      dst[p] = uint4(as_type<uint>(vec<DT, 2>(v[0], v[1])), as_type<uint>(vec<DT, 2>(v[2], v[3])),
+                     as_type<uint>(vec<DT, 2>(v[4], v[5])), as_type<uint>(vec<DT, 2>(v[6], v[7])));
+    }
+  }
+  METAL_FUNC void zero(threadgroup WT* Ws) const thread {
+    threadgroup WT* dst = Ws + row * kBKP + col;
+    for (short i = 0; i < kVPT; i++) dst[i] = WT(0);
+  }
+};
+
+template <typename DT = half>
+struct IQ2QT {
+  using WT = DT;
+  STEEL_CONST int kBits = 2;
+  STEEL_CONST int kGroup = 32;
+  struct P { float s; };
+  METAL_FUNC static int row_bytes(int K) { return K / 256 * 66; }
+  METAL_FUNC void advance(const size_t) thread {}
+  const device uint8_t* up = nullptr;
+  const device uint8_t* up_tile = nullptr;
+};
+
+template <typename DT, typename G, bool PAIR>
+struct TileLoader<IQ2QT<DT>, G, PAIR> {
+  using WT = DT;
+  STEEL_CONST int kVPT = G::kVPT;
+  STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
+  static_assert(kVPT == 32, "a thread takes one 32-value iq2 sub-block");
+  const device uint8_t* rowp;
+  const short row;
+  const short col;
+  ushort d_bits;
+  uint ag;
+  uint auxs;
+
+  METAL_FUNC TileLoader(const device uint8_t* w_tile, const int K, thread const IQ2QT<DT>& q, const uint lid, const int half_n = 0) thread
+      : row(short(lid / G::kTPR)), col(short((lid % G::kTPR) * kVPT)) {
+    if (PAIR) {
+      const bool is_up = ((row >> 4) & 1) != 0;
+      const size_t r_in = size_t(((row >> 5) << 4) + (row & 15));
+      rowp = (is_up ? q.up_tile : w_tile) + r_in * size_t(K / 256 * 66);
+    } else {
+      rowp = w_tile + size_t(row) * size_t(K / 256 * 66);
+    }
+  }
+  METAL_FUNC void fetch(const int kb) thread {
+    const int b = (kb * G::kBK + col) / 32;
+    const device uint8_t* blk = rowp + size_t(b >> 3) * 66;
+    if (((kb * G::kBK) & 255) == 0) d_bits = *(const device ushort*)blk;
+    const device ushort* q2 = (const device ushort*)(blk + 2 + (b & 7) * 8);
+    ag = uint(q2[0]) | (uint(q2[1]) << 16);
+    auxs = uint(q2[2]) | (uint(q2[3]) << 16);
+  }
+  METAL_FUNC void fetch_tail(const int kb, const int) thread {
+    const int b = (kb * G::kBK + col) / 32;
+    const device uint8_t* blk = rowp + size_t(b >> 3) * 66;
+    d_bits = *(const device ushort*)blk;
+    const device ushort* q2 = (const device ushort*)(blk + 2 + (b & 7) * 8);
+    ag = uint(q2[0]) | (uint(q2[1]) << 16);
+    auxs = uint(q2[2]) | (uint(q2[3]) << 16);
+  }
+  METAL_FUNC void store_words(threadgroup WT* Ws, const int, const int kb_unused = 0) const thread { }
+  METAL_FUNC void store(threadgroup WT* Ws) const thread {
+    const float dl = float(as_type<half>(d_bits)) * (0.5f + float(auxs >> 28)) * 0.25f;
+    threadgroup uint4* dst = (threadgroup uint4*)(Ws + row * kBKP + col);
+    STEEL_PRAGMA_UNROLL
+    for (uint p = 0u; p < 4u; p++) {
+      const ulong g = routed_iq2xxs_grid[(ag >> (8u * p)) & 0xFFu];
+      const uint signs = routed_ksigns_iq2xs[(auxs >> (7u * p)) & 127u];
+      DT v[8];
+      STEEL_PRAGMA_UNROLL
+      for (uint i = 0u; i < 8u; i++) {
+        v[i] = DT(dl * float((g >> (8u * i)) & 0xFFu) * ((signs >> i) & 1u ? -1.0f : 1.0f));
+      }
+      dst[p] = uint4(as_type<uint>(vec<DT, 2>(v[0], v[1])), as_type<uint>(vec<DT, 2>(v[2], v[3])),
+                     as_type<uint>(vec<DT, 2>(v[4], v[5])), as_type<uint>(vec<DT, 2>(v[6], v[7])));
+    }
+  }
+  METAL_FUNC void zero(threadgroup WT* Ws) const thread {
+    threadgroup WT* dst = Ws + row * kBKP + col;
+    for (short i = 0; i < kVPT; i++) dst[i] = WT(0);
+  }
+};
+
+template <typename DT = half>
+struct Q2KQT {
+  using WT = DT;
+  STEEL_CONST int kBits = 2;
+  STEEL_CONST int kGroup = 32;
+  struct P { float s; };
+  METAL_FUNC static int row_bytes(int K) { return K / 256 * 84; }
+  METAL_FUNC void advance(const size_t) thread {}
+  const device uint8_t* up = nullptr;
+  const device uint8_t* up_tile = nullptr;
+};
+
+template <typename DT, typename G, bool PAIR>
+struct TileLoader<Q2KQT<DT>, G, PAIR> {
+  using WT = DT;
+  STEEL_CONST int kVPT = G::kVPT;
+  STEEL_CONST int kBKP = G::kBK + 16 / sizeof(WT);
+  static_assert(kVPT == 32 && (G::kBK == 64 || G::kBK == 128), "q2k loader expects BK=64 or BK=128");
+  const device uint8_t* rowp;
+  const short row;
+  const short col;
+  const uint lane_c;
+  uint4 sc;
+  uint dm_bits;
+  uint4 qa;
+  int kbf = 0;
+
+  METAL_FUNC TileLoader(const device uint8_t* w_tile, const int K, thread const Q2KQT<DT>& q, const uint lid, const int half_n = 0) thread
+      : row(short(lid / G::kTPR)), col(short((lid % G::kTPR) * kVPT)), lane_c(lid % uint(G::kTPR)) {
+    if (PAIR) {
+      const bool is_up = ((row >> 4) & 1) != 0;
+      const size_t r_in = size_t(((row >> 5) << 4) + (row & 15));
+      rowp = (is_up ? q.up_tile : w_tile) + r_in * size_t(K / 256 * 84);
+    } else {
+      rowp = w_tile + size_t(row) * size_t(K / 256 * 84);
+    }
+  }
+  METAL_FUNC void fetch(const int kb) thread {
+    kbf = kb;
+    if constexpr (G::kBK == 64) {
+      const uint j = uint(kb) & 3u;
+      const device uint8_t* blk = rowp + size_t(kb >> 2) * 84;
+      if (j == 0u) {
+        const device uint* sp = (const device uint*)blk;
+        sc = uint4(sp[0], sp[1], sp[2], sp[3]);
+        dm_bits = *(const device uint*)(blk + 80);
+      }
+      if ((j & 1u) == 0u) {
+        const device uint* qp = (const device uint*)(blk + 16u + 32u * (j >> 1) + 16u * lane_c);
+        qa = uint4(qp[0], qp[1], qp[2], qp[3]);
+      }
+    } else {
+      const uint h = uint(kb) & 1u;
+      const device uint8_t* blk = rowp + size_t(kb >> 1) * 84;
+      if (h == 0u) {
+        const device uint* sp = (const device uint*)blk;
+        sc = uint4(sp[0], sp[1], sp[2], sp[3]);
+        dm_bits = *(const device uint*)(blk + 80);
+      }
+      const device uint* qp = (const device uint*)(blk + 16u + 32u * h + 8u * lane_c);
+      qa.x = qp[0];
+      qa.y = qp[1];
+    }
+  }
+  METAL_FUNC void fetch_tail(const int kb, const int) thread { fetch(kb); }
+  METAL_FUNC void store_words(threadgroup WT* Ws, const int, const int kb_unused = 0) const thread { }
+  METAL_FUNC void store(threadgroup WT* Ws) const thread {
+    const float d = float(as_type<half>(ushort(dm_bits & 0xFFFFu)));
+    const float dmin = float(as_type<half>(ushort(dm_bits >> 16)));
+    if constexpr (G::kBK == 64) {
+      const uint j = uint(kbf) & 3u;
+      const uint scw = sc[j];
+      const uint s0 = (scw >> (8u * lane_c)) & 0xFFu;
+      const uint s1 = (scw >> (8u * (2u + lane_c))) & 0xFFu;
+      const float ds0 = d * float(s0 & 0xFu), dm0 = dmin * float(s0 >> 4);
+      const float ds1 = d * float(s1 & 0xFu), dm1 = dmin * float(s1 >> 4);
+      const uint sh0 = (j & 1u) * 4u, sh1 = sh0 + 2u;
+      threadgroup uint4* lo = (threadgroup uint4*)(Ws + row * kBKP + lane_c * 16u);
+      threadgroup uint4* hi = (threadgroup uint4*)(Ws + row * kBKP + lane_c * 16u + 32u);
+      const uint qw[4] = {qa.x, qa.y, qa.z, qa.w};
+      STEEL_PRAGMA_UNROLL
+      for (int p = 0; p < 2; p++) {
+        const uint w0 = qw[2 * p], w1 = qw[2 * p + 1];
+        DT vlo[8], vhi[8];
+        STEEL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 4u; i++) {
+          vlo[i]      = DT(ds0 * float((w0 >> (8u * i + sh0)) & 3u) - dm0);
+          vlo[4u + i] = DT(ds0 * float((w1 >> (8u * i + sh0)) & 3u) - dm0);
+          vhi[i]      = DT(ds1 * float((w0 >> (8u * i + sh1)) & 3u) - dm1);
+          vhi[4u + i] = DT(ds1 * float((w1 >> (8u * i + sh1)) & 3u) - dm1);
+        }
+        lo[p] = uint4(as_type<uint>(vec<DT, 2>(vlo[0], vlo[1])), as_type<uint>(vec<DT, 2>(vlo[2], vlo[3])),
+                      as_type<uint>(vec<DT, 2>(vlo[4], vlo[5])), as_type<uint>(vec<DT, 2>(vlo[6], vlo[7])));
+        hi[p] = uint4(as_type<uint>(vec<DT, 2>(vhi[0], vhi[1])), as_type<uint>(vec<DT, 2>(vhi[2], vhi[3])),
+                      as_type<uint>(vec<DT, 2>(vhi[4], vhi[5])), as_type<uint>(vec<DT, 2>(vhi[6], vhi[7])));
+      }
+    } else {
+      const uint h = uint(kbf) & 1u;
+      const uint scw0 = sc[2u * h], scw1 = sc[2u * h + 1u];
+      const uint hb = lane_c >> 1;
+      const uint sb[4] = {
+        (scw0 >> (8u * hb)) & 0xFFu,
+        (scw0 >> (8u * (2u + hb))) & 0xFFu,
+        (scw1 >> (8u * hb)) & 0xFFu,
+        (scw1 >> (8u * (2u + hb))) & 0xFFu,
+      };
+      const uint w0 = qa.x, w1 = qa.y;
+      threadgroup WT* rdst = Ws + row * kBKP + lane_c * 8u;
+      STEEL_PRAGMA_UNROLL
+      for (uint p = 0u; p < 4u; p++) {
+        const float ds = d * float(sb[p] & 0xFu), dm = dmin * float(sb[p] >> 4);
+        const uint sh = p * 2u;
+        DT v[8];
+        STEEL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 4u; i++) {
+          v[i]      = DT(ds * float((w0 >> (8u * i + sh)) & 3u) - dm);
+          v[4u + i] = DT(ds * float((w1 >> (8u * i + sh)) & 3u) - dm);
+        }
+        *(threadgroup uint4*)(rdst + p * 32u) =
+            uint4(as_type<uint>(vec<DT, 2>(v[0], v[1])), as_type<uint>(vec<DT, 2>(v[2], v[3])),
+                  as_type<uint>(vec<DT, 2>(v[4], v[5])), as_type<uint>(vec<DT, 2>(v[6], v[7])));
+      }
     }
   }
   METAL_FUNC void zero(threadgroup WT* Ws) const thread {
@@ -1700,7 +1985,7 @@ METAL_FUNC void gather_seg(
     const uint lane,
     const T limit = T(0)) {
   using WT = typename Q::WT;
-  constexpr bool kPair = EPI != 0;
+  constexpr bool kPair = (EPI == 1 || EPI == 2);
   static_assert(!kPair || ALIGN_N, "paired gate/up tiles are full");
   constexpr int BKP = G::kBK + 16 / sizeof(WT);
   const int row_start = int(desc.x);
@@ -2014,7 +2299,7 @@ METAL_FUNC void routed_seg(
     device half* midh = nullptr,
     const float flimit = 0.0f) {
   using WT = typename Q::WT;
-  constexpr bool kPair = EPI != 0;
+  constexpr bool kPair = (EPI == 1 || EPI == 2);
   static_assert(!kPair || ALIGN_N, "paired gate/up tiles are full");
   constexpr int BKP = G::kBK + 16 / sizeof(WT);
   const int row_start = int(desc.x);
@@ -2061,89 +2346,88 @@ METAL_FUNC void routed_seg(
   const device T* xn = MAP ? x : x + tm * K;
   const threadgroup WT* ws = Ws + tn * BKP;
 
-  dispatch_bool(sgp_sm == kSM, [&](auto kAlignedM) {
-    for (int k = 0; k < K_it; k++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (loads) {
-        if (row_live) {
-          loader.fetch(k);
-          loader.store(Ws);
-        } else {
-          loader.zero(Ws);
-        }
+  const bool aligned_m = sgp_sm == kSM;
+  for (int k = 0; k < K_it; k++) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (loads) {
+      if (row_live) {
+        loader.fetch(k);
+        loader.store(Ws);
+      } else {
+        loader.zero(Ws);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      STEEL_PRAGMA_NO_UNROLL
-      for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
-        if (sg_active) {
+    if (sg_active) {
+      if (aligned_m) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
           if constexpr (MAP) {
-            sub_step_map<T, WT, BKP, kAlignedM.value>(
+            sub_step_map<T, WT, BKP, true>(
                 Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
           } else {
-            sub_step<T, WT, BKP, kAlignedM.value>(
+            sub_step<T, WT, BKP, true>(
                 Dtile, xn + kk1, ws + kk1, K, sgp_sm);
           }
         }
-      }
-      xn += G::kBK;
-    }
-
-    if (!ALIGN_K) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (loads) {
-        if (row_live) {
-          loader.fetch_tail(K_it, k_remain);
-          loader.store_words(Ws, k_remain);
-        } else {
-          loader.zero(Ws);
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      STEEL_PRAGMA_NO_UNROLL
-      for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
-        if (sg_active) {
+      } else {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
           if constexpr (MAP) {
-            sub_step_map<T, WT, BKP, kAlignedM.value>(
+            sub_step_map<T, WT, BKP, false>(
                 Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
           } else {
-            sub_step<T, WT, BKP, kAlignedM.value>(
+            sub_step<T, WT, BKP, false>(
                 Dtile, xn + kk1, ws + kk1, K, sgp_sm);
           }
         }
       }
     }
+    xn += G::kBK;
+  }
 
-    if constexpr (kPair) {
-      if (sg_active) {
-        const short2 sc = BaseNAXFrag::get_coord();
-        STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < kTM; i++) {
-          STEEL_PRAGMA_UNROLL
-          for (short h = 0; h < 2; h++) {
-            const int rl = int(tm) + i * 16 + h * 8 + sc.y;
-            if (rl - int(tm) >= int(sgp_sm)) continue;
-            const thread auto& fg = Dtile.frag_at(i, 0);
-            const thread auto& fu = Dtile.frag_at(i, 1);
-            float4 v;
-            STEEL_PRAGMA_UNROLL
-            for (short c = 0; c < 4; c++) {
-              const float gv = fg[h * 4 + c], uv = fu[h * 4 + c];
-              v[c] = flimit > 1.0e-6f ? routed_silu(min(gv, flimit)) * clamp(uv, -flimit, flimit) : routed_silu(gv) * uv;
-            }
-            const int oc = tn / 2 + sc.x;
-            *(device half4*)(y + size_t(rl) * ldy + oc) = half4(v);
-            if (midh) {
-              const uint pr = uint(list[rl]);
-              const size_t o = (size_t(pr / n_slots) * n_out + pr % n_slots) * size_t(ldy) + w_col + oc;
-              *(device float4*)(part + o) = v;
-              *(device half4*)(midh + o) = half4(v);
-            }
+  if (!ALIGN_K) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (loads) {
+      if (row_live) {
+        loader.fetch_tail(K_it, k_remain);
+        loader.store_words(Ws, k_remain);
+      } else {
+        loader.zero(Ws);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_active) {
+      if (aligned_m) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
+          if constexpr (MAP) {
+            sub_step_map<T, WT, BKP, true>(
+                Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
+          } else {
+            sub_step<T, WT, BKP, true>(
+                Dtile, xn + kk1, ws + kk1, K, sgp_sm);
+          }
+        }
+      } else {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < k_remain; kk1 += kSK) {
+          if constexpr (MAP) {
+            sub_step_map<T, WT, BKP, false>(
+                Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
+          } else {
+            sub_step<T, WT, BKP, false>(
+                Dtile, xn + kk1, ws + kk1, K, sgp_sm);
           }
         }
       }
-    } else if (sg_active) {
+    }
+  }
+
+  if constexpr (kPair) {
+    if (sg_active) {
       const short2 sc = BaseNAXFrag::get_coord();
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kTM; i++) {
@@ -2151,17 +2435,67 @@ METAL_FUNC void routed_seg(
         for (short h = 0; h < 2; h++) {
           const int rl = int(tm) + i * 16 + h * 8 + sc.y;
           if (rl - int(tm) >= int(sgp_sm)) continue;
-          const uint pr = uint(list[rl]);
-          device float* dst = part + (size_t(pr / n_slots) * n_out + pr % n_slots) * size_t(N) + y_col + tn + sc.x;
+          const thread auto& fg = Dtile.frag_at(i, 0);
+          const thread auto& fu = Dtile.frag_at(i, 1);
+          float4 v;
           STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kTN; j++) {
-            const thread auto& f = Dtile.frag_at(i, j);
-            *(device float4*)(dst + j * 16) = float4(f[h * 4], f[h * 4 + 1], f[h * 4 + 2], f[h * 4 + 3]);
+          for (short c = 0; c < 4; c++) {
+            const float gv = fg[h * 4 + c], uv = fu[h * 4 + c];
+            v[c] = flimit > 1.0e-6f ? routed_silu(min(gv, flimit)) * clamp(uv, -flimit, flimit) : routed_silu(gv) * uv;
+          }
+          const int oc = tn / 2 + sc.x;
+          *(device half4*)(y + size_t(rl) * ldy + oc) = half4(v);
+          if (midh) {
+            const uint pr = uint(list[rl]);
+            const size_t o = (size_t(pr / n_slots) * n_out + pr % n_slots) * size_t(ldy) + w_col + oc;
+            *(device float4*)(part + o) = v;
+            *(device half4*)(midh + o) = half4(v);
           }
         }
       }
     }
-  });
+  } else if constexpr (EPI == 3) {
+    if (sg_active) {
+      const short2 sc = BaseNAXFrag::get_coord();
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kTM; i++) {
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; h++) {
+          const int rl = int(tm) + i * 16 + h * 8 + sc.y;
+          if (rl - int(tm) >= int(sgp_sm)) continue;
+          device T* dst = y + size_t(rl) * size_t(N) + tn + sc.x;
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kTN; j++) {
+            const thread auto& f = Dtile.frag_at(i, j);
+            vec<T, 4> v;
+            STEEL_PRAGMA_UNROLL
+            for (short c = 0; c < 4; c++) {
+              const float a = fmax(float(T(f[h * 4 + c])), 0.0f);
+              v[c] = T(a * a);
+            }
+            *(device vec<T, 4>*)(dst + j * 16) = v;
+          }
+        }
+      }
+    }
+  } else if (sg_active) {
+    const short2 sc = BaseNAXFrag::get_coord();
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kTM; i++) {
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 2; h++) {
+        const int rl = int(tm) + i * 16 + h * 8 + sc.y;
+        if (rl - int(tm) >= int(sgp_sm)) continue;
+        const uint pr = uint(list[rl]);
+        device float* dst = part + (size_t(pr / n_slots) * n_out + pr % n_slots) * size_t(N) + y_col + tn + sc.x;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < kTN; j++) {
+          const thread auto& f = Dtile.frag_at(i, j);
+          *(device float4*)(dst + j * 16) = float4(f[h * 4], f[h * 4 + 1], f[h * 4 + 2], f[h * 4 + 3]);
+        }
+      }
+    }
+  }
 }
 
 
@@ -2215,7 +2549,7 @@ template <int BM, int BK, int GX, int PAD, typename QT = omlx_gqmm::Q4KQ>
         const device uint8_t *down_base [[buffer(1)]],
         const device int32_t *lists [[buffer(2)]],
         const device int32_t *counts [[buffer(3)]],
-        const device half *mids [[buffer(4)]],
+        const device typename QT::WT *mids [[buffer(4)]],
         device float *part [[buffer(5)]],
         const device uint32_t *offs [[buffer(6)]],
         const device uint32_t *tiles [[buffer(7)]],
@@ -2224,9 +2558,10 @@ template <int BM, int BK, int GX, int PAD, typename QT = omlx_gqmm::Q4KQ>
         uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
         uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
     using Q = QT;
+    using T = typename Q::WT;
     using G = omlx_gqmm::Geo<BM, BK>;
-    constexpr int BKP = BK + 16 / sizeof(half);
-    threadgroup half Ws[omlx_gqmm::kBN * BKP + PAD / sizeof(half)];
+    constexpr int BKP = BK + 16 / sizeof(T);
+    threadgroup T Ws[omlx_gqmm::kBN * BKP + PAD / sizeof(T)];
     uint4 desc;
     int y_col;
     if (!omlx_gqmm::tile_of<GX>(tiles, tile_count[0], threadgroup_position_in_grid, int(a.out_rows), desc, y_col)) {
@@ -2235,17 +2570,64 @@ template <int BM, int BK, int GX, int PAD, typename QT = omlx_gqmm::Q4KQ>
     const uint e = desc.y;
     const device uint8_t *w = down_base + uint64_t(e - a.expert_first) * a.expert_bytes;
     Q q{};
-    omlx_gqmm::routed_seg<half, Q, G, true, true>(
-        mids, (const device uint32_t *)nullptr, w, q, uint4(desc.x, 0u, desc.z, 0u), y_col, (device half *)part,
-        int(a.out_rows), int(a.in_dim), Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, half(0),
+    omlx_gqmm::routed_seg<T, Q, G, true, true>(
+        mids, (const device uint32_t *)nullptr, w, q, uint4(desc.x, 0u, desc.z, 0u), y_col, (device T *)part,
+        int(a.out_rows), int(a.in_dim), Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, T(0),
         lists + uint64_t(e) * a.list_cap + desc.w, part, a.n_slots, a.n_out);
 }
 template [[host_name("kernel_core_moe_routed_down_q4k_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0>;
 template [[host_name("kernel_core_moe_routed_down_q4k_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192>;
 template [[host_name("kernel_core_moe_routed_down_mx_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::MxQ>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::MxQ>;
 template [[host_name("kernel_core_moe_routed_down_mx_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::MxQ>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::MxQ>;
+template [[host_name("kernel_core_moe_routed_down_iq2_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::IQ2QT<half>>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::IQ2QT<half>>;
+template [[host_name("kernel_core_moe_routed_down_iq2_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::IQ2QT<half>>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::IQ2QT<half>>;
+template [[host_name("kernel_core_moe_routed_down_q2k_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::Q2KQT<half>>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::Q2KQT<half>>;
+template [[host_name("kernel_core_moe_routed_down_q2k_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::Q2KQT<half>>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::Q2KQT<half>>;
+template [[host_name("kernel_core_moe_routed_down_bf16_iq2_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::IQ2QT<bfloat>>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::IQ2QT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_down_bf16_iq2_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::IQ2QT<bfloat>>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::IQ2QT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_down_bf16_q2k_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::Q2KQT<bfloat>>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::Q2KQT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_down_bf16_q2k_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::Q2KQT<bfloat>>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::Q2KQT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_down_bf16_mx_64")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::MxQT<bfloat>>) kernel_core_moe_routed_down_q4k_t<64, 64, 0, 0, omlx_gqmm::MxQT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_down_bf16_mx_128")]] [[kernel]] decltype(kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::MxQT<bfloat>>) kernel_core_moe_routed_down_q4k_t<128, 128, 32, 8192, omlx_gqmm::MxQT<bfloat>>;
 
-template <int BM, int BK, int GX, int PAD, bool ALL>
+template <int BM, int BK, int GX, int PAD, typename QT>
+[[kernel]] void kernel_core_moe_routed_up_relu2_t(
+        constant ds4_routed_args &a [[buffer(0)]],
+        const device uint8_t *up_base [[buffer(1)]],
+        const device int32_t *counts [[buffer(2)]],
+        const device bfloat *xs [[buffer(3)]],
+        device bfloat *mids [[buffer(4)]],
+        const device uint32_t *offs [[buffer(5)]],
+        const device uint32_t *tiles [[buffer(6)]],
+        const device uint32_t *tile_count [[buffer(7)]],
+        uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+        uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+        uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
+    using Q = QT;
+    using G = omlx_gqmm::Geo<BM, BK>;
+    constexpr int BKP = BK + 16 / sizeof(bfloat);
+    threadgroup bfloat Ws[omlx_gqmm::kBN * BKP + PAD / sizeof(bfloat)];
+    uint4 desc;
+    int y_col;
+    if (!omlx_gqmm::tile_of<GX>(tiles, tile_count[0], threadgroup_position_in_grid, int(a.out_rows), desc, y_col)) {
+        return;
+    }
+    const uint e = desc.y;
+    const device uint8_t *w = up_base + uint64_t(e - a.expert_first) * a.expert_bytes;
+    Q q{};
+    omlx_gqmm::routed_seg<bfloat, Q, G, true, true, 3>(
+        xs, (const device uint32_t *)nullptr, w, q, uint4(desc.x, 0u, desc.z, 0u), y_col, mids,
+        int(a.out_rows), int(a.in_dim), Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, bfloat(0),
+        (const device int32_t *)nullptr, (device float *)nullptr, a.n_slots, a.n_out);
+}
+template [[host_name("kernel_core_moe_routed_up_relu2_iq2_64")]] [[kernel]] decltype(kernel_core_moe_routed_up_relu2_t<64, 64, 0, 0, omlx_gqmm::IQ2QT<bfloat>>) kernel_core_moe_routed_up_relu2_t<64, 64, 0, 0, omlx_gqmm::IQ2QT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_up_relu2_iq2_128")]] [[kernel]] decltype(kernel_core_moe_routed_up_relu2_t<128, 128, 32, 8192, omlx_gqmm::IQ2QT<bfloat>>) kernel_core_moe_routed_up_relu2_t<128, 128, 32, 8192, omlx_gqmm::IQ2QT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_up_relu2_q2k_64")]] [[kernel]] decltype(kernel_core_moe_routed_up_relu2_t<64, 64, 0, 0, omlx_gqmm::Q2KQT<bfloat>>) kernel_core_moe_routed_up_relu2_t<64, 64, 0, 0, omlx_gqmm::Q2KQT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_up_relu2_q2k_128")]] [[kernel]] decltype(kernel_core_moe_routed_up_relu2_t<128, 128, 32, 8192, omlx_gqmm::Q2KQT<bfloat>>) kernel_core_moe_routed_up_relu2_t<128, 128, 32, 8192, omlx_gqmm::Q2KQT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_up_relu2_mx_64")]] [[kernel]] decltype(kernel_core_moe_routed_up_relu2_t<64, 64, 0, 0, omlx_gqmm::MxQT<bfloat>>) kernel_core_moe_routed_up_relu2_t<64, 64, 0, 0, omlx_gqmm::MxQT<bfloat>>;
+template [[host_name("kernel_core_moe_routed_up_relu2_mx_128")]] [[kernel]] decltype(kernel_core_moe_routed_up_relu2_t<128, 128, 32, 8192, omlx_gqmm::MxQT<bfloat>>) kernel_core_moe_routed_up_relu2_t<128, 128, 32, 8192, omlx_gqmm::MxQT<bfloat>>;
+
+template <int BM, int BK, int GX, int PAD, bool ALL, typename QT = omlx_gqmm::Q4KQ>
 [[kernel]] void kernel_core_moe_routed_mid_q4k_t(
         constant ds4_routed_args &a [[buffer(0)]],
         const device uint8_t *gate_base [[buffer(1)]],
@@ -2262,7 +2644,7 @@ template <int BM, int BK, int GX, int PAD, bool ALL>
         uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
         uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
         uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]) {
-    using Q = omlx_gqmm::Q4KQ;
+    using Q = QT;
     using G = omlx_gqmm::Geo<BM, BK>;
     constexpr int BKP = BK + 16 / sizeof(half);
     threadgroup half Ws[omlx_gqmm::kBN * BKP + PAD / sizeof(half)];
@@ -2286,3 +2668,7 @@ template [[host_name("kernel_core_moe_routed_mid_q4k_64")]] [[kernel]] decltype(
 template [[host_name("kernel_core_moe_routed_mid_q4k_128")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, false>) kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, false>;
 template [[host_name("kernel_core_moe_routed_mid_q4k_64_all")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<64, 64, 0, 0, true>) kernel_core_moe_routed_mid_q4k_t<64, 64, 0, 0, true>;
 template [[host_name("kernel_core_moe_routed_mid_q4k_128_all")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, true>) kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, true>;
+template [[host_name("kernel_core_moe_routed_mid_iq2_64_all")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<64, 64, 0, 0, true, omlx_gqmm::IQ2QT<half>>) kernel_core_moe_routed_mid_q4k_t<64, 64, 0, 0, true, omlx_gqmm::IQ2QT<half>>;
+template [[host_name("kernel_core_moe_routed_mid_iq2_128_all")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, true, omlx_gqmm::IQ2QT<half>>) kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, true, omlx_gqmm::IQ2QT<half>>;
+template [[host_name("kernel_core_moe_routed_mid_q2k_64_all")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<64, 64, 0, 0, true, omlx_gqmm::Q2KQT<half>>) kernel_core_moe_routed_mid_q4k_t<64, 64, 0, 0, true, omlx_gqmm::Q2KQT<half>>;
+template [[host_name("kernel_core_moe_routed_mid_q2k_128_all")]] [[kernel]] decltype(kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, true, omlx_gqmm::Q2KQT<half>>) kernel_core_moe_routed_mid_q4k_t<128, 128, 32, 8192, true, omlx_gqmm::Q2KQT<half>>;

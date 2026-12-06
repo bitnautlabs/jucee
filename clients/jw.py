@@ -1295,6 +1295,11 @@ def pair_only_models(gate):
     return out
 
 
+def arm_perf_only(body):
+    perf = body.get("performance")
+    return body.get("intelligence") is None and isinstance(perf, dict) and bool(perf)
+
+
 def arms_quality_baselines(arms):
     configured = {mid for arm in arms for mid, kv in (arm.get("settings") or {}).items() if kv}
     builds, experiments, controls, required = {}, {}, {}, set()
@@ -1345,12 +1350,16 @@ def arms_quality_baselines(arms):
                 source = gate.Studio({"studio": studio()}, call)
             if pair_only is None:
                 pair_only = pair_only_models(gate)
+            perf_only = arm_perf_only(body)
+            nonrelease = getattr(gate, "NONRELEASE_DIRS", ())
             for mid in dict.fromkeys(models):
                 model = source.model(mid)
                 arch = gate.arch_of(model)
                 family = gate_reach.family_of(arch)
                 if not family:
                     raise ValueError(f"{mid}: unknown quality reach for GGUF architecture {arch}")
+                if perf_only and family in nonrelease:
+                    continue
                 check_models = [(mid, model, arch)]
                 if mid in pair_only:
                     if state_cache is None:
@@ -2323,14 +2332,18 @@ def cmd_studio_test(*args):
     registry = [m for m in reg.get("models", []) if isinstance(m, dict)] if isinstance(reg, dict) else []
     rows = {m.get("model"): m for m in registry}
     gated = gate_model_ids()
+    gated_norm = {norm_model_id(mid) for mid in gated if norm_model_id(mid)}
     chosen = {}
     for t in targets:
         family = None if given else graph["model"].get(t)
         if not family:
             chosen[t] = None
             continue
-        picks = [m for m in registry if m.get("id") in gated and (m.get("gguf") or {}).get("residentBytes")
-                 and gate_reach.family_of((m.get("gguf") or {}).get("arch")) == family]
+        family_models = [m for m in registry if (m.get("gguf") or {}).get("residentBytes")
+                         and gate_reach.family_of((m.get("gguf") or {}).get("arch")) == family]
+        picks = [m for m in family_models if isinstance(m.get("id"), str) and m.get("id") in gated]
+        if not picks:
+            picks = [m for m in family_models if norm_model_id(m.get("id")) in gated_norm]
         if not picks:
             print(f"FAIL the Studio's registry holds none of the gates' models ({', '.join(sorted(gated)) or 'none'}) "
                   f"of {family}, which {t} loads")
@@ -2443,6 +2456,10 @@ def studio_test_run(root, build, remote, commit, head, tree, host, targets, assi
         if not ok:
             break
     return ok
+
+
+def norm_model_id(mid):
+    return re.sub(r"[^a-z0-9]+", "", mid.lower()) if isinstance(mid, str) else ""
 
 
 def gate_model_ids():

@@ -88,8 +88,9 @@ static const char *batched_sessions_value(const engine_launch *l, const char *v,
     const int asked = atoi(v);
     if (l->sessions_cap <= 0 || asked <= l->sessions_cap) return v;
     snprintf(out, cap, "%d", l->sessions_cap);
-    log_line("launch: batched sessions: %d asked, %d fit on every machine of this run (the plan)", asked,
-             l->sessions_cap);
+    if (!l->quiet)
+        log_line("launch: batched sessions: %d asked, %d fit on every machine of this run (the plan)", asked,
+                 l->sessions_cap);
     return out;
 }
 
@@ -105,7 +106,7 @@ static bool machine_passes(const engine_launch *l, const char *key) {
 
 typedef struct {
     const char *key;
-    const char *env[3];
+    const char *env[4];
 } engine_env_switch;
 
 static const char g_hy4_attn_split_env[] = "DS4_HY4_TP_ATTN_SPLIT";
@@ -113,8 +114,10 @@ static const char g_hy4_kv_f32_env[] = "DS4_HY4_KV_F32";
 static const engine_env_switch g_model_env[] = {
     { "tp_kda_split",     { "DS4_GLM_TP_KDA_SPLIT", NULL } },
     { "tp_dense_split",   { "DS4_GLM_TP_DENSE_SPLIT", NULL } },
-    { "tp_vocab_split",   { "DS4_GLM_TP_VOCAB_SPLIT", "DS4_QWEN4_TP_VOCAB_SPLIT", "DS4_MUSE_TP_VOCAB_SPLIT" } },
-    { "tp_attn_split",    { "DS4_QWEN4_TP_ATTN_SPLIT", "DS4_MUSE_TP_ATTN_SPLIT", g_hy4_attn_split_env } },
+    { "tp_vocab_split",   { "DS4_GLM_TP_VOCAB_SPLIT", "DS4_QWEN4_TP_VOCAB_SPLIT",
+                            "DS4_MUSE_TP_VOCAB_SPLIT", "DS4_ERGO_TP_VOCAB_SPLIT" } },
+    { "tp_attn_split",    { "DS4_QWEN4_TP_ATTN_SPLIT", "DS4_MUSE_TP_ATTN_SPLIT",
+                            g_hy4_attn_split_env, "DS4_ERGO_TP_ATTN_SPLIT" } },
     { "hy4_kv_f32",       { g_hy4_kv_f32_env, NULL } },
     { "tp_shared_split",  { "DS4_QWEN4_TP_SHARED_SPLIT", NULL } },
     { "tp_delta_split",   { "DS4_QWEN4_TP_DELTA_SPLIT", NULL } },
@@ -239,7 +242,7 @@ int engine_launch_environment(const engine_launch *l, char *buf, size_t buf_cap,
             : (!strcmp(v, "on") || !strcmp(v, "true") || !strcmp(v, "1")) ? "1"
             : (!strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "0")) ? "0" : NULL;
         if (!to) continue;
-        for (int k = 0; k < 3 && g_model_env[i].env[k] && n < cap; k++) {
+        for (int k = 0; k < 4 && g_model_env[i].env[k] && n < cap; k++) {
             if (hy4 && (g_model_env[i].env[k] == g_hy4_attn_split_env ||
                         g_model_env[i].env[k] == g_hy4_kv_f32_env)) continue;
             names[n] = g_model_env[i].env[k];
@@ -310,7 +313,8 @@ static bool switched_on(const char *v) {
 bool engine_names_dspark_file(const char *path) {
     const char *self = strrchr(path, '/');
     self = self ? self + 1 : path;
-    return strstr(self, "DSpark-support") != NULL || strncmp(self, "dspark-", 7) == 0;
+    return strstr(self, "DSpark-support") != NULL || strstr(self, "Ergo-DSpark") != NULL ||
+           strstr(self, "ergo-dspark") != NULL || strncmp(self, "dspark-", 7) == 0;
 }
 
 static bool file_tagged(const char *path, const char *tag) {
@@ -372,7 +376,7 @@ bool engine_streamed_drafters(const engine_launch *l) {
 static const char *streamed_external_switch(const engine_launch *l) {
     if (!engine_streamed_drafters(l)) return "";
     const char *key;
-    if (!strcmp(l->arch, "deepseek4")) key = "dspark";
+    if (!strcmp(l->arch, "deepseek4") || !strcmp(l->arch, "ergo")) key = "dspark";
     else if (!strcmp(l->arch, "deepseek41") || !strcmp(l->arch, "glm5-next") ||
              !strcmp(l->arch, "muse-spark") || (!l->role[0] && !strcmp(l->arch, "glm-dsa"))) key = "dflash";
     else return "";
@@ -381,7 +385,8 @@ static const char *streamed_external_switch(const engine_launch *l) {
 
 static bool streamed_tensor_without_drafter(const engine_launch *l) {
     return is_tensor_worker(l) && engine_streams(l) &&
-        (!strcmp(l->arch, "glm5-next") || !strcmp(l->arch, "deepseek4") || !strcmp(l->arch, "muse-spark"));
+        (!strcmp(l->arch, "glm5-next") || !strcmp(l->arch, "deepseek4") ||
+         !strcmp(l->arch, "muse-spark") || !strcmp(l->arch, "ergo"));
 }
 
 static const char *drafter_off(const engine_launch *l, const char *path) {
@@ -395,13 +400,14 @@ static bool drafter_file_role(const engine_launch *l) {
     if (strcmp(l->role, "helper") == 0 || strcmp(l->arch, "glm-dsa") == 0) return false;
     const bool head = strstr(l->layers, "output") != NULL;
     const bool v4_stage = !l->tensor && strcmp(l->arch, "deepseek4") == 0;
+    const bool ergo_stage = !l->tensor && strcmp(l->arch, "ergo") == 0;
     const bool head_only_stage = is_v41_stage(l) || v4_stage;
     if (head_only_stage && !head) return false;
-    if (is_tensor_worker(l) && strcmp(l->arch, "deepseek41") == 0) return false;
+    if (is_tensor_worker(l) && (strcmp(l->arch, "deepseek41") == 0 || strcmp(l->arch, "ergo") == 0)) return false;
     if (streamed_tensor_without_drafter(l)) return false;
     return l->tensor || strcmp(l->role, "coordinator") == 0 ||
            switched_on(l->model_value(l->model_ctx, "dflash")) ||
-           (v4_stage && switched_on(l->model_value(l->model_ctx, "dspark")));
+           ((v4_stage || ergo_stage) && switched_on(l->model_value(l->model_ctx, "dspark")));
 }
 
 static bool drafter_file_switch_on(const engine_launch *l, const char *drafter) {
@@ -543,7 +549,8 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
     const bool one_session_only = !streamed && l->role[0] && !l->tensor && strcmp(l->role, "worker") == 0;
     const char *one_session_why = "a pipeline's stage makes a session for each of its coordinator's";
     const bool v41_stage = is_v41_stage(l);
-    const bool dspark_stage = l->role[0] && !l->tensor && strcmp(l->arch, "deepseek4") == 0;
+    const bool dspark_stage = l->role[0] && !l->tensor &&
+        (strcmp(l->arch, "deepseek4") == 0 || strcmp(l->arch, "ergo") == 0);
     const bool spec_prefill_on = switched_on(l->model_value(l->model_ctx, "spec_prefill"));
     bool skipped_speculative = false;
     bool full_glm_strip = false;
@@ -567,13 +574,13 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
                              : "This machine holds a later part of the model, so the run takes no images. "
                                "The machine that starts the run reads them.");
                 }
-                log_line("launch: --vision stays home: %s", l->vision_why);
+                if (!l->quiet) log_line("launch: --vision stays home: %s", l->vision_why);
             } else if (scoring_here && strcmp(f->key, "mtp_model") == 0) {
                 const char *drafter = drafter_off(l, path);
-                if (streamed && !external_drafter[0])
+                if (!l->quiet && streamed && !external_drafter[0])
                     log_line("launch: --mtp-model stays home: the run streams from SSD, and the engine says "
                              "\"--ssd-streaming is not compatible with --mtp-model yet\"");
-                else if (drafter)
+                else if (!l->quiet && drafter)
                     log_line("launch: --mtp-model stays home: %s is switched off on this model",
                              strcmp(drafter, "dflash") == 0 ? "DFlash" :
                              strcmp(drafter, "dspark") == 0 ? "DSpark" : "MTP");
@@ -600,7 +607,7 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
         const bool dspark_travels = dspark_stage && strcmp(f->key, "dspark") == 0;
         if (l->role[0] && strcmp(l->arch, "glm-dsa") == 0 &&
             (dflash_travels || strcmp(f->key, "mtp") == 0)) {
-            if (!full_glm_strip)
+            if (!full_glm_strip && !l->quiet)
                 log_line("launch: the full GLM-5.3's drafter stays home: its verify rows on a share are not exact yet (plan 11.2.1)");
             full_glm_strip = true;
             skipped_speculative = true;
@@ -629,12 +636,13 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
             continue;
         if (strcmp(f->key, "max_tokens") == 0 && !scoring_here) continue;
         if (one_session_only && strcmp(f->key, "batched_session") == 0) {
-            log_line("launch: --batched-session stays home: %s", one_session_why);
+            if (!l->quiet) log_line("launch: --batched-session stays home: %s", one_session_why);
             continue;
         }
         if (v41_stage && strncmp(f->key, "ssd_streaming", 13) == 0) {
-            log_line("launch: --%s stays home: the engine holds a V4.1 "
-                     "pipeline stage's layers resident", f->flag + 2);
+            if (!l->quiet)
+                log_line("launch: --%s stays home: the engine holds a V4.1 "
+                         "pipeline stage's layers resident", f->flag + 2);
             continue;
         }
         if (f->shape == TAKES_WORDS) {
@@ -675,7 +683,7 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
         argv_add_pair(cmd, f->flag, v);
     }
     if (drafter_on && scoring_here && !cli_worker) argv_add(cmd, "--mtp-exact-sampling");
-    if (skipped_speculative && !full_glm_strip)
+    if (skipped_speculative && !full_glm_strip && !l->quiet)
         log_line(strcmp(l->role, "helper") == 0
                  ? "helper: drafters and speculative prefill stay on the machine that decodes; a helper runs its layers only"
                  : streamed_target_only_worker
@@ -692,28 +700,34 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
                  : "worker: the speculative settings stay on the coordinator");
 
     if (cli_worker) {
-        log_line("worker: the machine's KV cache settings are the server's; "
-                 "a ds4 worker takes none of them");
+        if (!l->quiet)
+            log_line("worker: the machine's KV cache settings are the server's; "
+                     "a ds4 worker takes none of them");
         return;
     }
     if (!streamed && l->sessions_asked > 1) {
         if (one_session_only) {
-            log_line("launch: --batched-session stays home: %s", one_session_why);
+            if (!l->quiet) log_line("launch: --batched-session stays home: %s", one_session_why);
         } else {
             char asked[16], capped[16];
             snprintf(asked, sizeof(asked), "%d", l->sessions_asked);
             argv_add_pair(cmd, "--batched-session", batched_sessions_value(l, asked, capped, sizeof(capped)));
         }
     }
+    bool skipped_kv = false;
     for (int i = 0; i < COUNT(g_machine_flags); i++) {
         const engine_flag *f = &g_machine_flags[i];
         if (!machine_passes(l, f->key)) continue;
+        if (!scoring_here && strncmp(f->key, "kv_", 3) == 0) {
+            skipped_kv = true;
+            continue;
+        }
         if (strcmp(f->key, "batched_session") == 0 && (streamed || l->sessions_asked > 0)) continue;
         if (strcmp(f->key, "max_tokens") == 0 &&
             (!scoring_here || l->model_value(l->model_ctx, "max_tokens")[0]))
             continue;
         if (one_session_only && strcmp(f->key, "batched_session") == 0) {
-            log_line("launch: --batched-session stays home: %s", one_session_why);
+            if (!l->quiet) log_line("launch: --batched-session stays home: %s", one_session_why);
             continue;
         }
         const char *v = l->machine_value(l->machine_ctx, f->key);
@@ -725,6 +739,9 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
         if (strcmp(f->key, "batched_session") == 0) v = batched_sessions_value(l, v, capped, sizeof(capped));
         argv_add_pair(cmd, f->flag, v);
     }
+    if (skipped_kv && !l->quiet)
+        log_line("%s: the machine's KV cache settings stay home; only the coordinator keeps checkpoints",
+                 strcmp(l->role, "helper") == 0 ? "helper" : "worker");
     const char *machine_sessions = l->machine_value(l->machine_ctx, "batched_session");
     const char *model_sessions = l->model_value(l->model_ctx, "batched_session");
     if (!streamed && !one_session_only && l->sessions_asked == 0 && (!machine_sessions || !machine_sessions[0]) &&
@@ -734,8 +751,9 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
         const char *given = batched_sessions_value(l, asked, capped, sizeof(capped));
         if (atoi(given) > 1) {
             argv_add_pair(cmd, "--batched-session", given);
-            log_line("launch: %s sessions, the default: a second conversation keeps its own state beside the "
-                     "first (the machine's Batched sessions is not set)", given);
+            if (!l->quiet)
+                log_line("launch: %s sessions, the default: a second conversation keeps its own state beside the "
+                         "first (the machine's Batched sessions is not set)", given);
         }
     }
 }
@@ -790,6 +808,7 @@ static const maker_sampling g_maker_sampling[] = {
     { "glm5-next",  "1.0", "0.95", NULL, NULL },
     { "qwen4exp",   "1.0", "0.95", "20", "0" },
     { "muse-spark", "1.0", "1.0",  "0",  NULL },
+    { "ergo",       "1.0", "1.0",  NULL, NULL },
     { GGUF_HY4_LEGACY_ARCH, "0.9", "1.0", "0", NULL },
 };
 
