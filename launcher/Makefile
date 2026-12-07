@@ -96,6 +96,12 @@ test:
 	swiftc Sources/Jucee/App/QuitPolicy.swift \
 		scripts/test-quit-policy.swift -o "$$check_bin"; \
 	"$$check_bin"
+	@echo "Testing OMP session model policy..."
+	@check_bin=$$(mktemp -t ds4-omp-session); \
+	trap 'rm -f "$$check_bin"' EXIT; \
+	swiftc Sources/Jucee/App/OmpLaunchPolicy.swift \
+		scripts/test-omp-session.swift -o "$$check_bin"; \
+	"$$check_bin"
 	@echo "Testing console window background close across sheet dismissal..."
 	@check_bin=$$(mktemp -t ds4-background-close); \
 	trap 'rm -f "$$check_bin"' EXIT; \

@@ -15,7 +15,9 @@ Choosing a project folder opens omp in place of the conversation until it
 exits. It uses the installed omp and its normal profile when available — passing
 the bundled `jucee-models.ts` extension automatically if the user's `omp`
 profile does not already have one installed — with the bundled copy as the
-fallback. The terminal draws
+fallback. When Jucee is running a model, the app passes it as the session's
+initial model; OMP's picker can still select any other model, and its saved
+default is unchanged. The terminal draws
 its own prompts and handles its own keyboard shortcuts, commands, approvals,
 and session history. Changing tabs, opening a console menu or dialog, or closing
 the console hides the terminal. Returning to Chat shows the same running terminal. The app waits
