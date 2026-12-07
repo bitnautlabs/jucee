@@ -496,7 +496,7 @@ void payload_peer_links(buf *b) {
     peer *snap = peers_snapshot(&count);
     for (int i = 0; i < count; i++) {
         const peer *p = &snap[i];
-        if (!p->node_id[0]) continue;
+        if (!p->node_id[0] || !p->member) continue;
         if (!first) buf_puts(b, ",");
         first = false;
         buf_puts(b, "{\"nodeId\":");

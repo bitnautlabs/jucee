@@ -277,10 +277,14 @@ function showEmpty(box, text) {
 }
 
 function waitMark(cls) {
-  const mark = el('img', 'wait-mark' + (cls ? ' ' + cls : ''));
-  mark.src = 'jucee-bounce.svg';
-  mark.alt = '';
-  return mark;
+  const wrap = el('span', 'wait-mark jucee-mascot' + (cls ? ' ' + cls : ''));
+  wrap.setAttribute('aria-hidden', 'true');
+  const img = el('img', 'jucee-mascot-hop');
+  img.src = 'jucee-bounce.svg';
+  img.alt = '';
+  img.draggable = false;
+  wrap.append(el('span', 'jucee-mascot-shadow'), img);
+  return wrap;
 }
 
 const userTouched = new Set();
@@ -1507,7 +1511,7 @@ function renderBanner() {
   const handedOn = handOn && (!failed || failoverCoversFailure(handOn, inst)) ? handOn : null;
   const clamped = clampedGpus();
   const blockedLocalNet = ((peers && Array.isArray(peers.peers)) ? peers.peers : [])
-    .filter((p) => p && !p.self && !p.offline && p.probe && p.probe.supervisor
+    .filter((p) => p && !p.self && !p.offline && p.member !== false && p.probe && p.probe.supervisor
       && p.probe.supervisor.localNetworkBlocked === true)
     .map((p) => joinName(p));
   if (sup && sup.localNetworkBlocked === true) blockedLocalNet.unshift('this Mac');
@@ -7279,10 +7283,7 @@ function setupHead(body, title, note) {
 function setupWait(body, text) {
   const w = el('div', 'setup-wait');
   w.setAttribute('role', 'status');
-  const mark = el('img', 'wait-mark setup-wait-mark');
-  mark.src = 'jucee-bounce.svg';
-  mark.alt = '';
-  w.append(mark, el('span', '', text));
+  w.append(waitMark('setup-wait-mark'), el('span', '', text));
   body.append(w);
 }
 
@@ -7708,9 +7709,7 @@ function setupCandidateName(c) {
 
 function setupWelcome(body) {
   const box = el('div', 'setup-welcome');
-  const jelly = el('img', 'setup-jelly');
-  jelly.src = 'jucee-bounce.svg';
-  jelly.alt = '';
+  const jelly = waitMark('setup-jelly');
   const h = el('h2', 'setup-title setup-hello');
   h.id = 'setup-title';
   h.append('Welcome to ');
@@ -7910,16 +7909,19 @@ function setupModel(body, foot) {
   }
   const count = (p.macs || []).length;
   const total = measured(p.memoryBytes);
-  setupHead(body, 'The best model for your Macs', 'Chosen for intelligence, with a quarter of the memory to spare'
-    + (total !== null ? ': ' + fmtBytes(total) + ' across your ' + (count === 1 ? 'Mac' : count + ' Macs') : '') + '.');
+  setupHead(body, count === 1 ? 'The best model for your Mac' : 'The best model for your Macs',
+    'Chosen for intelligence, with a quarter of the memory to spare'
+    + (total !== null ? ': ' + fmtBytes(total) + (count === 1 ? ' on this Mac' : ' across your ' + count + ' Macs') : '') + '.');
   const fits = (p.candidates || []).filter((c) => c.machines > 0);
   const best = p.pick && fits.find((c) => c.id === p.pick.id);
   if (!best) {
     const disk = (p.candidates || []).find((c) => c.limit === 'disk');
     body.append(el('p', 'setup-small', disk
-      ? setupCandidateName(disk) + ' fits in these Macs\u2019 memory and needs more free disk on ' + disk.on
+      ? setupCandidateName(disk) + ' fits in ' + (count === 1 ? 'this Mac\u2019s' : 'these Macs\u2019')
+        + ' memory and needs more free disk on ' + disk.on
         + '. Free some space there, then come back to this step.'
-      : 'Each release model needs more memory than these Macs have together. Add a Mac to run one.'));
+      : 'Each release model needs more memory than '
+        + (count === 1 ? 'this Mac has.' : 'these Macs have together.') + ' Add a Mac to run one.'));
     setupButton(foot, 'Skip', () => { closeSetup(); }, 'left');
     setupButton(foot, 'Back', () => { setupMove(-1); });
     return;
@@ -8185,7 +8187,7 @@ function renderSetup() {
 function setupSig() {
   const run = setup.choice ? setupRun(setup.choice) : null;
   const fetching = dl;
-  return JSON.stringify([setup.step, setupMacs().map((m) => [m.name, m.mem, m.rdma && m.rdma.status, m.tb && m.tb.ready]),
+  return JSON.stringify([setup.step, setupMacs().map((m) => [m.name, m.mem, m.rdma && m.rdma.status, m.tb && m.tb.ready, !!m.localNetBlocked]),
     sup && sup.account,
     fetching && [fetching.id, fetching.state, fetching.stage, fetching.error,
       fetching.have, fetching.total, fetching.percent, (fetching.queue || []).length],
@@ -8410,6 +8412,10 @@ function machineColour(node) {
   return nodeColour(node && node.id);
 }
 
+function peerInCluster(p) {
+  return !!p && (p.self === true || p.member !== false || p.everMember === true);
+}
+
 function topoClusterIds() {
   const ids = [];
   const push = (id) => { if (id && ids.indexOf(id) < 0) ids.push(id); };
@@ -8417,6 +8423,7 @@ function topoClusterIds() {
   const self = selfId();
   for (const p of ((peers && Array.isArray(peers.peers)) ? peers.peers : [])) {
     if (p.self) continue;
+    if (!peerInCluster(p)) continue;
     if (self && p.nodeId && p.nodeId === self) continue;
     push(peerNodeId(p));
   }
@@ -8755,10 +8762,16 @@ function topoLinks() {
     found.set(key, { a, list });
   };
 
+  const foreignIds = new Set();
+  const clusterIds = new Set(topoClusterIds());
   for (const p of ((peers && Array.isArray(peers.peers)) ? peers.peers : [])) {
     if (p.self) continue;
     const id = peerNodeId(p);
     if (!id) continue;
+    if (!peerInCluster(p)) {
+      if (!clusterIds.has(id)) foreignIds.add(id);
+      continue;
+    }
     cablesFrom(self, id, p.cables);
     const read = peerReadState(p);
     const routeRtt = p.route && typeof p.route.rttMs === 'number' ? p.route.rttMs : null;
@@ -8771,6 +8784,7 @@ function topoLinks() {
     });
   }
   for (const l of ((peers && Array.isArray(peers.links)) ? peers.links : [])) {
+    if (foreignIds.has(l.a) || foreignIds.has(l.b)) continue;
     cablesFrom(l.a, l.b, l.cables);
     add(l.a, l.b, {
       from: l.from || null, answered: l.answered === true, pending: false,
@@ -12743,7 +12757,7 @@ function chatTarget() {
   }
   if (pointed && !pointed.offline) return asTarget(pointed);
   const others = ((peers && Array.isArray(peers.peers)) ? peers.peers : [])
-    .filter((p) => !p.self && !p.offline && serving(instanceOf(p)));
+    .filter((p) => !p.self && !p.offline && p.member !== false && serving(instanceOf(p)));
   const lead = others.find((p) => (instanceOf(p) || {}).role === 'coordinator') || others[0];
   if (lead) return asTarget(lead);
   return local;

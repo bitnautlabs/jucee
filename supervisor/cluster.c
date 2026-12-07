@@ -152,6 +152,8 @@ int g_local_net_blocked = 0;
 
 static __thread int t_connect_err = 0;
 
+static __thread bool t_connect_ok = false;
+
 #define PEER_ROUTE_SECONDS 30.0
 
 peer g_peers[PEER_MAX];
@@ -664,6 +666,8 @@ void peers_load(void) {
             at = close + 1;
             continue;
         }
+        p->ever_member = true;
+        p->discovered_at = p->seen_at > 0.0 ? p->seen_at : now_sec();
         g_peer_count++;
         at = close + 1;
     }
@@ -688,7 +692,12 @@ static void peers_apply(const peer *p) {
     pthread_mutex_lock(&g_peers_mu);
     for (int i = 0; i < g_peer_count; i++) {
         if (g_peers[i].port == p->port && strcmp(g_peers[i].host, p->host) == 0) {
+            const bool had_member = g_peers[i].ever_member;
+            const double had_discovered = g_peers[i].discovered_at;
             g_peers[i] = *p;
+            if (!p->answered && had_member) g_peers[i].ever_member = true;
+            if (g_peers[i].discovered_at <= 0.0 && had_discovered > 0.0)
+                g_peers[i].discovered_at = had_discovered;
             pthread_mutex_unlock(&g_peers_mu);
             return;
         }
@@ -703,12 +712,21 @@ static void peers_apply(const peer *p) {
 static void peers_forget(void) {
     pthread_mutex_lock(&g_peers_mu);
     int kept = 0;
+    const double now = now_sec();
     for (int i = 0; i < g_peer_count; i++) {
-        if (g_peers[i].offline && g_peers[i].seen_at > 0.0 &&
-            now_sec() - g_peers[i].seen_at > (double)PEER_FORGET_SECONDS) {
+        if (g_peers[i].offline && g_peers[i].ever_member && g_peers[i].seen_at > 0.0 &&
+            now - g_peers[i].seen_at > (double)PEER_FORGET_SECONDS) {
             log_line("forgetting %s:%d: no answer for %d s",
                      g_peers[i].host, g_peers[i].port, PEER_FORGET_SECONDS);
             continue;
+        }
+        if (g_peers[i].offline && !g_peers[i].ever_member) {
+            const double ref_at = g_peers[i].seen_at > 0.0 ? g_peers[i].seen_at : g_peers[i].discovered_at;
+            if (ref_at > 0.0 && now - ref_at > (double)PEER_FOREIGN_FORGET_SECONDS) {
+                log_line("forgetting %s:%d: non-member unreachable for %d s",
+                         g_peers[i].host, g_peers[i].port, PEER_FOREIGN_FORGET_SECONDS);
+                continue;
+            }
         }
         if (kept != i) g_peers[kept] = g_peers[i];
         kept++;
@@ -727,8 +745,12 @@ static void peers_save(void) {
     }
     buf out = {0};
     buf_puts(&out, "[\n");
+    bool first = true;
     for (int i = 0; i < count; i++) {
+        if (!snap[i].ever_member) continue;
         buf line = {0};
+        if (!first) buf_puts(&line, ",\n");
+        first = false;
         buf_puts(&line, "  {\"nodeId\": ");
         json_escape(&line, snap[i].node_id);
         buf_puts(&line, ", \"name\": ");
@@ -744,10 +766,11 @@ static void peers_save(void) {
             if (a) buf_puts(&line, ", ");
             json_escape(&line, snap[i].alt[a]);
         }
-        buf_printf(&line, "]}%s\n", i + 1 < count ? "," : "");
+        buf_puts(&line, "]}");
         buf_puts(&out, line.ptr ? line.ptr : "");
         buf_free(&line);
     }
+    if (!first) buf_puts(&out, "\n");
     buf_puts(&out, "]\n");
     if (!write_file_atomic(g_cfg.nodes_file, out.ptr ? out.ptr : "", out.len))
         log_line("peers: the cluster list could not be written to %s: %s",
@@ -937,6 +960,7 @@ static void browse_reply(DNSServiceRef sd, DNSServiceFlags flags, uint32_t iface
     } else if (g_peer_count < PEER_MAX) {
         peer *p2 = &g_peers[g_peer_count++];
         memset(p2, 0, sizeof(*p2));
+        p2->discovered_at = now_sec();
         snprintf(p2->name, sizeof(p2->name), "%s", name);
         snprintf(p2->host, sizeof(p2->host), "%s", found.host);
         p2->port = found.port;
@@ -1450,6 +1474,26 @@ bool local_address_is_ours(const char *ip) {
     return ours;
 }
 
+static bool address_on_local_subnet(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    struct in_addr cand;
+    if (inet_pton(AF_INET, ip, &cand) != 1) return false;
+    struct ifaddrs *ifs = NULL;
+    if (getifaddrs(&ifs) != 0) return false;
+    bool shared = false;
+    for (struct ifaddrs *ifa = ifs; ifa && !shared; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_netmask) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_LOOPBACK) || !(ifa->ifa_flags & IFF_UP)) continue;
+        const struct sockaddr_in *own = (const struct sockaddr_in *)ifa->ifa_addr;
+        const uint32_t mask = ((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+        if (!mask) continue;
+        if ((own->sin_addr.s_addr & mask) == (cand.s_addr & mask)) shared = true;
+    }
+    freeifaddrs(ifs);
+    return shared;
+}
+
 bool resolve_v4(const char *host, char *out, size_t cap) {
     struct in_addr addr;
     if (inet_pton(AF_INET, host, &addr) == 1) {
@@ -1551,7 +1595,9 @@ static unsigned long long interfaces_digest(const char *body) {
     return h;
 }
 
-static void peer_probe(peer *p) {
+static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_out) {
+    if (lan_blocked_out) *lan_blocked_out = false;
+    if (lan_reachable_out) *lan_reachable_out = false;
     char answer[PEER_SUPERVISOR_BODY];
     if (!p->ip[0] && now_sec() - p->ip_at > 300.0) {
         p->ip_at = now_sec();
@@ -1584,6 +1630,7 @@ static void peer_probe(peer *p) {
     p->answered = false;
     bool answered_proven = false;
     bool saw_lan_blocked = false;
+    bool saw_lan_reachable = false;
     int other_node = -1;
     for (int pass = 0; pass < 2 && !p->answered; pass++) {
         for (int i = 0; i < candidate_count; i++) {
@@ -1617,11 +1664,15 @@ static void peer_probe(peer *p) {
                 }
                 p->answered = true;
                 break;
-            } else if ((t_connect_err == EHOSTUNREACH || t_connect_err == EPERM) &&
-                       strcmp(candidates[i], "127.0.0.1") != 0 &&
+            } else if (strcmp(candidates[i], "127.0.0.1") != 0 &&
                        !is_link_local_v4(candidates[i]) &&
                        !local_address_is_ours(candidates[i])) {
-                saw_lan_blocked = true;
+                if (t_connect_ok || t_connect_err == ECONNREFUSED) {
+                    saw_lan_reachable = true;
+                } else if ((t_connect_err == EHOSTUNREACH || t_connect_err == EPERM) &&
+                           address_on_local_subnet(candidates[i])) {
+                    saw_lan_blocked = true;
+                }
             }
         }
     }
@@ -1644,7 +1695,10 @@ static void peer_probe(peer *p) {
     p->rtt_ms = p->answered && answered_at >= asked_at
                 ? (answered_at - asked_at) * 1000.0 : 0.0;
     if (!p->answered) {
-        if (saw_lan_blocked) {
+        if (saw_lan_reachable) {
+            __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
+            if (lan_reachable_out) *lan_reachable_out = true;
+        } else if (saw_lan_blocked) {
             bool any_answered = false;
             pthread_mutex_lock(&g_peers_mu);
             for (int k = 0; k < g_peer_count; k++)
@@ -1652,6 +1706,7 @@ static void peer_probe(peer *p) {
             pthread_mutex_unlock(&g_peers_mu);
             if (!any_answered)
                 __atomic_store_n(&g_local_net_blocked, 1, __ATOMIC_RELAXED);
+            if (lan_blocked_out) *lan_blocked_out = true;
         }
         p->link_count = 0;
         memset(&p->route, 0, sizeof(p->route));
@@ -1664,6 +1719,7 @@ static void peer_probe(peer *p) {
         return;
     }
     __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
+    if (lan_reachable_out) *lan_reachable_out = true;
     {
         uint8_t probe[32];
         const bool keyed = cluster_key(probe);
@@ -1674,6 +1730,7 @@ static void peer_probe(peer *p) {
                      "is taken from it or sent to it", p->name[0] ? p->name : p->host);
         p->member = member;
         p->member_seen = true;
+        p->ever_member = member;
     }
     if (p->member && p->ip[0]) cluster_host_catch_up(p->ip, p->port, answer);
     const bool usable = strlen(answer) + 1 < sizeof(answer) && json_object_whole(answer);
@@ -1729,6 +1786,10 @@ static void peer_probe(peer *p) {
     peer_links_fetch(p);
 }
 
+static void peer_probe(peer *p) {
+    peer_probe_one(p, NULL, NULL);
+}
+
 int peer_build_epoch(const peer *p) {
     char text[32] = "";
     json_field(p->supervisor, "epoch", text, sizeof(text));
@@ -1775,11 +1836,16 @@ void *probe_loop(void *arg) {
         pthread_mutex_lock(&g_probe_wake_mu);
         const unsigned long seen = g_probe_wake_seq;
         pthread_mutex_unlock(&g_probe_wake_mu);
+        bool round_blocked = false;
+        bool round_reachable = false;
         int count = 0;
         peer *snap = peers_snapshot(&count);
         if (snap) {
             for (int i = 0; i < count; i++) {
-                peer_probe(&snap[i]);
+                bool pb = false, pr = false;
+                peer_probe_one(&snap[i], &pb, &pr);
+                if (pb) round_blocked = true;
+                if (pr) round_reachable = true;
                 if (!snap[i].answered) {
                     peer_refresh_addresses(&snap[i]);
                 }
@@ -1789,6 +1855,8 @@ void *probe_loop(void *arg) {
             if (count) peers_save();
             free(snap);
         }
+        if (round_reachable || !round_blocked)
+            __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
         cluster_host_refresh();
         if (++round % 12 == 0) {
             snap = peers_snapshot(&count);
@@ -3235,6 +3303,8 @@ int connect_within(const char *host, int port, int timeout_ms) {
 }
 
 int connect_raw(const char *host, int port, unsigned ifindex, int timeout_ms) {
+    t_connect_err = 0;
+    t_connect_ok = false;
     char ip[64];
     if (port <= 0 || !resolve_v4(host, ip, sizeof(ip))) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -3250,21 +3320,16 @@ int connect_raw(const char *host, int port, unsigned ifindex, int timeout_ms) {
     inet_pton(AF_INET, ip, &sa.sin_addr);
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    t_connect_err = 0;
     bool connected = connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0;
     if (!connected) {
         if (errno == EINPROGRESS) {
             connected = await_connected(fd, timeout_ms);
-            if (!connected) {
-                int so_err = 0;
-                socklen_t sl = sizeof(so_err);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err)
-                    t_connect_err = so_err;
-            }
+            if (!connected) t_connect_err = errno;
         } else {
             t_connect_err = errno;
         }
     }
+    if (connected) t_connect_ok = true;
     fcntl(fd, F_SETFL, flags);
     if (!connected) {
         close(fd);

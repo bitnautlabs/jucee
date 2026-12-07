@@ -520,7 +520,7 @@ static void *wizard_add_thread(void *arg) {
         const bool same = rc == 0 && theirs.ptr && strncmp(theirs.ptr, ours, 64) == 0;
         buf_free(&theirs);
         if (!same) {
-            wizard_say("key", "that Mac is in another cluster; it is left as it is", true, false);
+            wizard_say("key", "That Mac is already in another cluster. Sign in to the same Apple Account in System Settings, or open Jucee on that Mac and add this Mac from Add machines.", true, false);
             goto done;
         }
     }

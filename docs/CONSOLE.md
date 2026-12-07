@@ -3862,9 +3862,10 @@ above.
   first icon the link carried was the app icon itself, and a browser that still
   holds it keeps it until the link's URL changes, so the link names a version
   (`?v=2`); bump the number whenever the file it names changes.
-- `jucee-bounce.svg` — the jelly mascot bouncing, the one mark for a wait (below).
-  Its animation is inside the file, and it holds still for a reader who asks the
-  system for reduced motion.
+- `jucee-bounce.svg`: the static jelly mascot artwork, the one mark for a wait (below).
+  Its bounce runs in GPU-composited CSS layers in `styles.css` (avoiding WebKit's
+  `SVGImage` dirty-rect seam tear on macOS 15) and holds still for a reader who
+  asks the system for reduced motion.
 - `mock/` — fixtures for the jsdom suite (`?mock=1`), not part of the product.
 
 The Topology screen's own contract — what a ring is, what a link label may say,

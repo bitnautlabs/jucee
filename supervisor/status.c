@@ -2934,14 +2934,14 @@ static void payload_peer_link_union(buf *b) {
     if (links && snap) {
         for (int i = 0; i < peers; i++) {
             const peer *p = &snap[i];
-            if (!p->node_id[0]) continue;
+            if (!p->node_id[0] || (!p->member && !p->ever_member)) continue;
             link_add(links, &count, g_node.node_id, p->node_id, "self",
                      p->answered, p->offline, p->answered, p->rtt_ms,
                      p->cables, p->answered ? p->cable_count : 0);
         }
         for (int i = 0; i < peers; i++) {
             const peer *p = &snap[i];
-            if (!p->answered || !p->node_id[0]) continue;
+            if (!p->answered || !p->node_id[0] || !p->member) continue;
             for (int j = 0; j < p->link_count; j++) {
                 const peer_link *l = &p->links[j];
                 if (!l->node_id[0] || strcmp(l->node_id, p->node_id) == 0) continue;
@@ -2989,7 +2989,7 @@ void payload_peers(buf *b) {
     buf_puts(b, ",\"host\":\"localhost\",\"port\":");
     buf_printf(b, "%d", g_cfg.port);
     buf_puts(b, ",\"model\":null,\"seenSecondsAgo\":0.0,\"self\":true,"
-                "\"offline\":false,\"member\":true,\"probe\":null}");
+                "\"offline\":false,\"member\":true,\"everMember\":true,\"probe\":null}");
     int peerc = 0;
     peer *peers_snap = peers_snapshot(&peerc);
     for (int i = 0; i < peerc; i++) {
@@ -3002,9 +3002,10 @@ void payload_peers(buf *b) {
         json_escape(b, p->host);
         buf_printf(b, ",\"port\":%d,\"model\":", p->port);
         if (p->model[0]) json_escape(b, p->model); else buf_puts(b, "null");
-        buf_printf(b, ",\"seenSecondsAgo\":%.1f,\"self\":false,\"offline\":%s,\"member\":%s",
+        buf_printf(b, ",\"seenSecondsAgo\":%.1f,\"self\":false,\"offline\":%s,\"member\":%s,\"everMember\":%s",
                    p->seen_at > 0 ? (double)time(NULL) - p->seen_at : 0.0,
-                   p->offline ? "true" : "false", p->member ? "true" : "false");
+                   p->offline ? "true" : "false", p->member ? "true" : "false",
+                   p->ever_member ? "true" : "false");
         buf_puts(b, ",\"ip\":");
         if (p->ip[0]) json_escape(b, p->ip); else buf_puts(b, "null");
         buf_puts(b, ",\"route\":");

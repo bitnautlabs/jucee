@@ -519,6 +519,8 @@ typedef struct {
 
 #define PEER_FORGET_SECONDS (60 * 60)
 
+#define PEER_FOREIGN_FORGET_SECONDS 60
+
 #define PEER_CABLE_MAX 8
 
 typedef struct {
@@ -544,10 +546,12 @@ typedef struct {
     int port;
     char model[128];
     double seen_at;
+    double discovered_at;
     bool offline;
     bool answered;
     bool member;
     bool member_seen;
+    bool ever_member;
     char build[64];
     char supervisor[PEER_SUPERVISOR_BODY];
     double rtt_ms;

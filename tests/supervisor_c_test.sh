@@ -19165,6 +19165,83 @@ wait "$SUP_CK_A" "$SUP_CK_B" 2>/dev/null
 fi
 
 echo
+echo "== foreign non-member peers and keyed peers with unreachable secondary IPs =="
+FP_A=$((PORT + 120))
+FP_B=$((PORT + 121))
+fp_ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)
+if [ -z "$fp_ip" ]; then
+  echo "  (no LAN address on en0 or en1: foreign peer checks skipped)"
+else
+mkdir -p "$WORK/fp-a" "$WORK/fp-b" "$WORK/fp-a-home/.jucee" "$WORK/fp-b-home/.jucee"
+fp_key=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+printf '%s\n' "$fp_key" > "$WORK/fp-a/cluster.key"
+: > "$WORK/fp-a/models.ini"; : > "$WORK/fp-b/models.ini"
+cat > "$WORK/fp-a/nodes.json" <<EOF
+[
+  {"nodeId": "foreign000000001", "name": "Foreign Unkeyed", "host": "127.0.0.1",
+   "port": $FP_B, "model": "", "seenAt": 0, "addresses": ["127.0.0.1"]}
+]
+EOF
+cat > "$WORK/fp-b/nodes.json" <<EOF
+[
+  {"nodeId": "keyed00000000001", "name": "Keyed Cluster", "host": "$fp_ip",
+   "port": $FP_A, "model": "", "seenAt": 0, "addresses": ["$fp_ip", "198.51.100.1"]}
+]
+EOF
+HOME="$WORK/fp-a-home" "$BIN" --port "$FP_A" --host 0.0.0.0 --allow-control --no-advertise \
+  --service "_ds4fpa$FP_A._tcp" --nodes-file "$WORK/fp-a/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --registry "$WORK/fp-a/models.ini" \
+  --log "$WORK/fp-a.log" --self "$WORK/child.sh" > "$WORK/fp-a.out" 2>&1 &
+SUP_FP_A=$!
+HOME="$WORK/fp-b-home" "$BIN" --port "$FP_B" --host 127.0.0.1 --allow-control --no-advertise \
+  --service "_ds4fpb$FP_B._tcp" --nodes-file "$WORK/fp-b/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --registry "$WORK/fp-b/models.ini" \
+  --log "$WORK/fp-b.log" --self "$WORK/child.sh" > "$WORK/fp-b.out" 2>&1 &
+SUP_FP_B=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$FP_A/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$FP_B/health" && break
+  sleep 0.1
+done
+fp_probed=""
+for _ in $(seq 1 40); do
+  fp_peers=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_A/peers")
+  printf '%s' "$fp_peers" | grep -q '"everMember":false' && fp_probed=yes && break
+  sleep 0.25
+done
+fp_links=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_A/peers/links")
+fp_saved=$(cat "$WORK/fp-a/nodes.json")
+fp_ok=$(python3 - "$fp_peers" "$fp_links" "$fp_saved" <<'PY'
+import json, sys
+peers = json.loads(sys.argv[1])
+links = json.loads(sys.argv[2])
+saved = json.loads(sys.argv[3])
+other = [p for p in peers["peers"] if not p["self"]]
+assert len(other) == 1 and other[0]["member"] is False and other[0]["everMember"] is False, other
+assert peers["links"] == [], peers["links"]
+assert links["links"] == [], links["links"]
+assert saved == [], saved
+print("ok")
+PY
+)
+[ "$fp_ok" = "ok" ] \
+  && ok "an answering foreign peer is marked everMember=false and excluded from peer links and saved nodes.json" \
+  || bad "an answering foreign peer is marked everMember=false and excluded from peer links and saved nodes.json" \
+         "probed=$fp_probed peers=$(printf '%s' "$fp_peers" | head -c 240) saved=$fp_saved"
+for _ in $(seq 1 30); do
+  grep -q 'is not answering' "$WORK/fp-b.log" && break
+  sleep 0.25
+done
+fp_b_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_B/supervisor")
+! printf '%s' "$fp_b_sup" | grep -q '"localNetworkBlocked":true' \
+  && ok "probing a keyed peer with an unroutable foreign-subnet secondary IP does not set localNetworkBlocked" \
+  || bad "probing a keyed peer with an unroutable foreign-subnet secondary IP does not set localNetworkBlocked" \
+         "$(printf '%s' "$fp_b_sup" | head -c 240)"
+kill "$SUP_FP_A" "$SUP_FP_B" 2>/dev/null
+wait "$SUP_FP_A" "$SUP_FP_B" 2>/dev/null
+fi
+
+echo
 echo "== the wizard adds a Mac to this machine's cluster over SSH =="
 WZ=$((PORT + 112))
 WZ_HOME="$WORK/wz-home"; WZ_REMOTE="$WORK/wz-remote"; WZ_BIN="$WORK/wz-bin"

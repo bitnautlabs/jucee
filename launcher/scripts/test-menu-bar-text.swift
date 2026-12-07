@@ -46,6 +46,18 @@ struct MenuBarTextCheck {
         try require(!MenuBarTextPolicy.showsConsole(.stopped, consoleReady: true),
                     "an inactive server never offers a console, whatever a stale URL says")
 
+        try requireEqual(MenuBarTextPolicy.text(for: .running, console: "127.0.0.1:47291"),
+                         "Running · 127.0.0.1:47291",
+                         "running text pairs state and address with a middle dot")
+        try requireEqual(MenuBarTextPolicy.text(for: .running, console: nil),
+                         "Running",
+                         "running text omits separator when console URL is absent")
+        for label in [MenuBarStateLabel.inactive, .starting, .running, .stopping, .crashed] {
+            let rendered = MenuBarTextPolicy.text(for: label, console: "127.0.0.1:47291")
+            try require(!rendered.contains("\u{2014}"),
+                        "menu bar status text contains no em dash: \(rendered)")
+        }
+
         print("✓ menu bar: only the rows a state can honour, and exactly one when it is idle")
     }
 }

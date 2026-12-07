@@ -3,11 +3,51 @@ import Foundation
 import OSLog
 import ServiceManagement
 
+private final class MenuBarStatusView: NSView {
+    private let dotView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        autoresizingMask = [.width]
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+        dotView.imageScaling = .scaleProportionallyDown
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.menuFont(ofSize: 0)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingTail
+        addSubview(dotView)
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dotView.widthAnchor.constraint(equalToConstant: 10),
+            dotView.heightAnchor.constraint(equalToConstant: 10),
+            label.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 8),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError()
+    }
+
+    func update(text: String, dot: NSImage?) {
+        label.stringValue = text
+        dotView.image = dot
+        let fittingWidth = max(200, ceil(label.intrinsicContentSize.width) + 46)
+        frame = NSRect(x: 0, y: 0, width: fittingWidth, height: 22)
+    }
+}
+
 final class MenuBarManager: NSObject {
     static let shared = MenuBarManager()
 
     private var statusItem: NSStatusItem?
     private var stateLineItem: NSMenuItem?
+    private var stateLineView: MenuBarStatusView?
     private var detailLineItem: NSMenuItem?
     private var startItem: NSMenuItem?
     private var stopItem: NSMenuItem?
@@ -100,9 +140,12 @@ final class MenuBarManager: NSObject {
         menu.autoenablesItems = false
 
         let stateLine = NSMenuItem(title: "Jucee", action: nil, keyEquivalent: "")
+        let statusView = MenuBarStatusView(frame: NSRect(x: 0, y: 0, width: 220, height: 22))
+        stateLine.view = statusView
         stateLine.isEnabled = false
         menu.addItem(stateLine)
         stateLineItem = stateLine
+        stateLineView = statusView
 
         let detailLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         detailLine.isEnabled = false
@@ -225,18 +268,14 @@ final class MenuBarManager: NSObject {
         }
         let console: String? = launcher.consoleURL.map { "\($0.host ?? "127.0.0.1"):\($0.port ?? 0)" }
         let text = MenuBarTextPolicy.text(for: label, console: console)
+        let dot = Self.renderSymbol("circle.fill", color: color, height: 10)
 
-        stateLineItem?.attributedTitle = NSAttributedString(
-            string: text,
-            attributes: [
-                .foregroundColor: color,
-                .font: NSFont.menuFont(ofSize: 0),
-            ]
-        )
+        stateLineItem?.title = text
+        stateLineView?.update(text: text, dot: dot)
 
         var detail = launcher.displayFailure
         if launcher.updateArmed {
-            detail = "update staged — it installs when nothing is loaded"
+            detail = "update staged: it installs when nothing is loaded"
         }
         if detail == nil, let target = launcher.launchTargetDescription {
             detail = "server: \(target)"

@@ -1,41 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 132" role="img" aria-label="Jucee">
-<style>
-.hop { animation: hop 0.9s infinite; transform-box: fill-box; transform-origin: 50% 100%; }
-.shadow { animation: shadow 0.9s infinite; transform-box: fill-box; transform-origin: 50% 50%; }
-.eyes { animation: blink 3.6s infinite; transform-box: fill-box; transform-origin: 50% 50%; }
-@keyframes hop {
-  0% { transform: translateY(0) scale(1.14, 0.84); animation-timing-function: cubic-bezier(.2, .8, .4, 1); }
-  14% { transform: translateY(-6px) scale(0.92, 1.1); animation-timing-function: cubic-bezier(.25, .6, .35, 1); }
-  50% { transform: translateY(-34px) scale(1, 1); animation-timing-function: cubic-bezier(.6, 0, .8, .4); }
-  86% { transform: translateY(-3px) scale(0.94, 1.08); animation-timing-function: cubic-bezier(.3, 0, .7, 1); }
-  100% { transform: translateY(0) scale(1.14, 0.84); }
-}
-@keyframes shadow {
-  0%, 100% { transform: scale(1.12, 1); opacity: 0.32; }
-  14% { transform: scale(0.95, 1); opacity: 0.26; }
-  50% { transform: scale(0.55, 0.8); opacity: 0.12; }
-  86% { transform: scale(0.95, 1); opacity: 0.26; }
-}
-@keyframes blink {
-  0%, 90%, 96%, 100% { transform: scaleY(1); }
-  93% { transform: scaleY(0.12); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .hop, .shadow, .eyes { animation: none; }
-}
-</style>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 108 98" role="img" aria-label="Jucee">
 <defs>
 <radialGradient id="jelly" cx="45%" cy="40%" r="65%">
 <stop stop-color="#ffbc32"/><stop offset=".6" stop-color="#ff8617"/><stop offset="1" stop-color="#ff388b"/>
 </radialGradient>
 </defs>
-<ellipse class="shadow" cx="50" cy="125" rx="30" ry="4.5" fill="#30112c"/>
-<g transform="translate(0 30)">
-<g class="hop">
 <path d="M17 75C-1 66 13 31 34 18 47 9 57 8 69 21 86 31 97 52 91 69 90 77 81 80 79 80L81 87Q73 94 66 86L64 82 34 82 31 88Q18 93 18 84Z" fill="url(#jelly)" stroke="#ff668d" stroke-width="3"/>
 <path d="M20 45Q26 25 45 20" fill="none" stroke="#ffe3d2" stroke-width="5" stroke-linecap="round" opacity=".85"/>
-<g class="eyes" fill="#30112c"><ellipse cx="37" cy="49" rx="4" ry="5"/><ellipse cx="65" cy="49" rx="4" ry="5"/></g>
+<g fill="#30112c"><ellipse cx="37" cy="49" rx="4" ry="5"/><ellipse cx="65" cy="49" rx="4" ry="5"/></g>
 <path d="M46 59Q51 64 56 59" fill="none" stroke="#30112c" stroke-width="3" stroke-linecap="round"/>
-</g>
-</g>
 </svg>

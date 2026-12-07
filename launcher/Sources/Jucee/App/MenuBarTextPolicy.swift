@@ -25,7 +25,7 @@ enum MenuBarTextPolicy {
         case .starting: return "Starting…"
         case .stopping: return "Stopping…"
         case .crashed: return "Crashed"
-        case .running: return console.map { "Running — \($0)" } ?? "Running"
+        case .running: return console.map { "Running · \($0)" } ?? "Running"
         }
     }
 

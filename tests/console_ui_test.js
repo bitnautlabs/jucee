@@ -447,6 +447,7 @@ function fixtureFetch(url, opts) {
         fixture.clusterHost !== undefined ? { clusterHost: fixture.clusterHost, clusterHostActive: !!fixture.clusterHostActive } : {},
         fixture.rdma ? { rdma: fixture.rdma } : {},
         fixture.account !== undefined ? { account: fixture.account } : {},
+        fixture.localNetworkBlocked ? { localNetworkBlocked: true } : {},
         fixture.release ? { release: fixture.release } : {}));
     }
     if (p === 'models/scan' || p === 'scan.json') return send(200, fixture.scan);
@@ -6020,6 +6021,14 @@ async function setupSuite() {
   ok('and says so when this Mac is in another cluster than the account\u2019s',
     /another cluster than the one your Apple Account holds/.test(otherSaid), otherSaid);
   for (let i = 0; i < 40 && /another cluster/.test(body()); i++) await sleep(100);
+  fixture.localNetworkBlocked = true;
+  for (let i = 0; i < 40 && !/Allow Local Network access/.test(body()); i++) await sleep(100);
+  const blockedShown = /Allow Local Network access/.test(body());
+  fixture.localNetworkBlocked = false;
+  for (let i = 0; i < 40 && /Allow Local Network access/.test(body()); i++) await sleep(100);
+  const blockedCleared = !/Allow Local Network access/.test(body());
+  ok('Your Macs shows and clears the Local Network warning live when localNetworkBlocked toggles',
+    blockedShown && blockedCleared, 'shown=' + blockedShown + ' cleared=' + blockedCleared);
   const need = ($('#setup-body .setup-need') || {}).textContent || '';
   const pendingNames = $$('#setup-body .setup-mac').filter((li) => /Thunderbolt not set up/.test(li.textContent))
     .map((li) => li.querySelector('.setup-mac-name').textContent);
@@ -9770,6 +9779,41 @@ async function benchSuite() {
   const miniRing = ringFor('Mac mini');
   if (miniRing) miniRing.dispatchEvent(new win.MouseEvent('click', { bubbles: true, shiftKey: true }));
   await sleep(700);
+
+  {
+    const savedPeers = fixture.peers;
+    const foreignOffline = { name: 'Foreign VM', nodeId: 'foreign-vm-01', host: 'foreign-vm.local', port: 47291,
+      model: null, seenSecondsAgo: 0, self: false, offline: true, member: false, everMember: false,
+      ip: null, route: null, cables: [], addresses: [], probe: null };
+    const foreignOnline = { name: 'Foreign Mac', nodeId: 'foreign-mac-02', host: 'foreign-mac.local', port: 47291,
+      model: null, seenSecondsAgo: 1, self: false, offline: false, member: false, everMember: false,
+      ip: '192.168.16.99', route: null, cables: [], addresses: ['192.168.16.99'],
+      probe: { answered: true, cors: true, build: 'test', rttMs: 2,
+        supervisor: { role: 'supervisor', nodeId: 'foreign-mac-02', localNetworkBlocked: true,
+          node: { friendlyName: 'Foreign Mac', productName: 'Mac mini' }, host: { memoryPhysicalBytes: 64 * 1024 ** 3 }, instance: { state: 'off' } } } };
+    const offlineMember = { name: 'Offline Member', nodeId: 'offline-mem-03', host: 'offline-mem.local', port: 47291,
+      model: null, seenSecondsAgo: 120, self: false, offline: true, member: false, everMember: true,
+      ip: null, route: null, cables: [], addresses: [], probe: null };
+    fixture.peers = { ...savedPeers, peers: [...savedPeers.peers, foreignOffline, foreignOnline, offlineMember],
+      links: [...(savedPeers.links || []), { a: 'studio-a', b: 'foreign-vm-01', answered: false, offline: true, rttMs: null, from: 'studio-a', cables: [] }] };
+    try {
+      $('#tab-topology').click();
+      for (let i = 0; i < 40 && !ringFor('Offline Member'); i++) await sleep(100);
+      const hasOfflineMember = !!ringFor('Offline Member');
+      const hidesForeignOffline = !ringFor('Foreign VM');
+      const hidesForeignOnline = !ringFor('Foreign Mac');
+      const bannerText = ($('#banner') || {}).textContent || '';
+      const noForeignBanner = !/Foreign Mac/.test(bannerText) && !/Allow Local Network/.test(bannerText);
+      ok('Topology hides foreign non-member peers while keeping offline cluster members, and ignores foreign Local Network banners',
+        hasOfflineMember && hidesForeignOffline && hidesForeignOnline && noForeignBanner,
+        'offlineMember=' + hasOfflineMember + ' hideForeignOff=' + hidesForeignOffline
+        + ' hideForeignOn=' + hidesForeignOnline + ' noForeignBanner=' + noForeignBanner + ' banner=' + bannerText);
+    } finally {
+      fixture.peers = savedPeers;
+      $('#tab-bench').click();
+      await sleep(700);
+    }
+  }
 
   {
     const savedPeers = fixture.peers;
