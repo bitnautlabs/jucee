@@ -1426,15 +1426,16 @@ static void *app_pull_worker(void *arg) {
             snprintf(manifest, sizeof(manifest), "%s/Jucee.app.json", dir);
             pthread_mutex_lock(&g_pull.mu);
             const bool held = update_hold_until() != 0;
-            FILE *mf = held ? NULL : fopen(manifest, "w");
-            if (mf) {
-                fprintf(mf, "{\n  \"zip\": \"%s\",\n  \"sha256\": \"%s\",\n"
-                            "  \"build\": \"%s\",\n"
-                            "  \"bytes\": %lld,\n  \"stagedAt\": %lld,\n"
-                            "  \"installRoot\": \"%s\"\n}\n",
-                        dest, sum, build, have, (long long)time(NULL), g_cfg.install_root);
-                fclose(mf);
-                staged = g_pull.staged = true;
+            if (!held) {
+                buf m = {0};
+                buf_printf(&m, "{\n  \"zip\": \"%s\",\n  \"sha256\": \"%s\",\n"
+                               "  \"build\": \"%s\",\n"
+                               "  \"bytes\": %lld,\n  \"stagedAt\": %lld,\n"
+                               "  \"installRoot\": \"%s\"\n}\n",
+                           dest, sum, build, have, (long long)time(NULL), g_cfg.install_root);
+                if (m.ptr && write_file_atomic(manifest, m.ptr, m.len))
+                    staged = g_pull.staged = true;
+                buf_free(&m);
             }
             pthread_mutex_unlock(&g_pull.mu);
             if (held) {
@@ -2262,12 +2263,9 @@ int release_stage(char *why, size_t cap) {
     buf_puts(&m, ",\n  \"requirement\": ");
     json_escape(&m, requirement);
     buf_puts(&m, "\n}\n");
-    FILE *mf = fopen(manifest, "w");
-    const bool written = mf && fwrite(m.ptr, 1, m.len, mf) == m.len;
-    if (mf) fclose(mf);
+    const bool written = m.ptr && write_file_atomic(manifest, m.ptr, m.len);
     buf_free(&m);
     if (!written) {
-        unlink(manifest);
         snprintf(why, cap, "The install of %s could not be recorded.", tag);
         return 500;
     }

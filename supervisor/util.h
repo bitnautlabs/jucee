@@ -18,6 +18,7 @@ void json_escape(buf *b, const char *s);
 void buf_free(buf *b);
 void buf_clear(buf *b);
 bool tmp_path_for(const char *path, char *tmp, size_t cap);
+bool write_file_atomic_mode(const char *path, const char *text, size_t len, mode_t mode);
 bool write_file_atomic(const char *path, const char *text, size_t len);
 void close_extra_fds_except(int keep);
 void close_extra_fds(void);

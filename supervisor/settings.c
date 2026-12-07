@@ -346,12 +346,7 @@ bool hf_token_write(const char *token) {
     char path[MAX_PATH_LEN];
     hf_token_path(path, sizeof(path));
     if (!token || !token[0]) { unlink(path); return true; }
-    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return false;
-    const size_t len = strlen(token);
-    const ssize_t wrote = write(fd, token, len);
-    close(fd);
-    return wrote == (ssize_t)len;
+    return write_file_atomic_mode(path, token, strlen(token), 0600);
 }
 
 static void engine_settings_path(char *out, size_t cap) {

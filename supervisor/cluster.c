@@ -1193,14 +1193,14 @@ bool cluster_host_set(const char *raw, long epoch, bool from_peer, char *host_ou
     }
     char path[MAX_PATH_LEN];
     cluster_host_path(path, sizeof(path));
-    FILE *f = fopen(path, "w");
-    if (!f) {
+    char line[128];
+    const int line_len = snprintf(line, sizeof(line), "%s %ld\n", norm[0] ? norm : "-", next_epoch);
+    if (line_len <= 0 || (size_t)line_len >= sizeof(line) ||
+        !write_file_atomic(path, line, (size_t)line_len)) {
         pthread_mutex_unlock(&g_cluster_host_mu);
         if (why && why_cap) snprintf(why, why_cap, "This machine could not write its cluster name.");
         return false;
     }
-    fprintf(f, "%s %ld\n", norm[0] ? norm : "-", next_epoch);
-    fclose(f);
     snprintf(g_cluster_host, sizeof(g_cluster_host), "%s", norm);
     g_cluster_host_epoch = next_epoch;
     g_cluster_host_conflict = false;
@@ -2994,6 +2994,7 @@ void *await_ready(void *arg) {
                     model_stopped_sentence(was, 0, code, g_instance.last_error, sizeof(g_instance.last_error));
                     run_move(RUN_FAILED);
                     g_child_pid = 0;
+                    if (g_child_pid_path[0]) unlink(g_child_pid_path);
                 }
                 pthread_mutex_unlock(&g_instance_mu);
                 if (still_mine)

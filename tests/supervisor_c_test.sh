@@ -1705,6 +1705,8 @@ printf '%s' "$stopped_reason" | grep -q '"stoppedReason":"Stop was pressed in th
   && ok "a Stop pressed in the console says so on the instance the run left" \
   || bad "a Stop pressed in the console says so on the instance the run left" \
          "$(printf '%s' "$stopped_reason" | head -c 300)"
+[ ! -f "$WORK/child.pid" ] && ok "stopping the model clears its pid file" \
+                           || bad "stopping the model clears its pid file" "still there"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$PORT/instance"
 for _ in $(seq 1 50); do
@@ -1742,8 +1744,8 @@ grep -Eq '^[0-9]{2}:[0-9]{2}:[0-9]{2} jucee-supervisor: the model stopped: this 
   && ok "a supervisor told to quit says the model stopped with it, and why" \
   || bad "a supervisor told to quit says the model stopped with it, and why" \
          "$(tail -2 "$WORK/sup.log")"
-[ -f "$WORK/child.pid" ] && bad "the pid file is cleared" "still there" \
-                         || ok "the pid file is cleared"
+[ -f "$WORK/child.pid" ] && ok "a supervisor told to quit keeps the pid file for the next supervisor" \
+                         || bad "a supervisor told to quit keeps the pid file for the next supervisor" "gone"
 SUP=
 
 printf '#!/bin/sh\nexec python3 "%s/legacy_server.py" "$@"\n' "$HERE" > "$WORK/legacy_child.sh"
@@ -1757,6 +1759,8 @@ for _ in $(seq 1 50); do
   curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PORT/health" && break
   sleep 0.1
 done
+[ ! -f "$WORK/child.pid" ] && ok "the next supervisor clears the old pid file on startup" \
+                           || bad "the next supervisor clears the old pid file on startup" "still there"
 curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$PORT/instance" > /dev/null
 for _ in $(seq 1 50); do
@@ -19812,6 +19816,93 @@ for _ in $(seq 1 50); do curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$P
   || bad "a supervisor started again on its port at once starts, its own connections in TIME_WAIT ($tw)" \
          "up=${up:-no} $(tail -2 "$WORK/pt-tw2.out")"
 kill "$PT_TW_SUP" 2>/dev/null; wait "$PT_TW_SUP" 2>/dev/null
+pt_tmps=$(ls "$WORK/pt"/*.tmp.* 2>/dev/null || true)
+[ -z "$pt_tmps" ] && [ -f "$WORK/pt/cluster-host" ] \
+  && ok "port and cluster-host write atomically without leaving temp files" \
+  || bad "port and cluster-host write atomically without leaving temp files" "tmps=$pt_tmps host=$(cat "$WORK/pt/cluster-host" 2>/dev/null)"
+
+echo "== a surviving engine after supervisor SIGTERM is reaped on restart, and state files write atomically =="
+[ -f "$WORK/models/DeepSeek-V4-Flash.gguf" ] \
+  || python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
+STUB_DIR="$WORK/stubborn"
+mkdir -p "$STUB_DIR"
+cat > "$STUB_DIR/models.ini" <<EOF
+[stub]
+model = $WORK/models/DeepSeek-V4-Flash.gguf
+EOF
+cat > "$STUB_DIR/stubborn.c" <<'CEOF'
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+static volatile sig_atomic_t terms = 0;
+static void on_term(int sig) {
+    (void)sig;
+    if (++terms >= 2) _exit(0);
+}
+int main(void) {
+    struct sigaction sa;
+    sa.sa_handler = on_term;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    const char *armed = getenv("STUBBORN_ARMED");
+    if (armed && armed[0]) {
+        int fd = open(armed, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) close(fd);
+    }
+    for (;;) pause();
+}
+CEOF
+cc -O2 "$STUB_DIR/stubborn.c" -o "$STUB_DIR/stubborn-engine"
+STUB_PORT=$((PORT + 422))
+DS4_LOCK_FILE="$STUB_DIR/ds4.lock" STUBBORN_ARMED="$STUB_DIR/armed" "$BIN" \
+  --port "$STUB_PORT" --host 127.0.0.1 \
+  --models-dir "$WORK/models" --registry "$STUB_DIR/models.ini" \
+  --log "$STUB_DIR/sup.log" --no-peers --allow-control \
+  --self "$STUB_DIR/stubborn-engine" > "$STUB_DIR/sup1.out" 2>&1 &
+STUB_SUP1=$!
+for _ in $(seq 1 50); do curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$STUB_PORT/health" && break; sleep 0.1; done
+tok_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"token":"hf_atomic_test_token"}' "http://127.0.0.1:$STUB_PORT/models/token")
+tok_mode=$(stat -f '%OLp' "$STUB_DIR/hf_token" 2>/dev/null)
+tok_val=$(cat "$STUB_DIR/hf_token" 2>/dev/null)
+tok_tmps=$(ls "$STUB_DIR"/hf_token.tmp.* 2>/dev/null || true)
+[ "$tok_code" = "200" ] && [ "$tok_mode" = "600" ] && [ "$tok_val" = "hf_atomic_test_token" ] && [ -z "$tok_tmps" ] \
+  && ok "hf_token writes atomically with 0600 permissions and leaves no temp files" \
+  || bad "hf_token writes atomically with 0600 permissions and leaves no temp files" "code=$tok_code mode=$tok_mode val=$tok_val tmps=$tok_tmps"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"token":""}' "http://127.0.0.1:$STUB_PORT/models/token"
+stub_launch=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"stub"}' "http://127.0.0.1:$STUB_PORT/instance")
+for _ in $(seq 1 50); do
+  [ -f "$STUB_DIR/armed" ] && [ -s "$STUB_DIR/child.pid" ] && break
+  sleep 0.1
+done
+stub_pid=$(cat "$STUB_DIR/child.pid" 2>/dev/null)
+kill -TERM "$STUB_SUP1" 2>/dev/null
+wait "$STUB_SUP1" 2>/dev/null
+if [ -n "$stub_pid" ] && [ -f "$STUB_DIR/child.pid" ] && kill -0 "$stub_pid" 2>/dev/null; then
+  ok "child.pid remains when an engine survives supervisor SIGTERM"
+else
+  bad "child.pid remains when an engine survives supervisor SIGTERM" "pid=$stub_pid launch=$stub_launch file=$(ls "$STUB_DIR/child.pid" 2>&1)"
+fi
+DS4_LOCK_FILE="$STUB_DIR/ds4.lock" "$BIN" --port "$STUB_PORT" --host 127.0.0.1 \
+  --models-dir "$WORK/models" --registry "$STUB_DIR/models.ini" \
+  --log "$STUB_DIR/sup.log" --no-peers --allow-control \
+  --self "$STUB_DIR/stubborn-engine" > "$STUB_DIR/sup2.out" 2>&1 &
+STUB_SUP2=$!
+for _ in $(seq 1 50); do curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$STUB_PORT/health" && break; sleep 0.1; done
+if [ -n "$stub_pid" ] && ! kill -0 "$stub_pid" 2>/dev/null \
+   && [ ! -f "$STUB_DIR/child.pid" ] \
+   && grep -q "an engine from an earlier supervisor is still running (pid $stub_pid," "$STUB_DIR/sup.log"; then
+  ok "next supervisor startup stops a SIGTERM-surviving engine via child.pid and removes child.pid"
+else
+  bad "next supervisor startup stops a SIGTERM-surviving engine via child.pid and removes child.pid" \
+      "alive=$(kill -0 "$stub_pid" 2>/dev/null && echo yes || echo no) pidfile=$(ls "$STUB_DIR/child.pid" 2>&1) log=$(tail -5 "$STUB_DIR/sup.log")"
+  [ -n "$stub_pid" ] && kill -9 "$stub_pid" 2>/dev/null
+fi
+kill "$STUB_SUP2" 2>/dev/null; wait "$STUB_SUP2" 2>/dev/null
 
 echo "== a private Muse proof owns its launches, not the machine or the reload record =="
 restore_out=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$BIN" "$HERE" "$WORK" "$((PORT + 160))" <<'PYEOF' 2>&1

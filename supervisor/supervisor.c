@@ -839,14 +839,14 @@ static void *client_thread(void *arg) {
         } else if (strcmp(path, "/cluster/port/apply") == 0) {
             char pf[MAX_PATH_LEN];
             port_file(pf, sizeof(pf));
-            FILE *f = g_child_pid > 0 ? NULL : fopen(pf, "w");
+            char port_line[32];
+            const int port_len = snprintf(port_line, sizeof(port_line), "%d\n", want);
             if (g_child_pid > 0) {
                 respond_error(fd, 409, "model_running", "This machine is running a model. Stop it, then move the port.");
-            } else if (!f) {
+            } else if (port_len <= 0 || (size_t)port_len >= sizeof(port_line) ||
+                       !write_file_atomic(pf, port_line, (size_t)port_len)) {
                 respond_error(fd, 500, "cannot_write", "This machine could not write its port.");
             } else {
-                fprintf(f, "%d\n", want);
-                fclose(f);
                 log_line("port: %d from now on (was %d)", want, g_cfg.port);
                 buf ok = {0};
                 buf_puts(&ok, "{\"ok\":true}");
@@ -896,13 +896,14 @@ static void *client_thread(void *arg) {
             }
             char pf[MAX_PATH_LEN];
             port_file(pf, sizeof(pf));
-            FILE *f = why[0] ? NULL : fopen(pf, "w");
-            if (!why[0] && !f) snprintf(why, sizeof(why), "This machine could not write its port.");
+            char port_line[32];
+            const int port_len = snprintf(port_line, sizeof(port_line), "%d\n", want);
+            if (!why[0] && (port_len <= 0 || (size_t)port_len >= sizeof(port_line) ||
+                            !write_file_atomic(pf, port_line, (size_t)port_len)))
+                snprintf(why, sizeof(why), "This machine could not write its port.");
             if (why[0]) {
                 respond_error(fd, 409, "port_not_moved", why);
             } else {
-                fprintf(f, "%d\n", want);
-                fclose(f);
                 log_line("port: %d from now on, with %d other machine(s) (was %d)", want, n, g_cfg.port);
                 buf b = {0};
                 buf_printf(&b, "{\"ok\":true,\"port\":%d,\"machines\":%d}", want, n + 1);

@@ -703,7 +703,6 @@ void on_signal(int sig) {
         const pid_t extra = g_extra[i].pid;
         if (extra > 0) kill(extra, SIGTERM);
     }
-    if (g_child_pid_path[0]) unlink(g_child_pid_path);
     _exit(0);
 }
 
@@ -1115,6 +1114,7 @@ static void *watch_child(void *arg) {
         g_instance.last_uptime = g_instance.started_at > 0
             ? now_sec() - g_instance.started_at : 0.0;
         g_instance.started_at = 0;
+        if (g_child_pid_path[0]) unlink(g_child_pid_path);
         pthread_mutex_unlock(&g_instance_mu);
         usleep(200000);
         if (run_id[0] && code == 0 && engine_status_leader_finished(0)) {
@@ -1727,17 +1727,13 @@ static void extra_pids_write(void) {
     for (int i = 0; i < g_extra_count && i < EXTRA_RANK_MAX; i++)
         if (g_extra[i].pid > 0) pids[n++] = g_extra[i].pid;
     pthread_mutex_unlock(&g_instance_mu);
-    char tmp[MAX_PATH_LEN + 8];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", g_extra_pids_path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
     char text[EXTRA_RANK_MAX * 12];
     size_t at = 0;
-    for (int i = 0; i < n; i++)
-        at += (size_t)snprintf(text + at, sizeof(text) - at, "%d\n", (int)pids[i]);
-    (void)!write(fd, text, at);
-    if (close(fd) == 0) rename(tmp, g_extra_pids_path);
-    else unlink(tmp);
+    for (int i = 0; i < n; i++) {
+        const int wrote = snprintf(text + at, sizeof(text) - at, "%d\n", (int)pids[i]);
+        if (wrote > 0 && (size_t)wrote < sizeof(text) - at) at += (size_t)wrote;
+    }
+    (void)write_file_atomic_mode(g_extra_pids_path, text, at, 0600);
 }
 
 static long long context_tokens(const char *ctx) {
@@ -2712,11 +2708,10 @@ static int launch_with_cancel(const char *model_id, const char *model_path, cons
     if (port_held >= 0) close(port_held);
 
     if (g_child_pid_path[0]) {
-        FILE *pf = fopen(g_child_pid_path, "w");
-        if (pf) {
-            fprintf(pf, "%d\n", (int)pid);
-            fclose(pf);
-        }
+        char pid_line[32];
+        const int pid_len = snprintf(pid_line, sizeof(pid_line), "%d\n", (int)pid);
+        if (pid_len > 0 && (size_t)pid_len < sizeof(pid_line))
+            (void)write_file_atomic(g_child_pid_path, pid_line, (size_t)pid_len);
     }
     const unsigned session = metrics_begin_session();
     log_line("starting %s on port %d", model_id ? model_id : model_path, port);
@@ -2901,9 +2896,9 @@ bool stop_model_run(const char *only_run, const char *reason) {
     g_expected.count = 0;
     g_tp_workers.count = 0;
     run_move(RUN_OFF);
+    if (g_child_pid_path[0]) unlink(g_child_pid_path);
     pthread_mutex_unlock(&g_instance_mu);
     engine_status_mark_stopped(0);
-    if (g_child_pid_path[0]) unlink(g_child_pid_path);
     if (pid > 0) log_line("the model stopped: %s", reason);
     stop_launched_workers((const char (*)[128])w_host, w_port, w_count);
     return true;

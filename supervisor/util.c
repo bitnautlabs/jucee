@@ -108,6 +108,7 @@ void json_escape(buf *b, const char *s);
 void buf_free(buf *b);
 void buf_clear(buf *b);
 bool tmp_path_for(const char *path, char *tmp, size_t cap);
+bool write_file_atomic_mode(const char *path, const char *text, size_t len, mode_t mode);
 bool write_file_atomic(const char *path, const char *text, size_t len);
 void close_extra_fds_except(int keep);
 void close_extra_fds(void);
@@ -280,20 +281,25 @@ bool tmp_path_for(const char *path, char *tmp, size_t cap) {
     return n > 0 && (size_t)n < cap;
 }
 
-bool write_file_atomic(const char *path, const char *text, size_t len) {
+bool write_file_atomic_mode(const char *path, const char *text, size_t len, mode_t mode) {
     char tmp[MAX_PATH_LEN + 48];
     if (!tmp_path_for(path, tmp, sizeof(tmp))) return false;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, mode);
     if (fd < 0) return false;
     size_t at = 0;
     while (at < len) {
         const ssize_t n = write(fd, text + at, len - at);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { close(fd); unlink(tmp); return false; }
         at += (size_t)n;
     }
     if (fsync(fd) != 0 || close(fd) != 0) { unlink(tmp); return false; }
     if (rename(tmp, path) != 0) { unlink(tmp); return false; }
     return true;
+}
+
+bool write_file_atomic(const char *path, const char *text, size_t len) {
+    return write_file_atomic_mode(path, text, len, 0666);
 }
 
 void close_extra_fds_except(int keep) {
