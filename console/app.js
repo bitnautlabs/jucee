@@ -12969,7 +12969,9 @@ function chatSave() {
   try {
     const keep = (chat.messages || []).slice(-200)
       .map((m) => ({ role: m.role, text: m.text, reasoning: m.reasoning, meta: m.meta,
-        error: m.error, image: m.thumb || null }));
+        error: m.error, stopped: m.stopped || undefined,
+        hasImage: (m.hasImage || !!(m.thumb || m.image)) || undefined,
+        image: m.thumb || m.image || null }));
     localStorage.setItem(CHAT_KEY, JSON.stringify(keep));
   } catch (e) { }
 }
@@ -13612,7 +13614,48 @@ function chatContentParts(text, image) {
     .concat(image ? [{ type: 'image_url', image_url: { url: image } }] : []);
 }
 
-async function sendChat(text, image) {
+function chatPayloadMessages(currentUser, image) {
+  const out = [];
+  for (const m of chat.messages) {
+    if (m === currentUser) {
+      const curText = typeof m.text === 'string' ? m.text : '';
+      const last = out.length ? out[out.length - 1] : null;
+      if (last && last.role === 'user') {
+        const merged = curText ? last.content + '\n\n' + curText : last.content;
+        last.content = image ? chatContentParts(merged, image) : merged;
+      } else {
+        out.push({
+          role: 'user',
+          content: image ? chatContentParts(curText, image) : curText,
+        });
+      }
+      break;
+    }
+    if (!m || m.pending || m.error) continue;
+    if (m.role === 'user') {
+      const text = typeof m.text === 'string' ? m.text : '';
+      const content = text.trim() ? text : ((m.hasImage || m.thumb || m.image) ? '[image]' : '');
+      if (!content) continue;
+      if (out.length && out[out.length - 1].role === 'user') {
+        out[out.length - 1].content += '\n\n' + content;
+      } else {
+        out.push({ role: 'user', content });
+      }
+    } else if (m.role === 'assistant') {
+      if (m.stopped || (m.meta === 'stopped' && m.text === 'Stopped.')) continue;
+      const content = typeof m.text === 'string' ? m.text : '';
+      if (!content.trim() || !out.length) continue;
+      if (out[out.length - 1].role === 'assistant') {
+        out[out.length - 1].content += '\n\n' + content;
+      } else {
+        out.push({ role: 'assistant', content });
+      }
+    }
+  }
+  return out;
+}
+
+async function sendChat(text, image, thumb) {
   const target = chatTarget();
   const inst0 = target.inst;
   const able = (isSupervisor(sup) || target.node)
@@ -13641,7 +13684,7 @@ async function sendChat(text, image) {
   const startedAt = performance.now();
   const sentTo = (sup && sup.instance) || null;
   const wasReady = runUp(sentTo);
-  const mine = { role: 'user', text, image: image || null, thumb: chat.thumb || null };
+  const mine = { role: 'user', text, image: image || null, thumb: thumb || null, hasImage: !!image };
   chat.messages.push(mine);
   const reply = { role: 'assistant', text: '', reasoning: '', meta: 'streaming', pending: true };
   chat.messages.push(reply);
@@ -13672,7 +13715,7 @@ async function sendChat(text, image) {
       signal: chatAbort ? chatAbort.signal : undefined,
       body: JSON.stringify({
         model: modelId,
-        messages: [{ role: 'user', content: image ? chatContentParts(text, image) : text }],
+        messages: chatPayloadMessages(mine, image),
         stream: true,
         ...ask,
       }),
@@ -13754,10 +13797,16 @@ async function sendChat(text, image) {
   } catch (err) {
     const raw = String(err && err.message ? err.message : err);
     if (err && err.name === 'AbortError') {
-      reply.text = chatStopReason === 'idle'
-        ? 'No answer for ' + Math.round(CHAT_IDLE_MS / 1000) + ' seconds, so the request was stopped.'
-        : 'Stopped.';
-      reply.error = chatStopReason === 'idle';
+      if (chatStopReason === 'idle') {
+        reply.text = 'No answer for ' + Math.round(CHAT_IDLE_MS / 1000) + ' seconds, so the request was stopped.';
+        reply.error = true;
+      } else if (!reply.error) {
+        if (!reply.text || !reply.text.trim()) {
+          reply.text = 'Stopped.';
+          reply.stopped = true;
+        }
+        reply.error = false;
+      }
       reply.meta = 'stopped';
     } else {
       const networkish = /fetch|network|load failed|aborted|terminated/i.test(raw);
@@ -18064,10 +18113,11 @@ function wire() {
     chat.follow = true;
     input.value = '';
     const image = chat.image;
+    const thumb = chat.thumb;
     chat.image = null;
     chat.thumb = null;
     renderChatImage();
-    sendChat(text, image);
+    sendChat(text, image, thumb);
   });
   $('chat-attach').append(svgIcon('image'));
   $('chat-image-clear').append(svgIcon('close'));

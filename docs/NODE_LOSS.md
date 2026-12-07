@@ -105,8 +105,9 @@ layer, were on the machine that went. A streamed answer ends with an SSE
 `error` event naming the machine (`Mac Studio stopped answering; the answer
 was cut off`) and `[DONE]`; the console's chat keeps the text that arrived and
 adds `The model stopped early: …` under it, and the message can be sent again
-once the run is back. The console sends one message per request, so there is
-no conversation to rebuild.
+once the run is back. The console sends the conversation's prior messages with
+each request (leaving out errored replies), so there is no server-side session
+to rebuild.
 
 **Requests during the failover wait for it.** A request that reaches the new
 leader while the failover run is loading waits for it the way a request waits

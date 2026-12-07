@@ -1682,13 +1682,22 @@ math not closed yet renders as a block until its closing delimiter arrives. The
 thinking block and the person's own messages stay plain text, and the message's
 copy press copies the markdown as written.
 
+**Every message carries the conversation so far.** Each request sends the prior
+user and assistant turns in the transcript — including across a stop, a model
+switch, or a page reload — until the person clears it. Stopping an answer
+mid-stream keeps the text that already arrived in the transcript and in later
+requests; stopping before any answer text arrived shows `Stopped.` and leaves
+that placeholder out of later requests, as are error messages and prior
+thinking blocks. Prior turns go as text so switching from a vision model to a
+text-only one stays valid.
+
 **An answer a lost machine cut off says so under what arrived.** When a machine
 of the run goes mid-answer, the supervisor ends the stream with an `error` event
 of its own (`Mac Studio stopped answering; the answer was cut off`) and
 `[DONE]`, and the reply keeps the text that came and adds `The model stopped
-early: …` beneath it, as for any error the engine sends. The chat sends one
-message per request, so sending it again once the run is back is the whole of
-the recovery (`docs/NODE_LOSS.md`).
+early: …` beneath it, as for any error the engine sends. The errored reply is
+left out of later requests, so asking again once the run is back picks up from
+the conversation so far (`docs/NODE_LOSS.md`).
 
 **A run that carries on without a machine is said once, in the bar.** The bar is
 for things that happened, and a machine going is one: `Mac Studio stopped

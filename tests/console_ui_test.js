@@ -180,6 +180,7 @@ const fixture = {
   runError: null,
   consoleVersion: 'fixture-build',
   seedBlend: null,
+  seedChat: null,
   logs: {
     node: 'c3db55a17267f12d', name: 'macbook', path: '~/.jucee/supervisor.log',
     bytes: 4096, runOffset: 1024, truncated: false, all: false,
@@ -362,31 +363,49 @@ function fixtureFetch(url, opts) {
     const answer = () => planFetch(opts && opts.body, send);
     return fixture.planHold ? fixture.planHold.then(answer) : answer();
   }
-  const stream = (status, chunks, waitMs) => Promise.resolve({
-    ok: status < 300,
-    status,
-    body: {
-      getReader() {
-        let i = 0;
-        return {
-          read: async () => {
-            if (i === 0 && waitMs) {
-              await new Promise((r) => setTimeout(r, Math.max(1, Math.round(waitMs * SPEED))));
-            }
-            if (fixture.chatHoldAfter !== null && i >= fixture.chatHoldAfter) {
-              await new Promise((r) => {
-                fixture.chatRelease = () => { fixture.chatRelease = null; r(); };
-              });
-            }
-            return i < chunks.length
-              ? { done: false, value: new TextEncoder().encode(chunks[i++]) }
-              : { done: true };
-          },
-        };
+  const abortError = () => {
+    const e = new Error('The operation was aborted.');
+    e.name = 'AbortError';
+    return e;
+  };
+  const stream = (status, chunks, waitMs) => {
+    const signal = opts && opts.signal;
+    if (signal && signal.aborted) return Promise.reject(abortError());
+    return Promise.resolve({
+      ok: status < 300,
+      status,
+      body: {
+        getReader() {
+          let i = 0;
+          return {
+            read: async () => {
+              if (signal && signal.aborted) throw abortError();
+              const raceAbort = (p) => (!signal ? p : new Promise((resolve, reject) => {
+                const onAbort = () => { fixture.chatRelease = null; reject(abortError()); };
+                if (signal.aborted) { onAbort(); return; }
+                signal.addEventListener('abort', onAbort, { once: true });
+                p.then((v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+                  (err) => { signal.removeEventListener('abort', onAbort); reject(err); });
+              }));
+              if (i === 0 && waitMs) {
+                await raceAbort(new Promise((r) => setTimeout(r, Math.max(1, Math.round(waitMs * SPEED)))));
+              }
+              if (fixture.chatHoldAfter !== null && i >= fixture.chatHoldAfter) {
+                await raceAbort(new Promise((r) => {
+                  fixture.chatRelease = () => { fixture.chatRelease = null; r(); };
+                }));
+              }
+              if (signal && signal.aborted) throw abortError();
+              return i < chunks.length
+                ? { done: false, value: new TextEncoder().encode(chunks[i++]) }
+                : { done: true };
+            },
+          };
+        },
       },
-    },
-    text: async () => chunks.join(''),
-  });
+      text: async () => chunks.join(''),
+    });
+  };
   const read = (name) => fs.readFileSync(path.join(DIR, 'mock', name), 'utf8');
   if (method === 'GET') {
     if (NOMODEL && (p === 'state' || p === 'state.json')) {
@@ -858,6 +877,21 @@ function fixtureFetch(url, opts) {
         'data: [DONE]\n\n',
       ], fixture.chatWait || 0);
     }
+    if (fixture.chatMode === 'partial') {
+      return stream(200, [
+        'data: {"choices":[{"delta":{"reasoning_content":"drafting"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Part one. "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Part two."}}]}\n\n',
+        'data: [DONE]\n\n',
+      ], fixture.chatWait || 0);
+    }
+    if (fixture.chatMode === 'whitespace') {
+      return stream(200, [
+        'data: {"choices":[{"delta":{"content":"\\n\\n  "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Real answer"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ], fixture.chatWait || 0);
+    }
     return stream(200, [
       'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
       'data: [DONE]\n\n',
@@ -1069,6 +1103,10 @@ async function boot() {
       window.fetch = LIVE ? proxyFetch : fixtureFetch;
       if (fixture.seedBlend) {
         try { window.localStorage.setItem('ds4-console-selected-blend', fixture.seedBlend); }
+        catch (e) { }
+      }
+      if (fixture.seedChat) {
+        try { window.localStorage.setItem('ds4-chat-' + window.location.origin, fixture.seedChat); }
         catch (e) { }
       }
       window.matchMedia = window.matchMedia || (() => ({ matches: false, addListener() {}, removeListener() {} }));
@@ -5173,6 +5211,227 @@ async function peersSuite() {
       (win.localStorage.getItem(chatKey) === null)
       && ($$('#chat-log .msg').length === 0),
       (String(win.localStorage.getItem(chatKey))) + " | " + (String($$('#chat-log .msg').length)));
+
+    {
+      const sendPrompt = async (text) => {
+        $('#chat-input').value = text;
+        $('#chat-form').dispatchEvent(
+          new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+        await until(() => $('#chat-stop').hidden === true && !$('#chat-send').disabled, 4000);
+        await sleep(150);
+      };
+      const savedInst = fixture.instance;
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'ready', modelId: 'flash', port: 8000, log: '' });
+      fixture.chatMode = 'ok';
+      await sleep(1100);
+
+      await sendPrompt('My name is Ada.');
+      fixture.lastChatBody = null;
+      await sendPrompt('What is my name?');
+      const multiTurn = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('each message carries the conversation so far',
+        multiTurn.length === 3
+          && multiTurn[0].role === 'user' && multiTurn[0].content === 'My name is Ada.'
+          && multiTurn[1].role === 'assistant' && multiTurn[1].content === 'hi'
+          && multiTurn[2].role === 'user' && multiTurn[2].content === 'What is my name?'
+          && multiTurn.every((m) => !('reasoning_content' in m)),
+        JSON.stringify(multiTurn));
+
+      fixture.chatMode = 'partial';
+      fixture.chatHoldAfter = 2;
+      $('#chat-input').value = 'Write a poem';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const gotPartial = await until(() => {
+        const b = $('#chat-log .msg:last-child .msg-body');
+        return b && /Part one\./.test(b.textContent) && !$('#chat-stop').hidden;
+      }, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const partialKept = ($('#chat-log .msg:last-child .msg-body') || {}).textContent || '';
+      const partialMeta = ($('#chat-log .msg:last-child .msg-meta') || {}).textContent || '';
+
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'off', modelId: null, port: 0, processId: null });
+      await sleep(1100);
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'ready', modelId: 'qwen38-mixed', port: 8000, processId: 4242 });
+      fixture.chatMode = 'ok';
+      await sleep(1100);
+      fixture.lastChatBody = null;
+      await sendPrompt('Continue the poem');
+      const afterPartialSwitch = fixture.lastChatBody || {};
+      const partialMsgs = afterPartialSwitch.messages || [];
+      ok('stopping mid-stream keeps the partial answer and sends the conversation across a model switch',
+        gotPartial
+          && /Part one\./.test(partialKept) && !/Stopped\./.test(partialKept) && partialMeta === 'stopped'
+          && afterPartialSwitch.model === 'qwen38-mixed'
+          && partialMsgs.some((m) => m.role === 'user' && m.content === 'My name is Ada.')
+          && partialMsgs.some((m) => m.role === 'user' && m.content === 'Write a poem')
+          && partialMsgs.some((m) => m.role === 'assistant' && m.content === 'Part one. ')
+          && partialMsgs[partialMsgs.length - 1].content === 'Continue the poem'
+          && partialMsgs.every((m) => !('reasoning_content' in m)),
+        JSON.stringify({ gotPartial, partialKept, partialMeta, model: afterPartialSwitch.model, partialMsgs }));
+
+      fixture.chatMode = 'partial';
+      fixture.chatHoldAfter = 0;
+      $('#chat-input').value = 'Explain quantum spin';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const waitingStop = await until(() => !$('#chat-stop').hidden && !$('#chat-stop').disabled, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const zeroStopBody = $('#chat-log .msg:last-child .msg-body');
+      const zeroStopText = zeroStopBody ? zeroStopBody.textContent : '';
+      const zeroStopErr = zeroStopBody ? zeroStopBody.classList.contains('err') : true;
+
+      const strictTurns = (msgs) => msgs.length > 0
+        && msgs.every((m, idx) => m.role === (idx % 2 === 0 ? 'user' : 'assistant'))
+        && msgs[msgs.length - 1].role === 'user';
+
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'ready', modelId: 'glm', port: 8000, processId: 4243 });
+      fixture.chatMode = 'ok';
+      await sleep(1100);
+      fixture.lastChatBody = null;
+      await sendPrompt('Try again briefly');
+      const afterZeroStop = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('stopping before any answer shows Stopped. without sending that placeholder to the next model',
+        waitingStop && zeroStopText === 'Stopped.' && !zeroStopErr
+          && strictTurns(afterZeroStop)
+          && /Explain quantum spin/.test(String(afterZeroStop[afterZeroStop.length - 1].content))
+          && /Try again briefly/.test(String(afterZeroStop[afterZeroStop.length - 1].content))
+          && afterZeroStop.every((m) => m.content !== 'Stopped.'),
+        JSON.stringify({ waitingStop, zeroStopText, zeroStopErr, afterZeroStop }));
+
+      fixture.chatMode = 'whitespace';
+      fixture.chatHoldAfter = 1;
+      $('#chat-input').value = 'Whitespace stop prompt';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const gotWhitespace = await until(() => !$('#chat-log .typing') && !$('#chat-stop').hidden, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const wsStopBody = $('#chat-log .msg:last-child .msg-body');
+      const wsStopText = wsStopBody ? wsStopBody.textContent : '';
+      fixture.chatMode = 'ok';
+      fixture.lastChatBody = null;
+      await sendPrompt('After whitespace stop');
+      const afterWsStop = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('stopping after only whitespace shows Stopped. and never sends a blank assistant turn',
+        gotWhitespace && wsStopText === 'Stopped.'
+          && strictTurns(afterWsStop)
+          && afterWsStop.every((m) => String(m.content).trim().length > 0 && m.content !== 'Stopped.')
+          && /Whitespace stop prompt/.test(String(afterWsStop[afterWsStop.length - 1].content))
+          && /After whitespace stop/.test(String(afterWsStop[afterWsStop.length - 1].content)),
+        JSON.stringify({ gotWhitespace, wsStopText, afterWsStop }));
+
+      fixture.chatMode = 'repeat';
+      fixture.chatHoldAfter = 3;
+      $('#chat-input').value = 'Trigger SSE error then stop';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const gotSseErr = await until(() => {
+        const b = $('#chat-log .msg:last-child .msg-body');
+        return b && /The model stopped early:/.test(b.textContent) && !$('#chat-stop').hidden;
+      }, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const sseStopBody = $('#chat-log .msg:last-child .msg-body');
+      const sseStopErr = sseStopBody ? sseStopBody.classList.contains('err') : false;
+      const sseStopText = sseStopBody ? sseStopBody.textContent : '';
+      fixture.chatMode = 'ok';
+      fixture.lastChatBody = null;
+      await sendPrompt('After SSE error stop');
+      const afterSseStop = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('stopping after an SSE error preserves the error state and omits it from later requests',
+        gotSseErr && sseStopErr && /The model stopped early:/.test(sseStopText)
+          && strictTurns(afterSseStop)
+          && afterSseStop.every((m) => !/The model stopped early:|deeply entrenched/.test(String(m.content))),
+        JSON.stringify({ gotSseErr, sseStopErr, sseStopText: sseStopText.slice(-80), afterSseStop }));
+
+      fixture.chatMode = 'refuse';
+      await sendPrompt('Will fail');
+      fixture.chatMode = 'ok';
+      fixture.lastChatBody = null;
+      await sendPrompt('After failure');
+      const afterFailure = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('error replies stay out of later requests',
+        strictTurns(afterFailure)
+          && afterFailure.every((m) => !/Rejected \(HTTP 503\)/.test(String(m.content)))
+          && /After failure/.test(String(afterFailure[afterFailure.length - 1].content)),
+        JSON.stringify(afterFailure));
+
+      const savedTranscript = win.localStorage.getItem(chatKey);
+      fixture.seedChat = savedTranscript;
+      try { win.stopPolling(); } catch (e) { }
+      await boot();
+      await sleep(1200);
+      $('#tab-chat').click();
+      await sleep(400);
+      fixture.lastChatBody = null;
+      await sendPrompt('After reload');
+      const afterReload = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('reloading restores the kept transcript as conversation context without stopped or error placeholders',
+        strictTurns(afterReload)
+          && afterReload.some((m) => m.role === 'user' && m.content === 'My name is Ada.')
+          && afterReload.some((m) => m.role === 'assistant' && m.content === 'Part one. ')
+          && afterReload.some((m) => m.role === 'user' && /Explain quantum spin/.test(m.content))
+          && afterReload[afterReload.length - 1].content === 'After reload'
+          && afterReload.every((m) => m.content !== 'Stopped.' && !/Rejected \(HTTP 503\)/.test(String(m.content))),
+        JSON.stringify(afterReload));
+
+      fixture.seedChat = JSON.stringify([
+        { role: 'assistant', text: 'Truncated leading reply' },
+        { role: 'user', text: '', hasImage: true, image: 'data:image/jpeg;base64,AA==' },
+        { role: 'assistant', text: 'I see a cat.' },
+        { role: 'user', text: 'Legacy stop prompt' },
+        { role: 'assistant', text: 'Stopped.', meta: 'stopped', error: false },
+      ]);
+      try { win.stopPolling(); } catch (e) { }
+      await boot();
+      await sleep(1200);
+      $('#tab-chat').click();
+      await sleep(400);
+      fixture.lastChatBody = null;
+      await sendPrompt('What color was it?');
+      const afterLegacy = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('restored transcripts drop leading assistant replies, keep image-only user turns as [image], and omit legacy Stopped. placeholders',
+        strictTurns(afterLegacy)
+          && afterLegacy.length === 3
+          && afterLegacy[0].role === 'user' && afterLegacy[0].content === '[image]'
+          && afterLegacy[1].role === 'assistant' && afterLegacy[1].content === 'I see a cat.'
+          && afterLegacy[2].role === 'user'
+          && afterLegacy[2].content === 'Legacy stop prompt\n\nWhat color was it?'
+          && afterLegacy.every((m) => m.content !== 'Truncated leading reply' && m.content !== 'Stopped.'),
+        JSON.stringify(afterLegacy));
+
+      $('#chat-clear').click();
+      await sleep(250);
+      fixture.lastChatBody = null;
+      await sendPrompt('Fresh start');
+      const afterClear = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('clearing chat starts the next request with a fresh history',
+        afterClear.length === 1 && afterClear[0].role === 'user' && afterClear[0].content === 'Fresh start',
+        JSON.stringify(afterClear));
+
+      $('#chat-clear').click();
+      await sleep(250);
+      fixture.seedChat = null;
+      fixture.chatHoldAfter = null;
+      fixture.chatMode = 'ok';
+      fixture.instance = savedInst;
+      await sleep(1100);
+    }
 
     fixture.instance = Object.assign({}, fixture.instance,
       { state: 'failed', modelId: 'deepseek-32k', port: 0 });
