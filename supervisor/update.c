@@ -397,10 +397,6 @@ void *autoupdate_loop(void *arg) {
     for (;;) {
         sleep(AUTOUPDATE_EVERY);
         if (!machine_is_idle()) continue;
-        uint8_t probe[32];
-        const bool keyed = cluster_key(probe);
-        memset(probe, 0, sizeof(probe));
-        if (!keyed) continue;
         int peerc = 0;
         peer *peers_snap = peers_snapshot(&peerc);
         if (!peers_snap) continue;
@@ -1418,16 +1414,11 @@ static void *app_pull_worker(void *arg) {
         if (!file_sha256(part, sum, sizeof(sum))) {
             snprintf(error, sizeof(error), "The download could not be read back.");
             unlink(part);
-        } else if (!keyed) {
-            snprintf(error, sizeof(error),
-                     "This machine is not in a cluster, so the build was not staged.");
-            unlink(part);
-            log_line("app update: refused the build from %s:%d: %s", host, port, error);
-        } else if (!t_fetch_build_sig[0] ||
-                   sscanf(t_fetch_build_sig, "v1 %79s %79s", got_sha, got_mac) != 2 ||
-                   strcmp(got_sha, sum) != 0 || strlen(got_mac) != 64 ||
-                   !cluster_build_mac(sum, want) ||
-                   timingsafe_bcmp(want, got_mac, 64) != 0) {
+        } else if (keyed && (!t_fetch_build_sig[0] ||
+                             sscanf(t_fetch_build_sig, "v1 %79s %79s", got_sha, got_mac) != 2 ||
+                             strcmp(got_sha, sum) != 0 || strlen(got_mac) != 64 ||
+                             !cluster_build_mac(sum, want) ||
+                             timingsafe_bcmp(want, got_mac, 64) != 0)) {
             snprintf(error, sizeof(error), "%s",
                      !t_fetch_build_sig[0] ? "The build came without this cluster's signature, so the machine that "
                                              "served it is not part of this cluster."
@@ -1541,14 +1532,6 @@ static void *app_pull_worker(void *arg) {
 }
 
 int start_app_pull(const char *host, int port, const char *build, char *why, size_t why_cap) {
-    uint8_t probe[32];
-    const bool keyed = cluster_key(probe);
-    memset(probe, 0, sizeof(probe));
-    if (!keyed) {
-        snprintf(why, why_cap,
-                 "This machine is not in a cluster, so it will not pull an app update from another machine.");
-        return 403;
-    }
     if (!host || !host[0] || port <= 0) {
         snprintf(why, why_cap, "A host and a port are required.");
         return 400;

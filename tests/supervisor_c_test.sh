@@ -1124,13 +1124,6 @@ printf '%s' "$peers" | grep -q '"name":"a machine that is off"' \
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json' -d '{"host":"127.0.0.1","port":1}' \
   "http://127.0.0.1:$PORT/app/pull")
-[ "$code" = "403" ] && ok "an unclustered machine refuses a peer app pull" \
-                    || bad "an unclustered machine refuses a peer app pull" "HTTP $code"
-printf '%064x\n' 1 > "$WORK/cluster.key"
-code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
-  -H 'Content-Type: application/json' -d '{"host":"127.0.0.1","port":1}' \
-  "http://127.0.0.1:$PORT/app/pull")
-rm -f "$WORK/cluster.key"
 [ "$code" = "409" ] && ok "an update with nowhere to go is refused" \
                     || bad "an update with nowhere to go is refused" "HTTP $code"
 curl -s --noproxy '*' "http://127.0.0.1:$PORT/app/pull" | grep -q '"app"' \
@@ -1147,10 +1140,8 @@ for _ in $(seq 1 20); do
 done
 [ -n "$running" ] && ok "the bar has a percentage while it runs" \
                  || bad "the bar has a percentage while it runs" "none seen"
-printf '%064x\n' 1 > "$WORK/cluster.key"
 app_while=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"127.0.0.1","port":1}' "http://127.0.0.1:$PORT/app/pull")
-rm -f "$WORK/cluster.key"
 printf '%s' "$app_while" | grep -q 'a model is downloading' \
   && ok "an app update waits for a fetch in flight" \
   || bad "an app update waits for a fetch in flight" "$(printf '%s' "$app_while" | head -c 160)"
@@ -9308,10 +9299,18 @@ sb_case() {
 }
 sb_stop() { stop_pid "$SB_GP"; stop_pid "$SB_TP"; }
 sb_case "" "" unkeyed
-[ ! -f "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" ] && [ ! -f "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.zip" ] \
-  && grep -q 'answered 403' "$WORK/sb-asked-unkeyed.json" \
-  && ok "an unclustered machine refuses a peer app update and stages nothing" \
-  || bad "an unclustered machine refuses a peer app update and stages nothing" "$(cat "$WORK/sb-asked-unkeyed.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-unkeyed.log" 2>/dev/null | tail -2)"
+python3 - "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.zip" <<'PYEOF'
+import hashlib, json, sys
+manifest, zip_path = sys.argv[1], sys.argv[2]
+try:
+    m = json.load(open(manifest))
+except Exception as exc:
+    print("no manifest: %s" % exc); sys.exit(1)
+digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+sys.exit(0 if m.get("sha256") == digest and m.get("zip") == zip_path else 1)
+PYEOF
+[ $? = 0 ] && ok "an unclustered machine stages a peer app update with matching manifest hash" \
+  || bad "an unclustered machine stages a peer app update with matching manifest hash" "$(head -3 "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-unkeyed.log" | tail -2)"
 [ -f "$WORK/sb-install/Jucee.app/Contents/Info.plist" ] \
   && bad "and it did not touch the installed app" "$(ls -R "$WORK/sb-install" | head -5)" \
   || ok "and it did not touch the installed app"
@@ -9353,11 +9352,9 @@ echo
 echo "== the idle update does not pull from a peer with no bundle =="
 CHECK_PORT=$((PORT + 71))
 EMPTY_PORT=$((PORT + 72))
-IDLE_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 cat > "$WORK/checkout_peer.py" <<PYEOF
-import hashlib, hmac, http.server, json, sys
-calls, kind, port, node, key_hex = sys.argv[4], sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[5]
-key = bytes.fromhex(key_hex)
+import http.server, json, sys
+calls, kind, port, node = sys.argv[4], sys.argv[1], sys.argv[2], sys.argv[3]
 # The checkout has nothing to serve and says so; the empty-handed peer claims a
 # bundle it does not have, which is the machine whose zip vanished after it
 # answered.
@@ -9375,10 +9372,6 @@ class H(http.server.BaseHTTPRequestHandler):
             }).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
-            sig = self.headers.get("X-Jucee-Signature", "").split()
-            if len(sig) == 4:
-                msg = f"jucee proof v1\n{sig[2]}\n{hashlib.sha256(body).hexdigest()}"
-                self.send_header("X-Jucee-Proof", "v1 " + hmac.new(key, msg.encode(), hashlib.sha256).hexdigest())
             self.end_headers()
             self.wfile.write(body)
         else:
@@ -9388,9 +9381,9 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), H).serve_forever()
 PYEOF
 : > "$WORK/checkout-calls"
 : > "$WORK/empty-calls"
-python3 "$WORK/checkout_peer.py" checkout "$CHECK_PORT" checkout-peer0000 "$WORK/checkout-calls" "$IDLE_KEY" > "$WORK/checkout.out" 2>&1 &
+python3 "$WORK/checkout_peer.py" checkout "$CHECK_PORT" checkout-peer0000 "$WORK/checkout-calls" > "$WORK/checkout.out" 2>&1 &
 CHECK_PID=$!
-python3 "$WORK/checkout_peer.py" empty-handed "$EMPTY_PORT" empty-handed00000 "$WORK/empty-calls" "$IDLE_KEY" > "$WORK/empty.out" 2>&1 &
+python3 "$WORK/checkout_peer.py" empty-handed "$EMPTY_PORT" empty-handed00000 "$WORK/empty-calls" > "$WORK/empty.out" 2>&1 &
 EMPTY_PID=$!
 cat > "$WORK/idle-nodes.json" <<EOF
 [{"nodeId":"checkout-peer0000","name":"a checkout","host":"127.0.0.1","port":$CHECK_PORT,"model":"","seenAt":0},
@@ -9399,7 +9392,6 @@ EOF
 IDLE_HOME="$WORK/idle-home"
 mkdir -p "$IDLE_HOME" "$WORK/idle-reg"
 : > "$WORK/idle-reg/models.ini"
-printf '%s\n' "$IDLE_KEY" > "$WORK/idle-reg/cluster.key"
 IDLE_PORT=$((PORT + 73))
 HOME="$IDLE_HOME" "$BIN" --port "$IDLE_PORT" --host 127.0.0.1 --no-advertise \
   --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
@@ -9442,8 +9434,9 @@ printf 'a plist\n' > "$WORK/hold-app/Jucee.app/Contents/Info.plist"
 ( cd "$WORK/hold-app" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/hold-app.zip" )
 cat > "$WORK/hold_peer.py" <<'PYEOF'
 import hashlib, hmac, http.server, json, sys
-port, node, bundle, calls, key_hex = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-key = bytes.fromhex(key_hex)
+port, node, bundle, calls = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+key_hex = sys.argv[5] if len(sys.argv) > 5 else ""
+key = bytes.fromhex(key_hex) if key_hex else None
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def answer(self, body, kind, extra=None):
@@ -9464,7 +9457,7 @@ class H(http.server.BaseHTTPRequestHandler):
             }).encode()
             extra = {}
             sig = self.headers.get("X-Jucee-Signature", "").split()
-            if len(sig) == 4:
+            if key and len(sig) == 4:
                 msg = f"jucee proof v1\n{sig[2]}\n{hashlib.sha256(body).hexdigest()}"
                 extra["X-Jucee-Proof"] = "v1 " + hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
             self.answer(body, "application/json", extra)
@@ -9474,9 +9467,12 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path == "/app/bundle":
             with open(bundle, "rb") as f:
                 data = f.read()
-            sha = hashlib.sha256(data).hexdigest()
-            mac = hmac.new(key, ("jucee build v1\n" + sha).encode(), hashlib.sha256).hexdigest()
-            self.answer(data, "application/zip", {"X-Jucee-Build-Signature": f"v1 {sha} {mac}"})
+            extra = {}
+            if key:
+                sha = hashlib.sha256(data).hexdigest()
+                mac = hmac.new(key, ("jucee build v1\n" + sha).encode(), hashlib.sha256).hexdigest()
+                extra["X-Jucee-Build-Signature"] = f"v1 {sha} {mac}"
+            self.answer(data, "application/zip", extra)
         else:
             self.send_error(404)
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
@@ -9486,10 +9482,10 @@ for t in a b; do
   printf '[{"nodeId":"hold-peer-%s0000000","name":"a newer machine","host":"127.0.0.1","port":%s,"model":"","seenAt":0}]\n' \
     "$t" "$hold_peer_port" > "$WORK/hold-$t-nodes.json"
   : > "$WORK/hold-reg-$t/models.ini"
-  printf '%s\n' "$HOLD_KEY" > "$WORK/hold-reg-$t/cluster.key"
+  [ "$t" = b ] && printf '%s\n' "$HOLD_KEY" > "$WORK/hold-reg-$t/cluster.key"
   : > "$WORK/hold-$t-calls"
 done
-python3 "$WORK/hold_peer.py" "$HOLD_PA" hold-peer-a0000000 "$WORK/hold-app.zip" "$WORK/hold-a-calls" "$HOLD_KEY" \
+python3 "$WORK/hold_peer.py" "$HOLD_PA" hold-peer-a0000000 "$WORK/hold-app.zip" "$WORK/hold-a-calls" "" \
   > "$WORK/hold-pa.out" 2>&1 &
 HOLD_PA_PID=$!
 python3 "$WORK/hold_peer.py" "$HOLD_PB" hold-peer-b0000000 "$WORK/hold-app.zip" "$WORK/hold-b-calls" "$HOLD_KEY" \

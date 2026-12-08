@@ -98,18 +98,6 @@ done
 
 echo "== the app update, from one machine's stage to the installer =="
 
-unclustered=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
-  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull")
-[ "$(printf '%s' "$unclustered" | tail -n 1)" = "403" ] \
-  && printf '%s' "$unclustered" | grep -q 'not in a cluster' \
-  && [ ! -f "$TAKER_HOME/.jucee/updates/Jucee.app.json" ] \
-  && ok "an unclustered machine refuses /app/pull with 403" \
-  || bad "an unclustered machine refuses /app/pull with 403" "$(printf '%s' "$unclustered" | tr '\n' ' ' | head -c 200)"
-
-CLUSTER_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
-printf '%s\n' "$CLUSTER_KEY" > "$WORK/giver-cfg/cluster.key"
-printf '%s\n' "$CLUSTER_KEY" > "$WORK/taker-cfg/cluster.key"
-
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$TAKER_PORT/instance"
 ready=""
@@ -142,8 +130,8 @@ for _ in $(seq 1 40); do
     && staged=yes && break
   sleep 0.25
 done
-[ -n "$staged" ] && ok "the app update is staged" \
-  || bad "the app update is staged" "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"
+[ -n "$staged" ] && ok "an unclustered machine stages an app update from a peer" \
+  || bad "an unclustered machine stages an app update from a peer" "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"
 
 staged_manifest="$TAKER_HOME/.jucee/updates/Jucee.app.json"
 mv "$staged_manifest" "$WORK/held-manifest.json"
@@ -185,8 +173,8 @@ for _ in $(seq 1 40); do
 done
 printf '%s' "$peer_refused" | grep -q 'not signed by the developer who signed this app' \
   && [ ! -f "$staged_manifest" ] \
-  && ok "peer pull refuses an ad-hoc build when the installed app requires a developer signature" \
-  || bad "peer pull refuses an ad-hoc build when the installed app requires a developer signature" \
+  && ok "an unclustered peer pull refuses an ad-hoc build when the installed app requires a developer signature" \
+  || bad "an unclustered peer pull refuses an ad-hoc build when the installed app requires a developer signature" \
          "$(printf '%s' "$peer_refused" | head -c 200)"
 
 /usr/bin/codesign -f -s - -r '=designated => identifier "com.jucee.fixture"' \
@@ -202,8 +190,43 @@ done
 peer_req=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("requirement", ""))' \
   "$staged_manifest" 2>/dev/null)
 [ -n "$req_staged" ] && [ "$peer_req" = 'identifier "com.jucee.fixture"' ] \
-  && ok "peer pull records the installed app signing requirement in the manifest" \
-  || bad "peer pull records the installed app signing requirement in the manifest" "staged=$req_staged req=$peer_req"
+  && ok "an unclustered peer pull records the installed app signing requirement in the manifest" \
+  || bad "an unclustered peer pull records the installed app signing requirement in the manifest" "staged=$req_staged req=$peer_req"
+
+rm -f "$staged_manifest" "$TAKER_HOME/.jucee/updates/Jucee.app.zip"
+CLUSTER_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+printf '%s\n' "$CLUSTER_KEY" > "$WORK/taker-cfg/cluster.key"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull"
+sig_refused=""
+for _ in $(seq 1 40); do
+  pull_json=$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull")
+  if printf '%s' "$pull_json" | grep -q '"stage":"failed"'; then
+    sig_refused="$pull_json"
+    break
+  fi
+  sleep 0.25
+done
+printf '%s' "$sig_refused" | grep -q "came without this cluster's signature" \
+  && [ ! -f "$staged_manifest" ] \
+  && ok "a clustered peer pull refuses an unsigned build from an unclustered peer" \
+  || bad "a clustered peer pull refuses an unsigned build from an unclustered peer" \
+         "$(printf '%s' "$sig_refused" | head -c 200)"
+
+printf '%s\n' "$CLUSTER_KEY" > "$WORK/giver-cfg/cluster.key"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull"
+clustered_staged=""
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | grep -q '"staged":true' \
+    && clustered_staged=yes && break
+  sleep 0.25
+done
+clustered_req=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("requirement", ""))' \
+  "$staged_manifest" 2>/dev/null)
+[ -n "$clustered_staged" ] && [ "$clustered_req" = 'identifier "com.jucee.fixture"' ] \
+  && ok "a clustered peer pull with a valid cluster signature stages with the signing requirement" \
+  || bad "a clustered peer pull with a valid cluster signature stages with the signing requirement" "staged=$clustered_staged req=$clustered_req"
 
 kill "$GIVER" "$TAKER" 2>/dev/null
 wait "$GIVER" "$TAKER" 2>/dev/null
