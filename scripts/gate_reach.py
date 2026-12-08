@@ -14,6 +14,18 @@ GATES_NONE = re.compile(r"^Gates: none - \S", re.M)
 BUILT_AT_ROOT = ("Makefile",)
 PLANS_NOT_RUNS = ("supervisor/planner.c", "supervisor/planner.h", "supervisor/json.c", "supervisor/json.h",
                   "supervisor/plan.c", "supervisor/plan.h")
+CONSOLE_UI_FILES = (
+    "tests/console_ui_test.js",
+    "tests/c_supervisor.sh",
+    "supervisor/console.c",
+    "supervisor/console.h",
+    "supervisor/tensor.c",
+    "supervisor/tensor.h",
+    "supervisor/gguf.c",
+    "supervisor/gguf.h",
+    "supervisor/settings.c",
+    "supervisor/settings.h",
+) + PLANS_NOT_RUNS
 SHAPES_ENGINE = ("supervisor/engine_ds4.c", "supervisor/engine.h", "supervisor/defaults.tsv",
                  "supervisor/argv.c", "supervisor/registry.c", "supervisor/registry.h",
                  "supervisor/supervisor.c", "supervisor/supervisor.h", "supervisor/common.h",
@@ -45,6 +57,14 @@ def reaches(path, family, gate):
 def reached(files, arch, gate):
     family = family_of(arch)
     return [f for f in files if reaches(f, family, gate)]
+
+
+def reaches_console_ui(path):
+    return path.startswith("console/") or path in CONSOLE_UI_FILES
+
+
+def console_ui_reached(files):
+    return [f for f in files if reaches_console_ui(f)]
 
 
 def git(where, *args):

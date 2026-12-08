@@ -1054,6 +1054,25 @@ static bool reload_unclaimed(uint64_t observed) {
     return current;
 }
 
+static void respond_model_not_found(int cfd, const char *path, const char *asked) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Model '%s' was not found.", asked);
+    buf b = {0};
+    if (relay_proto_of(path) == RELAY_PROTO_ANTHROPIC) {
+        buf_puts(&b, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\","
+                     "\"code\":\"model_not_found\",\"message\":");
+        json_escape(&b, msg);
+        buf_puts(&b, "}}");
+    } else {
+        buf_puts(&b, "{\"error\":{\"type\":\"invalid_request_error\","
+                     "\"code\":\"model_not_found\",\"param\":\"model\",\"message\":");
+        json_escape(&b, msg);
+        buf_puts(&b, "}}");
+    }
+    respond_json(cfd, 404, &b);
+    buf_free(&b);
+}
+
 void relay_or_reload(int cfd, const char *method, const char *path,
                             const char *ctype, const char *body, size_t blen,
                             bool routed) {
@@ -1071,7 +1090,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
     const bool idle = !run_state_up(state);
 
     char asked[sizeof(g_reload_model)] = "";
-    if (strcmp(method, "POST") == 0) json_field(body, "model", asked, sizeof(asked));
+    if (strcmp(method, "POST") == 0) json_top_field(body, "model", asked, sizeof(asked));
     if (strcmp(asked, "null") == 0) asked[0] = '\0';
     if (!asked[0] && strcmp(method, "POST") == 0 && body) {
         const char *at = strstr(body, "\"model\":null");
@@ -1219,6 +1238,14 @@ void relay_or_reload(int cfd, const char *method, const char *path,
     }
 
     if (!wait) {
+        if (!idle && !routed && strcmp(method, "POST") == 0 && asked[0] &&
+            !serving_name_matches(asked, loaded)) {
+            log_line("relay: refused a request naming %s: not served here (running %s)",
+                     asked, loaded[0] ? loaded : "another model");
+            respond_model_not_found(cfd, path, asked);
+            close(cfd);
+            return;
+        }
         if (idle && strcmp(method, "POST") == 0) {
             char lead[256] = "";
             int lead_port = 0;

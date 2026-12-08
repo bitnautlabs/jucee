@@ -134,7 +134,7 @@ typedef struct {
     int fd;
 } client_arg;
 
-#define MAX_REQUEST_BODY (8u * 1024u * 1024u)
+#define MAX_REQUEST_BODY (64u * 1024u * 1024u)
 
 #define REQUEST_SECONDS 30.0
 
@@ -1430,7 +1430,7 @@ static void *client_thread(void *arg) {
             query_value(query, "machine", machine, sizeof(machine));
             char asked_model[128] = "";
             if (strcmp(method, "POST") == 0)
-                json_field(body, "model", asked_model, sizeof(asked_model));
+                json_top_field(body, "model", asked_model, sizeof(asked_model));
             if (!asked_bench[0] && running_bench[0] && strcmp(method, "POST") == 0
                 && !(machine[0] && strcmp(machine, g_node.node_id) != 0)
                 && (!asked_model[0]
@@ -2050,6 +2050,11 @@ static void *client_thread(void *arg) {
                         sampling_canonical(value, g_engine_settings[i].shape == 2,
                                            num, sizeof(num));
                         snprintf(value, sizeof(value), "%s", num);
+                    } else if (strcmp(g_engine_settings[i].key, "kv_disk_dir") == 0 &&
+                               value[0] == '~' && (value[1] == '/' || value[1] == '\0')) {
+                        char expanded[MAX_PATH_LEN];
+                        snprintf(expanded, sizeof(expanded), "%s%s", home_dir(), value + 1);
+                        snprintf(value, sizeof(value), "%s", expanded);
                     }
                     snprintf(g_engine_values[i], sizeof(g_engine_values[i]), "%s", value);
                 }

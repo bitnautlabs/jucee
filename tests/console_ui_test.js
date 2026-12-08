@@ -1765,7 +1765,8 @@ async function supervisorSuite() {
           id: 'glm-5.3-flash', model: '/Volumes/Models/gguf/GLM-5.3-Flash-Q4_K-AttnQ8.gguf',
           ctx: 65536, vision: null, mtpModel: 'GLM-5.3-Flash-DFly2-Q4_K.gguf', mtpDraft: 0,
           prefillChunk: 0, batchedSession: 0, threads: 0, mtp: true, warmWeights: false,
-          ssdStreaming: true, ttl: 0, running: false, onDisk: true,
+          ssdStreaming: true, ssdStreamingCacheExperts: '8GB', ssdStreamingFullLayers: '0',
+          ttl: 0, running: false, onDisk: true,
           gguf: { readable: true, arch: 'glm5-next', name: 'GLM 5.3 Flash', blockCount: 45,
                   contextLength: 1048576, tensorCount: 1412, fileBytes: 186002597184,
                   residentBytes: 186002597184, diskOnlyBytes: 0, expertBytes: 175305129984,
@@ -1776,13 +1777,28 @@ async function supervisorSuite() {
         ok('a streamed GLM-5.3 Flash still offers its DFlash selection, alongside the resident MTP setting',
           drafterSwitches() === '#config-mtp,#config-dflash'
           && $('#config-stream').checked && $('#config-mtp').checked && $('#config-dflash').checked, drafterSwitches());
+        ok('a streamed GLM model shows Full layers with its value and toggles it with SSD streaming',
+          !$('#config-stream-layers').closest('label').hidden
+          && !$('#config-stream-layers').disabled
+          && $('#config-stream-layers').value === '0',
+          'hidden=' + $('#config-stream-layers').closest('label').hidden
+          + ' val=' + JSON.stringify($('#config-stream-layers').value));
+        $('#config-stream').click();
+        await sleep(120);
+        const glmOffHidden = $('#config-stream-layers').disabled && $('#config-stream-layers').closest('label').hidden;
+        $('#config-stream').click();
+        await sleep(120);
+        ok('toggling SSD streaming off and on hides and restores Full layers on GLM',
+          glmOffHidden && !$('#config-stream-layers').disabled && !$('#config-stream-layers').closest('label').hidden,
+          'offHidden=' + glmOffHidden + ' onHidden=' + $('#config-stream-layers').closest('label').hidden);
         fixture.lastModelsBody = null;
         $('#config-save').click();
         await sleep(700);
         const dflashed = fixture.lastModelsBody || {};
-        ok('the same save preserves target streaming and DFlash alongside the family’s MTP preference',
-          dflashed.ssdStreaming === true && dflashed.dflash === true && dflashed.mtp === true && dflashed.dspark === undefined,
-          JSON.stringify({ stream: dflashed.ssdStreaming, dflash: dflashed.dflash, mtp: dflashed.mtp }));
+        ok('the same save preserves target streaming, Full layers zero, and DFlash alongside the family’s MTP preference',
+          dflashed.ssdStreaming === true && dflashed.ssdStreamingFullLayers === '0'
+          && dflashed.dflash === true && dflashed.mtp === true && dflashed.dspark === undefined,
+          JSON.stringify({ stream: dflashed.ssdStreaming, layers: dflashed.ssdStreamingFullLayers, dflash: dflashed.dflash, mtp: dflashed.mtp }));
         $('#config-dflash').checked = false;
         $('#config-dflash').dispatchEvent(new win.Event('change', { bubbles: true }));
         fixture.lastModelsBody = null;
@@ -1805,6 +1821,15 @@ async function supervisorSuite() {
         await sleep(1700);
         rowWith('glm-5.3-full').click();
         await sleep(300);
+        const glmFullOffHidden = $('#config-stream-layers').closest('label').hidden;
+        $('#config-stream').click();
+        await sleep(120);
+        const glmFullOnShown = !$('#config-stream-layers').closest('label').hidden && !$('#config-stream-layers').disabled;
+        $('#config-stream').click();
+        await sleep(120);
+        ok('glm-dsa also offers Full layers when SSD streaming is enabled',
+          glmFullOffHidden && glmFullOnShown && $('#config-stream-layers').closest('label').hidden,
+          'off=' + glmFullOffHidden + ' on=' + glmFullOnShown);
         fixture.lastModelsBody = null;
         $('#config-save').click();
         await sleep(700);
@@ -1846,12 +1871,37 @@ async function supervisorSuite() {
           && (drafterSwitches() === 'none'),
           (['kda', 'dense', 'vocab', 'attn', 'shared', 'delta', 'rows', 'merge']
             .map((k) => k + ':' + tpShown('config-tp-' + k)).join(' ')) + " | " + (drafterSwitches()));
+        $('#config-stream').click();
+        await sleep(100);
+        ok('Muse Spark keeps Full layers hidden even when SSD streaming is toggled on',
+          !$('#config-stream-cache').closest('label').hidden
+          && $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled,
+          'layersHidden=' + $('#config-stream-layers').closest('label').hidden);
+        $('#config-stream').click();
+        await sleep(100);
         fixture.models = Object.assign({}, beforeDflash, { models: beforeDflash.models.concat([{
           id: 'hy4-alias-test', model: '/Volumes/Models/gguf/Hy4-flash-Q4_K_M.gguf',
           ctx: 65536, mtpModel: 'Hy4-flash-DFly2-Q8_0.gguf', dflash: true, onDisk: true,
+          ssdStreaming: true,
           gguf: { readable: true, arch: 'hy4', name: 'HY4-Flash', blockCount: 42,
                   contextLength: 1048576, fileBytes: 168347133440, residentBytes: 104986517504,
-                  ds4Family: true } }]) });
+                  diskOnlyBytes: 63360615936, ds4Family: true } }, {
+          id: 'ds41-test', model: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-Q4.gguf',
+          ctx: 65536, onDisk: true, ssdStreaming: true,
+          gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Flash', blockCount: 40,
+                  contextLength: 1048576, fileBytes: 518596067328, residentBytes: 315838021632,
+                  diskOnlyBytes: 202758045696, ds4Family: true } }, {
+          id: 'qwen38-tables-test', model: '/Volumes/Models/gguf/Qwen3.8-Flash-Next-Q4.gguf',
+          ctx: 65536, onDisk: true, streamsOffered: true, ssdStreaming: true,
+          gguf: { readable: true, arch: 'qwen4exp', name: 'Qwen3.8 Flash Next', blockCount: 30,
+                  contextLength: 262144, fileBytes: 202400000000, residentBytes: 100000000000,
+                  diskOnlyBytes: 102400000000, ds4Family: true } }, {
+          id: 'ergo-test', model: '/Volumes/Models/gguf/Ergo-IQ4_XS.gguf',
+          ctx: 65536, onDisk: true, ssdStreaming: true,
+          gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 48,
+                  contextLength: 131072, fileBytes: 90000000000, residentBytes: 75000000000,
+                  diskOnlyBytes: 15000000000, ds4Family: true } }]) });
         await sleep(1700);
         rowWith('hy4-alias-test').click();
         await sleep(300);
@@ -1861,6 +1911,33 @@ async function supervisorSuite() {
           && drafterSwitches() === '#config-dflash' && $('#config-dflash').checked
           && ['config-tp-attn', 'config-kv-f32'].every(tpShown),
           $('#config-facts').textContent + ' | ' + drafterSwitches());
+        const hy4Ok = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && !$('#config-ngrams').closest('label').hidden;
+        rowWith('ds41-test').click();
+        await sleep(300);
+        const ds41Ok = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && !$('#config-ngrams').closest('label').hidden;
+        rowWith('qwen38-tables-test').click();
+        await sleep(300);
+        const qwenOk = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && !$('#config-ngrams').closest('label').hidden;
+        rowWith('ergo-test').click();
+        await sleep(300);
+        const ergoOk = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && $('#config-ngrams').closest('label').hidden;
+        $('#config-stream').click();
+        await sleep(100);
+        $('#config-stream').click();
+        await sleep(100);
+        const ergoToggleOk = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled;
+        ok('Full layers is hidden for non-GLM families and N-grams is shown for Qwen3.8, V4.1, HY4-Flash but hidden for Ergo',
+          hy4Ok && ds41Ok && qwenOk && ergoOk && ergoToggleOk,
+          JSON.stringify({ hy4Ok, ds41Ok, qwenOk, ergoOk, ergoToggleOk }));
         fixture.models = beforeDflash;
         await sleep(1700);
         rowWith('deepseek-v4-flash').click();
@@ -1884,10 +1961,12 @@ async function supervisorSuite() {
         (String($('#config-args'))) + " | " + ('checked=' + $('#config-stream').checked));
 
       if (!LIVE) {
-        ok('a model that streams is drawn with its streaming settings',
+        ok('a non-GLM model that streams draws its expert cache while keeping Full layers hidden',
           $('#config-stream').checked && $('#config-stream-cache').value === '8GB'
-          && $('#config-stream-layers').value === '0',
-          $('#config-stream-cache').value + ' / ' + $('#config-stream-layers').value);
+          && $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && $('#config-stream-layers').value === '',
+          $('#config-stream-cache').value + ' / layersHidden=' + $('#config-stream-layers').closest('label').hidden);
         $('#config-args').value = '--nothink --mtp-exact-sampling';
         $('#config-args').dispatchEvent(new doc.defaultView.Event('input', {bubbles:true}));
         fixture.lastModelsBody = null;
@@ -2007,16 +2086,18 @@ async function supervisorSuite() {
           $('#config-stream-cache').disabled && $('#config-stream-cache').closest('label').hidden);
         $('#config-stream').click();
         await sleep(120);
-        ok('and turning it back on offers them again',
+        ok('and turning it back on offers expert cache again while keeping Full layers hidden for non-GLM',
           !$('#config-stream-cache').disabled
-          && !$('#config-stream-layers').closest('label').hidden);
+          && !$('#config-stream-cache').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && $('#config-stream-layers').closest('label').hidden);
         fixture.lastModelsBody = null;
         $('#config-save').click();
         await sleep(700);
         const stream = fixture.lastModelsBody || {};
-        ok('the save carries the streaming settings, zero and all',
+        ok('the save carries expert cache and leaves Full layers empty on non-GLM',
           stream.ssdStreaming === true && stream.ssdStreamingCacheExperts === '8GB'
-          && stream.ssdStreamingFullLayers === '0',
+          && stream.ssdStreamingFullLayers === '',
           JSON.stringify(stream).slice(0, 300));
         rowWith('qwen38-flash-next').click();
         await sleep(400);
@@ -4915,11 +4996,24 @@ async function peersSuite() {
         open && !held.disabled && held.focused && held.value === 'half a question', JSON.stringify(Object.assign({ open }, held)));
     }
     if (!LIVE && !NOMODEL) {
-      fixture.engine = { top_p: '0.9' };
+      const chatRow = fixture.models.models.find((m) => m.id === 'deepseek-v4-flash');
+      const savedRec = chatRow && chatRow.gguf ? chatRow.gguf.recommended : undefined;
+      if (chatRow && chatRow.gguf) {
+        chatRow.gguf.recommended = { temperature: 1.0, top_p: 0.95, top_k: 20 };
+      }
+      await sleep(1700);
+      fixture.engine = { temperature: '0.7', top_p: '0.8', top_k: '' };
       fixture.chatMode = 'ok';
       fixture.lastChatBody = null;
       await ask();
       const asked = fixture.lastChatBody || {};
+      ok('chat sampling applies model > machine Engine settings > family recommended default',
+        asked.temperature === 0 && asked.top_p === 0.8 && asked.top_k === 20 && asked.min_p === 0.1,
+        JSON.stringify({ temperature: asked.temperature, top_p: asked.top_p, top_k: asked.top_k, min_p: asked.min_p }));
+      if (chatRow && chatRow.gguf) {
+        if (savedRec === undefined) delete chatRow.gguf.recommended;
+        else chatRow.gguf.recommended = savedRec;
+      }
       fixture.engine = null;
     }
     if (LIVE) {
@@ -7429,13 +7523,15 @@ async function topologySuite() {
         await asPlan('pipeline');
         const heavy = $('#topo-plan').textContent.replace(/\s+/g, ' ');
         const shortRows = [...heavy.matchAll(/([\w-]+) needs ([\d.]+) GiB for (\d+) layers; it can hold ([\d.]+) GiB/g)]
-          .map((m) => ({ name: m[1], layers: +m[3], room: +m[4] }));
-        const leastRoom = shortRows.slice().sort((a, b) => a.room - b.room)[0];
-        ok('a plan no sizing covers shares the layers by what each machine holds, and warns, not refuses',
+          .map((m) => ({ name: m[1], need: +m[2], layers: +m[3], room: +m[4] }));
+        const byRoom = shortRows.slice().sort((a, b) => a.room - b.room);
+        const excesses = shortRows.map((r) => r.need - r.room);
+        ok('a plan no sizing covers shares the load by what each machine holds, and warns, not refuses',
           /Splits 45 layers into 3 stages \(\d+ \/ \d+ \/ \d+\), in proportion to what each machine can hold/.test(heavy)
           && !/15 \/ 15 \/ 15/.test(heavy)
           && shortRows.length === 3
-          && leastRoom.layers === Math.min(...shortRows.map((r) => r.layers))
+          && byRoom[0].need < byRoom[1].need && byRoom[1].need < byRoom[2].need
+          && Math.max(...excesses) - Math.min(...excesses) < 4
           && $('#model-launch').disabled === false,
           heavy.slice(0, 300) + ' | ' + $('#model-launch').title);
 

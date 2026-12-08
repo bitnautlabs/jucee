@@ -61,6 +61,8 @@ MUSE_SPARK_Q8_BASE="Muse-Spark-Open-816B-A42B-Q8_0"
 MUSE_SPARK_Q8_SHARDS=10
 MUSE_SPARK_DFLASH2_REPO="jucee/Muse-Spark-Open-DFlash2"
 MUSE_SPARK_DFLASH2_FILE="Muse-Spark-Open-DFlash2-Q8_0.gguf"
+MUSE_SPARK_VISION_REMOTE_FILE="mmproj-Q8_0.gguf"
+MUSE_SPARK_VISION_FILE="mmproj-Muse-Spark-Open-Q8_0.gguf"
 MUSE_SPARK_Q8_DIR="$MUSE_SPARK_Q8_BASE-split"
 MUSE_SPARK_Q8_FIRST="$MUSE_SPARK_Q8_BASE-00001-of-00010.gguf"
 MUSE_SPARK_IMATRIX_REPO="unsloth/Muse-Spark-Open-816B-A42B-GGUF"
@@ -123,6 +125,7 @@ Usage:
   ./download_model.sh hy4-dfly2 [--token TOKEN]
   ./download_model.sh muse-spark-iq2xxs [--token TOKEN]
   ./download_model.sh muse-spark-q8-split [--token TOKEN]
+  ./download_model.sh muse-spark-vision [--token TOKEN]
   ./download_model.sh muse-spark-dflash2 [--token TOKEN]
   ./download_model.sh ergo-q2 [--token TOKEN]
   ./download_model.sh ergo-mxfp4 [--token TOKEN]
@@ -237,6 +240,10 @@ Targets:
        importance matrix (0.74 GiB) beside them. Not a model to run here; the
        source recipes/muse-spark-q2k-q4k.sh reads in place to write the
        house's 2- and 4-bit files.
+
+  muse-spark-vision
+       Muse Spark Open vision encoder (Q8_0), about 2.0 GiB on disk. Load it
+       with --vision; this target does not update ./ds4flash.gguf.
 
   muse-spark-dflash2
        Muse Spark Open DFlash 2 drafter (Q8_0), about 4.4 GiB on disk,
@@ -428,6 +435,10 @@ local_download_name() {
     case "$1" in
         "$MUSE_SPARK_Q8_BASE"-*|"$MUSE_SPARK_IMATRIX_FILE")
             printf '%s\n' "$MUSE_SPARK_Q8_DIR/$1"
+            return
+            ;;
+        "$MUSE_SPARK_VISION_REMOTE_FILE")
+            printf '%s\n' "$MUSE_SPARK_VISION_FILE"
             return
             ;;
     esac
@@ -679,6 +690,12 @@ case "$MODEL" in
         MODEL_FILE=$MUSE_SPARK_IQ2XXS_FILE
         FORCE_HF_DOWNLOAD=1
         FLATTEN_DOWNLOADS=1
+        ;;
+    muse-spark-vision)
+        REPO=$MUSE_SPARK_REPO
+        MODEL_FILE=$MUSE_SPARK_VISION_REMOTE_FILE
+        FORCE_HF_DOWNLOAD=1
+        LINK_MODEL=0
         ;;
     muse-spark-dflash2)
         REPO=$MUSE_SPARK_DFLASH2_REPO
@@ -1130,6 +1147,10 @@ artifact_identity() {
             expected_bytes=898757760
             expected_sha=561f56fb1d4349be4f3eda8956597ad349314f09c9471267b24bc5ca9d1f9ff2
             ;;
+        "$MUSE_SPARK_VISION_REMOTE_FILE")
+            expected_bytes=2183868768
+            expected_sha=c3a0613bb2be1dde38faec3d1d1bf2c118013626ab9623936de500a656232ed3
+            ;;
         "$MUSE_SPARK_DFLASH2_FILE")
             expected_bytes=4756414848
             expected_sha=3c48c7cb13fed916f9276cb9564dbc53018d629c26e6241eee0d15b468b17d29
@@ -1449,7 +1470,9 @@ download_one_hf() {
 
     if [ "$hf_out" != "$out" ] && [ -s "$hf_out" ]; then
         mv "$hf_out" "$out"
-        rmdir "$(dirname "$hf_out")" 2>/dev/null || true
+        if [ "$(dirname "$hf_out")" != "$OUT_DIR" ]; then
+            rmdir "$(dirname "$hf_out")" 2>/dev/null || true
+        fi
     fi
 
     if [ ! -s "$out" ]; then

@@ -189,7 +189,7 @@ static const package_meta package_metadata[] = {
     {"qwen38-q4k", "Qwen3.8 Flash Next", "Q4", "128 GB + n-grams on SSD", "qwen38-vision", "",
      "Fits 128 GB Macs with room for context buffers. "
      "Main/MTP weights occupy 69.74 GiB; original BF16 n-grams stay on disk.", 0, 1, 0, "", 7, 69.74, 165.11, 0, "", "177B \u00b7 7.3B active"},
-    {"muse-spark-iq2xxs", "Muse Spark Open", "UD-IQ2_XXS", "256 GB", "", "muse-spark-dflash2",
+    {"muse-spark-iq2xxs", "Muse Spark Open", "UD-IQ2_XXS", "256 GB", "muse-spark-vision", "muse-spark-dflash2",
      "Fits a 256 GB Mac resident with room for its caches, runs on 128 GB with SSD "
      "streaming, or runs across two Macs as a pipeline or tensor world. Downloads six "
      "shards and joins them into one GGUF; "
@@ -447,6 +447,10 @@ void engine_settings_load(void) {
             if (g_engine_settings[i].shape == 1 || g_engine_settings[i].shape == 2) {
                 sampling_canonical(value, g_engine_settings[i].shape == 2,
                                    g_engine_values[i], sizeof(g_engine_values[i]));
+            } else if (strcmp(g_engine_settings[i].key, "kv_disk_dir") == 0 &&
+                       value[0] == '~' && (value[1] == '/' || value[1] == '\0')) {
+                snprintf(g_engine_values[i], sizeof(g_engine_values[i]), "%s%s",
+                         home_dir(), value + 1);
             } else {
                 snprintf(g_engine_values[i], sizeof(g_engine_values[i]), "%s", value);
             }
@@ -1364,11 +1368,11 @@ char *sampling_filled(const char *method, const char *path, const char *body,
         if (json_top_has(body, blen, keys[k])) continue;
         char v[64] = "";
         if (e) snprintf(v, sizeof(v), "%s", registry_value(e, keys[k]));
+        if (!v[0]) engine_setting_copy(keys[k], v, sizeof(v));
         if (!v[0]) {
             const char *maker = engine_recommended_sampling(arch, keys[k]);
             if (maker) snprintf(v, sizeof(v), "%s", maker);
         }
-        if (!v[0]) engine_setting_copy(keys[k], v, sizeof(v));
         if (!sampling_number(v)) continue;
         buf_printf(&add, "\"%s\":%s,", keys[k], v);
     }

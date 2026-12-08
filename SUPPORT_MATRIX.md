@@ -123,6 +123,7 @@ These are loaded beside a main model and never update `ds4flash.gguf`.
 | `hy4-vision` | HY4-Flash | Vision encoder: SigLIP2-So400m with its MLP projector, `BF16` (from `jucee/Hy4-flash-GGUF`) | 1 | 0.97 |
 | `hy4-dfly2` | HY4-Flash | DFly2 drafter, `Q8_0` (`Hy4-flash-DFly2-Q8_0.gguf` from `jucee/Hy4-flash-DFly2`, converted from the BF16 tensors in `tencent/Hy4-flash`, Tencent Hy License) | 0.8 | 0.84 |
 | `qwen38-vision` | Qwen3.8 Flash Next | llama.cpp's `Q8_0` mmproj (from `jucee/Qwen3.8-Flash-Next-GGUF`) | 0.6 | 0.57 |
+| `muse-spark-vision` | Muse Spark Open | Vision encoder (`Q8_0` mmproj, saved as `mmproj-Muse-Spark-Open-Q8_0.gguf`, from `jucee/Muse-Spark-Open-GGUF`) | 2.0 | |
 | `muse-spark-dflash2` | Muse Spark Open | DFlash 2 drafter, `Q8_0` (`Muse-Spark-Open-DFlash2-Q8_0.gguf` from `jucee/Muse-Spark-Open-DFlash2`, converted from `nvidia/Muse-Spark-Open-816B-A42B-DFlash2`, NVIDIA Open Model Agreement) | 4.4 | 4.43 |
 | `ergo-dspark` | Amazon Ergo | DSpark drafter, `Q8_0`, 5-layer causal sliding-window drafter with Markov logits head (`jucee/Amazon-Ergo-DSpark`, converted from `Amazon-FMR/Ergo-dspark`) | 3.32 | 3.32 |
 | `qwen35-08b-draft` | Speculative prefill, any model | Qwen3.5-0.8B `Q4_K_M` prompt scorer | | 0.41 |
@@ -161,7 +162,7 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | GLM 5.3 (a fast follow: not offered in the app this release) | `glm-dsa` | IQ2_XXS/Q2_K, Q2_K-Q4_K mix | 197 | 257 | No | Built-in MTP, DFlash 2 (2.50) |
 | GLM 5.3 Flash | `glm5-next` | Q2, Q4 (`Q8_0` attention), FP8 (not runnable) | 90 | 173.23 | Yes, separate encoder | Built-in MTP, DFly2 (5.47) |
 | Qwen3.8 Flash Next | `qwen4exp` | Q2, Q4 | 137.10 (41.73 resident) | 165.11 (69.74 resident) | Yes, separate encoder | Built-in MTP |
-| Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS, Q8_0 (10-shard split) | 210.08 | 814 | Engine supports separate encoder (`mmproj-Q8_0.gguf`; not in Downloads) | DFlash 2 (4.43) |
+| Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS, Q8_0 (10-shard split) | 210.08 | 814 | Yes, separate encoder | DFlash 2 (4.43) |
 | HY4-Flash (219B, 11.6B active) | `hy_v4_flash` | Q4_K_M, Q8_0 | 157 (97.78 resident) | 213.14 (154.13 resident) | Yes, separate encoder | DFly2 (0.84) |
 | Amazon Ergo (1.1T, 55B active) | `ergo` | IQ2_XXS/Q2_K, MXFP4 | 342.83 (334.83 resident) | 583.00 (575.00 resident) | No | DSpark (`ergo-dspark`, 3.32) |
 
@@ -222,7 +223,7 @@ says so. The app gives each Thunderbolt port its own address itself
 | GLM 5.3 | Yes | Two Macs: the `IQ2_XXS`, `Q2_K` and `Q4_K` layouts are accepted, given the memory | Yes; DFlash 2 drafts across stages | No |
 | GLM 5.3 Flash | Yes | Two or more Macs; DFly2 (or built-in MTP fallback): the leader drafts the block and every rank verifies it | Yes; DFly2 (or built-in MTP fallback) drafts across stages | Yes |
 | Qwen3.8 Flash Next | No | Two or more Macs; MTP split across the ranks, the image input and steering on every rank; batched sessions run the native batch, each layer's FFN gate carrying every session's row | Yes; MTP drafts on the head stage and every stage verifies; the image input rides on the coordinator, the stage from layer 0 | Yes |
-| Muse Spark Open | Yes | Two or more Macs: whole experts a rank by the planner's shares, one FFN gate a layer; attention, the router and the head whole on every rank; DFlash 2: the leader drafts the block and every rank verifies it | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DFlash 2 drafts across stages | Engine only (not in Downloads) |
+| Muse Spark Open | Yes | Two or more Macs: whole experts a rank by the planner's shares, one FFN gate a layer; attention, the router and the head whole on every rank; DFlash 2: the leader drafts the block and every rank verifies it | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DFlash 2 drafts across stages | Yes |
 | HY4-Flash | Yes | Two or more Macs: by default the leader runs the whole graph and every other rank serves its share of the routed experts; with the attention split every rank runs the whole graph; DFly2 and the image input on every rank | Yes; DFly2 drafts across stages; the image input rides on the stage from layer 0 | Yes |
 | Amazon Ergo | Yes | Two or more Macs: asymmetric expert, KV-head, FFN, and vocab splits; DSpark drafts on the leader and every rank verifies through armed RDMA verify windows | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DSpark drafts across stages | No |
 

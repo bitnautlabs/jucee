@@ -1276,38 +1276,54 @@ static bool parse_output_config_effort(const char **p, ds4_think_mode *effort, b
     return true;
 }
 
-static bool model_alias_disables_thinking(const char *model) {
-    return model &&
-           (!strcmp(model, "deepseek-chat") ||
-            !strcmp(model, "qwen3.8-flash-next-chat") ||
-            !strcmp(model, "qwen3.8-flash-next-no-think") ||
-            !strcmp(model, "qwen3.8-flash-next-nothink") ||
-            !strcmp(model, "qwen/qwen3.8-flash-next-chat") ||
-            !strcmp(model, "glm-5.2-chat") ||
-            !strcmp(model, "glm-5.2-no-think") ||
-            !strcmp(model, "glm-5.2-nothink") ||
-            !strcmp(model, "zai/glm-5.2-chat") ||
-            !strcmp(model, "glm-5.3-chat") ||
-            !strcmp(model, "glm-5.3-no-think") ||
-            !strcmp(model, "glm-5.3-nothink") ||
-            !strcmp(model, "zai/glm-5.3-chat") ||
-            !strcmp(model, "glm-5.3-flash-chat") ||
-            !strcmp(model, "glm-5.3-flash-no-think") ||
-            !strcmp(model, "glm-5.3-flash-nothink") ||
-            !strcmp(model, "zai/glm-5.3-flash-chat"));
+static bool model_alias_disables_thinking(server_model_syntax syntax, const char *model) {
+    if (!model) return false;
+    switch (syntax) {
+    case SERVER_MODEL_SYNTAX_DEEPSEEK:
+    case SERVER_MODEL_SYNTAX_DEEPSEEK41:
+        return !strcmp(model, "deepseek-chat");
+    case SERVER_MODEL_SYNTAX_QWEN:
+        return !strcmp(model, "qwen3.8-flash-next-chat") ||
+               !strcmp(model, "qwen3.8-flash-next-no-think") ||
+               !strcmp(model, "qwen3.8-flash-next-nothink") ||
+               !strcmp(model, "qwen/qwen3.8-flash-next-chat");
+    case SERVER_MODEL_SYNTAX_GLM:
+        return !strcmp(model, "glm-5.2-chat") ||
+               !strcmp(model, "glm-5.2-no-think") ||
+               !strcmp(model, "glm-5.2-nothink") ||
+               !strcmp(model, "zai/glm-5.2-chat") ||
+               !strcmp(model, "glm-5.3-chat") ||
+               !strcmp(model, "glm-5.3-no-think") ||
+               !strcmp(model, "glm-5.3-nothink") ||
+               !strcmp(model, "zai/glm-5.3-chat") ||
+               !strcmp(model, "glm-5.3-flash-chat") ||
+               !strcmp(model, "glm-5.3-flash-no-think") ||
+               !strcmp(model, "glm-5.3-flash-nothink") ||
+               !strcmp(model, "zai/glm-5.3-flash-chat");
+    default:
+        return false;
+    }
 }
 
-static bool model_alias_enables_thinking(const char *model) {
-    return model &&
-           (!strcmp(model, "deepseek-reasoner") ||
-            !strcmp(model, "qwen3.8-flash-next-reasoner") ||
-            !strcmp(model, "qwen/qwen3.8-flash-next-reasoner") ||
-            !strcmp(model, "glm-5.2-reasoner") ||
-            !strcmp(model, "zai/glm-5.2-reasoner") ||
-            !strcmp(model, "glm-5.3-reasoner") ||
-            !strcmp(model, "zai/glm-5.3-reasoner") ||
-            !strcmp(model, "glm-5.3-flash-reasoner") ||
-            !strcmp(model, "zai/glm-5.3-flash-reasoner"));
+static bool model_alias_enables_thinking(server_model_syntax syntax, const char *model) {
+    if (!model) return false;
+    switch (syntax) {
+    case SERVER_MODEL_SYNTAX_DEEPSEEK:
+    case SERVER_MODEL_SYNTAX_DEEPSEEK41:
+        return !strcmp(model, "deepseek-reasoner");
+    case SERVER_MODEL_SYNTAX_QWEN:
+        return !strcmp(model, "qwen3.8-flash-next-reasoner") ||
+               !strcmp(model, "qwen/qwen3.8-flash-next-reasoner");
+    case SERVER_MODEL_SYNTAX_GLM:
+        return !strcmp(model, "glm-5.2-reasoner") ||
+               !strcmp(model, "zai/glm-5.2-reasoner") ||
+               !strcmp(model, "glm-5.3-reasoner") ||
+               !strcmp(model, "zai/glm-5.3-reasoner") ||
+               !strcmp(model, "glm-5.3-flash-reasoner") ||
+               !strcmp(model, "zai/glm-5.3-flash-reasoner");
+    default:
+        return false;
+    }
 }
 
 static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
@@ -1337,16 +1353,28 @@ static const char *server_glm_model_id(const char *name, bool flash) {
     return name && !strcmp(name, "GLM 5.3") ? "glm-5.3" : "glm-5.2";
 }
 
+static const char *server_model_id_for_syntax(server_model_syntax syntax,
+                                              const char *name, bool glm53,
+                                              int model_id) {
+    switch (syntax) {
+    case SERVER_MODEL_SYNTAX_DEEPSEEK41: return "deepseek-v4.1-flash";
+    case SERVER_MODEL_SYNTAX_ERGO: return "amazon-ergo";
+    case SERVER_MODEL_SYNTAX_MUSE: return "muse-spark";
+    case SERVER_MODEL_SYNTAX_QWEN: return "qwen3.8-flash-next";
+    case SERVER_MODEL_SYNTAX_HY4: return "hy4-flash";
+    case SERVER_MODEL_SYNTAX_GLM: return server_glm_model_id(name, glm53);
+    case SERVER_MODEL_SYNTAX_DEEPSEEK:
+    default:
+        return model_id == 1 ? "deepseek-v4-pro" : "deepseek-v4-flash";
+    }
+}
+
 static const char *server_model_id_from_engine(ds4_engine *engine) {
-    if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
-    if (ds4_engine_is_ergo(engine)) return "amazon-ergo";
-    if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
-    if (ds4_engine_is_hy4(engine)) return "hy4-flash";
-    if (ds4_engine_is_glm_dsa(engine))
-        return server_glm_model_id(ds4_engine_model_name(engine),
-                                   ds4_engine_is_glm53(engine));
-    return ds4_engine_model_id(engine) == 1 ?
-           "deepseek-v4-pro" : "deepseek-v4-flash";
+    return server_model_id_for_syntax(
+        server_model_syntax_for_engine(engine),
+        ds4_engine_model_name(engine),
+        ds4_engine_is_glm53(engine),
+        ds4_engine_model_id(engine));
 }
 
 static bool server_model_alias_known(const char *id) {
@@ -1355,6 +1383,8 @@ static bool server_model_alias_known(const char *id) {
             !strcmp(id, "deepseek-v4-flash") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
             !strcmp(id, "hy4-flash") ||
+            !strcmp(id, "muse-spark") ||
+            !strcmp(id, "muse-spark-open") ||
             !strcmp(id, "qwen3.8-flash-next") ||
             !strcmp(id, "qwen3.8-flash-next-chat") ||
             !strcmp(id, "qwen3.8-flash-next-no-think") ||
@@ -5494,8 +5524,8 @@ static bool parse_chat_request_prompt(server_model_syntax syntax, server *s,
     if (r->model_syntax == SERVER_MODEL_SYNTAX_HY4 &&
         !chat_msgs_register_searched_tools(msgs, &r->tool_orders, &searched_tools)) goto bad;
     r->has_tools = ((tool_schemas && tool_schemas[0]) || searched_tools) && !tool_choice_none;
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && model_alias_disables_thinking(r->model_syntax, r->model)) thinking_enabled = false;
+    if (!got_thinking && model_alias_enables_thinking(r->model_syntax, r->model)) thinking_enabled = true;
     if (r->model_syntax == SERVER_MODEL_SYNTAX_HY4 && r->template_args.fallback_retry) {
         reasoning_effort = DS4_THINK_HIGH;
         thinking_enabled = true;
@@ -5750,8 +5780,8 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
         system = NULL;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && model_alias_disables_thinking(r->model_syntax, r->model)) thinking_enabled = false;
+    if (!got_thinking && model_alias_enables_thinking(r->model_syntax, r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     if (!anthropic_validate_tool_results(s, &msgs,
@@ -6686,8 +6716,8 @@ static bool parse_responses_request_for_syntax(ds4_engine *e, server *s, server_
     r->has_tools = active_tool_schemas && active_tool_schemas[0];
     const char *prompt_tool_schemas = r->model_syntax != SERVER_MODEL_SYNTAX_HY4 ? active_tool_schemas :
         (!tool_choice_none && tool_schemas && tool_schemas[0]) ? tool_schemas : NULL;
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && model_alias_disables_thinking(r->model_syntax, r->model)) thinking_enabled = false;
+    if (!got_thinking && model_alias_enables_thinking(r->model_syntax, r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     if (!responses_validate_tool_outputs(s, &msgs, r->think_mode,
@@ -6899,8 +6929,8 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
         request_free(r);
         return false;
     }
-    if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
-    if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
+    if (!got_thinking && model_alias_disables_thinking(r->model_syntax, r->model)) thinking_enabled = false;
+    if (!got_thinking && model_alias_enables_thinking(r->model_syntax, r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     chat_msgs msgs = {0};
@@ -21550,33 +21580,47 @@ static void append_restore_route(buf *b, server *s, int fd, const char *request_
     buf_puts(b, "]}");
 }
 
+static void append_models_data_for_syntax(buf *b, server_model_syntax syntax,
+                                          const char *base, const char *name,
+                                          int ctx_size, int default_tokens,
+                                          bool has_vision) {
+    if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41 ||
+        syntax == SERVER_MODEL_SYNTAX_HY4 ||
+        syntax == SERVER_MODEL_SYNTAX_MUSE ||
+        syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        append_model_json_values(b, base, name, ctx_size, default_tokens, has_vision);
+    } else if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        append_model_json_values(b, "qwen3.8-flash-next", name, ctx_size, default_tokens, has_vision);
+        buf_putc(b, ',');
+        append_model_json_values(b, "qwen3.8-flash-next-chat", name, ctx_size, default_tokens, has_vision);
+        buf_putc(b, ',');
+        append_model_json_values(b, "qwen3.8-flash-next-reasoner", name, ctx_size, default_tokens, has_vision);
+    } else if (syntax == SERVER_MODEL_SYNTAX_GLM) {
+        char variant[64];
+        append_model_json_values(b, base, name, ctx_size, default_tokens, has_vision);
+        buf_putc(b, ',');
+        snprintf(variant, sizeof(variant), "%s-chat", base);
+        append_model_json_values(b, variant, name, ctx_size, default_tokens, has_vision);
+        buf_putc(b, ',');
+        snprintf(variant, sizeof(variant), "%s-reasoner", base);
+        append_model_json_values(b, variant, name, ctx_size, default_tokens, has_vision);
+    } else {
+        append_model_json_values(b, "deepseek-v4-flash", name, ctx_size, default_tokens, has_vision);
+        buf_putc(b, ',');
+        append_model_json_values(b, "deepseek-v4-pro", name, ctx_size, default_tokens, has_vision);
+    }
+}
+
 static bool send_models(server *s, int fd, const char *request_id) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine) || ds4_engine_is_hy4(s->engine) ||
-        ds4_engine_is_ergo(s->engine)) {
-        append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine)) {
-        append_model_json(&b, s, "qwen3.8-flash-next");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-chat");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
-        const char *base = server_model_id_from_engine(s->engine);
-        char variant[64];
-        append_model_json(&b, s, base);
-        buf_putc(&b, ',');
-        snprintf(variant, sizeof(variant), "%s-chat", base);
-        append_model_json(&b, s, variant);
-        buf_putc(&b, ',');
-        snprintf(variant, sizeof(variant), "%s-reasoner", base);
-        append_model_json(&b, s, variant);
-    } else {
-        append_model_json(&b, s, "deepseek-v4-flash");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "deepseek-v4-pro");
-    }
+    append_models_data_for_syntax(&b,
+                                  server_model_syntax_for_engine(s->engine),
+                                  server_model_id_from_engine(s->engine),
+                                  ds4_engine_model_name(s->engine),
+                                  s->ctx_size,
+                                  s->default_tokens,
+                                  ds4_engine_has_vision(s->engine));
     buf_putc(&b, ']');
     append_restore_route(&b, s, fd, request_id);
     buf_puts(&b, "}\n");
@@ -25997,35 +26041,100 @@ static void test_model_alias_thinking_controls(void) {
     const char *full_chat[] = {"glm-5.3-chat", "glm-5.3-no-think",
                               "glm-5.3-nothink", "zai/glm-5.3-chat"};
     for (size_t i = 0; i < sizeof(full_chat)/sizeof(full_chat[0]); i++) {
-        TEST_ASSERT(model_alias_disables_thinking(full_chat[i]));
-        TEST_ASSERT(!model_alias_enables_thinking(full_chat[i]));
+        TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, full_chat[i]));
+        TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, full_chat[i]));
+        TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_DEEPSEEK41, full_chat[i]));
+        TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_QWEN, full_chat[i]));
+        TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_MUSE, full_chat[i]));
         TEST_ASSERT(server_model_alias_known(full_chat[i]));
     }
-    TEST_ASSERT(model_alias_enables_thinking("glm-5.3-reasoner"));
-    TEST_ASSERT(model_alias_enables_thinking("zai/glm-5.3-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.3-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "zai/glm-5.3-reasoner"));
+    TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_DEEPSEEK41, "glm-5.3-reasoner"));
+    TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_HY4, "glm-5.3-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-reasoner"));
     TEST_ASSERT(server_model_alias_known("zai/glm-5.3-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.3"));
     TEST_ASSERT(server_model_alias_known("zai/glm-5.3"));
-    TEST_ASSERT(!model_alias_disables_thinking("glm-5.3"));
-    TEST_ASSERT(!model_alias_enables_thinking("glm-5.3"));
-    TEST_ASSERT(model_alias_disables_thinking("deepseek-chat"));
-    TEST_ASSERT(model_alias_disables_thinking("glm-5.2-chat"));
-    TEST_ASSERT(model_alias_disables_thinking("glm-5.2-no-think"));
-    TEST_ASSERT(model_alias_disables_thinking("zai/glm-5.2-chat"));
-    TEST_ASSERT(!model_alias_disables_thinking("glm-5.2"));
-    TEST_ASSERT(model_alias_enables_thinking("deepseek-reasoner"));
-    TEST_ASSERT(model_alias_enables_thinking("glm-5.2-reasoner"));
-    TEST_ASSERT(model_alias_enables_thinking("zai/glm-5.2-reasoner"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.3"));
+    TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.3"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_DEEPSEEK, "deepseek-chat"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_DEEPSEEK41, "deepseek-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "deepseek-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_QWEN, "deepseek-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_MUSE, "deepseek-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_HY4, "deepseek-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_ERGO, "deepseek-chat"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.2-chat"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.2-no-think"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "zai/glm-5.2-chat"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.2"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_DEEPSEEK, "deepseek-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_DEEPSEEK41, "deepseek-reasoner"));
+    TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "deepseek-reasoner"));
+    TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_MUSE, "deepseek-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.2-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "zai/glm-5.2-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.2-chat"));
     TEST_ASSERT(server_model_alias_known("glm-5.2-reasoner"));
-    TEST_ASSERT(model_alias_disables_thinking("glm-5.3-flash-chat"));
-    TEST_ASSERT(model_alias_disables_thinking("zai/glm-5.3-flash-chat"));
-    TEST_ASSERT(model_alias_enables_thinking("glm-5.3-flash-reasoner"));
-    TEST_ASSERT(model_alias_enables_thinking("zai/glm-5.3-flash-reasoner"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.3-flash-chat"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "zai/glm-5.3-flash-chat"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "glm-5.3-flash-reasoner"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_GLM, "zai/glm-5.3-flash-reasoner"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-chat"));
     TEST_ASSERT(server_model_alias_known("glm-5.3-flash-reasoner"));
+    TEST_ASSERT(model_alias_disables_thinking(SERVER_MODEL_SYNTAX_QWEN, "qwen3.8-flash-next-chat"));
+    TEST_ASSERT(model_alias_enables_thinking(SERVER_MODEL_SYNTAX_QWEN, "qwen3.8-flash-next-reasoner"));
+    TEST_ASSERT(!model_alias_disables_thinking(SERVER_MODEL_SYNTAX_GLM, "qwen3.8-flash-next-chat"));
+    TEST_ASSERT(!model_alias_enables_thinking(SERVER_MODEL_SYNTAX_ERGO, "qwen3.8-flash-next-reasoner"));
+    TEST_ASSERT(!strcmp(server_model_id_for_syntax(SERVER_MODEL_SYNTAX_MUSE, NULL, false, 0), "muse-spark"));
+    TEST_ASSERT(!strcmp(server_model_id_for_syntax(SERVER_MODEL_SYNTAX_ERGO, NULL, false, 0), "amazon-ergo"));
+    TEST_ASSERT(!strcmp(server_model_id_for_syntax(SERVER_MODEL_SYNTAX_HY4, NULL, false, 0), "hy4-flash"));
+    TEST_ASSERT(!strcmp(server_model_id_for_syntax(SERVER_MODEL_SYNTAX_DEEPSEEK41, NULL, false, 0), "deepseek-v4.1-flash"));
+    TEST_ASSERT(server_model_alias_known("muse-spark"));
+    TEST_ASSERT(server_model_alias_known("muse-spark-open"));
+    buf muse_models = {0};
+    append_models_data_for_syntax(&muse_models, SERVER_MODEL_SYNTAX_MUSE,
+                                  "muse-spark", "Muse Spark Open", 32768, 4096, true);
+    TEST_ASSERT(muse_models.ptr && strstr(muse_models.ptr, "\"id\":\"muse-spark\"") != NULL);
+    TEST_ASSERT(strstr(muse_models.ptr, "deepseek-v4-flash") == NULL);
+    TEST_ASSERT(strstr(muse_models.ptr, "deepseek-v4-pro") == NULL);
+    buf_free(&muse_models);
+}
+
+static void test_kvstore_tilde_expansion(void) {
+    char tmpl[] = "/tmp/ds4-kv-home-XXXXXX";
+    char *fake_home = mkdtemp(tmpl);
+    TEST_ASSERT(fake_home != NULL);
+    const char *orig_home = getenv("HOME");
+    char *saved_home = orig_home ? xstrdup(orig_home) : NULL;
+    TEST_ASSERT(setenv("HOME", fake_home, 1) == 0);
+
+    ds4_kvstore kc = {0};
+    TEST_ASSERT(ds4_kvstore_open(&kc, "~/nested/cache", 16, false,
+                                 ds4_kvstore_default_options(), "test", NULL, NULL));
+    char expected[512];
+    snprintf(expected, sizeof(expected), "%s/nested/cache", fake_home);
+    TEST_ASSERT(kc.dir && !strcmp(kc.dir, expected));
+    struct stat st = {0};
+    TEST_ASSERT(stat(expected, &st) == 0 && S_ISDIR(st.st_mode));
+    ds4_kvstore_close(&kc);
+
+    TEST_ASSERT(ds4_kvstore_open(&kc, "~", 16, false,
+                                 ds4_kvstore_default_options(), "test", NULL, NULL));
+    TEST_ASSERT(kc.dir && !strcmp(kc.dir, fake_home));
+    ds4_kvstore_close(&kc);
+
+    rmdir(expected);
+    char parent[512];
+    snprintf(parent, sizeof(parent), "%s/nested", fake_home);
+    rmdir(parent);
+    rmdir(fake_home);
+
+    if (saved_home) TEST_ASSERT(setenv("HOME", saved_home, 1) == 0);
+    else TEST_ASSERT(unsetenv("HOME") == 0);
+    free(saved_home);
 }
 
 static void test_api_thinking_controls_parse(void) {
@@ -36692,6 +36801,7 @@ static void ds4_server_unit_tests_run(void) {
     test_score_token_witness();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
+    test_kvstore_tilde_expansion();
     test_api_thinking_controls_parse();
     test_render_think_max_prompt_prefix();
     test_render_non_thinking_prompt_closes_think();

@@ -5149,6 +5149,17 @@ function tpSwitchFamily(row) {
   return null;
 }
 
+function streamFullLayersOffered(row) {
+  return streamsOffered(row) && tpSwitchFamily(row) === 'glm';
+}
+
+const NGRAM_FAMILIES = ['qwen', 'v41', 'hy4'];
+function ngramTablesOffered(row) {
+  const family = tpSwitchFamily(row);
+  return measured(row && row.gguf && row.gguf.diskOnlyBytes) > 0
+    && !!family && NGRAM_FAMILIES.includes(family);
+}
+
 const CONFIG_SAMPLING = [
   { id: 'config-temperature', label: 'Temperature' },
   { id: 'config-top_p', label: 'Top-p' },
@@ -5346,9 +5357,10 @@ function renderConfigPanel() {
   $('config-spec').closest('.sec-card').hidden = !anyDrafter;
   const streamOffered = streamsOffered(row);
   const streamOn = streamOffered && row.ssdStreaming === true;
+  const fullLayersOffered = streamFullLayersOffered(row);
   $('config-stream').checked = streamOn;
   $('config-stream-cache').value = streamOffered ? row.ssdStreamingCacheExperts || '' : '';
-  $('config-stream-layers').value = !streamOffered ? ''
+  $('config-stream-layers').value = !fullLayersOffered ? ''
     : row.ssdStreamingFullLayers === 0 || row.ssdStreamingFullLayers
       ? String(row.ssdStreamingFullLayers) : '';
   $('config-args').value = row.extraArgs || '';
@@ -5366,15 +5378,15 @@ function renderConfigPanel() {
     $('config-' + key).value = own === 0 || own ? String(own) : '';
   }
   $('config-max_tokens').value = row.maxTokens > 0 ? String(row.maxTokens) : '';
-  const hasTables = measured(row.gguf && row.gguf.diskOnlyBytes) > 0;
+  const hasTables = ngramTablesOffered(row);
   $('config-ngrams').closest('label').hidden = !hasTables;
   $('config-ngrams').value = hasTables && (row.ngramTables === 'ram' || row.ngramTables === 'ssd')
     ? row.ngramTables : '';
   $('config-stream').closest('label').hidden = !streamOffered;
-  ['config-stream-cache', 'config-stream-layers'].forEach((elId) => {
-    $(elId).disabled = !streamOn;
-    $(elId).closest('label').hidden = !streamOn;
-  });
+  $('config-stream-cache').disabled = !streamOn;
+  $('config-stream-cache').closest('label').hidden = !streamOn;
+  $('config-stream-layers').disabled = !(streamOn && fullLayersOffered);
+  $('config-stream-layers').closest('label').hidden = !(streamOn && fullLayersOffered);
   const changed = [$('config-warm').checked, $('config-ngrams').value !== '',
     !$('config-spec').closest('label').hidden && $('config-spec').checked,
     $('config-ttl').value !== '', $('config-args').value !== '', $('config-env').value !== '']
@@ -13546,10 +13558,10 @@ async function samplingAsk(modelId) {
   const recommended = (row.gguf && row.gguf.recommended) || {};
   const ask = {};
   for (const key of ['temperature', 'top_p', 'top_k', 'min_p']) {
-    const value = (row[key] !== undefined && row[key] !== null) ? row[key]
-      : recommended[key] !== undefined ? recommended[key] : (machine ? machine[key] : undefined);
+    const value = [row[key], machine ? machine[key] : undefined, recommended[key]]
+      .find((v) => v !== undefined && v !== null && v !== '');
     const n = Number(value);
-    if (value !== undefined && value !== null && value !== '' && Number.isFinite(n)) ask[key] = n;
+    if (value !== undefined && Number.isFinite(n)) ask[key] = n;
   }
   return ask;
 }
@@ -18594,10 +18606,12 @@ function wire() {
   });
   $('config-stream').addEventListener('change', () => {
     const on = $('config-stream').checked;
-    ['config-stream-cache', 'config-stream-layers'].forEach((elId) => {
-      $(elId).disabled = !on;
-      $(elId).closest('label').hidden = !on;
-    });
+    const row = modelRows().find((r) => r.id === ui.configId && r.configured);
+    const fullLayersOn = on && streamFullLayersOffered(row);
+    $('config-stream-cache').disabled = !on;
+    $('config-stream-cache').closest('label').hidden = !on;
+    $('config-stream-layers').disabled = !fullLayersOn;
+    $('config-stream-layers').closest('label').hidden = !fullLayersOn;
   });
   $('models-add-form').addEventListener('submit', doAdd);
   $('add-model').addEventListener('change', () => { syncAddHints(); });

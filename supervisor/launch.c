@@ -2978,18 +2978,127 @@ void *ttl_loop(void *arg) {
     return NULL;
 }
 
+static bool serving_ids_has(const char ids[][RELOAD_SERVED_ID], int count, const char *want) {
+    for (int i = 0; i < count; i++)
+        if (strcmp(ids[i], want) == 0) return true;
+    return false;
+}
+
+static bool serving_family_alias_matches(const char *asked, const char *arch,
+                                         const char ids[][RELOAD_SERVED_ID], int count) {
+    if (!asked || !asked[0]) return false;
+    const char *fam = arch && arch[0] ? gguf_arch_family(arch) : "";
+    const bool any_ds = serving_ids_has(ids, count, "deepseek-v4-flash") ||
+                        serving_ids_has(ids, count, "deepseek-v4-pro") ||
+                        serving_ids_has(ids, count, "deepseek-v4.1-flash") ||
+                        (count == 0 && (strcmp(fam, "deepseek4") == 0 || strcmp(fam, "deepseek41") == 0));
+    if (any_ds) {
+        if (strcmp(asked, "deepseek-chat") == 0 || strcmp(asked, "deepseek-reasoner") == 0)
+            return true;
+        if (count == 0 && strcmp(fam, "deepseek4") == 0 &&
+            (strcmp(asked, "deepseek-v4-flash") == 0 || strcmp(asked, "deepseek-v4-pro") == 0))
+            return true;
+        if (count == 0 && strcmp(fam, "deepseek41") == 0 &&
+            strcmp(asked, "deepseek-v4.1-flash") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "qwen3.8-flash-next") ||
+        (count == 0 && strcmp(fam, "qwen4exp") == 0)) {
+        if (strcmp(asked, "qwen3.8-flash-next") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-chat") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-reasoner") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-no-think") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-nothink") == 0 ||
+            strcmp(asked, "qwen/qwen3.8-flash-next") == 0 ||
+            strcmp(asked, "qwen/qwen3.8-flash-next-chat") == 0 ||
+            strcmp(asked, "qwen/qwen3.8-flash-next-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "glm-5.2") ||
+        (count == 0 && strcmp(fam, "glm-dsa") == 0)) {
+        if (strcmp(asked, "glm-5.2") == 0 ||
+            strcmp(asked, "glm-5.2-chat") == 0 ||
+            strcmp(asked, "glm-5.2-reasoner") == 0 ||
+            strcmp(asked, "glm-5.2-no-think") == 0 ||
+            strcmp(asked, "glm-5.2-nothink") == 0 ||
+            strcmp(asked, "zai/glm-5.2") == 0 ||
+            strcmp(asked, "zai/glm-5.2-chat") == 0 ||
+            strcmp(asked, "zai/glm-5.2-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "glm-5.3") ||
+        (count == 0 && strcmp(fam, "glm-dsa") == 0)) {
+        if (strcmp(asked, "glm-5.3") == 0 ||
+            strcmp(asked, "glm-5.3-chat") == 0 ||
+            strcmp(asked, "glm-5.3-reasoner") == 0 ||
+            strcmp(asked, "glm-5.3-no-think") == 0 ||
+            strcmp(asked, "glm-5.3-nothink") == 0 ||
+            strcmp(asked, "zai/glm-5.3") == 0 ||
+            strcmp(asked, "zai/glm-5.3-chat") == 0 ||
+            strcmp(asked, "zai/glm-5.3-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "glm-5.3-flash") ||
+        (count == 0 && strcmp(fam, "glm5-next") == 0)) {
+        if (strcmp(asked, "glm-5.3-flash") == 0 ||
+            strcmp(asked, "glm-5.3-flash-chat") == 0 ||
+            strcmp(asked, "glm-5.3-flash-reasoner") == 0 ||
+            strcmp(asked, "glm-5.3-flash-no-think") == 0 ||
+            strcmp(asked, "glm-5.3-flash-nothink") == 0 ||
+            strcmp(asked, "zai/glm-5.3-flash") == 0 ||
+            strcmp(asked, "zai/glm-5.3-flash-chat") == 0 ||
+            strcmp(asked, "zai/glm-5.3-flash-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "muse-spark") ||
+        (count == 0 && strcmp(fam, "muse-spark") == 0)) {
+        if (strcmp(asked, "muse-spark") == 0 || strcmp(asked, "muse-spark-open") == 0)
+            return true;
+    }
+    if (count == 0 && gguf_arch_is_hy4(fam) && strcmp(asked, "hy4-flash") == 0)
+        return true;
+    if (count == 0 && strcmp(fam, "ergo") == 0 && strcmp(asked, "amazon-ergo") == 0)
+        return true;
+    return false;
+}
+
 bool serving_name_matches(const char *asked, const char *loaded) {
     if (loaded[0] && strcmp(asked, loaded) == 0) return true;
+    char arch[sizeof(g_instance.arch)] = "";
+    run_state state = RUN_OFF;
     pthread_mutex_lock(&g_instance_mu);
     const pid_t child = g_child_pid;
+    state = g_instance.state;
+    snprintf(arch, sizeof(arch), "%s", g_instance.arch);
     pthread_mutex_unlock(&g_instance_mu);
-    bool named = false;
+    char ids[RELOAD_SERVED_MAX][RELOAD_SERVED_ID];
+    int count = 0;
+    bool have = false;
     pthread_mutex_lock(&g_serving_mu);
-    if (child > 0 && g_serving_pid == child)
-        for (int i = 0; i < g_serving_count && !named; i++)
-            if (strcmp(asked, g_serving_ids[i]) == 0) named = true;
+    if (child > 0 && g_serving_pid == child) {
+        have = true;
+        count = g_serving_count;
+        memcpy(ids, g_serving_ids, sizeof(ids));
+    }
     pthread_mutex_unlock(&g_serving_mu);
-    return named;
+    if (!have && child > 0 && state == RUN_READY) {
+        char *body = malloc(V1_MODELS_BODY);
+        if (body && models_own_fetch(body, V1_MODELS_BODY))
+            count = models_ids(body, ids, RELOAD_SERVED_MAX);
+        free(body);
+        pthread_mutex_lock(&g_instance_mu);
+        const bool same = g_child_pid == child;
+        pthread_mutex_unlock(&g_instance_mu);
+        if (same && count > 0) {
+            pthread_mutex_lock(&g_serving_mu);
+            memcpy(g_serving_ids, ids, sizeof(ids));
+            g_serving_count = count;
+            g_serving_pid = child;
+            pthread_mutex_unlock(&g_serving_mu);
+        }
+    }
+    if (serving_ids_has(ids, count, asked)) return true;
+    return serving_family_alias_matches(asked, arch, ids, count);
 }
 
 bool machine_instance(const char *node, machine_inst *mi) {

@@ -213,7 +213,15 @@ static bool release_repo_ok(const char *repo);
 static int release_run(char *const argv[], double seconds);
 static int release_fetch(const char *url, const char *dest, const char *max_size, int seconds);
 static void release_remove(const char *path);
+static bool app_team_id_for(const char *bundle_path, char *out, size_t cap);
 static bool app_team_id(char *out, size_t cap);
+typedef enum {
+    APP_REQ_NONE = 0,
+    APP_REQ_HAVE = 1,
+    APP_REQ_UNKNOWN = -1,
+} app_req_status;
+static app_req_status app_bundle_requirement(const char *bundle_path, char *out, size_t cap);
+static app_req_status app_signing_requirement(char *out, size_t cap);
 static bool release_read_small(const char *path, char *out, size_t cap);
 static void release_forget(const char *zip);
 static void release_check(void);
@@ -389,6 +397,10 @@ void *autoupdate_loop(void *arg) {
     for (;;) {
         sleep(AUTOUPDATE_EVERY);
         if (!machine_is_idle()) continue;
+        uint8_t probe[32];
+        const bool keyed = cluster_key(probe);
+        memset(probe, 0, sizeof(probe));
+        if (!keyed) continue;
         int peerc = 0;
         peer *peers_snap = peers_snapshot(&peerc);
         if (!peers_snap) continue;
@@ -1399,17 +1411,23 @@ static void *app_pull_worker(void *arg) {
     } else {
         char sum[80] = "";
         char want[65] = "", got_sha[80] = "", got_mac[80] = "";
+        char requirement[512] = "";
         uint8_t probe[32];
         const bool keyed = cluster_key(probe);
         memset(probe, 0, sizeof(probe));
         if (!file_sha256(part, sum, sizeof(sum))) {
             snprintf(error, sizeof(error), "The download could not be read back.");
             unlink(part);
-        } else if (keyed && (!t_fetch_build_sig[0] ||
-                             sscanf(t_fetch_build_sig, "v1 %79s %79s", got_sha, got_mac) != 2 ||
-                             strcmp(got_sha, sum) != 0 || strlen(got_mac) != 64 ||
-                             !cluster_build_mac(sum, want) ||
-                             timingsafe_bcmp(want, got_mac, 64) != 0)) {
+        } else if (!keyed) {
+            snprintf(error, sizeof(error),
+                     "This machine is not in a cluster, so the build was not staged.");
+            unlink(part);
+            log_line("app update: refused the build from %s:%d: %s", host, port, error);
+        } else if (!t_fetch_build_sig[0] ||
+                   sscanf(t_fetch_build_sig, "v1 %79s %79s", got_sha, got_mac) != 2 ||
+                   strcmp(got_sha, sum) != 0 || strlen(got_mac) != 64 ||
+                   !cluster_build_mac(sum, want) ||
+                   timingsafe_bcmp(want, got_mac, 64) != 0) {
             snprintf(error, sizeof(error), "%s",
                      !t_fetch_build_sig[0] ? "The build came without this cluster's signature, so the machine that "
                                              "served it is not part of this cluster."
@@ -1418,36 +1436,85 @@ static void *app_pull_worker(void *arg) {
                        "to another cluster.");
             unlink(part);
             log_line("app update: refused the build from %s:%d: %s", host, port, error);
-        } else if (rename(part, dest) != 0) {
-            snprintf(error, sizeof(error), "The download could not be put in place on this machine.");
-            unlink(part);
         } else {
-            char manifest[MAX_PATH_LEN];
-            snprintf(manifest, sizeof(manifest), "%s/Jucee.app.json", dir);
-            pthread_mutex_lock(&g_pull.mu);
-            const bool held = update_hold_until() != 0;
-            if (!held) {
-                buf m = {0};
-                buf_printf(&m, "{\n  \"zip\": \"%s\",\n  \"sha256\": \"%s\",\n"
-                               "  \"build\": \"%s\",\n"
-                               "  \"bytes\": %lld,\n  \"stagedAt\": %lld,\n"
-                               "  \"installRoot\": \"%s\"\n}\n",
-                           dest, sum, build, have, (long long)time(NULL), g_cfg.install_root);
-                if (m.ptr && write_file_atomic(manifest, m.ptr, m.len))
-                    staged = g_pull.staged = true;
-                buf_free(&m);
+            const app_req_status req_st = app_signing_requirement(requirement, sizeof(requirement));
+            bool verified = true;
+            if (req_st == APP_REQ_UNKNOWN) {
+                snprintf(error, sizeof(error),
+                         "Could not determine the signing requirement of this app, so the build was not staged.");
+                verified = false;
+            } else if (req_st == APP_REQ_HAVE || g_app_path[0]) {
+                char check[MAX_PATH_LEN], app[MAX_PATH_LEN + 16];
+                snprintf(check, sizeof(check), "%s/peer-check", dir);
+                snprintf(app, sizeof(app), "%s/Jucee.app", check);
+                release_remove(check);
+                mkdir(check, 0755);
+                struct stat app_st;
+                char *unpack[] = {"/usr/bin/ditto", "-x", "-k", part, check, NULL};
+                if (release_run(unpack, 300) != 0 || stat(app, &app_st) != 0) {
+                    snprintf(error, sizeof(error), "The build does not unpack into Jucee.app.");
+                    verified = false;
+                } else if (req_st == APP_REQ_HAVE) {
+                    char req_text[520];
+                    snprintf(req_text, sizeof(req_text), "=%s", requirement);
+                    char *verify[] = {"/usr/bin/codesign", "--verify", "--deep", "--strict",
+                                      "-R", req_text, app, NULL};
+                    if (release_run(verify, 300) != 0) {
+                        snprintf(error, sizeof(error),
+                                 "The build is not signed by the developer who signed this app.");
+                        verified = false;
+                    }
+                } else {
+                    char *verify[] = {"/usr/bin/codesign", "--verify", "--deep", "--strict",
+                                      app, NULL};
+                    if (release_run(verify, 300) != 0) {
+                        snprintf(error, sizeof(error), "The build's code signature does not verify.");
+                        verified = false;
+                    }
+                }
+                release_remove(check);
             }
-            pthread_mutex_unlock(&g_pull.mu);
-            if (held) {
-                unlink(dest);
-                snprintf(error, sizeof(error), "%s", kUpdateHeldNothingStaged);
-                log_line("app update: the build from %s:%d arrived during a hold; nothing is staged",
-                         host, port);
-            } else if (!staged) {
-                snprintf(error, sizeof(error), "The download could not be recorded on this machine.");
+            if (!verified) {
+                unlink(part);
+                log_line("app update: refused the build from %s:%d: %s", host, port, error);
+            } else if (rename(part, dest) != 0) {
+                snprintf(error, sizeof(error), "The download could not be put in place on this machine.");
+                unlink(part);
             } else {
-                log_line("app update: %lld bytes staged at %s (%s); installed when the "
-                         "app is not running", have, dest, sum);
+                char manifest[MAX_PATH_LEN];
+                snprintf(manifest, sizeof(manifest), "%s/Jucee.app.json", dir);
+                pthread_mutex_lock(&g_pull.mu);
+                const bool held = update_hold_until() != 0;
+                if (!held) {
+                    buf m = {0};
+                    buf_puts(&m, "{\n  \"zip\": ");
+                    json_escape(&m, dest);
+                    buf_printf(&m, ",\n  \"sha256\": \"%s\",\n  \"build\": ", sum);
+                    json_escape(&m, build);
+                    buf_printf(&m, ",\n  \"bytes\": %lld,\n  \"stagedAt\": %lld,\n  \"installRoot\": ",
+                               have, (long long)time(NULL));
+                    json_escape(&m, g_cfg.install_root);
+                    if (requirement[0]) {
+                        buf_puts(&m, ",\n  \"requirement\": ");
+                        json_escape(&m, requirement);
+                    }
+                    buf_puts(&m, "\n}\n");
+                    if (m.ptr && write_file_atomic(manifest, m.ptr, m.len))
+                        staged = g_pull.staged = true;
+                    buf_free(&m);
+                }
+                pthread_mutex_unlock(&g_pull.mu);
+                if (held) {
+                    unlink(dest);
+                    snprintf(error, sizeof(error), "%s", kUpdateHeldNothingStaged);
+                    log_line("app update: the build from %s:%d arrived during a hold; nothing is staged",
+                             host, port);
+                } else if (!staged) {
+                    snprintf(error, sizeof(error), "The download could not be recorded on this machine.");
+                } else {
+                    log_line("app update: %lld bytes staged at %s (%s); installed when the "
+                             "app is not running", have, dest, sum);
+                }
             }
         }
     }
@@ -1474,6 +1541,14 @@ static void *app_pull_worker(void *arg) {
 }
 
 int start_app_pull(const char *host, int port, const char *build, char *why, size_t why_cap) {
+    uint8_t probe[32];
+    const bool keyed = cluster_key(probe);
+    memset(probe, 0, sizeof(probe));
+    if (!keyed) {
+        snprintf(why, why_cap,
+                 "This machine is not in a cluster, so it will not pull an app update from another machine.");
+        return 403;
+    }
     if (!host || !host[0] || port <= 0) {
         snprintf(why, why_cap, "A host and a port are required.");
         return 400;
@@ -1997,10 +2072,10 @@ static void release_remove(const char *path) {
     release_run(argv, 60);
 }
 
-static bool app_team_id(char *out, size_t cap) {
+static bool app_team_id_for(const char *bundle_path, char *out, size_t cap) {
     out[0] = '\0';
-    if (!g_app_path[0]) return false;
-    char *argv[] = {"/usr/bin/codesign", "-dv", g_app_path, NULL};
+    if (!bundle_path || !bundle_path[0]) return false;
+    char *argv[] = {"/usr/bin/codesign", "-dv", (char *)bundle_path, NULL};
     buf said = {0};
     wizard_run(argv, NULL, NULL, &said, 30);
     const char *at = said.ptr ? strstr(said.ptr, "TeamIdentifier=") : NULL;
@@ -2016,6 +2091,92 @@ static bool app_team_id(char *out, size_t cap) {
     for (const char *p = out; *p; p++)
         if (!isalnum((unsigned char)*p)) { out[0] = '\0'; break; }
     return out[0] != '\0';
+}
+
+static bool app_team_id(char *out, size_t cap) {
+    return app_team_id_for(g_app_path, out, cap);
+}
+
+static app_req_status app_bundle_requirement(const char *bundle_path, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!bundle_path || !bundle_path[0]) return APP_REQ_NONE;
+    char *dv_argv[] = {"/usr/bin/codesign", "-dv", (char *)bundle_path, NULL};
+    buf said = {0};
+    const int dv_rc = wizard_run(dv_argv, NULL, NULL, &said, 30);
+    if (dv_rc != 0) {
+        buf_free(&said);
+        return APP_REQ_NONE;
+    }
+    char team[32] = "";
+    const char *at = said.ptr ? strstr(said.ptr, "TeamIdentifier=") : NULL;
+    if (at) {
+        at += strlen("TeamIdentifier=");
+        const size_t n = strcspn(at, "\r\n");
+        if (n < sizeof(team)) {
+            memcpy(team, at, n);
+            team[n] = '\0';
+        }
+        for (const char *p = team; *p; p++)
+            if (!isalnum((unsigned char)*p)) { team[0] = '\0'; break; }
+    }
+    bool is_adhoc = false;
+    if (said.ptr) {
+        for (const char *line = said.ptr; *line; ) {
+            const size_t len = strcspn(line, "\r\n");
+            if (len == strlen("Signature=adhoc") &&
+                strncmp(line, "Signature=adhoc", len) == 0) {
+                is_adhoc = true;
+                break;
+            }
+            line += len;
+            while (*line == '\r' || *line == '\n') line++;
+        }
+    }
+    buf_free(&said);
+    if (team[0]) {
+        snprintf(out, cap, "anchor apple generic and certificate leaf[subject.OU] = \"%s\"", team);
+        return APP_REQ_HAVE;
+    }
+    char *dr_argv[] = {"/usr/bin/codesign", "-dr", "-", (char *)bundle_path, NULL};
+    buf req_said = {0};
+    wizard_run(dr_argv, NULL, NULL, &req_said, 30);
+    if (req_said.ptr) {
+        static const char kPrefix[] = "designated => ";
+        const size_t prefix_len = sizeof(kPrefix) - 1;
+        for (const char *line = req_said.ptr; *line; ) {
+            const size_t len = strcspn(line, "\r\n");
+            if (len > prefix_len && strncmp(line, kPrefix, prefix_len) == 0) {
+                const size_t rlen = len - prefix_len;
+                if (rlen < cap) {
+                    memcpy(out, line + prefix_len, rlen);
+                    out[rlen] = '\0';
+                    buf_free(&req_said);
+                    return APP_REQ_HAVE;
+                }
+            }
+            line += len;
+            while (*line == '\r' || *line == '\n') line++;
+        }
+    }
+    buf_free(&req_said);
+    return is_adhoc ? APP_REQ_NONE : APP_REQ_UNKNOWN;
+}
+
+static app_req_status app_signing_requirement(char *out, size_t cap) {
+    out[0] = '\0';
+    if (g_cfg.release_requirement[0]) {
+        snprintf(out, cap, "%s", g_cfg.release_requirement);
+        return APP_REQ_HAVE;
+    }
+    if (g_app_path[0]) return app_bundle_requirement(g_app_path, out, cap);
+    if (g_cfg.install_root[0]) {
+        char installed[MAX_PATH_LEN];
+        path_join(installed, sizeof(installed), g_cfg.install_root, "Jucee.app");
+        struct stat st;
+        if (stat(installed, &st) == 0 && S_ISDIR(st.st_mode))
+            return app_bundle_requirement(installed, out, cap);
+    }
+    return APP_REQ_NONE;
 }
 
 static bool release_read_small(const char *path, char *out, size_t cap) {

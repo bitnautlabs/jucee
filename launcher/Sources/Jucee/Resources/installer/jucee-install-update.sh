@@ -150,12 +150,33 @@ if [ -n "$BAD_LINK" ]; then
     refuse "the staged build contains a link out of the bundle"
 fi
 
-if ! /usr/bin/codesign -v "$NEW" >/dev/null 2>&1; then
+OLD="$INSTALL_ROOT/Jucee.app"
+if ! /usr/bin/codesign --verify --deep --strict "$NEW" >/dev/null 2>&1; then
     refuse "refusing the staged build: its signature does not verify"
 fi
+INSTALLED_REQ=
+if [ -d "$OLD" ]; then
+    if OLD_SIGN_INFO=$(/usr/bin/codesign -dv "$OLD" 2>&1); then
+        OLD_TEAM=$(printf '%s\n' "$OLD_SIGN_INFO" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/head -n 1)
+        case "$OLD_TEAM" in
+            ""|*[!A-Za-z0-9]*) OLD_TEAM= ;;
+        esac
+        if [ -n "$OLD_TEAM" ]; then
+            INSTALLED_REQ="anchor apple generic and certificate leaf[subject.OU] = \"$OLD_TEAM\""
+        else
+            INSTALLED_REQ=$(/usr/bin/codesign -dr - "$OLD" 2>&1 | /usr/bin/sed -n 's/^designated => //p' | /usr/bin/head -n 1)
+            if [ -z "$INSTALLED_REQ" ] && ! printf '%s\n' "$OLD_SIGN_INFO" | /usr/bin/grep -qx 'Signature=adhoc'; then
+                refuse "refusing the staged build: could not determine the signing requirement of the installed app"
+            fi
+        fi
+    fi
+fi
 REQUIREMENT=$(manifest_field "$MANIFEST" requirement)
+if [ -n "$INSTALLED_REQ" ] && ! /usr/bin/codesign --verify --deep --strict -R "=$INSTALLED_REQ" "$NEW" >/dev/null 2>&1; then
+    refuse "refusing the staged build: it does not match the developer signature of the installed app ($INSTALLED_REQ)"
+fi
 if [ -n "$REQUIREMENT" ] && ! /usr/bin/codesign --verify --deep --strict -R "=$REQUIREMENT" "$NEW" >/dev/null 2>&1; then
-    refuse "refusing the staged build: it is not signed by the developer its release names ($REQUIREMENT)"
+    refuse "refusing the staged build: it is not signed by the developer its manifest names ($REQUIREMENT)"
 fi
 NAME=$(plist_field "$NEW/Contents/Info.plist" CFBundleExecutable)
 if [ -z "$NAME" ] || [ ! -x "$NEW/Contents/MacOS/$NAME" ]; then
@@ -163,7 +184,6 @@ if [ -z "$NAME" ] || [ ! -x "$NEW/Contents/MacOS/$NAME" ]; then
 fi
 VERSION=$(plist_field "$NEW/Contents/Info.plist" CFBundleShortVersionString)
 
-OLD="$INSTALL_ROOT/Jucee.app"
 STAMP=$(date '+%Y%m%d%H%M%S')
 KEPT="$INSTALL_ROOT/.Jucee.app.$STAMP"
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/MacOS/" 2>/dev/null); do

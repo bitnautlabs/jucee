@@ -356,6 +356,26 @@ char *ds4_kvstore_path_for_sha(ds4_kvstore *kc, const char sha[41]) {
     return ds4_kvstore_path_join(kc->dir, name);
 }
 
+static char *kv_expand_home(const char *path) {
+    if (!path) return NULL;
+    if (path[0] == '~' && (path[1] == '\0' || path[1] == '/')) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            kv_buf b = {0};
+            if (path[1] == '/') {
+                size_t hlen = strlen(home);
+                while (hlen > 0 && home[hlen - 1] == '/') hlen--;
+                kv_buf_append(&b, home, hlen);
+                kv_buf_puts(&b, path + 1);
+            } else {
+                kv_buf_puts(&b, home);
+            }
+            return kv_buf_take(&b);
+        }
+    }
+    return kv_xstrdup(path);
+}
+
 static bool kv_mkdir_p(const char *path) {
     if (!path || !path[0]) return false;
     char *tmp = kv_xstrdup(path);
@@ -664,14 +684,16 @@ bool ds4_kvstore_open_namespaced(
     kc->log_name = log_name;
     kc->log = log;
     kc->log_ud = log_ud;
-    if (!kv_mkdir_p(dir)) {
+    char *expanded = kv_expand_home(dir);
+    if (!kv_mkdir_p(expanded)) {
         kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
                 "%s: failed to create KV cache directory %s: %s",
-                kv_log_name(kc), dir, strerror(errno));
+                kv_log_name(kc), expanded, strerror(errno));
+        free(expanded);
         return false;
     }
     kc->enabled = true;
-    kc->dir = kv_xstrdup(dir);
+    kc->dir = expanded;
     if (cache_namespace && cache_namespace[0]) {
         ds4_kvstore_sha1_bytes_hex(cache_namespace, strlen(cache_namespace),
                                    kc->namespace_sha);

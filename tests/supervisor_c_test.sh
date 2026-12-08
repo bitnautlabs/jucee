@@ -1044,6 +1044,11 @@ code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
 [ "$code" = "413" ] && ok "a body length that would wrap the allocation is refused" \
   || bad "a body length that would wrap the allocation is refused" "HTTP $code"
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' -H 'Content-Length: 67108865' \
+  --data-binary '{"a":1}' "http://127.0.0.1:$PORT/models")
+[ "$code" = "413" ] && ok "a body larger than the 64 MiB cap is refused" \
+  || bad "a body larger than the 64 MiB cap is refused" "HTTP $code"
+code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json' -d '{}' \
   "http://127.0.0.1:$PORT/models")
 [ "$code" = "400" ] && ok "and its ordinary neighbour is unaffected" \
@@ -1119,6 +1124,13 @@ printf '%s' "$peers" | grep -q '"name":"a machine that is off"' \
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json' -d '{"host":"127.0.0.1","port":1}' \
   "http://127.0.0.1:$PORT/app/pull")
+[ "$code" = "403" ] && ok "an unclustered machine refuses a peer app pull" \
+                    || bad "an unclustered machine refuses a peer app pull" "HTTP $code"
+printf '%064x\n' 1 > "$WORK/cluster.key"
+code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' -d '{"host":"127.0.0.1","port":1}' \
+  "http://127.0.0.1:$PORT/app/pull")
+rm -f "$WORK/cluster.key"
 [ "$code" = "409" ] && ok "an update with nowhere to go is refused" \
                     || bad "an update with nowhere to go is refused" "HTTP $code"
 curl -s --noproxy '*' "http://127.0.0.1:$PORT/app/pull" | grep -q '"app"' \
@@ -1135,8 +1147,10 @@ for _ in $(seq 1 20); do
 done
 [ -n "$running" ] && ok "the bar has a percentage while it runs" \
                  || bad "the bar has a percentage while it runs" "none seen"
+printf '%064x\n' 1 > "$WORK/cluster.key"
 app_while=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"127.0.0.1","port":1}' "http://127.0.0.1:$PORT/app/pull")
+rm -f "$WORK/cluster.key"
 printf '%s' "$app_while" | grep -q 'a model is downloading' \
   && ok "an app update waits for a fetch in flight" \
   || bad "an app update waits for a fetch in flight" "$(printf '%s' "$app_while" | head -c 160)"
@@ -2765,13 +2779,15 @@ c_512 = one[512]["catalog"]
 unreported = pick([(0, 2000)])["catalog"]
 live_cat = {c["id"]: c for c in (json.load(urllib.request.urlopen(
     "http://127.0.0.1:%d/models/catalog" % port)).get("items") or [])}
+muse_vision_ok = ((live_cat.get("muse-spark-iq2xxs") or {}).get("visionId") == "muse-spark-vision"
+                  and (live_cat.get("muse-spark-iq2xxs") or {}).get("visionFile") == "mmproj-Muse-Spark-Open-Q8_0.gguf")
 live_ranks_ok = ({k: (live_cat.get(k) or {}).get("rank") for k in (
     "ergo-mxfp4", "ds41f-mxfp4", "ergo-q2", "ds41f-q2", "glm53-q4", "glm53-q2",
     "hy4-flash-q8", "hy4-flash-q4km", "qwen38-q4k", "qwen38-q2", "muse-spark-iq2xxs")}
     == {"ergo-mxfp4": 1, "ds41f-mxfp4": 2, "ergo-q2": 3, "ds41f-q2": 4,
         "glm53-q4": 5, "glm53-q2": 5, "hy4-flash-q8": 6, "hy4-flash-q4km": 6,
         "qwen38-q4k": 7, "qwen38-q2": 7, "muse-spark-iq2xxs": 8})
-catalog_ok = (live_ranks_ok
+catalog_ok = (live_ranks_ok and muse_vision_ok
               and c_asym["ds41f-mxfp4"]["fits"] is True
               and c_asym["ds41f-mxfp4"]["fitsSingle"] is False
               and c_asym["ds41f-mxfp4"]["mode"] == "cluster"
@@ -2824,6 +2840,23 @@ if [ "$(sp_field catalog)" = True ]; then
 else
   bad "the planner catalog fit evaluates single Macs, asymmetric multi-Mac clusters, SSD streaming fallback, and unranked resident models" "$(sp_field catalogDetail)"
 fi
+python3 - "$HERE" "$WORK/sp-models" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as m
+d = sys.argv[2]
+m.gguf(os.path.join(d, "Muse-Spark-Open-816B-A42B-UD-IQ2_XXS.gguf"), "muse-spark", "Muse Spark Open", 62, 1048576)
+m.gguf(os.path.join(d, "mmproj-Muse-Spark-Open-Q8_0.gguf"), "clip", "Muse Spark Open", 24, 4096)
+PY
+printf '[muse-spark-iq2xxs]\nmodel = Muse-Spark-Open-816B-A42B-UD-IQ2_XXS.gguf\nctx = 8192\n' > "$WORK/sp.ini"
+muse_models=$(curl -s --noproxy '*' "http://127.0.0.1:$SP_PORT/models")
+printf '%s' "$muse_models" | python3 -c '
+import json, sys
+ms = {m["id"]: m for m in json.load(sys.stdin).get("models") or []}
+v = (ms.get("muse-spark-iq2xxs") or {}).get("vision") or ""
+sys.exit(0 if v.endswith("mmproj-Muse-Spark-Open-Q8_0.gguf") else 1)
+' && ok "Muse Spark Open in Downloads wires muse-spark-vision and auto-attaches mmproj-Muse-Spark-Open-Q8_0.gguf" \
+  || bad "Muse Spark Open in Downloads wires muse-spark-vision and auto-attaches mmproj-Muse-Spark-Open-Q8_0.gguf" "$muse_models"
 stop_pid "$SP_PID"
 
 echo
@@ -8082,6 +8115,26 @@ done
 printf '%s' "$state" | grep -q 'SENTINEL-END-OF-BODY' \
   && ok "and the engine gets every byte of it, not the first 8 KiB" \
   || bad "and the engine gets every byte of it, not the first 8 KiB" "$(printf '%s' "$state" | tail -c 200)"
+python3 -c "
+import json
+pad = 'y' * (9 * 1024 * 1024)
+body = {'model': 'flash', 'messages': [{'role': 'user', 'content': pad}]}
+open('$WORK/nine_mib.json', 'w').write(json.dumps(body))
+"
+code9=$(curl -s --noproxy '*' -o "$WORK/nine_mib_reply" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' --data-binary @"$WORK/nine_mib.json" \
+  "http://127.0.0.1:$SAMP_PORT/v1/chat/completions")
+rm -f "$WORK/nine_mib.json"
+[ "$code9" = "200" ] && ok "a 9 MiB chat request clears the 64 MiB supervisor cap" \
+  || bad "a 9 MiB chat request clears the 64 MiB supervisor cap" "HTTP $code9: $(head -c 160 "$WORK/nine_mib_reply")"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"temperature":"0.6","top_p":"0.4"}' "http://127.0.0.1:$SAMP_PORT/engine"
+got=$(samp_sent /v1/chat/completions '{"model":"flash","messages":[{"role":"user","content":"hi"}]}')
+[ "$got" = '{"temperature": 0.6, "top_k": 20, "top_p": 0.95}' ] \
+  && ok "per-model sampling overrides Engine settings" \
+  || bad "per-model sampling overrides Engine settings" "$got"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"temperature":"0.6","top_p":""}' "http://127.0.0.1:$SAMP_PORT/engine"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SAMP_PORT/instance"
 sleep 1
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -8091,9 +8144,15 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 got=$(samp_sent /v1/chat/completions '{"model":"maker","messages":[{"role":"user","content":"hi"}]}')
+[ "$got" = '{"temperature": 0.6, "top_k": 20, "top_p": 1.0}' ] \
+  && ok "explicit Engine settings override family recommended defaults while unset knobs keep family defaults" \
+  || bad "explicit Engine settings override family recommended defaults while unset knobs keep family defaults" "$got"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"temperature":"","top_p":""}' "http://127.0.0.1:$SAMP_PORT/engine"
+got=$(samp_sent /v1/chat/completions '{"model":"maker","messages":[{"role":"user","content":"hi"}]}')
 [ "$got" = '{"temperature": 1.0, "top_k": 20, "top_p": 1.0}' ] \
-  && ok "the maker's sampling stands before the machine's, the model's own before both" \
-  || bad "the maker's sampling stands before the machine's, the model's own before both" "$got"
+  && ok "clearing Engine settings restores family recommended defaults" \
+  || bad "clearing Engine settings restores family recommended defaults" "$got"
 kill $SUPS 2>/dev/null
 sleep 1
 SUPS=
@@ -8401,6 +8460,49 @@ printf '%s' "$cleared" | grep -q '"kvMemCache":""' \
   && ! grep -q '^kv_mem_cache' "$WORK/kv/engine.ini" 2>/dev/null \
   && ok "and an empty one is not passed at all" \
   || bad "and an empty one is not passed at all" "$cleared"
+tilde_saved=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"kvDiskDir":"~/Library/Caches/jucee"}' \
+  "http://127.0.0.1:$KV_PORT/engine")
+printf '%s' "$tilde_saved" | grep -qF "\"kvDiskDir\":\"$HOME/Library/Caches/jucee\"" \
+  && grep -qxF "kv_disk_dir = $HOME/Library/Caches/jucee" "$WORK/kv/engine.ini" 2>/dev/null \
+  && ok "a typed ~/ cache folder expands to HOME when saved" \
+  || bad "a typed ~/ cache folder expands to HOME when saved" "$tilde_saved | $(cat "$WORK/kv/engine.ini" 2>/dev/null)"
+rm -f "$WORK/kv-argv"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"tuned"}' "http://127.0.0.1:$KV_PORT/instance"
+for _ in $(seq 1 40); do
+  [ -s "$WORK/kv-argv" ] && break
+  sleep 0.25
+done
+python3 - "$WORK/kv-argv" "$HOME/Library/Caches/jucee" <<'TILDEARGV'
+import sys
+argv = open(sys.argv[1]).read().split()
+assert '--kv-disk-dir' in argv and argv[argv.index('--kv-disk-dir') + 1] == sys.argv[2], argv
+TILDEARGV
+[ $? = 0 ] && ok "and the launch passes the expanded cache folder to --kv-disk-dir" \
+           || bad "and the launch passes the expanded cache folder to --kv-disk-dir" "$(cat "$WORK/kv-argv" 2>/dev/null)"
+bare_tilde=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"kvDiskDir":"~"}' "http://127.0.0.1:$KV_PORT/engine")
+printf '%s' "$bare_tilde" | grep -qF "\"kvDiskDir\":\"$HOME\"" \
+  && ok "bare ~ cache folder expands to HOME too" \
+  || bad "bare ~ cache folder expands to HOME too" "$bare_tilde"
+kill "$SUPKV" 2>/dev/null
+sleep 1
+SUPKV=
+printf 'kv_disk_dir = ~/from-ini-cache\n' > "$WORK/kv/engine.ini"
+"$BIN" --port "$KV_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/kv/models.ini" --log "$WORK/kv.log" \
+  --self "$WORK/kv-engine.sh" > "$WORK/kv3.out" 2>&1 &
+SUPKV=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$KV_PORT/health" && break
+  sleep 0.1
+done
+ini_tilde=$(curl -s --noproxy '*' "http://127.0.0.1:$KV_PORT/engine")
+printf '%s' "$ini_tilde" | grep -qF "\"kvDiskDir\":\"$HOME/from-ini-cache\"" \
+  && ok "an existing ~/ cache folder in engine.ini expands on load" \
+  || bad "an existing ~/ cache folder in engine.ini expands on load" "$ini_tilde"
 kill "$SUPKV" 2>/dev/null
 sleep 1
 SUPKV=
@@ -9206,18 +9308,10 @@ sb_case() {
 }
 sb_stop() { stop_pid "$SB_GP"; stop_pid "$SB_TP"; }
 sb_case "" "" unkeyed
-python3 - "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.zip" <<'PYEOF'
-import hashlib, json, sys
-manifest, zip_path = sys.argv[1], sys.argv[2]
-try:
-    m = json.load(open(manifest))
-except Exception as exc:
-    print("no manifest: %s" % exc); sys.exit(1)
-digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
-sys.exit(0 if m.get("sha256") == digest and m.get("zip") == zip_path else 1)
-PYEOF
-[ $? = 0 ] && ok "and the manifest carries the hash of those bytes" \
-  || bad "and the manifest carries the hash of those bytes" "$(head -3 "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-unkeyed.log" | tail -2)"
+[ ! -f "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" ] && [ ! -f "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.zip" ] \
+  && grep -q 'answered 403' "$WORK/sb-asked-unkeyed.json" \
+  && ok "an unclustered machine refuses a peer app update and stages nothing" \
+  || bad "an unclustered machine refuses a peer app update and stages nothing" "$(cat "$WORK/sb-asked-unkeyed.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-unkeyed.log" 2>/dev/null | tail -2)"
 [ -f "$WORK/sb-install/Jucee.app/Contents/Info.plist" ] \
   && bad "and it did not touch the installed app" "$(ls -R "$WORK/sb-install" | head -5)" \
   || ok "and it did not touch the installed app"
@@ -9228,9 +9322,19 @@ sb_want=$(python3 -c 'import hashlib,hmac,sys; s=hashlib.sha256(open(sys.argv[1]
 [ "$sb_sig" = "$sb_want" ] \
   && ok "a giver in a cluster signs the archive it hands over: its SHA-256 and the HMAC of it under the key" \
   || bad "a giver in a cluster signs the archive it hands over: its SHA-256 and the HMAC of it under the key" "got '$sb_sig' want '$sb_want'"
-[ -f "$WORK/sb-home-same/.jucee/updates/Jucee.app.json" ] && grep -q 'app update: staged' "$WORK/sb-t-same.log" \
-  && ok "and a taker in the same cluster stages it" \
-  || bad "and a taker in the same cluster stages it" "$(grep 'app update' "$WORK/sb-t-same.log" | tail -2)"
+python3 - "$WORK/sb-home-same/.jucee/updates/Jucee.app.json" "$WORK/sb-home-same/.jucee/updates/Jucee.app.zip" <<'PYEOF'
+import hashlib, json, sys
+manifest, zip_path = sys.argv[1], sys.argv[2]
+try:
+    m = json.load(open(manifest))
+except Exception as exc:
+    print("no manifest: %s" % exc); sys.exit(1)
+digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+sys.exit(0 if m.get("sha256") == digest and m.get("zip") == zip_path else 1)
+PYEOF
+[ $? = 0 ] && grep -q 'app update: staged' "$WORK/sb-t-same.log" \
+  && ok "and a taker in the same cluster stages it with matching manifest hash" \
+  || bad "and a taker in the same cluster stages it with matching manifest hash" "$(head -3 "$WORK/sb-home-same/.jucee/updates/Jucee.app.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-same.log" | tail -2)"
 sb_stop
 sb_case "" "$sb_key" none
 [ ! -f "$WORK/sb-home-none/.jucee/updates/Jucee.app.json" ] && [ ! -f "$WORK/sb-home-none/.jucee/updates/Jucee.app.zip" ] \
@@ -9249,9 +9353,11 @@ echo
 echo "== the idle update does not pull from a peer with no bundle =="
 CHECK_PORT=$((PORT + 71))
 EMPTY_PORT=$((PORT + 72))
+IDLE_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 cat > "$WORK/checkout_peer.py" <<PYEOF
-import http.server, json, sys
-calls, kind, port, node = sys.argv[4], sys.argv[1], sys.argv[2], sys.argv[3]
+import hashlib, hmac, http.server, json, sys
+calls, kind, port, node, key_hex = sys.argv[4], sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[5]
+key = bytes.fromhex(key_hex)
 # The checkout has nothing to serve and says so; the empty-handed peer claims a
 # bundle it does not have, which is the machine whose zip vanished after it
 # answered.
@@ -9269,6 +9375,10 @@ class H(http.server.BaseHTTPRequestHandler):
             }).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
+            sig = self.headers.get("X-Jucee-Signature", "").split()
+            if len(sig) == 4:
+                msg = f"jucee proof v1\n{sig[2]}\n{hashlib.sha256(body).hexdigest()}"
+                self.send_header("X-Jucee-Proof", "v1 " + hmac.new(key, msg.encode(), hashlib.sha256).hexdigest())
             self.end_headers()
             self.wfile.write(body)
         else:
@@ -9278,20 +9388,22 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), H).serve_forever()
 PYEOF
 : > "$WORK/checkout-calls"
 : > "$WORK/empty-calls"
-python3 "$WORK/checkout_peer.py" checkout "$CHECK_PORT" checkout-peer0000 "$WORK/checkout-calls" > "$WORK/checkout.out" 2>&1 &
+python3 "$WORK/checkout_peer.py" checkout "$CHECK_PORT" checkout-peer0000 "$WORK/checkout-calls" "$IDLE_KEY" > "$WORK/checkout.out" 2>&1 &
 CHECK_PID=$!
-python3 "$WORK/checkout_peer.py" empty-handed "$EMPTY_PORT" empty-handed00000 "$WORK/empty-calls" > "$WORK/empty.out" 2>&1 &
+python3 "$WORK/checkout_peer.py" empty-handed "$EMPTY_PORT" empty-handed00000 "$WORK/empty-calls" "$IDLE_KEY" > "$WORK/empty.out" 2>&1 &
 EMPTY_PID=$!
 cat > "$WORK/idle-nodes.json" <<EOF
 [{"nodeId":"checkout-peer0000","name":"a checkout","host":"127.0.0.1","port":$CHECK_PORT,"model":"","seenAt":0},
  {"nodeId":"empty-handed00000","name":"an empty-handed machine","host":"127.0.0.1","port":$EMPTY_PORT,"model":"","seenAt":0}]
 EOF
 IDLE_HOME="$WORK/idle-home"
-mkdir -p "$IDLE_HOME"
+mkdir -p "$IDLE_HOME" "$WORK/idle-reg"
+: > "$WORK/idle-reg/models.ini"
+printf '%s\n' "$IDLE_KEY" > "$WORK/idle-reg/cluster.key"
 IDLE_PORT=$((PORT + 73))
 HOME="$IDLE_HOME" "$BIN" --port "$IDLE_PORT" --host 127.0.0.1 --no-advertise \
   --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
-  --registry "$WORK/models.ini" --log "$WORK/idle.log" \
+  --registry "$WORK/idle-reg/models.ini" --log "$WORK/idle.log" \
   --nodes-file "$WORK/idle-nodes.json" --install-root "$WORK/install" \
   > "$WORK/idle.out" 2>&1 &
 IDLE_SUP=$!
@@ -9323,35 +9435,48 @@ HOLD_PA=$((PORT + 130))
 HOLD_PB=$((PORT + 131))
 HOLD_A=$((PORT + 132))
 HOLD_B=$((PORT + 133))
+HOLD_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 mkdir -p "$WORK/hold-app/Jucee.app/Contents" "$WORK/hold-home-a" "$WORK/hold-home-b" \
-  "$WORK/hold-install-a" "$WORK/hold-install-b"
+  "$WORK/hold-install-a" "$WORK/hold-install-b" "$WORK/hold-reg-a" "$WORK/hold-reg-b"
 printf 'a plist\n' > "$WORK/hold-app/Jucee.app/Contents/Info.plist"
 ( cd "$WORK/hold-app" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/hold-app.zip" )
 cat > "$WORK/hold_peer.py" <<'PYEOF'
-import http.server, json, sys
-port, node, bundle, calls = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+import hashlib, hmac, http.server, json, sys
+port, node, bundle, calls, key_hex = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+key = bytes.fromhex(key_hex)
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def answer(self, body, kind):
+    def answer(self, body, kind, extra=None):
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
         if self.path == "/supervisor":
-            self.answer(json.dumps({
+            body = json.dumps({
                 "role": "supervisor", "nodeId": node,
                 "node": {"nodeId": node, "friendlyName": "a newer machine " + node},
                 "appBundle": True,
                 "build": {"git": "ds4-supervisor-" + node, "epoch": 2000000000},
-            }).encode(), "application/json")
+            }).encode()
+            extra = {}
+            sig = self.headers.get("X-Jucee-Signature", "").split()
+            if len(sig) == 4:
+                msg = f"jucee proof v1\n{sig[2]}\n{hashlib.sha256(body).hexdigest()}"
+                extra["X-Jucee-Proof"] = "v1 " + hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
+            self.answer(body, "application/json", extra)
             return
         with open(calls, "a") as f:
             f.write(self.path + "\n")
         if self.path == "/app/bundle":
             with open(bundle, "rb") as f:
-                self.answer(f.read(), "application/zip")
+                data = f.read()
+            sha = hashlib.sha256(data).hexdigest()
+            mac = hmac.new(key, ("jucee build v1\n" + sha).encode(), hashlib.sha256).hexdigest()
+            self.answer(data, "application/zip", {"X-Jucee-Build-Signature": f"v1 {sha} {mac}"})
         else:
             self.send_error(404)
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
@@ -9360,19 +9485,20 @@ for t in a b; do
   [ "$t" = a ] && hold_peer_port=$HOLD_PA || hold_peer_port=$HOLD_PB
   printf '[{"nodeId":"hold-peer-%s0000000","name":"a newer machine","host":"127.0.0.1","port":%s,"model":"","seenAt":0}]\n' \
     "$t" "$hold_peer_port" > "$WORK/hold-$t-nodes.json"
-  : > "$WORK/hold-$t.ini"
+  : > "$WORK/hold-reg-$t/models.ini"
+  printf '%s\n' "$HOLD_KEY" > "$WORK/hold-reg-$t/cluster.key"
   : > "$WORK/hold-$t-calls"
 done
-python3 "$WORK/hold_peer.py" "$HOLD_PA" hold-peer-a0000000 "$WORK/hold-app.zip" "$WORK/hold-a-calls" \
+python3 "$WORK/hold_peer.py" "$HOLD_PA" hold-peer-a0000000 "$WORK/hold-app.zip" "$WORK/hold-a-calls" "$HOLD_KEY" \
   > "$WORK/hold-pa.out" 2>&1 &
 HOLD_PA_PID=$!
-python3 "$WORK/hold_peer.py" "$HOLD_PB" hold-peer-b0000000 "$WORK/hold-app.zip" "$WORK/hold-b-calls" \
+python3 "$WORK/hold_peer.py" "$HOLD_PB" hold-peer-b0000000 "$WORK/hold-app.zip" "$WORK/hold-b-calls" "$HOLD_KEY" \
   > "$WORK/hold-pb.out" 2>&1 &
 HOLD_PB_PID=$!
 hold_start() {
   HOME="$WORK/hold-home-$1" "$BIN" --port "$2" --host 127.0.0.1 --no-advertise --service "_ds4hold$PORT._tcp" \
     --allow-control --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
-    --registry "$WORK/hold-$1.ini" --log "$WORK/hold-$1.log" \
+    --registry "$WORK/hold-reg-$1/models.ini" --log "$WORK/hold-$1.log" \
     --nodes-file "$WORK/hold-$1-nodes.json" --install-root "$WORK/hold-install-$1" \
     >> "$WORK/hold-$1.out" 2>&1 &
 }
@@ -15072,10 +15198,32 @@ answer=$(v1m_chat "$V1M_A" glm-5.3)
 printf '%s' "$answer" | grep -qF "$A_SERVES" \
   && ok "a model both machines serve is answered here" \
   || bad "a model both machines serve is answered here" "$answer"
-answer=$(v1m_chat "$V1M_A" a-name-nobody-lists)
+unk_code=$(curl -s --noproxy '*' --max-time 20 -o "$WORK/v1m-unk.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"a-name-nobody-lists","messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:$V1M_A/v1/chat/completions")
+[ "$unk_code" = "404" ] && grep -q '"code":"model_not_found"' "$WORK/v1m-unk.json" \
+  && ok "an unknown model id returns HTTP 404 model_not_found instead of hitting the running model" \
+  || bad "an unknown model id returns HTTP 404 model_not_found instead of hitting the running model" "HTTP $unk_code $(cat "$WORK/v1m-unk.json")"
+unk_msg_code=$(curl -s --noproxy '*' --max-time 20 -o "$WORK/v1m-unk-msg.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"a-name-nobody-lists","messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:$V1M_A/v1/messages")
+[ "$unk_msg_code" = "404" ] && grep -q '"type":"not_found_error"' "$WORK/v1m-unk-msg.json" \
+  && grep -q '"code":"model_not_found"' "$WORK/v1m-unk-msg.json" \
+  && ok "and /v1/messages returns Anthropic-style 404 not_found_error for an unknown model id" \
+  || bad "and /v1/messages returns Anthropic-style 404 not_found_error for an unknown model id" "HTTP $unk_msg_code $(cat "$WORK/v1m-unk-msg.json")"
+answer=$(v1m_chat "$V1M_A" zai/glm-5.3-chat)
 printf '%s' "$answer" | grep -qF "$A_SERVES" \
-  && ok "a name no machine lists goes to this machine's engine" \
-  || bad "a name no machine lists goes to this machine's engine" "$answer"
+  && ok "a valid family alias for the running model still succeeds" \
+  || bad "a valid family alias for the running model still succeeds" "$answer"
+wrong_fam_code=$(curl -s --noproxy '*' --max-time 20 -o "$WORK/v1m-wrong-fam.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:$V1M_A/v1/chat/completions")
+[ "$wrong_fam_code" = "404" ] && grep -q '"code":"model_not_found"' "$WORK/v1m-wrong-fam.json" \
+  && ok "an alias for a different family returns HTTP 404 instead of hitting the running model" \
+  || bad "an alias for a different family returns HTTP 404 instead of hitting the running model" "HTTP $wrong_fam_code $(cat "$WORK/v1m-wrong-fam.json")"
 answer=$(v1m_chat "$V1M_A" qwen3.8-flash-next "?machine=aaaa1111aaaa1111")
 printf '%s' "$answer" | grep -qF "$A_SERVES" \
   && ok "a request routed to this machine is answered here" \

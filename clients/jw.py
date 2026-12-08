@@ -2539,6 +2539,8 @@ def cmd_reach(*files):
     model = [f"{t} ({graph['model'][t]})" for t in sorted(reached) if t in graph["model"]]
     print(f"kernel tests ({len(kernel)}): {', '.join(kernel) or 'none'}")
     print(f"model tests on the Studio ({len(model)}): {', '.join(model) or 'none'}")
+    console_hits = gate_reach.console_ui_reached(files)
+    print(f"console UI fixtures: {'reached by ' + ', '.join(console_hits) if console_hits else 'not reached'}")
     return True
 
 

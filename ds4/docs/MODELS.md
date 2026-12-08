@@ -8,7 +8,7 @@ Shipped model catalog for `ds4/download_model.sh` (run `ds4/download_model.sh --
 - **GLM-5.3 Flash:** `glm53-q2` (90 GiB), `glm53-q4` (173.2 GiB, Q4_K + Q8_0 attention), `glm53-fp8` (305 GiB, text-only), `glm53-vision` (1.1 GiB), `glm53-dfly2` (5.5 GiB). Keep GLM-5.3 in absorbed MLA form (do not restore expanded KV caches).
 - **Qwen3.8 Flash Next:** `qwen38-q2` (137.10 GiB), `qwen38-q4k` (165.11 GiB), `qwen38-vision` (0.6 GiB). Uses built-in MTP drafting.
 - **HY4-Flash:** `hy4-flash-q4km` (157 GiB), `hy4-flash-q8` (213.1 GiB), `hy4-vision` (1 GiB), `hy4-dfly2` (0.8 GiB).
-- **Muse Spark Open:** `muse-spark-iq2xxs` (210 GiB), `muse-spark-q8-split` (814 GiB, 10-shard split + imatrix), `muse-spark-dflash2` (4.4 GiB).
+- **Muse Spark Open:** `muse-spark-iq2xxs` (210 GiB), `muse-spark-q8-split` (814 GiB, 10-shard split + imatrix), `muse-spark-vision` (2.0 GiB), `muse-spark-dflash2` (4.4 GiB).
 - **Amazon Ergo:** `ergo-q2` (342.83 GiB), `ergo-mxfp4` (583.00 GiB), `ergo-dspark` (3.32 GiB).
 
 Parked targets (`--list-tsv-parked`: DeepSeek V4 Flash, Full GLM-5.3, GLM-5.2, DeepSeek V4 Pro) stay supported in code but are not offered in the app or release gates.

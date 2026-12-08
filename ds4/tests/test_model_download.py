@@ -56,6 +56,8 @@ ARTIFACTS.update({
 })
 HY4_DFLY2 = "Hy4-flash-DFly2-Q8_0.gguf"
 MUSE_DFLASH2 = "Muse-Spark-Open-DFlash2-Q8_0.gguf"
+MUSE_VISION_REMOTE = "mmproj-Q8_0.gguf"
+MUSE_VISION = "mmproj-Muse-Spark-Open-Q8_0.gguf"
 ERGO_Q2 = "Ergo-IQ2_XXS-Q2_K.gguf"
 ERGO_DSPARK = "Ergo-DSpark-Q8.gguf"
 ERGO_MX_BASE = "Ergo-MXFP4"
@@ -63,6 +65,7 @@ ERGO_MX = ERGO_MX_BASE + ".gguf"
 ERGO_MX_SHARDS = [f"{ERGO_MX_BASE}-{i:05d}-of-00015.gguf" for i in range(1, 16)]
 ARTIFACTS.update({
     HY4_DFLY2: (898757760, "561f56fb1d4349be4f3eda8956597ad349314f09c9471267b24bc5ca9d1f9ff2"),
+    MUSE_VISION_REMOTE: (2183868768, "c3a0613bb2be1dde38faec3d1d1bf2c118013626ab9623936de500a656232ed3"),
     MUSE_DFLASH2: (4756414848, "3c48c7cb13fed916f9276cb9564dbc53018d629c26e6241eee0d15b468b17d29"),
     ERGO_Q2: (368112467968, "5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72"),
     ERGO_DSPARK: (3566643808, "c4873ba87d13feb5145b7f487e9bd4371da17bd676c853656c70461c4d630619"),
@@ -214,7 +217,7 @@ assert args[1] == ('jucee/Qwen3.8-Flash-Next-GGUF' if args[2].startswith(('Qwen'
                    else 'jucee/Hy4-flash-DFly2' if args[2] == 'Hy4-flash-DFly2-Q8_0.gguf'
                    else 'jucee/Hy4-flash-GGUF' if args[2].startswith(('Hy4-flash-', 'mmproj-Hy4-'))
                    else 'jucee/Muse-Spark-Open-DFlash2' if args[2] == 'Muse-Spark-Open-DFlash2-Q8_0.gguf'
-                   else 'jucee/Muse-Spark-Open-GGUF' if args[2].startswith('UD-IQ2_XXS/')
+                   else 'jucee/Muse-Spark-Open-GGUF' if args[2].startswith('UD-IQ2_XXS/') or args[2] == 'mmproj-Q8_0.gguf'
                    else 'unsloth/Muse-Spark-Open-816B-A42B-GGUF' if args[2] == 'imatrix_unsloth.gguf'
                    else 'ggml-org/Muse-Spark-Open-816B-A42B-GGUF' if args[2].startswith('Muse-Spark-Open-816B-A42B-Q8_0')
                    else 'jucee/DeepSeek-V4.1-Flash-DFly2' if args[2] == 'DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf'
@@ -263,7 +266,7 @@ expected_repo = ('jucee/Qwen3.8-Flash-Next-GGUF' if file_path.startswith(('Qwen'
                  else 'jucee/Hy4-flash-DFly2' if file_path == 'Hy4-flash-DFly2-Q8_0.gguf'
                  else 'jucee/Hy4-flash-GGUF' if file_path.startswith(('Hy4-flash-', 'mmproj-Hy4-'))
                  else 'jucee/Muse-Spark-Open-DFlash2' if file_path == 'Muse-Spark-Open-DFlash2-Q8_0.gguf'
-                 else 'jucee/Muse-Spark-Open-GGUF' if file_path.startswith('UD-IQ2_XXS/')
+                 else 'jucee/Muse-Spark-Open-GGUF' if file_path.startswith('UD-IQ2_XXS/') or file_path == 'mmproj-Q8_0.gguf'
                  else 'unsloth/Muse-Spark-Open-816B-A42B-GGUF' if file_path == 'imatrix_unsloth.gguf'
                  else 'ggml-org/Muse-Spark-Open-816B-A42B-GGUF' if file_path.startswith('Muse-Spark-Open-816B-A42B-Q8_0')
                  else 'jucee/DeepSeek-V4.1-Flash-DFly2' if file_path == 'DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf'
@@ -343,6 +346,11 @@ else:
         self.assertIn("Verifying SHA-256", self.run_download("hy4-dfly2"))
         self.assertEqual(link.resolve(), self.out / MX)
         self.assertIn("Already downloaded", self.run_download("hy4-dfly2"))
+        self.assertIn("Verifying SHA-256", self.run_download("muse-spark-vision"))
+        self.assertEqual(link.resolve(), self.out / MX)
+        self.assertTrue((self.out / MUSE_VISION).is_file())
+        self.assertFalse((self.out / MUSE_VISION_REMOTE).exists())
+        self.assertIn("Already downloaded", self.run_download("muse-spark-vision"))
         self.assertIn("Verifying SHA-256", self.run_download("muse-spark-dflash2"))
         self.assertEqual(link.resolve(), self.out / MX)
         self.assertIn("Already downloaded", self.run_download("muse-spark-dflash2"))
@@ -1054,6 +1062,7 @@ else:
             "hy4-flash-q4km": HY4_SHARDS,
             "hy4-flash-q8": HY4_Q8_SHARDS,
             "muse-spark-iq2xxs": MUSE_SHARDS,
+            "muse-spark-vision": [MUSE_VISION_REMOTE],
         }
         remote_files = []
         for row in listed:

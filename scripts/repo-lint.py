@@ -395,9 +395,76 @@ def check_launcher_and_notices(errors):
             errors.append(f"missing bundled license file: {rel}")
 
 
+def parse_package_metadata():
+    text = read_text("supervisor/settings.c")
+    m = re.search(r"static\s+const\s+package_meta\s+package_metadata\[\]\s*=\s*\{(.*?)\n\};", text, re.S)
+    if not m:
+        return None
+    body = m.group(1)
+    entries = {}
+    i = 0
+    n = len(body)
+    while i < n:
+        if body[i] != "{":
+            i += 1
+            continue
+        i += 1
+        fields = []
+        cur = []
+        in_str = False
+        esc = False
+        while i < n:
+            ch = body[i]
+            if in_str:
+                if esc:
+                    cur.append(ch)
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                else:
+                    cur.append(ch)
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == ",":
+                    fields.append("".join(cur))
+                    cur = []
+                elif ch == "}":
+                    fields.append("".join(cur))
+                    i += 1
+                    break
+            i += 1
+        if len(fields) >= 6 and fields[0]:
+            entries[fields[0]] = (fields[4], fields[5])
+    return entries
+
+
+def ds4_vision_families():
+    models_root = os.path.join(REPO, "ds4", "models")
+    fams = set()
+    for fam in sorted(os.listdir(models_root)):
+        fdir = os.path.join(models_root, fam)
+        if not os.path.isdir(fdir) or fam in ("vision", "qwen35"):
+            continue
+        for fn in sorted(os.listdir(fdir)):
+            if not fn.endswith(".c"):
+                continue
+            src = open(os.path.join(fdir, fn), encoding="utf-8", errors="replace").read()
+            if re.search(r"\.load\.vision_supported\s*=", src):
+                fams.add(fam)
+                break
+    return fams
+
+
 def check_downloader_and_catalogs(errors):
     real = subprocess.run(
         ["sh", os.path.join(REPO, "ds4/download_model.sh"), "--list-tsv"],
+        capture_output=True, text=True, check=True,
+    )
+    parked = subprocess.run(
+        ["sh", os.path.join(REPO, "ds4/download_model.sh"), "--list-tsv-parked"],
         capture_output=True, text=True, check=True,
     )
     fake = subprocess.run(
@@ -411,12 +478,14 @@ def check_downloader_and_catalogs(errors):
     expected_cols = len(real_rows[0])
     real_ids = []
     catalog_fams = {}
+    runnable_ids = []
     for row in real_rows:
         if len(row) != expected_cols or row[-1] not in ("0", "1"):
             errors.append(f"ds4/download_model.sh --list-tsv malformed row: {row[0] if row else row}")
         else:
             real_ids.append(row[0])
             if row[-1] == "1":
+                runnable_ids.append(row[0])
                 fam = next((f for p, f in CATALOG_PREFIX_TO_FAMILY if row[0].startswith(p)), None)
                 if not fam:
                     errors.append(
@@ -438,6 +507,13 @@ def check_downloader_and_catalogs(errors):
                 f"scripts/quality-gate.py: runnable catalog family `{fam}` ({', '.join(tids)}) is missing from RELEASE_FAMILIES"
             )
 
+    parked_ids = {
+        row[0] for row in (line.split("\t") for line in parked.stdout.splitlines() if line)
+        if row and row[0]
+    }
+    offered_id_set = set(real_ids)
+    all_dl_ids = offered_id_set | parked_ids
+
     for line in fake.stdout.splitlines():
         if not line:
             continue
@@ -448,6 +524,35 @@ def check_downloader_and_catalogs(errors):
             errors.append(
                 f"tests/fake_downloader.sh --list-tsv row `{row[0]}` has {len(row)} cols (real has {expected_cols})"
             )
+
+    packages = parse_package_metadata()
+    if packages is None:
+        errors.append("supervisor/settings.c: could not parse package_metadata[] table")
+    else:
+        vision_fams = ds4_vision_families()
+        for pid, (vision_id, _support_id) in sorted(packages.items()):
+            if not vision_id:
+                continue
+            if vision_id not in all_dl_ids:
+                errors.append(
+                    f"supervisor/settings.c: package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh"
+                )
+            elif pid in offered_id_set and vision_id not in offered_id_set:
+                errors.append(
+                    f"supervisor/settings.c: shipped package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh --list-tsv"
+                )
+        for tid in runnable_ids:
+            if tid not in packages:
+                errors.append(f"supervisor/settings.c: shipped runnable target `{tid}` missing from package_metadata[]")
+                continue
+            fam = next((f for pfx, f in CATALOG_PREFIX_TO_FAMILY if tid.startswith(pfx)), None)
+            if fam is None:
+                continue
+            vision_id, _ = packages[tid]
+            if fam in vision_fams and not vision_id:
+                errors.append(
+                    f"supervisor/settings.c: shipped package `{tid}` (family `{fam}` implements vision in ds4/models/{fam}/) has empty vision download ID"
+                )
 
     for doc in ("SUPPORT_MATRIX.md", "ds4/docs/MODELS.md"):
         if not os.path.exists(os.path.join(REPO, doc)):
