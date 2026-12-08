@@ -12,10 +12,28 @@ plist_field() {
 pass=0
 fail=0
 ok()  { printf '  ok    %s\n' "$1"; pass=$((pass + 1)); }
-bad() { printf '  FAIL  %s  %s\n' "$1" "${2:-}"; fail=$((fail + 1)); }
+bad() {
+    printf '  FAIL  %s  %s\n' "$1" "${2:-}"
+    [ -f "$WORK/.jucee/update.log" ] && /usr/bin/tail -n 3 "$WORK/.jucee/update.log" | /usr/bin/sed 's/^/    log: /'
+    fail=$((fail + 1))
+}
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ds4-update-seam.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT
+
+DUMMY_BIN="$WORK/dummy-bin"
+cat > "$WORK/dummy-bin.c" <<'EOF'
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        int secs = atoi(argv[1]);
+        if (secs > 0) sleep((unsigned)secs);
+    }
+    return 0;
+}
+EOF
+/usr/bin/cc -O2 -o "$DUMMY_BIN" "$WORK/dummy-bin.c" || { echo "could not build dummy binary" >&2; exit 1; }
 
 make_app() {
     dir=$1; version=$2; marker=$3
@@ -29,8 +47,9 @@ make_app() {
 <key>CFBundleShortVersionString</key><string>$version</string>
 </dict></plist>
 EOF
-    printf '#!/bin/sh\ntouch "%s"\n' "$marker" > "$dir/Contents/MacOS/Jucee"
+    /bin/cp "$DUMMY_BIN" "$dir/Contents/MacOS/Jucee"
     chmod +x "$dir/Contents/MacOS/Jucee"
+    /usr/bin/codesign -f -s - "$dir/Contents/MacOS/Jucee" >/dev/null 2>&1
     /usr/bin/codesign -f -s - "$dir" >/dev/null 2>&1
 }
 
@@ -92,22 +111,8 @@ kill "$DECOY_PID" 2>/dev/null
     && ok "and the same build will not be tried again" \
     || bad "and the same build will not be tried again" "$(ls "$WORK" | tr '\n' ' ')"
 
-DUMMY_SLEEP="$WORK/dummy-sleep"
-cat > "$WORK/dummy-sleep.c" <<'EOF'
-#include <stdlib.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    sleep(argc > 1 ? (unsigned)atoi(argv[1]) : 300);
-    return 0;
-}
-EOF
-/usr/bin/cc -O2 -o "$DUMMY_SLEEP" "$WORK/dummy-sleep.c" || { echo "could not build dummy sleep binary" >&2; exit 1; }
-
 running_app() {
     make_app "$1" "$2" "$3"
-    /bin/cp "$DUMMY_SLEEP" "$1/Contents/MacOS/Jucee"
-    /usr/bin/codesign -f -s - "$1/Contents/MacOS/Jucee" >/dev/null 2>&1
-    /usr/bin/codesign -f -s - "$1" >/dev/null 2>&1
 }
 
 echo "== an app still running from the install root keeps the update staged =="

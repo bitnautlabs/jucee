@@ -2147,13 +2147,14 @@ static app_req_status app_bundle_requirement(const char *bundle_path, char *out,
             const size_t len = strcspn(line, "\r\n");
             if (len > prefix_len && strncmp(line, kPrefix, prefix_len) == 0) {
                 const size_t rlen = len - prefix_len;
-                if (is_adhoc && rlen >= 7 && strncmp(line + prefix_len, "cdhash ", 7) == 0) {
-                    buf_free(&req_said);
-                    return APP_REQ_NONE;
-                }
                 if (rlen < cap) {
                     memcpy(out, line + prefix_len, rlen);
                     out[rlen] = '\0';
+                    if (is_adhoc && strstr(out, "cdhash ")) {
+                        out[0] = '\0';
+                        buf_free(&req_said);
+                        return APP_REQ_NONE;
+                    }
                     buf_free(&req_said);
                     return APP_REQ_HAVE;
                 }
