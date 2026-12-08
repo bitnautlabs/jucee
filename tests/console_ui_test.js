@@ -1943,16 +1943,6 @@ async function supervisorSuite() {
         rowWith('deepseek-v4-flash').click();
         await sleep(300);
       }
-      const settingsSwitches = ['#config-warm', '#config-spec', '#config-stream',
-                                '#config-mtp', '#config-dspark', '#config-dflash'];
-      {
-        const sheet = fs.readFileSync(path.join(DIR, 'styles.css'), 'utf8');
-        const loose = $$('#models-config-form input, #models-config-form select')
-          .filter((f) => !f.closest('label.field-row')?.closest('.sec-card'))
-          .map((f) => f.id);
-        const listRule = (sheet.match(/^\.field-list\s*\{[^}]*\}/m) || [''])[0];
-        const rowRule = (sheet.match(/^\.field-row\s*\{[^}]*\}/m) || [''])[0];
-      }
       ok("there is a field for the engine\\'s own arguments; the streaming values follow their switch",
         ($('#config-args') && $('#config-args').type === 'text')
         && ($('#config-stream').type === 'checkbox'
@@ -2005,6 +1995,47 @@ async function supervisorSuite() {
           await sleep(700);
           rowWith('deepseek-v4-flash').click();
           await sleep(300);
+        }
+        {
+          const specLabel = $('#config-spec').closest('label');
+          specLabel.hidden = false;
+          $('#config-spec').checked = true;
+          $('#config-spec').dispatchEvent(new doc.defaultView.Event('change', {bubbles:true}));
+          fixture.lastModelsBody = null;
+          $('#config-save').click();
+          await sleep(700);
+          const noDraft = fixture.lastModelsBody || {};
+          ok('saving never writes an absent prefill draft name when no readable qwen35 draft is on disk',
+            noDraft.specPrefill === false && noDraft.specPrefillModel === ''
+            && noDraft.specPrefillDraftCtx === 0 && noDraft.specPrefillMinBytes === 0,
+            JSON.stringify(noDraft).slice(0, 240));
+          const beforeScan = fixture.scan;
+          try {
+            const baseScan = beforeScan || JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'scan.json'), 'utf8'));
+            fixture.scan = Object.assign({}, baseScan, {
+              files: (baseScan.files || []).concat([{
+                file: 'Qwen3.5-0.8B-Q4_K_M.gguf',
+                path: '/Volumes/Models/gguf/Qwen3.5-0.8B-Q4_K_M.gguf',
+                bytes: 415 * 1024 * 1024,
+                configured: false,
+                gguf: { readable: true, arch: 'qwen35', name: 'Qwen3.5-0.8B', blockCount: 24,
+                        contextLength: 262144, tensorCount: 200, fileBytes: 415 * 1024 * 1024,
+                        residentBytes: 415 * 1024 * 1024, ds4Family: true },
+              }]),
+            });
+            await sleep(1700);
+            rowWith('deepseek-v4-flash').click();
+            await sleep(300);
+            ok('speculative prefill stays hidden even when a readable qwen35 draft is on disk, and the draft stays out of unconfigured models',
+              $('#config-spec').closest('label').hidden === true
+              && !rowWith('Qwen3.5-0.8B-Q4_K_M.gguf'),
+              'hidden=' + $('#config-spec').closest('label').hidden);
+          } finally {
+            fixture.scan = beforeScan;
+            await sleep(1700);
+            rowWith('deepseek-v4-flash').click();
+            await sleep(300);
+          }
         }
         $('#config-ttl').value = '1800';
         $('#config-ttl').dispatchEvent(new doc.defaultView.Event('input', {bubbles:true}));

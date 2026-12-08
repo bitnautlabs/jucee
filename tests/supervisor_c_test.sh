@@ -11286,7 +11286,7 @@ shown = {row["file"] for row in scan["files"]}
 print(next(name for name in os.listdir(sys.argv[2]) if name.startswith("scan-filler-") and name not in shown))
 PY
 )
-for copy in downloaded preinstalled; do
+for copy in downloaded preinstalled prefill; do
   id="keep-$copy"
   if [ "$copy" = downloaded ]; then
     attachment="downloaded-DFly2.gguf"
@@ -11296,6 +11296,14 @@ for copy in downloaded preinstalled; do
     field=mtp_model
     flag=--mtp-model
     settings='dflash = true'
+  elif [ "$copy" = prefill ]; then
+    attachment="prefill-draft.gguf"
+    source_attachment="$PK_LEADER_MODELS/$attachment"
+    cp "$PK_LEADER_MODELS/draft.gguf" "$source_attachment"
+    cp "$PK_LEADER_MODELS/DeepSeek-V4-Flash.gguf" "$PK_OUTSIDE/sender/keep-main.gguf"
+    field=spec_prefill_model
+    flag=--spec-prefill-model
+    settings='spec_prefill = true'
   else
     attachment="$beyond_scan"
     source_attachment="$PK_OUTSIDE/sender/$attachment"

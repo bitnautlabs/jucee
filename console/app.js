@@ -4039,12 +4039,12 @@ function specDraftModel() {
   const files = ((scan && Array.isArray(scan.files)) ? scan.files : [])
     .filter((f) => f.gguf && f.gguf.readable);
   const arch = (f) => String((f.gguf || {}).arch || '').toLowerCase();
-  const named = files.find((f) => f.file === DRAFT_MODEL);
+  const named = files.find((f) => f.file === DRAFT_MODEL && arch(f) === 'qwen35');
   if (named) return named.file;
   const drafts = files.filter((f) => arch(f) === 'qwen35' && /0\.8b/i.test(String(f.file || '')));
   if (drafts.length) return drafts[0].file;
   const qwen = files.filter((f) => arch(f) === 'qwen35');
-  return qwen.length === 1 ? qwen[0].file : DRAFT_MODEL;
+  return qwen.length === 1 ? qwen[0].file : '';
 }
 
 function specPrefillDefaults(mainCtx) {
@@ -6291,8 +6291,8 @@ async function doConfigSave(event) {
     return Number.isFinite(n) && n > 0 ? n : 0;
   };
   const specHidden = $('config-spec').closest('label').hidden;
-  const specOn = specHidden ? row.specPrefill === true : $('config-spec').checked;
   const spec = specHidden ? null : specPrefillDefaults(num('config-ctx'));
+  const specOn = specHidden ? row.specPrefill === true : ($('config-spec').checked && !!(spec && spec.model));
   const body = {
     model: baseName(row.file || row.model),
     id,

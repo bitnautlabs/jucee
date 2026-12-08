@@ -359,6 +359,17 @@ def worker_of(leader):
 PINNED_ENV = {"muse": "DS4_MUSE_CURRENT_DATE=2026-10-25"}
 TRACE = []
 ENV_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
+SPEC_DRAFT = "Qwen3.5-0.8B-Q4_K_M.gguf"
+SPEC_PREFILL_ARCHES = ("deepseek41", "qwen4exp", "glm5-next", "hy_v4_flash", "hy4")
+
+
+def spec_draft(leader):
+    s, d = call(leader, "/models/scan")
+    files = (d or {}).get("files") or [] if isinstance(d, dict) else []
+    drafts = [f.get("file") for f in files
+              if f.get("file") and ((f.get("gguf") or {}).get("arch") or "").lower() == "qwen35"
+              and (f.get("gguf") or {}).get("readable")]
+    return SPEC_DRAFT if SPEC_DRAFT in drafts else (drafts[0] if drafts else "")
 
 
 def pinned_env(mid):
@@ -374,7 +385,14 @@ def entry_state(hosts, mid):
     for h in hosts:
         s, d = call(h, "/models")
         e = next((m for m in (d or {}).get("models", []) if m.get("id") == mid), None) if isinstance(d, dict) else None
-        if e: out[h] = (e.get("specPrefill") is True, e.get("extraEnv") or "")
+        if e:
+            out[h] = (
+                e.get("specPrefill") is True,
+                e.get("extraEnv") or "",
+                e.get("specPrefillModel") or "",
+                int(e.get("specPrefillDraftCtx") or 0),
+                int(e.get("specPrefillMinBytes") or 0),
+            )
     return out
 
 
@@ -388,20 +406,28 @@ def put_back(hosts, mid, was):
             e = next((m for m in (d or {}).get("models", []) if m.get("id") == mid), None) if isinstance(d, dict) else None
             if not e: continue
             body = {k: e[k] for k in SETTINGS if e.get(k) is not None}
-            body.update({"id": mid, "specPrefill": was[h][0], "extraEnv": was[h][1]})
+            body.update({
+                "id": mid,
+                "specPrefill": was[h][0],
+                "extraEnv": was[h][1],
+                "specPrefillModel": was[h][2],
+                "specPrefillDraftCtx": was[h][3],
+                "specPrefillMinBytes": was[h][4],
+            })
             if call(h, "/models", body)[0] == 200 and entry_state([h], mid).get(h) == was[h]: break
         else:
             not_back.append(h)
     return not_back
 
 
-def settings(hosts, mid, spec, run=True):
+def settings(hosts, mid, spec, run=True, spec_keys=None):
     for h in hosts:
         s, d = call(h, "/models")
         e = next((m for m in (d or {}).get("models", []) if m.get("id") == mid), None) if isinstance(d, dict) else None
         if not e: raise SystemExit(f"{h}: no model {mid}")
         body = {k: e[k] for k in SETTINGS if e.get(k) is not None}
         body.update({"id": mid, "specPrefill": spec, "extraEnv": " ".join(filter(None, [pinned_env(mid), *TRACE])) if run else ""})
+        if spec_keys: body.update(spec_keys)
         s, _ = call(h, "/models", body)
         if s != 200: raise SystemExit(f"{h}: saving {mid}'s settings answered HTTP {s}")
 
@@ -860,12 +886,22 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
     pipeline_check(hosts, mid, ref, failures)
     coprefill_check(hosts, mid, ref, failures)
     what = f"{mid} on {where}, the speculative prefill on"
+    arch = arch_of(leader, mid)
+    if arch not in SPEC_PREFILL_ARCHES:
+        print(f"{what}: the scorer does not read this family's grammar ({arch or 'unknown'}), so the draft's launch does not apply", flush=True)
+        return
+    draft = spec_draft(leader)
+    if not draft:
+        failures.append(f"{what}: no readable qwen35 draft model on {leader}")
+        return
     s, d = call(leader, "/models")
     e = next((m for m in (d or {}).get("models", []) if m.get("id") == mid), None) if isinstance(d, dict) else None
-    if not (e or {}).get("specPrefillModel"):
-        print(f"{what}: the entry names no draft model, so the draft's launch does not apply", flush=True)
-        return
-    settings(hosts, mid, True)
+    ctx = int((e or {}).get("ctx") or 131072)
+    settings(hosts, mid, True, spec_keys={
+        "specPrefillModel": draft,
+        "specPrefillDraftCtx": min(262144, ctx),
+        "specPrefillMinBytes": 8192,
+    })
     if not launch(leader, mid, pair, refs.get(mid, {}).get("pairSplit")):
         failures.append(f"{what}: the launch did not serve"); stop(hosts, mid); return
     s, text, reasoning, raw, ev, dt, d, record = chat(leader, mid)
