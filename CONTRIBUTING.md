@@ -6,7 +6,8 @@ Rules for every contributor (human or agent) across `launcher/`, `supervisor/`, 
 
 1. Branch from `main`, keeping each PR focused on one fix or feature. Open an issue or Discussion first for large features or engine changes.
 2. Run `make lint` and the suites for what you touched (`make -C supervisor test`, `make -C launcher test`, `DS4_TEST_SPEED=0.1 node tests/console_ui_test.js --fixtures`, `tests/console_ui_test.sh`, `make -C ds4 test-family-contract`, `make -C ds4 test-download-model`, and targeted `ds4/` kernel tests / real-model app checks).
-3. Include concrete verification evidence in the PR description: what was wrong or missing, why it changed, your Mac hardware and macOS version, and the exact commands and outputs you ran. For `ds4/` performance or kernel changes, include before/after speed and quality numbers on real Apple Silicon hardware. Report security issues privately via [`SECURITY.md`](SECURITY.md).
+3. Include concrete verification evidence in the PR description: what was wrong or missing, why it changed, your Mac hardware and macOS version, and the exact commands and outputs you ran. For `ds4/` performance or kernel changes, include before/after speed and quality numbers on real Apple Silicon hardware when you have it (otherwise see step 4). Report security issues privately via [`SECURITY.md`](SECURITY.md).
+4. **Contributors without reference hardware (256 GB Mac Studio or Thunderbolt 5 pair):** Run `make lint`, the supervisor/console/launcher suites for what you touched, and (for `ds4/` changes) `make -C ds4 test-family-contract` plus the relevant synthetic `make -C ds4 test-*` kernel tests, and paste those results in the PR. Once your PR passes code review, maintainers will add the `needs-hardware-test` label and run the real-model speed, quality, and long-path gates on reference hardware before merging.
 
 ## AI-Assisted Contributions
 
