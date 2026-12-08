@@ -51,7 +51,8 @@ plist_field() {
 }
 
 manifest_field() {
-    /usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null
+    _val=$(/usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$_val"
 }
 
 fail() {

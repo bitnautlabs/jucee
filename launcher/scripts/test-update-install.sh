@@ -263,6 +263,7 @@ HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
 rm -rf "$install_root"; mkdir -p "$install_root"
 make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
 ( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
 manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
 rm -f "$reopen"
 : > "$mode_log"
@@ -275,6 +276,7 @@ HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
 rm -rf "$install_root"; mkdir -p "$install_root"
 make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
 ( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
 manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
 printf 'v1.3.0' > "$reopen"
 : > "$mode_log"
@@ -287,6 +289,7 @@ HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
 rm -rf "$install_root"; mkdir -p "$install_root"
 make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
 ( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
 manifest "$WORK/Jucee.app.json" "$sha"
 printf 'v1.4.0' > "$reopen"
 : > "$mode_log"
@@ -311,6 +314,7 @@ HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
 rm -rf "$install_root"; mkdir -p "$install_root"
 make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
 ( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
 manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
 printf 'v1.4.0' > "$reopen"
 : > "$mode_log"
