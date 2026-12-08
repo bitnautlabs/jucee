@@ -2660,6 +2660,12 @@ static int glm_attention_indexed_split_rows(
             row_selected_step == 0u &&
             n_blocks == 16u && block_rows == 128u &&
             n_selected == 2048u && value_dim == 256u;
+        const bool use_reduce_mtok =
+            !lora_out &&
+            n_tokens >= 2u && n_tokens <= 8u &&
+            (value_weight_type == DS4_METAL_TENSOR_Q8_0 ||
+             value_weight_type == DS4_METAL_TENSOR_Q4_K) &&
+            ds4_gpu_env_bool("DS4_METAL_DISABLE_GLM_SPLIT_REDUCE_MTOK") <= 0;
         id<MTLComputePipelineState> reduce_pipeline = lora_out ?
             ds4_gpu_hot_pipeline(use_reduce16 ?
                                      g_glm_attention_indexed_decode_split_group8_reduce16_lora_pipeline :
@@ -2667,6 +2673,13 @@ static int glm_attention_indexed_split_rows(
                                  use_reduce16 ?
                                      "kernel_glm_attention_indexed_decode_split_group8_reduce16_lora" :
                                      "kernel_glm_attention_indexed_decode_split_group8_reduce_lora") :
+            use_reduce_mtok ?
+            ds4_gpu_hot_pipeline(use_reduce16 ?
+                                     g_glm_attention_indexed_decode_split_group8_reduce16_mtok_pipeline :
+                                     g_glm_attention_indexed_decode_split_group8_reduce_mtok_pipeline,
+                                 use_reduce16 ?
+                                     "kernel_glm_attention_indexed_decode_split_group8_reduce16_mtok" :
+                                     "kernel_glm_attention_indexed_decode_split_group8_reduce_mtok") :
             ds4_gpu_hot_pipeline(use_reduce16 ?
                                      g_glm_attention_indexed_decode_split_group8_reduce16_pipeline :
                                      g_glm_attention_indexed_decode_split_group8_reduce_pipeline,
@@ -2728,7 +2741,9 @@ static int glm_attention_indexed_split_rows(
              threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
 
-        const NSUInteger reduce_scratch_floats = 256u + 64u + (NSUInteger)kv_lora_dim;
+        const NSUInteger reduce_scratch_floats = use_reduce_mtok ?
+            (16u + (NSUInteger)n_tokens * (64u + (NSUInteger)kv_lora_dim)) :
+            (256u + 64u + (NSUInteger)kv_lora_dim);
         enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:reduce_pipeline];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
@@ -2737,7 +2752,9 @@ static int glm_attention_indexed_split_rows(
         [enc setBuffer:valuebuf offset:(NSUInteger)value_inner atIndex:3];
         [enc setBuffer:headsbuf offset:ds4_gpu_tensor_offset(heads) atIndex:4];
         [enc setThreadgroupMemoryLength:reduce_scratch_floats * sizeof(float) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)head_count, (NSUInteger)n_tokens, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)head_count,
+                                              use_reduce_mtok ? 1u : (NSUInteger)n_tokens,
+                                              1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
 
@@ -3186,11 +3203,16 @@ int ds4_gpu_glm_attention_value_rows_typed_tensor(
                                  "kernel_glm_attention_value_rows");
         if (!pipeline) return 0;
 
-        const bool lane_form = value_weight_type == DS4_METAL_TENSOR_Q4_K &&
-                               (kv_lora_dim & 255u) == 0u;
+        const bool lane_q4k = value_weight_type == DS4_METAL_TENSOR_Q4_K &&
+                              (kv_lora_dim & 255u) == 0u;
+        const bool lane_q8_0 = value_weight_type == DS4_METAL_TENSOR_Q8_0 &&
+                               (kv_lora_dim & 31u) == 0u;
         uint64_t lane_rows = 0;
         for (uint32_t r = 0; r < n_rows; r++) {
-            if (lane_form && (row_split[r] || !cache_f16)) lane_rows |= 1ull << r;
+            if ((lane_q4k && (row_split[r] || !cache_f16)) ||
+                (lane_q8_0 && row_split[r])) {
+                lane_rows |= 1ull << r;
+            }
         }
         ds4_gpu_glm_attention_value_rows_args args = {
             .n_rows = n_rows,

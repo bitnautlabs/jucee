@@ -388,6 +388,205 @@ static void check_bf16_draft_head(void) {
            V_ODD, best_ref, 65537u, got_tok);
 }
 
+static double q4_0_row_ref(const uint8_t *row, const float *x, uint32_t in_dim) {
+    const uint32_t nb = in_dim / 32u;
+    double acc = 0.0;
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (uint64_t)b * 18u;
+        _Float16 dh;
+        memcpy(&dh, blk, sizeof(dh));
+        const double d = (double)(float)dh;
+        const float *xb = x + (uint64_t)b * 32u;
+        double bs = 0.0;
+        for (int j = 0; j < 16; j++) {
+            const uint8_t p = blk[2 + j];
+            bs += (double)((int)(p & 0x0f) - 8) * (double)xb[j];
+            bs += (double)((int)(p >> 4) - 8) * (double)xb[16 + j];
+        }
+        acc += d * bs;
+    }
+    return acc;
+}
+
+static void fill_q4_0_mat(uint8_t *w, float *x, uint32_t in_dim, uint32_t out_dim, uint64_t seed) {
+    uint64_t s = seed;
+    for (uint32_t k = 0; k < in_dim; k++) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        x[k] = ((float)((int32_t)(s >> 40) % 2001 - 1000)) / 500.0f;
+    }
+    const uint64_t nb_total = (uint64_t)out_dim * (in_dim / 32u);
+    for (uint64_t b = 0; b < nb_total; b++) {
+        uint8_t *blk = w + b * 18u;
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        const _Float16 dh = (_Float16)((((float)((int32_t)(s >> 40) % 2001 - 1000)) / 1000.0f) * 0.1f);
+        memcpy(blk, &dh, sizeof(dh));
+        for (int j = 0; j < 16; j++) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            blk[2 + j] = (uint8_t)(s >> 56);
+        }
+    }
+}
+
+static void check_q4_0_matvec_accuracy(void) {
+    const struct { uint32_t out_dim; uint32_t in_dim; int check_all; } cases[] = {
+        { 1u, 32u, 1 },
+        { 2u, 32u, 1 },
+        { 3u, 64u, 1 },
+        { 4u, 96u, 1 },
+        { 5u, 128u, 1 },
+        { 7u, 256u, 1 },
+        { 13u, 512u, 1 },
+        { 63u, 2048u, 1 },
+        { 65u, 2048u, 1 },
+        { 257u, 4096u, 1 },
+        { 154880u, 2048u, 0 },
+        { 154880u, 4096u, 0 },
+    };
+    double worst_err = 0.0;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const uint32_t out_dim = cases[c].out_dim;
+        const uint32_t in_dim = cases[c].in_dim;
+        const uint64_t row_bytes = (uint64_t)(in_dim / 32u) * 18u;
+        const uint64_t w_bytes = (uint64_t)out_dim * row_bytes;
+        uint8_t *w_raw = malloc(w_bytes);
+        float *x_raw = malloc((size_t)in_dim * sizeof(float));
+        float *y_got = malloc((size_t)out_dim * sizeof(float));
+        require_ok(w_raw && x_raw && y_got, "q4_0 accuracy host alloc");
+        fill_q4_0_mat(w_raw, x_raw, in_dim, out_dim, 0x9e3779b97f4a7c15ULL + (uint64_t)out_dim * 131u + in_dim);
+        ds4_gpu_tensor *wt = ds4_gpu_tensor_alloc(w_bytes);
+        ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc((uint64_t)in_dim * sizeof(float));
+        ds4_gpu_tensor *yt = ds4_gpu_tensor_alloc((uint64_t)out_dim * sizeof(float));
+        require_ok(wt && xt && yt &&
+                   ds4_gpu_tensor_write(wt, 0, w_raw, w_bytes) &&
+                   ds4_gpu_tensor_write(xt, 0, x_raw, (uint64_t)in_dim * sizeof(float)) &&
+                   ds4_gpu_begin_commands() &&
+                   ds4_gpu_core_matvec_q4_0_weights_tensor(yt, wt, in_dim, out_dim, xt) &&
+                   ds4_gpu_end_commands() &&
+                   ds4_gpu_tensor_read(yt, 0, y_got, (uint64_t)out_dim * sizeof(float)),
+                   "q4_0 accuracy matvec dispatch");
+        if (cases[c].check_all) {
+            for (uint32_t r = 0; r < out_dim; r++) {
+                const double ref = q4_0_row_ref(w_raw + (uint64_t)r * row_bytes, x_raw, in_dim);
+                const double err = fabs((double)y_got[r] - ref);
+                if (err > worst_err) worst_err = err;
+                require_ok(err <= 2e-4, "q4_0 matvec odd/small row accuracy");
+            }
+        } else {
+            const uint32_t probes[] = {
+                0u, 1u, 2u, 3u, 4u, 5u, 7u, 15u, 63u, 64u, 65u,
+                32767u, 32768u, 65535u, 65536u, 65537u,
+                100001u, out_dim - 5u, out_dim - 4u, out_dim - 3u, out_dim - 2u, out_dim - 1u,
+            };
+            for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
+                const uint32_t r = probes[p];
+                const double ref = q4_0_row_ref(w_raw + (uint64_t)r * row_bytes, x_raw, in_dim);
+                const double err = fabs((double)y_got[r] - ref);
+                if (err > worst_err) worst_err = err;
+                require_ok(err <= 2e-4, "q4_0 matvec draft-head row accuracy");
+            }
+        }
+        ds4_gpu_tensor_free(yt);
+        ds4_gpu_tensor_free(xt);
+        ds4_gpu_tensor_free(wt);
+        free(y_got);
+        free(x_raw);
+        free(w_raw);
+    }
+
+    const uint32_t in_d = 96u, out0 = 5u, out1 = 7u, n_grp = 3u;
+    const uint64_t rb = (uint64_t)(in_d / 32u) * 18u;
+    uint8_t *w0 = malloc((size_t)out0 * rb);
+    uint8_t *w1 = malloc((size_t)out1 * rb);
+    uint8_t *wg = malloc((size_t)n_grp * out1 * rb);
+    float *x0 = malloc((size_t)in_d * sizeof(float));
+    float *xg = malloc((size_t)n_grp * in_d * sizeof(float));
+    float *y0_ref = malloc((size_t)out0 * sizeof(float));
+    float *y1_ref = malloc((size_t)out1 * sizeof(float));
+    float *y0_pair = malloc((size_t)out0 * sizeof(float));
+    float *y1_pair = malloc((size_t)out1 * sizeof(float));
+    float *yg_got = malloc((size_t)n_grp * out1 * sizeof(float));
+    float *ysw_got = malloc((size_t)out0 * sizeof(float));
+    require_ok(w0 && w1 && wg && x0 && xg && y0_ref && y1_ref && y0_pair && y1_pair && yg_got && ysw_got,
+               "q4_0 odd variant alloc");
+    fill_q4_0_mat(w0, x0, in_d, out0, 0x12345ULL);
+    fill_q4_0_mat(w1, x0, in_d, out1, 0x6789aULL);
+    for (uint32_t g = 0; g < n_grp; g++) {
+        memcpy(wg + (size_t)g * out1 * rb, w1, (size_t)out1 * rb);
+        memcpy(xg + (size_t)g * in_d, x0, (size_t)in_d * sizeof(float));
+    }
+    ds4_gpu_tensor *tw0 = ds4_gpu_tensor_alloc((uint64_t)out0 * rb);
+    ds4_gpu_tensor *tw1 = ds4_gpu_tensor_alloc((uint64_t)out1 * rb);
+    ds4_gpu_tensor *twg = ds4_gpu_tensor_alloc((uint64_t)n_grp * out1 * rb);
+    ds4_gpu_tensor *tx0 = ds4_gpu_tensor_alloc((uint64_t)in_d * sizeof(float));
+    ds4_gpu_tensor *txg = ds4_gpu_tensor_alloc((uint64_t)n_grp * in_d * sizeof(float));
+    ds4_gpu_tensor *ty0 = ds4_gpu_tensor_alloc((uint64_t)out0 * sizeof(float));
+    ds4_gpu_tensor *ty1 = ds4_gpu_tensor_alloc((uint64_t)out1 * sizeof(float));
+    ds4_gpu_tensor *tp0 = ds4_gpu_tensor_alloc((uint64_t)out0 * sizeof(float));
+    ds4_gpu_tensor *tp1 = ds4_gpu_tensor_alloc((uint64_t)out1 * sizeof(float));
+    ds4_gpu_tensor *tyg = ds4_gpu_tensor_alloc((uint64_t)n_grp * out1 * sizeof(float));
+    ds4_gpu_tensor *tsw = ds4_gpu_tensor_alloc((uint64_t)out0 * sizeof(float));
+    ds4_gpu_tensor *tflag = ds4_gpu_tensor_alloc(sizeof(uint32_t));
+    const uint32_t zero_flag = 0u;
+    require_ok(tw0 && tw1 && twg && tx0 && txg && ty0 && ty1 && tp0 && tp1 && tyg && tsw && tflag &&
+               ds4_gpu_tensor_write(tw0, 0, w0, (uint64_t)out0 * rb) &&
+               ds4_gpu_tensor_write(tw1, 0, w1, (uint64_t)out1 * rb) &&
+               ds4_gpu_tensor_write(twg, 0, wg, (uint64_t)n_grp * out1 * rb) &&
+               ds4_gpu_tensor_write(tx0, 0, x0, (uint64_t)in_d * sizeof(float)) &&
+               ds4_gpu_tensor_write(txg, 0, xg, (uint64_t)n_grp * in_d * sizeof(float)) &&
+               ds4_gpu_tensor_write(tflag, 0, &zero_flag, sizeof(zero_flag)) &&
+               ds4_gpu_begin_commands() &&
+               ds4_gpu_core_matvec_q4_0_weights_tensor(ty0, tw0, in_d, out0, tx0) &&
+               ds4_gpu_core_matvec_q4_0_weights_tensor(ty1, tw1, in_d, out1, tx0) &&
+               ds4_gpu_core_matvec_q4_0_pair_gated_tensor(tp0, tp1, tw0, tw1, in_d, out0, out1, tx0, tflag) &&
+               ds4_gpu_core_matvec_q4_0_grouped_gated_tensor(tyg, twg, in_d, out1, n_grp, txg, tflag) &&
+               ds4_gpu_core_matvec_q4_0_swiglu_gated_tensor(tsw, tw0, tw0, in_d, out0, tx0, tflag) &&
+               ds4_gpu_end_commands() &&
+               ds4_gpu_tensor_read(ty0, 0, y0_ref, (uint64_t)out0 * sizeof(float)) &&
+               ds4_gpu_tensor_read(ty1, 0, y1_ref, (uint64_t)out1 * sizeof(float)) &&
+               ds4_gpu_tensor_read(tp0, 0, y0_pair, (uint64_t)out0 * sizeof(float)) &&
+               ds4_gpu_tensor_read(tp1, 0, y1_pair, (uint64_t)out1 * sizeof(float)) &&
+               ds4_gpu_tensor_read(tyg, 0, yg_got, (uint64_t)n_grp * out1 * sizeof(float)) &&
+               ds4_gpu_tensor_read(tsw, 0, ysw_got, (uint64_t)out0 * sizeof(float)),
+               "q4_0 odd variant dispatch");
+    require_ok(memcmp(y0_ref, y0_pair, (size_t)out0 * sizeof(float)) == 0 &&
+               memcmp(y1_ref, y1_pair, (size_t)out1 * sizeof(float)) == 0,
+               "q4_0 odd pair bit-exact");
+    for (uint32_t g = 0; g < n_grp; g++) {
+        require_ok(memcmp(y1_ref, yg_got + (size_t)g * out1, (size_t)out1 * sizeof(float)) == 0,
+                   "q4_0 odd grouped bit-exact");
+    }
+    for (uint32_t r = 0; r < out0; r++) {
+        const double v = (double)y0_ref[r];
+        const double want = (v / (1.0 + exp(-v))) * v;
+        require_ok(fabs((double)ysw_got[r] - want) <= 1e-5 * (1.0 + fabs(want)), "q4_0 odd swiglu accuracy");
+    }
+    ds4_gpu_tensor_free(tflag);
+    ds4_gpu_tensor_free(tsw);
+    ds4_gpu_tensor_free(tyg);
+    ds4_gpu_tensor_free(tp1);
+    ds4_gpu_tensor_free(tp0);
+    ds4_gpu_tensor_free(ty1);
+    ds4_gpu_tensor_free(ty0);
+    ds4_gpu_tensor_free(txg);
+    ds4_gpu_tensor_free(tx0);
+    ds4_gpu_tensor_free(twg);
+    ds4_gpu_tensor_free(tw1);
+    ds4_gpu_tensor_free(tw0);
+    free(ysw_got);
+    free(yg_got);
+    free(y1_pair);
+    free(y0_pair);
+    free(y1_ref);
+    free(y0_ref);
+    free(xg);
+    free(x0);
+    free(wg);
+    free(w1);
+    free(w0);
+    printf("q4_0 matvec: 12 shapes (1x32..154880x4096) + odd pair/grouped/swiglu match CPU reference (max_abs_err=%.2e)\n",
+           worst_err);
+}
+
 int main(void) {
     g_w_off = 0;
     g_wd_off = (uint64_t)V * (E / 32u) * 34u;
@@ -416,6 +615,7 @@ int main(void) {
     printf("held rounds: %u tokens over %u cycles; %u taken, %u dropped, %u refused; tokens, positions and every cache word equal to the serial loop\n",
            serial.n_tokens, CYCLES, overlapped.taken, overlapped.dropped, overlapped.refused);
     check_bf16_draft_head();
+    check_q4_0_matvec_accuracy();
     ds4_gpu_cleanup();
     return 0;
 }

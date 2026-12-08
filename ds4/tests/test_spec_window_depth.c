@@ -647,9 +647,13 @@ static int search_checks(void) {
     int bad = 0;
     const char *cf_env = getenv("DS4_SPEC_COST_COLD_FIX");
     const bool cold_fix = !cf_env || !cf_env[0] || strcmp(cf_env, "0") != 0;
-    bad += check(pick_after(NULL, 0u) == 1u, "the first cost search starts at depth 1");
+    const char *rf_env = getenv("DS4_SPEC_COST_RAMP_FIX");
+    const bool ramp_fix = !rf_env || !rf_env[0] || strcmp(rf_env, "0") != 0;
+    bad += check(pick_after(NULL, 0u) == (ramp_fix ? 2u : 1u),
+                 "the first cost search starts at depth 2 with ramp fix (or depth 1 when off)");
     bad += check(pick_after(one, 0u) == 2u, "depth 1 measured: the search climbs to depth 2");
-    bad += check(pick_after(two_faster, 0u) == 3u, "depth 2 faster a token than depth 1: the search climbs to 3");
+    bad += check(pick_after(two_faster, 0u) == (ramp_fix ? 4u : 3u),
+                 "depth 2 faster a token than depth 1: slope jumps to optimal 4 (or climbs to 3 when off)");
     bad += check(pick_after(two_slower, 0u) == 1u,
                  "depth 2 slower a token than depth 1: the search stops and takes depth 1, not an unmeasured 7");
     bad += check(pick_after(three_slower, 0u) == 2u, "stopped above depth 2: the best measured depth");
@@ -662,7 +666,7 @@ static int search_checks(void) {
     fake_clock_on = false;
     fprintf(stderr, "test_spec_window_depth: cost rule, dear rows, drafts never kept, the fake's clock: first verify "
             "%u rows, widest %u rows, %llu verifies\n", r.f.first_rows, r.f.max_rows, (unsigned long long)r.f.forwards);
-    bad += check(r.f.fails == 0 && r.f.first_rows == 2u && r.f.max_rows == 3u,
+    bad += check(r.f.fails == 0 && r.f.first_rows == (ramp_fix ? 3u : 2u) && r.f.max_rows == 3u,
                  "cost rule, dear rows: the search never verifies deeper than the depth past the best");
     bad += check(fabs(r.ms[1] - 2.3) < 1e-9 && fabs(r.ms[2] - 3.3) < 1e-9,
                  "the window's cost table holds the fake clock's cycle times (2.3 and 3.3 ms), not wall time");
@@ -872,11 +876,13 @@ static int hy4_slope_checks(void) {
         fake_clock = 1.0;
         rig_cycle(&g);
         fake_clock_on = false;
+        const char *rf_env = getenv("DS4_SPEC_COST_RAMP_FIX");
+        const bool ramp_fix = !rf_env || !rf_env[0] || strcmp(rf_env, "0") != 0;
         const uint32_t asked = g.f.fails == 0 && g.f.draft_calls == 1u ? g.f.asked : 0u;
         fprintf(stderr, "test_spec_window_depth: single-machine slope check (plain=19, ms[1]=40, ms[2]=47, p=0.80): "
                 "asked=%u\n", asked);
-        bad += check(asked == 3u,
-                     "single-machine unmeasured depth 3 extrapolates slope (54 ms < 62.7 ms) and drafts instead of stepping alone");
+        bad += check(asked == (ramp_fix ? 4u : 3u),
+                     "single-machine unmeasured depth extrapolates slope and drafts optimal depth instead of stepping alone");
         rig_close(&g);
     }
     enum { STREAMS = 8 };
@@ -1220,6 +1226,8 @@ static int glm53_dfly2_short_checks(void) {
     const char *names[] = {"normal 0.65", "medium 0.55", "hard 0.25"};
     const char *cf_env = getenv("DS4_SPEC_COST_COLD_FIX");
     const bool cold_fix = !cf_env || !cf_env[0] || strcmp(cf_env, "0") != 0;
+    const char *rf_env = getenv("DS4_SPEC_COST_RAMP_FIX");
+    const bool ramp_fix = !rf_env || !rf_env[0] || strcmp(rf_env, "0") != 0;
     int bad = 0;
     for (size_t ai = 0; ai < 3u; ai++) {
         phase ph = {P0 + 128u, 3, {.plain_ms = 18.5, .draft_ms = 3.4, .accept = accs[ai]}};
@@ -1243,7 +1251,7 @@ static int glm53_dfly2_short_checks(void) {
                 names[ai], against, (unsigned long long)forwards, (unsigned long long)plains, (unsigned long long)closes);
         if (ai == 0u) {
             bad += check(fails == 0 && against >= (cold_fix ? 1.175 : 1.15) &&
-                         plains <= (cold_fix ? 360u : 550u),
+                         plains <= (cold_fix ? (ramp_fix ? 460u : 360u) : 550u),
                          "GLM-5.3 DFly2 128-tok normal 0.65 beats plain cleanly");
         }
         if (ai == 1u) {
@@ -1276,7 +1284,7 @@ static int glm53_dfly2_short_checks(void) {
         const double against = tokens / spent * 18.5;
         fprintf(stderr, "test_spec_window_depth: GLM-5.3 DFly2 128-tok (burst 0.15->0.72): %.3fx plain, %llu verifies, %llu plains, %llu closes\n",
                 against, (unsigned long long)forwards, (unsigned long long)plains, (unsigned long long)closes);
-        bad += check(fails == 0 && against >= (cold_fix ? 1.265 : 1.23),
+        bad += check(fails == 0 && against >= (cold_fix ? (ramp_fix ? 1.26 : 1.265) : 1.23),
                      "GLM-5.3 DFly2 128-tok bursty start recovers cleanly");
     }
     {
@@ -1372,6 +1380,186 @@ static int pos_jump_checks(void) {
     return bad;
 }
 
+static int ramp_fix_checks(void) {
+    int bad = 0;
+    const char *orig_env = getenv("DS4_SPEC_COST_RAMP_FIX");
+    char saved_env[64] = {0};
+    const bool had_env = orig_env != NULL;
+    if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
+
+    const char *cf_env = getenv("DS4_SPEC_COST_COLD_FIX");
+    const bool cold_fix = !cf_env || !cf_env[0] || strcmp(cf_env, "0") != 0;
+    setenv("DS4_SPEC_COST_RAMP_FIX", "1", 1);
+    {
+        static const phase short_ok[] = {{P0 + 32u, 1, {.plain_ms = 18.5, .draft_ms = 3.4,
+                                          .verify_ms = {[2] = 23.9, [3] = 28.0, [4] = 32.3, [5] = 36.5, [6] = 40.7}}}};
+        const uint32_t jump_at = cold_fix ? 1u : 2u;
+        run_result r_most5 = run(short_ok, 1, (run_opts){.greedy = true, .steps_alone = true, .by_cost = true,
+                                                         .clock = true, .rows = 6u}, 0x4242u);
+        fake_clock_on = false;
+        bad += check(r_most5.f.fails == 0 && r_most5.f.n_asks >= 2u && r_most5.f.asks[0] == 2u &&
+                     r_most5.f.offers[0] == 2u,
+                     "ramp fix cold start probes d=2 when most >= 2");
+        bad += check(r_most5.f.n_offers > jump_at && r_most5.f.offers[jump_at] >= 4u &&
+                     fabs(r_most5.ms[2] - 31.4) < 1e-6 &&
+                     fabs(r_most5.ms[r_most5.f.offers[jump_at]] - (23.9 + 4.2 * (r_most5.f.offers[jump_at] - 1u) + 3.4)) < 0.25,
+                     "ramp fix jumps straight from d=2 to optimal d>=4 in one cycle via linear slope");
+        fprintf(stderr, "test_spec_window_depth: ramp fix=1 cold-start offers=%u -> %u -> %u\n",
+                r_most5.f.offers[0], r_most5.f.offers[1], r_most5.f.n_offers > 2u ? r_most5.f.offers[2] : 0u);
+        run_free(&r_most5);
+
+        run_result r_most2 = run(short_ok, 1, (run_opts){.greedy = true, .steps_alone = true, .by_cost = true,
+                                                         .clock = true, .rows = 3u}, 0x4242u);
+        fake_clock_on = false;
+        bad += check(r_most2.f.fails == 0 && r_most2.f.n_asks >= 1u && r_most2.f.asks[0] == 2u,
+                     "ramp fix cold start probes d=2 when most == 2");
+        run_free(&r_most2);
+
+        run_result r_most1 = run(short_ok, 1, (run_opts){.greedy = true, .steps_alone = true, .by_cost = true,
+                                                         .clock = true, .rows = 2u}, 0x4242u);
+        fake_clock_on = false;
+        bad += check(r_most1.f.fails == 0 && r_most1.f.n_asks >= 1u && r_most1.f.asks[0] == 1u &&
+                     r_most1.f.offers[0] == 1u,
+                     "ramp fix cold start probes d=1 when most == 1");
+        run_free(&r_most1);
+
+        setenv("DS4_SPEC_COST_RAMP_FIX", "0", 1);
+        run_result r_legacy = run(short_ok, 1, (run_opts){.greedy = true, .steps_alone = true, .by_cost = true,
+                                                          .clock = true, .rows = 6u}, 0x4242u);
+        fake_clock_on = false;
+        bad += check(r_legacy.f.fails == 0 && r_legacy.f.n_offers >= jump_at + 2u &&
+                     r_legacy.f.offers[0] == 1u && r_legacy.f.offers[jump_at] == 2u &&
+                     r_legacy.f.offers[jump_at + 1u] == 3u,
+                     "DS4_SPEC_COST_RAMP_FIX=0 preserves legacy d=1,2,3 1-by-1 ramp");
+        run_free(&r_legacy);
+    }
+
+    {
+        static const phase marginal_d1[] = {
+            {P0 + 128u, 1, {.plain_ms = 19.0, .draft_ms = 21.0,
+                            .verify_ms = {[2] = 22.0, [3] = 25.0, [4] = 28.0, [5] = 31.0, [6] = 34.0}}},
+        };
+        static const double d1_only[8] = {0, 43.0};
+        rig g_on, g_off;
+        alone_open(&g_on, marginal_d1, d1_only, 2u);
+        g_on.win.plain_ms = 19.0;
+        g_on.win.plain_avg = 19.0;
+        g_on.win.pass_ms = 21.0;
+        g_on.win.cycles = 2u;
+        for (uint32_t j = 0; j < DS4_SPEC_WINDOW_MAX - 1u; j++) g_on.win.p[j] = 0.75;
+
+        alone_open(&g_off, marginal_d1, d1_only, 2u);
+        g_off.win.plain_ms = 19.0;
+        g_off.win.plain_avg = 19.0;
+        g_off.win.pass_ms = 21.0;
+        g_off.win.cycles = 2u;
+        for (uint32_t j = 0; j < DS4_SPEC_WINDOW_MAX - 1u; j++) g_off.win.p[j] = 0.75;
+
+        setenv("DS4_SPEC_COST_RAMP_FIX", "1", 1);
+        fake_clock_on = true;
+        fake_clock = 1.0;
+        {
+            int accepted[DS4_SPEC_WINDOW_MAX];
+            char err[256] = {0};
+            (void)ds4_spec_window_cycle(g_on.s, &g_on.win, &g_on.ops, &g_on.f, tgt(g_on.f.pos), g_on.f.pos,
+                                        CTX, 6u, accepted, DS4_SPEC_WINDOW_MAX, err, sizeof(err));
+        }
+        setenv("DS4_SPEC_COST_RAMP_FIX", "0", 1);
+        fake_clock = 1.0;
+        {
+            int accepted[DS4_SPEC_WINDOW_MAX];
+            char err[256] = {0};
+            (void)ds4_spec_window_cycle(g_off.s, &g_off.win, &g_off.ops, &g_off.f, tgt(g_off.f.pos), g_off.f.pos,
+                                        CTX, 6u, accepted, DS4_SPEC_WINDOW_MAX, err, sizeof(err));
+        }
+        fake_clock_on = false;
+        const uint32_t asked_on = g_on.f.fails == 0 && g_on.f.draft_calls == 1u ? g_on.f.asked : 0u;
+        const uint32_t asked_off = g_off.f.fails == 0 && g_off.f.draft_calls == 1u ? g_off.f.asked : 0u;
+        fprintf(stderr, "test_spec_window_depth: marginal d=1 pays check (plain=19, base=40, ms[1]=43, p=0.75): "
+                "ramp=1 asked=%u (skipped=%llu), ramp=0 asked=%u (skipped=%llu)\n",
+                asked_on, (unsigned long long)g_on.win.skipped, asked_off, (unsigned long long)g_off.win.skipped);
+        bad += check(asked_on == 5u && g_on.win.skipped == 0u && asked_off == 0u && g_off.win.skipped == 1u,
+                     "marginal d=1 with linear slope jumps to paying d=5 instead of tripping plain steps");
+        rig_close(&g_on);
+        rig_close(&g_off);
+
+        static const double d1234[8] = {0, 43.0, 46.0, 49.0, 200.0};
+        rig p_on, p_off;
+        alone_open(&p_on, marginal_d1, d1234, 5u);
+        p_on.win.plain_ms = 19.0;
+        p_on.win.plain_avg = 19.0;
+        p_on.win.pass_ms = 21.0;
+        p_on.win.cycles = 4u;
+        p_on.win.cost_cycles = 3u;
+        for (uint32_t j = 0; j < DS4_SPEC_WINDOW_MAX - 1u; j++) p_on.win.p[j] = 0.75;
+
+        alone_open(&p_off, marginal_d1, d1234, 5u);
+        p_off.win.plain_ms = 19.0;
+        p_off.win.plain_avg = 19.0;
+        p_off.win.pass_ms = 21.0;
+        p_off.win.cycles = 4u;
+        p_off.win.cost_cycles = 3u;
+        for (uint32_t j = 0; j < DS4_SPEC_WINDOW_MAX - 1u; j++) p_off.win.p[j] = 0.75;
+
+        setenv("DS4_SPEC_COST_RAMP_FIX", "1", 1);
+        fake_clock_on = true;
+        fake_clock = 1.0;
+        {
+            int accepted[DS4_SPEC_WINDOW_MAX];
+            char err[256] = {0};
+            (void)ds4_spec_window_cycle(p_on.s, &p_on.win, &p_on.ops, &p_on.f, tgt(p_on.f.pos), p_on.f.pos,
+                                        CTX, 6u, accepted, DS4_SPEC_WINDOW_MAX, err, sizeof(err));
+        }
+        setenv("DS4_SPEC_COST_RAMP_FIX", "0", 1);
+        fake_clock = 1.0;
+        {
+            int accepted[DS4_SPEC_WINDOW_MAX];
+            char err[256] = {0};
+            (void)ds4_spec_window_cycle(p_off.s, &p_off.win, &p_off.ops, &p_off.f, tgt(p_off.f.pos), p_off.f.pos,
+                                        CTX, 6u, accepted, DS4_SPEC_WINDOW_MAX, err, sizeof(err));
+        }
+        fake_clock_on = false;
+        bad += check(p_on.f.fails == 0 && p_on.f.draft_calls == 1u && p_on.f.asked == 3u && p_on.win.skipped == 0u &&
+                     p_off.f.fails == 0 && p_off.f.draft_calls == 0u && p_off.win.skipped == 1u,
+                     "spec_window_pays evaluates top=most and promotes losing shallower probe d=2 to paying d=3");
+        rig_close(&p_on);
+        rig_close(&p_off);
+
+        setenv("DS4_SPEC_COST_RAMP_FIX", "1", 1);
+        rig s128;
+        alone_open(&s128, marginal_d1, d1_only, 2u);
+        s128.win.plain_ms = 19.0;
+        s128.win.plain_avg = 19.0;
+        s128.win.pass_ms = 21.0;
+        s128.win.cycles = 2u;
+        for (uint32_t j = 0; j < DS4_SPEC_WINDOW_MAX - 1u; j++) s128.win.p[j] = 0.80;
+        fake_clock_on = true;
+        fake_clock = 1.0;
+        while (s128.f.pos < P0 + 128u) {
+            int accepted[DS4_SPEC_WINDOW_MAX];
+            char err[256] = {0};
+            const int n = ds4_spec_window_cycle(s128.s, &s128.win, &s128.ops, &s128.f, tgt(s128.f.pos), s128.f.pos,
+                                                CTX, 6u, accepted, DS4_SPEC_WINDOW_MAX, err, sizeof(err));
+            if (n < 1) { fail(&s128.f, "short marginal d=1 cycle failed", (uint32_t)n, s128.f.pos); break; }
+        }
+        fake_clock_on = false;
+        const double s128_spent = (fake_clock - 1.0) * 1000.0;
+        const double s128_speed = (double)(s128.f.pos - P0) / s128_spent * 19.0;
+        fprintf(stderr, "test_spec_window_depth: short 128-tok high-accept after marginal d=1: %.3fx plain, "
+                "%llu verifies, %llu plains, %llu skipped, first_offer=%u\n",
+                s128_speed, (unsigned long long)s128.f.forwards, (unsigned long long)s128.f.plains,
+                (unsigned long long)s128.win.skipped, s128.f.n_offers ? s128.f.offers[0] : 0u);
+        bad += check(s128.f.fails == 0 && s128.win.skipped == 0u && s128.f.plains == 1u &&
+                     s128.f.n_offers > 0u && s128.f.offers[0] >= 4u && s128_speed >= 1.80,
+                     "short 128-tok high-acceptance prompt after marginal d=1 does not fall back to plain steps");
+        rig_close(&s128);
+    }
+
+    if (had_env) setenv("DS4_SPEC_COST_RAMP_FIX", saved_env, 1);
+    else unsetenv("DS4_SPEC_COST_RAMP_FIX");
+    return bad;
+}
+
 static int full_depth_checks(void) {
     int bad = 0;
     const costs c = {.plain_ms = 20.0, .forward_ms = 20.0, .row_ms = 2.0, .draft_ms = 5.0, .accept = 0.50};
@@ -1409,6 +1597,7 @@ int main(void) {
     bad += measured_checks(tensor_pair, "a tensor pair's measured costs", 1.052, true, false) + cold_first_checks();
     bad += hy4_slope_checks();
     bad += glm53_dfly2_short_checks();
+    bad += ramp_fix_checks();
     bad += pos_jump_checks();
     bad += measured_checks(stages_prose, "two stages at 44.4 ms a step, 71 / 97 / 115 / 147 ms, kept 0.3", 0.995, false,
                            true);

@@ -765,6 +765,150 @@ static void selected_range_cases(void) {
     free(out);
 }
 
+static void verify_split_reduce_wide_and_quant_cases(void) {
+#ifdef __APPLE__
+    enum { D = 512, H = 64, NOPE = 192, R = 64, QD = NOPE + R, V = 256, C = 2064, MAXR = 8, MAXB = 64 };
+    const uint32_t Q8_0 = 8u, Q4_K = 12u;
+    const uint64_t q8_bytes = (uint64_t)H * V * (D / 32u) * 34u;
+    const uint64_t q4k_off = (4096u + q8_bytes + 4095u) & ~(uint64_t)4095u;
+    const uint64_t q4k_bytes = (uint64_t)H * V * (D / 256u) * 144u;
+    const uint64_t model_bytes = q4k_off + q4k_bytes;
+    unsigned char *model = mmap(NULL, model_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    check(model != MAP_FAILED, "wide split model allocation");
+    uint32_t seed = 91919u;
+#define RNDF() (seed = seed * 1664525u + 1013904223u, ((float)(seed >> 9) / 8388608.0f) - 0.5f)
+    for (uint64_t i = 0; i < (uint64_t)H * V * (D / 32u); i++) {
+        unsigned char *block = model + 4096u + i * 34u;
+        _Float16 scale = (_Float16)(0.015625f * (1 + (i % 5)));
+        memcpy(block, &scale, sizeof(scale));
+        for (int k = 0; k < 32; k++) block[2 + k] = (unsigned char)(int8_t)((int)(RNDF() * 200));
+    }
+    for (uint64_t i = 0; i < (uint64_t)H * V * (D / 256u); i++) {
+        unsigned char *block = model + q4k_off + i * 144u;
+        _Float16 d0 = (_Float16)(0.0078125f * (1 + (i % 5)));
+        _Float16 d1 = (_Float16)(0.00390625f * (1 + (i % 3)));
+        memcpy(block + 0, &d0, sizeof(d0));
+        memcpy(block + 2, &d1, sizeof(d1));
+        for (int k = 4; k < 144; k++) block[k] = (unsigned char)(seed = seed * 1664525u + 1013904223u, seed >> 24);
+    }
+    ds4_gpu_cleanup();
+    check(ds4_gpu_init(), "wide split GPU init");
+    check(ds4_gpu_set_model_map(model, model_bytes), "wide split model registration");
+
+    float *q = malloc(sizeof(float) * MAXR * H * QD);
+    float *low = malloc(sizeof(float) * MAXR * H * D);
+    float *kv = malloc(sizeof(float) * C * D);
+    float *rope = malloc(sizeof(float) * C * R);
+    uint32_t *selected = malloc(sizeof(uint32_t) * MAXR * 2048u);
+    float *rows_out = malloc(sizeof(float) * MAXR * H * V);
+    float *one_out = malloc(sizeof(float) * H * V);
+    check(q && low && kv && rope && selected && rows_out && one_out, "wide split host allocation");
+    for (uint32_t i = 0; i < MAXR * H * QD; i++) q[i] = RNDF();
+    for (uint32_t i = 0; i < MAXR * H * D; i++) low[i] = RNDF() * 0.25f;
+    for (uint32_t i = 0; i < C * D; i++) kv[i] = RNDF();
+    for (uint32_t i = 0; i < C * R; i++) rope[i] = RNDF();
+    for (uint32_t r = 0; r < MAXR; r++) {
+        for (uint32_t j = 0; j < 2048u; j++) {
+            selected[(size_t)r * 2048u + j] = (j * 5u + r * 11u) % C;
+        }
+    }
+    ds4_gpu_tensor *qg = upload(q, sizeof(float) * MAXR * H * QD);
+    ds4_gpu_tensor *lg = upload(low, sizeof(float) * MAXR * H * D);
+    ds4_gpu_tensor *kg = upload_cache(kv, C * D, true);
+    ds4_gpu_tensor *rg = upload_cache(rope, C * R, true);
+    ds4_gpu_tensor *ig = upload(selected, sizeof(uint32_t) * MAXR * 2048u);
+    ds4_gpu_tensor *og = ds4_gpu_tensor_alloc(sizeof(float) * MAXR * H * V);
+    ds4_gpu_tensor *o1 = ds4_gpu_tensor_alloc(sizeof(float) * H * V);
+    ds4_gpu_tensor *pl = ds4_gpu_tensor_alloc(sizeof(float) * MAXR * MAXB * H * D);
+    ds4_gpu_tensor *pm = ds4_gpu_tensor_alloc(sizeof(float) * MAXR * MAXB * H * 2u);
+    ds4_gpu_tensor *pl1 = ds4_gpu_tensor_alloc(sizeof(float) * MAXB * H * D);
+    ds4_gpu_tensor *pm1 = ds4_gpu_tensor_alloc(sizeof(float) * MAXB * H * 2u);
+    check(qg && lg && kg && rg && ig && og && o1 && pl && pm && pl1 && pm1, "wide split tensors");
+
+    static const uint32_t wide_blocks[] = {33u, 48u, 64u};
+    for (size_t bi = 0; bi < sizeof(wide_blocks) / sizeof(wide_blocks[0]); bi++) {
+        const uint32_t blocks = wide_blocks[bi];
+        const uint32_t n_sel = blocks * 32u;
+        for (uint32_t n = 4u; n <= 8u; n += 4u) {
+            check(ds4_gpu_tensor_fill_f32(og, NAN, (uint64_t)n * 8u * V) &&
+                  ds4_gpu_glm_attention_indexed_rows_split_tensor(
+                      og, pl, pm, qg, lg, kg, rg, model, model_bytes, 4096u, Q8_0,
+                      ig, n_sel, true, C, true, 8u, D, NOPE, R, V, 4096u,
+                      32u, blocks, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, n, n_sel) &&
+                  ds4_gpu_tensor_read(og, 0, rows_out, sizeof(float) * n * 8u * V), "wide blocks multi");
+            for (uint32_t r = 0; r < n; r++) {
+                ds4_gpu_tensor *qv = ds4_gpu_tensor_view(qg, (uint64_t)r * 8u * QD * sizeof(float), 8u * QD * sizeof(float));
+                ds4_gpu_tensor *lv = ds4_gpu_tensor_view(lg, (uint64_t)r * 8u * D * sizeof(float), 8u * D * sizeof(float));
+                ds4_gpu_tensor *iv = ds4_gpu_tensor_view(ig, (uint64_t)r * n_sel * sizeof(uint32_t), n_sel * sizeof(uint32_t));
+                check(qv && lv && iv, "wide blocks row views");
+                check(ds4_gpu_glm_attention_indexed_decode_split_group8_typed_tensor(
+                          o1, pl1, pm1, qv, lv, kg, rg, model, model_bytes, 4096u, Q8_0,
+                          iv, n_sel, true, C, true, 8u, D, NOPE, R, V, 4096u,
+                          32u, blocks, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f) &&
+                      ds4_gpu_tensor_read(o1, 0, one_out, sizeof(float) * 8u * V), "wide blocks one");
+                ds4_gpu_tensor_free(iv); ds4_gpu_tensor_free(lv); ds4_gpu_tensor_free(qv);
+                for (uint32_t i = 0; i < 8u * V; i++) {
+                    check(memcmp(&rows_out[r * 8u * V + i], &one_out[i], 4) == 0 && isfinite(one_out[i]),
+                          "wide blocks bit-exact");
+                }
+            }
+        }
+    }
+
+    static const uint32_t qtypes[2] = {Q8_0, Q4_K};
+    const uint64_t qoffs[2] = {4096u, q4k_off};
+    for (int qi = 0; qi < 2; qi++) {
+        for (uint32_t n = 1u; n <= 8u; n = (n == 1u ? 4u : n + 4u)) {
+            check(ds4_gpu_tensor_fill_f32(og, NAN, (uint64_t)n * H * V), "glm53 shape poison");
+            check(ds4_gpu_glm_attention_indexed_rows_split_tensor(
+                      og, pl, pm, qg, lg, kg, rg, model, model_bytes, qoffs[qi], qtypes[qi],
+                      ig, 2048u, true, C, true, H, D, NOPE, R, V, 4096u,
+                      128u, 16u, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, n, 2048u) &&
+                  ds4_gpu_tensor_read(og, 0, rows_out, sizeof(float) * n * H * V), "glm53 shape run");
+            for (uint32_t r = 0; r < n; r++) {
+                ds4_gpu_tensor *qv = ds4_gpu_tensor_view(qg, (uint64_t)r * H * QD * sizeof(float), H * QD * sizeof(float));
+                ds4_gpu_tensor *lv = ds4_gpu_tensor_view(lg, (uint64_t)r * H * D * sizeof(float), H * D * sizeof(float));
+                ds4_gpu_tensor *iv = ds4_gpu_tensor_view(ig, (uint64_t)r * 2048u * sizeof(uint32_t), 2048u * sizeof(uint32_t));
+                check(qv && lv && iv, "glm53 shape views");
+                check(ds4_gpu_glm_attention_indexed_decode_split_group8_typed_tensor(
+                          o1, pl1, pm1, qv, lv, kg, rg, model, model_bytes, qoffs[qi], qtypes[qi],
+                          iv, 2048u, true, C, true, H, D, NOPE, R, V, 4096u,
+                          128u, 16u, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f) &&
+                      ds4_gpu_tensor_read(o1, 0, one_out, sizeof(float) * H * V), "glm53 shape one");
+                ds4_gpu_tensor_free(iv); ds4_gpu_tensor_free(lv); ds4_gpu_tensor_free(qv);
+                for (uint32_t i = 0; i < H * V; i++) {
+                    check(memcmp(&rows_out[(size_t)r * H * V + i], &one_out[i], 4) == 0 && isfinite(one_out[i]),
+                          "glm53 shape bit-exact");
+                }
+            }
+            if (qi == 0) {
+                const int iters = 20;
+                check(ds4_gpu_synchronize(), "glm53 shape pre-sync");
+                const double t0 = seconds();
+                check(ds4_gpu_begin_commands(), "glm53 shape begin");
+                for (int it = 0; it < iters; it++) {
+                    check(ds4_gpu_glm_attention_indexed_rows_split_tensor(
+                              og, pl, pm, qg, lg, kg, rg, model, model_bytes, qoffs[qi], qtypes[qi],
+                              ig, 2048u, true, C, true, H, D, NOPE, R, V, 4096u,
+                              128u, 16u, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, n, 2048u), "glm53 shape bench");
+                }
+                check(ds4_gpu_end_commands(), "glm53 shape end");
+                const double ms = (seconds() - t0) * 1000.0 / iters;
+                printf("glm53 split reduce16 Q8_0 H=64 V=256 S=2048 n_tokens=%u: PASS, %.3f ms\n", n, ms);
+            }
+        }
+    }
+#undef RNDF
+    ds4_gpu_tensor_free(pm1); ds4_gpu_tensor_free(pl1); ds4_gpu_tensor_free(pm); ds4_gpu_tensor_free(pl);
+    ds4_gpu_tensor_free(o1); ds4_gpu_tensor_free(og); ds4_gpu_tensor_free(ig);
+    ds4_gpu_tensor_free(rg); ds4_gpu_tensor_free(kg); ds4_gpu_tensor_free(lg); ds4_gpu_tensor_free(qg);
+    free(one_out); free(rows_out); free(selected); free(rope); free(kv); free(low); free(q);
+    ds4_gpu_cleanup();
+    munmap(model, model_bytes);
+    puts("split reduce wide blocks (33..64) and Q8_0/Q4_K multi-token exactness: PASS");
+#endif
+}
+
 int main(int argc, char **argv) {
     (void)argv;
     check(argc == 1, "arguments");
@@ -784,5 +928,6 @@ int main(int argc, char **argv) {
     verify_split_rows_head_range_cases();
     value_half_cases();
     selected_range_cases();
+    verify_split_reduce_wide_and_quant_cases();
     return 0;
 }

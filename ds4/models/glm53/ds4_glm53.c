@@ -19663,6 +19663,10 @@ struct glm_dfly_state {
     double pipe_p_seen[GLM_DFLY_MAX_BLOCK];
     double pipe_p_held[GLM_DFLY_MAX_BLOCK];
     double pipe_ms[GLM_DFLY_MAX_BLOCK];
+    uint32_t last_draft_rows;
+    uint32_t adapt_hist[4];
+    uint32_t adapt_at;
+    ds4_draft_head draft_head;
     ds4_gpu_tensor *tok_ids, *chain, *emb;
     ds4_gpu_tensor *hc_cur, *hc_next, *hc_flat, *hc_mix, *hc_split_a, *hc_split_f;
     ds4_gpu_tensor *collapsed, *normed;
@@ -19672,6 +19676,7 @@ struct glm_dfly_state {
     ds4_gpu_tensor *h_rows, *h_normed, *mean_w;
     ds4_gpu_tensor *cat, *ac_gate, *ac_up, *ac_mid, *ac_mlp_out, *ac_attn_out;
     ds4_gpu_tensor *ac_block_latents, *ac_gate_logits, *ac_h_corr, *ac_logits, *ac_argmax;
+    ds4_gpu_tensor *ac_probs, *ac_stop;
 };
 
 static bool glm_dfly_enabled(void) {
@@ -19694,9 +19699,44 @@ static ds4_gpu_tensor *glm_draft_head_q4(ds4_engine *e) {
     return e->glm_draft_q4;
 }
 
-static bool glm_dfly_draft_head_q4(void) {
+static uint32_t glm_dfly_draft_head_mode(void) {
     const char *env = getenv("DS4_GLM_DFLY2_DRAFT_HEAD_Q4");
-    return !env || !env[0] || strcmp(env, "0") != 0;
+    if (!env || !env[0]) return 1u;
+    if (strcmp(env, "0") == 0) return 0u;
+    if (strcmp(env, "2") == 0) return 2u;
+    return 1u;
+}
+
+static float glm_dfly_conf_tau(void) {
+    const char *v = getenv("DS4_GLM_DFLY_CONF");
+    if (!v || !v[0]) return 0.0f;
+    const float tau = (float)atof(v);
+    return isfinite(tau) && tau > 0.0f && tau <= 1.0f ? tau : 0.0f;
+}
+
+static float glm_dfly_conf_keep_tau(float tau) {
+    const char *v = getenv("DS4_GLM_DFLY_CONF_KEEP");
+    float keep = 0.30f;
+    if (v && v[0]) {
+        const float parsed = (float)atof(v);
+        keep = isfinite(parsed) && parsed >= 0.0f ? parsed : 0.0f;
+    }
+    return keep < tau ? keep : tau;
+}
+
+static bool glm_dfly_gpu_stop_on(void) {
+    const char *v = getenv("DS4_GLM_DFLY_GPU_STOP");
+    return !v || !v[0] || strcmp(v, "0") != 0;
+}
+
+static bool glm_dfly_adapt_rows_on(void) {
+    const char *v = getenv("DS4_GLM_DFLY_ADAPT_ROWS");
+    return !v || !v[0] || strcmp(v, "0") != 0;
+}
+
+static bool glm_dfly_full_depth_on(void) {
+    const char *v = getenv("DS4_GLM_DFLY_FULL_DEPTH");
+    return v && v[0] && strcmp(v, "0") != 0;
 }
 
 static bool glm_dfly_split_attn(void) {
@@ -19724,7 +19764,8 @@ static bool glm_dfly_fuse_keep(void) {
 
 static bool glm_dfly_held_on(void) {
     const char *env = getenv("DS4_GLM_DFLY2_HELD");
-    return !env || !env[0] || strcmp(env, "0") != 0;
+    if (env && env[0]) return strcmp(env, "0") != 0;
+    return glm_dfly_conf_tau() <= 0.0f;
 }
 
 static bool glm_dfly_held_wanted(const ds4_session *s) {
@@ -19989,8 +20030,10 @@ static void glm_dfly_free(ds4_glm_gpu_graph *g) {
         df->h_rows, df->h_normed, df->mean_w, df->cat,
         df->ac_gate, df->ac_up, df->ac_mid, df->ac_mlp_out, df->ac_attn_out,
         df->ac_block_latents, df->ac_gate_logits, df->ac_h_corr, df->ac_logits, df->ac_argmax,
+        df->ac_probs, df->ac_stop,
     };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) ds4_gpu_tensor_free(all[i]);
+    ds4_draft_head_free(&df->draft_head);
     free(df);
     g->dfly = NULL;
 }
@@ -20008,6 +20051,9 @@ static void glm_dfly_forget(ds4_glm_gpu_graph *g) {
     df->pipe_cost_cycles = 0;
     df->pipe_last_t = 0.0;
     memset(df->pipe_ms, 0, sizeof(df->pipe_ms));
+    df->last_draft_rows = 0;
+    memset(df->adapt_hist, 0, sizeof(df->adapt_hist));
+    df->adapt_at = 0;
 }
 
 static uint64_t glm_dfly_draft_scratch_bytes(void) {
@@ -20022,7 +20068,7 @@ static uint64_t glm_dfly_draft_scratch_bytes(void) {
     bytes += 2u * B * GLM_DFLY_EXPERTS * f + 2u * B * GLM_DFLY_EXPERT_USED * f;
     bytes += B * GLM_DFLY_EXPERT_USED * GLM_DFLY_FF_EXP * f + B * E * f + 3u * B * GLM_DFLY_FF_EXP * f;
     bytes += 2u * B * E * f + B * HC * f + 2u * E * f + 3u * GLM_DFLY_HC_FF * f + 3u * E * f;
-    bytes += B * KL * f + NH * f + V * f + (V + 4095u) / 4096u * 8u;
+    bytes += B * KL * f + NH * f + V * f + (V + 4095u) / 4096u * 16u + B * f + 4u * u;
     return bytes;
 }
 
@@ -20140,7 +20186,9 @@ static bool glm_dfly_attach(ds4_glm_gpu_graph *g, ds4_engine *e, char *err, size
         DFLY_ALLOC(df->ac_gate_logits, NH * f);
         DFLY_ALLOC(df->ac_h_corr, E * f);
         DFLY_ALLOC(df->ac_logits, V * f);
-        DFLY_ALLOC(df->ac_argmax, (uint64_t)(V + 4095u) / 4096u * 8u);
+        DFLY_ALLOC(df->ac_argmax, (uint64_t)(V + 4095u) / 4096u * 16u);
+        DFLY_ALLOC(df->ac_probs, B * f);
+        DFLY_ALLOC(df->ac_stop, 4u * u);
         if (ok) {
             float mw[GLM_DFLY_MAX_BLOCK * DS4_MAX_HC];
             for (uint64_t i = 0; i < B * HC; i++) mw[i] = 1.0f / (float)HC;
@@ -20154,7 +20202,12 @@ static bool glm_dfly_attach(ds4_glm_gpu_graph *g, ds4_engine *e, char *err, size
                              failed ? failed : "buffers", (double)failed_bytes / 1048576.0);
         return false;
     }
-    if (df->drafts && glm_dfly_draft_head_q4()) (void)glm_draft_head_q4(e);
+    if (df->drafts) {
+        const uint32_t dh_mode = glm_dfly_draft_head_mode();
+        const bool sub_ok = dh_mode == 2u && e->model.map && e->weights.output &&
+            ds4_draft_head_load(&df->draft_head, &e->model, e->weights.output, &e->vocab, NULL, "GLM-5.3 DFly2", NULL);
+        if (dh_mode != 0u && !sub_ok) (void)glm_draft_head_q4(e);
+    }
     return true;
 }
 
@@ -20425,9 +20478,20 @@ static bool glm_dfly_layer_pass(ds4_glm_gpu_graph *g, const ds4_model *dm, uint3
                     l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
                     E, FE, df->normed, n, sh_clamp) != 0;
         } else {
-            ok = glm53_graph_matmul_rows(df->sh_gate, dm, l->ffn_gate_shexp, E, FE, df->normed, n) &&
-                 glm53_graph_matmul_rows(df->sh_up, dm, l->ffn_up_shexp, E, FE, df->normed, n) &&
-                 ds4_gpu_swiglu_tensor(df->sh_mid, df->sh_gate, df->sh_up, n * FE, sh_clamp, 1.0f) != 0;
+            const ds4_gpu_matvec_join_item sh_in[2] = {
+                { df->sh_gate, l->ffn_gate_shexp->abs_offset, l->ffn_gate_shexp->type, FE, NULL },
+                { df->sh_up, l->ffn_up_shexp->abs_offset, l->ffn_up_shexp->type, FE, NULL },
+            };
+            const bool joined_sh = n == 1u
+                ? (ds4_gpu_matmul_join_decode_takes(sh_in, 2, E) &&
+                   ds4_gpu_matmul_join_decode_tensor(sh_in, 2, dm->map, dm->size, E, df->normed) != 0)
+                : (ds4_gpu_matmul_join_rows_takes(sh_in, 2, E, n) &&
+                   ds4_gpu_matmul_join_rows_tensor(sh_in, 2, dm->map, dm->size, E, df->normed, n) != 0);
+            if (!joined_sh) {
+                ok = glm53_graph_matmul_rows(df->sh_gate, dm, l->ffn_gate_shexp, E, FE, df->normed, n) &&
+                     glm53_graph_matmul_rows(df->sh_up, dm, l->ffn_up_shexp, E, FE, df->normed, n);
+            }
+            if (ok) ok = ds4_gpu_swiglu_tensor(df->sh_mid, df->sh_gate, df->sh_up, n * FE, sh_clamp, 1.0f) != 0;
         }
     }
     if (ok) ok = glm53_graph_matmul_decode_rows(df->branch_out, dm, l->ffn_down_shexp, FE, E, df->sh_mid, n);
@@ -20497,7 +20561,9 @@ static bool glm_dfly_acorr_slot0(ds4_glm_gpu_graph *g, ds4_engine *e) {
 }
 
 static bool glm_dfly_acorr_step(ds4_glm_gpu_graph *g, ds4_engine *e, uint32_t slot,
-                                uint32_t ac_picked, ds4_gpu_tensor *q4_head) {
+                                uint32_t ac_picked, const ds4_draft_head *sub_head, ds4_gpu_tensor *q4_head,
+                                bool use_conf, bool gpu_stop, float conf_tau, float keep_tau,
+                                const ds4_gpu_tensor *gate_stop) {
     const glm_dfly_weights *dw = &g_glm_dfly;
     struct glm_dfly_state *df = g->dfly;
     const ds4_model *m = &e->model, *dm = &e->mtp_model;
@@ -20513,6 +20579,9 @@ static bool glm_dfly_acorr_step(ds4_glm_gpu_graph *g, ds4_engine *e, uint32_t sl
     ds4_gpu_tensor *hi = ds4_gpu_tensor_view(df->cat, eb, eb);
     ds4_gpu_tensor *prev = ds4_gpu_tensor_view(df->chain, (uint64_t)(slot - 1u) * sizeof(int32_t), sizeof(int32_t));
     ds4_gpu_tensor *pick = ds4_gpu_tensor_view(df->chain, (uint64_t)slot * sizeof(int32_t), sizeof(int32_t));
+    ds4_gpu_tensor *prob_s = use_conf
+        ? ds4_gpu_tensor_view(df->ac_probs, (uint64_t)slot * sizeof(float), sizeof(float))
+        : NULL;
     ds4_gpu_tensor *emb1 = ds4_gpu_tensor_view(df->emb, 0, eb);
     ds4_gpu_tensor *qa1 = ds4_gpu_tensor_view(df->q_rank, 0, (uint64_t)QL * sizeof(float));
     ds4_gpu_tensor *qan1 = ds4_gpu_tensor_view(df->q_rank_norm, 0, (uint64_t)QL * sizeof(float));
@@ -20523,7 +20592,8 @@ static bool glm_dfly_acorr_step(ds4_glm_gpu_graph *g, ds4_engine *e, uint32_t sl
     ds4_gpu_tensor *kv1 = ds4_gpu_tensor_view(df->kv_raw, 0, kb);
     ds4_gpu_tensor *blks = ds4_gpu_tensor_view(df->ac_block_latents, (uint64_t)slot * kb, kb);
 
-    bool ok = hs && lo && hi && prev && pick && emb1 && qa1 && qan1 && q1 && qabs1 && ctx1 && heads1 && kv1 && blks;
+    bool ok = hs && lo && hi && prev && pick && (!use_conf || prob_s) && emb1 && qa1 && qan1 && q1 && qabs1 &&
+              ctx1 && heads1 && kv1 && blks;
     if (ok) ok = glm_dflash_embed(e, emb1, prev, 1u);
     if (ok) ok = ds4_gpu_rms_norm_weight_rows_tensor(lo, hs, dm->map, dm->size, dw->hc_hnorm->abs_offset, E, 1u, dw->rms_eps) != 0 &&
                  ds4_gpu_rms_norm_weight_rows_tensor(hi, emb1, dm->map, dm->size, dw->hc_enorm->abs_offset, E, 1u, dw->rms_eps) != 0;
@@ -20609,12 +20679,30 @@ static bool glm_dfly_acorr_step(ds4_glm_gpu_graph *g, ds4_engine *e, uint32_t sl
                  ds4_gpu_add_tensor(df->ac_h_corr, df->ac_h_corr, df->ac_attn_out, E) != 0;
         }
     }
-    if (ok) ok = (q4_head
-                  ? ds4_gpu_core_matvec_q4_0_weights_tensor(df->ac_logits, q4_head, E, DS4_N_VOCAB, df->ac_h_corr) != 0
+    if (ok) {
+        if (sub_head) {
+            ok = use_conf
+                ? ds4_draft_head_argmax_prob(sub_head, pick, prob_s, df->ac_logits, df->ac_argmax,
+                                             E, df->ac_h_corr, gate_stop)
+                : ds4_draft_head_argmax(sub_head, pick, df->ac_logits, df->ac_argmax, E, df->ac_h_corr);
+        } else {
+            ok = (q4_head
+                  ? ds4_gpu_core_matvec_q4_0_weights_gated_tensor(df->ac_logits, q4_head, E, DS4_N_VOCAB,
+                                                                  df->ac_h_corr, gate_stop) != 0
                   : glm53_graph_matmul(df->ac_logits, m, e->weights.output, E, DS4_N_VOCAB, df->ac_h_corr)) &&
-                 ds4_gpu_core_argmax_tensor(pick, df->ac_argmax, df->ac_logits, DS4_N_VOCAB) != 0;
+                 (use_conf
+                  ? (gate_stop
+                     ? ds4_gpu_core_argmax_prob_gated_tensor(pick, prob_s, df->ac_argmax, df->ac_logits,
+                                                             DS4_N_VOCAB, gate_stop) != 0
+                     : ds4_gpu_core_argmax_prob_tensor(pick, prob_s, df->ac_argmax, df->ac_logits,
+                                                       DS4_N_VOCAB) != 0)
+                  : ds4_gpu_core_argmax_tensor(pick, df->ac_argmax, df->ac_logits, DS4_N_VOCAB) != 0);
+        }
+    }
+    if (ok && gpu_stop)
+        ok = ds4_gpu_core_conf_update_tensor(df->ac_stop, prob_s, conf_tau, keep_tau) != 0;
 
-    ds4_gpu_tensor *v[] = { hs, lo, hi, prev, pick, emb1, qa1, qan1, q1, qabs1, ctx1, heads1, kv1, blks };
+    ds4_gpu_tensor *v[] = { hs, lo, hi, prev, pick, prob_s, emb1, qa1, qan1, q1, qabs1, ctx1, heads1, kv1, blks };
     for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) ds4_gpu_tensor_free(v[i]);
     return ok;
 }
@@ -20631,7 +20719,19 @@ static uint32_t glm_dfly_draft(ds4_session *s, int parent, uint32_t at, int *dra
     const char *block_env = getenv("DS4_DFLASH_BLOCK");
     if (block_env && atoi(block_env) >= 2 && (uint32_t)atoi(block_env) <= df->block)
         block = (uint32_t)atoi(block_env);
-    const uint32_t n = max + 1u < block ? max + 1u : block;
+    const float conf_tau = glm_dfly_conf_tau();
+    const float keep_tau = glm_dfly_conf_keep_tau(conf_tau);
+    const bool use_conf = conf_tau > 0.0f;
+    uint32_t want = max < block - 1u ? max : block - 1u;
+    if (use_conf && glm_dfly_adapt_rows_on() && df->last_draft_rows > 0u) {
+        uint32_t max_recent = 0u;
+        for (uint32_t i = 0; i < 4u; i++)
+            if (df->adapt_hist[i] > max_recent) max_recent = df->adapt_hist[i];
+        uint32_t cap_w = max_recent + 1u;
+        if (cap_w < 2u) cap_w = 2u;
+        if (cap_w < want) want = cap_w;
+    }
+    const uint32_t n = want + 1u;
     if (n < 2u || at == 0u || at + n > g->ctx_size || (g->compact_cache_cap != 0 && at + n > g->compact_cache_cap)) {
         (void)glm_dfly_flush_keep(g);
         return 0;
@@ -20657,7 +20757,17 @@ static uint32_t glm_dfly_draft(ds4_session *s, int parent, uint32_t at, int *dra
     int32_t ids[GLM_DFLY_MAX_BLOCK];
     ids[0] = (int32_t)parent;
     for (uint32_t i = 1; i < n; i++) ids[i] = (int32_t)g_glm_dfly.mask;
-    ds4_gpu_tensor *q4_head = glm_dfly_draft_head_q4() ? glm_draft_head_q4(e) : NULL;
+    const uint32_t dh_mode = glm_dfly_draft_head_mode();
+    const ds4_draft_head *sub_head =
+        dh_mode == 2u && e->model.map && e->weights.output &&
+        ds4_draft_head_load(&df->draft_head, &e->model, e->weights.output, &e->vocab, NULL, "GLM-5.3 DFly2", NULL)
+            ? &df->draft_head
+            : NULL;
+    ds4_gpu_tensor *q4_head = !sub_head && dh_mode != 0u ? glm_draft_head_q4(e) : NULL;
+    typedef struct { float cum; uint32_t stopped; uint32_t produced; uint32_t pad; } glm_dfly_conf_state;
+    const glm_dfly_conf_state init_stop = { 1.0f, 0u, 0u, 0u };
+    const bool gpu_stop = use_conf && glm_dfly_gpu_stop_on();
+    ds4_gpu_tensor *stop_flag = gpu_stop ? ds4_gpu_tensor_view(df->ac_stop, sizeof(float), sizeof(uint32_t)) : NULL;
 
     const bool had_keep = df->keep_pending;
     df->keep_pending = false;
@@ -20695,9 +20805,16 @@ static uint32_t glm_dfly_draft(ds4_session *s, int parent, uint32_t at, int *dra
                                     df->h_normed, df->h_rows, dm->map, dm->size,
                                     g_glm_dfly.output_norm->abs_offset, E, n, g_glm_dfly.rms_eps) != 0);
     GLM_DFLY_STEP("acorr slot0", glm_dfly_acorr_slot0(g, e));
-    for (uint32_t slot = 1u; slot < n; slot++)
-        GLM_DFLY_STEP("acorr step", glm_dfly_acorr_step(g, e, slot, ac_picked, q4_head));
+    if (gpu_stop)
+        GLM_DFLY_STEP("ac stop init", stop_flag &&
+                                      ds4_gpu_tensor_write(df->ac_stop, 0, &init_stop, sizeof(init_stop)) != 0);
+    for (uint32_t slot = 1u; slot < n; slot++) {
+        const ds4_gpu_tensor *gate_stop = gpu_stop && slot > 1u ? stop_flag : NULL;
+        GLM_DFLY_STEP("acorr step", glm_dfly_acorr_step(g, e, slot, ac_picked, sub_head, q4_head,
+                                                        use_conf, gpu_stop, conf_tau, keep_tau, gate_stop));
+    }
 #undef GLM_DFLY_STEP
+    ds4_gpu_tensor_free(stop_flag);
     const bool hold = !step && df->held_eligible && glm_dfly_held_wanted(s) &&
                       at + n <= g->ctx_size &&
                       (g->compact_cache_cap == 0 || at + n < g->compact_cache_cap);
@@ -20713,19 +20830,39 @@ static uint32_t glm_dfly_draft(ds4_session *s, int parent, uint32_t at, int *dra
     if (suspend_tp) ds4_gpu_tp_suspend_expert_sharding(0);
 #endif
     int32_t picks[GLM_DFLY_MAX_BLOCK];
-    if (!step && !ds4_gpu_tensor_read(df->chain, sizeof(int32_t), picks, (uint64_t)(n - 1u) * sizeof(picks[0])))
+    float probs[GLM_DFLY_MAX_BLOCK];
+    glm_dfly_conf_state stop_out = { 0.0f, 0u, 0u, 0u };
+    if (!step &&
+        (!ds4_gpu_tensor_read(df->chain, sizeof(int32_t), picks, (uint64_t)want * sizeof(picks[0])) ||
+         (gpu_stop && !ds4_gpu_tensor_read(df->ac_stop, 0, &stop_out, sizeof(stop_out))) ||
+         (use_conf && !gpu_stop &&
+          !ds4_gpu_tensor_read(df->ac_probs, sizeof(float), probs, (uint64_t)want * sizeof(probs[0])))))
         step = "draft read";
     if (step) {
+        if (hold) ds4_spec_held_drop(&s->spec_held);
         static bool said;
         if (!said) fprintf(stderr, "ds4: GLM-5.3 DFly2 draft failed at %s (position %u); step runs plain\n", step, at);
         said = true;
         return 0;
     }
-    for (uint32_t i = 0; i + 1u < n; i++) {
-        if (picks[i] < 0 || (uint32_t)picks[i] >= DS4_N_VOCAB) return i;
-        drafts[i] = picks[i];
+    const uint32_t limit = gpu_stop && stop_out.produced < want ? stop_out.produced : want;
+    float cum = 1.0f;
+    uint32_t produced = 0u;
+    for (uint32_t i = 0; i < limit; i++) {
+        if (picks[i] < 0 || (uint32_t)picks[i] >= DS4_N_VOCAB) break;
+        if (use_conf && !gpu_stop) {
+            cum *= probs[i];
+            if (cum >= keep_tau) drafts[produced++] = picks[i];
+            if (cum < conf_tau) break;
+        } else {
+            drafts[produced++] = picks[i];
+        }
     }
-    return n - 1u;
+    if (hold && produced != want) ds4_spec_held_drop(&s->spec_held);
+    df->last_draft_rows = 1u + produced;
+    df->adapt_hist[df->adapt_at & 3u] = produced;
+    df->adapt_at++;
+    return produced;
 }
 
 static int glm_metal_first_token_logits(
@@ -26999,13 +27136,15 @@ static int glm_dfly_window_step(ds4_session *s, const ds4_spec_sampling *sp, int
     const uint32_t block = df->block;
     uint32_t ctx_cap = g->ctx_size;
     if (g->compact_cache_cap != 0 && g->compact_cache_cap - 1u < ctx_cap) ctx_cap = g->compact_cache_cap - 1u;
+    const bool full_depth = glm_dfly_full_depth_on();
     const ds4_spec_window_ops ops = {
         .chunk = block,
         .holds = true,
-        .steps_alone = true,
-        .by_cost = true,
-        .block_drafts = true,
-        .guard = true,
+        .steps_alone = !full_depth,
+        .by_cost = !full_depth,
+        .full_depth = full_depth,
+        .block_drafts = !full_depth,
+        .guard = !full_depth,
         .ranks = e->tp.active,
         .plain = glm_dfly_window_plain,
         .forward = glm_dfly_window_forward,
@@ -27159,31 +27298,39 @@ static void glm_dfly_pipe_cost_observe(struct glm_dfly_state *df, uint32_t draft
 
 static uint32_t glm_dfly_pipe_cost_pick(struct glm_dfly_state *df, uint32_t most) {
     glm_dfly_pipe_cost_init(df);
+    if (most == 0u) return 0u;
     df->pipe_cost_cycles++;
+    const uint32_t first_d = most >= 2u ? 2u : 1u;
     double expected = 1.0, run = 1.0, below = 0.0;
     for (uint32_t d = 1u; d <= most; d++) {
-        if (!(df->pipe_ms[d] > 0.0)) return d;
         run *= df->pipe_p[d - 1u];
         expected += run;
-        if (expected / df->pipe_ms[d] < below) break;
-        below = expected / df->pipe_ms[d];
+        if (d < first_d && !(df->pipe_ms[d] > 0.0)) continue;
+        if (!(df->pipe_ms[d] > 0.0)) return d;
+        const double rate = expected / df->pipe_ms[d];
+        if (rate < below) break;
+        below = rate;
     }
     uint32_t best_d = most;
     double best = -1.0;
     expected = 1.0;
     run = 1.0;
     for (uint32_t d = 1u; d <= most; d++) {
-        if (!(df->pipe_ms[d] > 0.0)) break;
         run *= df->pipe_p[d - 1u];
         expected += run;
-        if (expected / df->pipe_ms[d] > best) {
-            best = expected / df->pipe_ms[d];
+        if (!(df->pipe_ms[d] > 0.0)) {
+            if (d < first_d) continue;
+            break;
+        }
+        const double rate = expected / df->pipe_ms[d];
+        if (rate > best) {
+            best = rate;
             best_d = d;
         }
     }
     if (best < 0.0) return most;
     if (best_d < most && df->pipe_cost_cycles % 8u == 0u) return best_d + 1u;
-    if (best_d > 1u && df->pipe_cost_cycles % 8u == 4u) return best_d - 1u;
+    if (best_d > 2u && df->pipe_cost_cycles % 8u == 4u) return best_d - 1u;
     return best_d;
 }
 

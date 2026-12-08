@@ -1046,6 +1046,51 @@ static inline float glm_quant_dot_row_tg_f32(
     return glm_q8_0_dot_row_tg_f32_fast(row, x, n_cols);
 }
 
+static inline float glm_q8_0_lane_halfblock_dot_f32(
+        float4 q0,
+        float4 q1,
+        float d,
+        float4 x0,
+        float4 x1) {
+    return (dot(q0, x0) + dot(q1, x1)) * d;
+}
+
+static inline void glm_q8_0_lane_load_halfblock(
+        device const block_q8_0 *blk,
+        uint il,
+        thread float4 &q0,
+        thread float4 &q1,
+        thread float &d) {
+    d = (float)blk->d;
+    device const char2 *qs2 = (device const char2 *)(blk->qs + (il << 3u));
+    const char2 c0 = qs2[0];
+    const char2 c1 = qs2[1];
+    const char2 c2 = qs2[2];
+    const char2 c3 = qs2[3];
+    q0 = float4((float)c0.x, (float)c0.y, (float)c1.x, (float)c1.y);
+    q1 = float4((float)c2.x, (float)c2.y, (float)c3.x, (float)c3.y);
+}
+
+static inline float glm_q8_0_dot_row_lane_f32(
+        device const char *row,
+        threadgroup const float *x,
+        uint n_cols,
+        ushort lane) {
+    const uint ix = (uint)lane >> 2u;
+    const uint il = (uint)lane & 3u;
+    const uint nb = n_cols >> 5u;
+    device const block_q8_0 *xb = (device const block_q8_0 *)row;
+    float acc = 0.0f;
+    for (uint b = ix; b < nb; b += 8u) {
+        float4 q0, q1;
+        float d;
+        glm_q8_0_lane_load_halfblock(xb + b, il, q0, q1, d);
+        threadgroup const float4 *x4 = (threadgroup const float4 *)(x + (b << 5u) + (il << 3u));
+        acc += glm_q8_0_lane_halfblock_dot_f32(q0, q1, d, x4[0], x4[1]);
+    }
+    return acc;
+}
+
 static inline float glm_q4_K_dot_row_lane_f32(
         device const char *row,
         threadgroup const float *x,
@@ -1849,6 +1894,55 @@ static inline void glm_attention_store_lora(
     for (uint j = tid; j < kv_lora_dim; j += nth) out[j] = lora_sum[j];
 }
 
+static inline float glm_split_reduce_ms_sg(
+        device const char *partial_ms,
+        uint64_t part0,
+        uint n_head,
+        uint head,
+        uint n_blocks,
+        ushort lane,
+        threadgroup float *block_scale) {
+    float m0 = -FLT_MAX / 2.0f;
+    float s0 = 0.0f;
+    if ((uint)lane < n_blocks) {
+        device const float *ms =
+            (device const float *)(partial_ms +
+                ((part0 + (uint)lane) * n_head + head) * 2u * sizeof(float));
+        s0 = ms[1];
+        m0 = s0 > 0.0f ? ms[0] : -FLT_MAX / 2.0f;
+    }
+    if (n_blocks <= 32u) {
+        const float max_m = simd_max(m0);
+        float d0 = 0.0f;
+        if ((uint)lane < n_blocks) {
+            const float e0 = s0 > 0.0f ? exp(m0 - max_m) : 0.0f;
+            block_scale[lane] = e0;
+            d0 = s0 * e0;
+        }
+        return max(simd_sum(d0), 1.0e-20f);
+    }
+    const uint b1 = (uint)lane + 32u;
+    float m1 = -FLT_MAX / 2.0f;
+    float s1 = 0.0f;
+    if (b1 < n_blocks) {
+        device const float *ms =
+            (device const float *)(partial_ms +
+                ((part0 + b1) * n_head + head) * 2u * sizeof(float));
+        s1 = ms[1];
+        m1 = s1 > 0.0f ? ms[0] : -FLT_MAX / 2.0f;
+    }
+    const float max_m = simd_max(max(m0, m1));
+    const float e0 = s0 > 0.0f ? exp(m0 - max_m) : 0.0f;
+    block_scale[lane] = e0;
+    float d1 = 0.0f;
+    if (b1 < n_blocks) {
+        const float e1 = s1 > 0.0f ? exp(m1 - max_m) : 0.0f;
+        block_scale[b1] = e1;
+        d1 = s1 * e1;
+    }
+    return max(simd_sum(s0 * e0 + d1), 1.0e-20f);
+}
+
 template<uint FIXED_BLOCKS, bool LORA_OUT>
 static __attribute__((noinline)) void kernel_glm_attention_indexed_decode_split_group8_reduce_impl(
         constant ds4_metal_args_glm_attention_indexed_decode_split & args,
@@ -1881,63 +1975,72 @@ static __attribute__((noinline)) void kernel_glm_attention_indexed_decode_split_
     threadgroup float *block_scale = scratch + 256u;
     threadgroup float *lora_sum = scratch + 320u;
 
-    float local_m = -FLT_MAX / 2.0f;
-    if (tid < n_blocks) {
-        device const float *ms =
-            (device const float *)(partial_ms +
-                ((part0 + tid) * args.n_head + head) * 2u * sizeof(float));
-        local_m = ms[1] > 0.0f ? ms[0] : -FLT_MAX / 2.0f;
-    }
-    red[tid] = local_m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint step = nth >> 1; step > 0; step >>= 1) {
-        if (tid < step) red[tid] = max(red[tid], red[tid + step]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float max_m = red[0];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float local_denom = 0.0f;
-    if (tid < n_blocks) {
-        device const float *ms =
-            (device const float *)(partial_ms +
-                ((part0 + tid) * args.n_head + head) * 2u * sizeof(float));
-        const float s = ms[1];
-        const float e = s > 0.0f ? exp(ms[0] - max_m) : 0.0f;
-        block_scale[tid] = e;
-        local_denom = s * e;
-    }
-    red[tid] = local_denom;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint step = nth >> 1; step > 0; step >>= 1) {
-        if (tid < step) red[tid] += red[tid + step];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float denom = max(red[0], 1.0e-20f);
-
-    for (uint j = tid; j < args.kv_lora_dim; j += nth) {
-        float acc = 0.0f;
-        for (uint b = 0u; b < n_blocks; b++) {
-            device const float *src =
-                (device const float *)(partial_lora +
-                    ((part0 + b) * args.n_head + head) *
-                        args.kv_lora_dim * sizeof(float));
-            acc += src[j] * block_scale[b];
-        }
-        lora_sum[j] = acc / denom;
+    if (tid < 32u) {
+        const float d = glm_split_reduce_ms_sg(
+            partial_ms, part0, args.n_head, head, n_blocks, (ushort)tid, block_scale);
+        if (tid == 0u) red[0] = d;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float denom = red[0];
+
+    constexpr uint kv_vecs = 128u;
+    const uint64_t block_stride4 = (uint64_t)args.n_head * kv_vecs;
+    device const float4 *src_base =
+        (device const float4 *)partial_lora +
+        (part0 * args.n_head + head) * kv_vecs;
     if (LORA_OUT) {
-        glm_attention_store_lora(heads, ((uint64_t)tok * args.n_head + head) * args.kv_lora_dim,
-                                 args.kv_lora_dim, lora_sum, tid, nth);
+        device float4 *out4 =
+            (device float4 *)(heads + ((uint64_t)tok * args.n_head + head) * args.kv_lora_dim * sizeof(float));
+        for (uint j4 = tid; j4 < kv_vecs; j4 += nth) {
+            float4 acc = float4(0.0f);
+            device const float4 *src = src_base + j4;
+            for (uint b = 0u; b < n_blocks; b++, src += block_stride4) {
+                acc += (*src) * block_scale[b];
+            }
+            out4[j4] = acc / denom;
+        }
         return;
     }
 
+    threadgroup float4 *lora_sum4 = (threadgroup float4 *)lora_sum;
+    for (uint j4 = tid; j4 < kv_vecs; j4 += nth) {
+        float4 acc = float4(0.0f);
+        device const float4 *src = src_base + j4;
+        for (uint b = 0u; b < n_blocks; b++, src += block_stride4) {
+            acc += (*src) * block_scale[b];
+        }
+        lora_sum4[j4] = acc / denom;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     device float *out =
         (device float *)(heads + ((uint64_t)tok * args.n_head + head) * args.value_dim * sizeof(float));
-    if (args.value_type == DS4_METAL_GGUF_Q4_K &&
+    if (args.value_type == DS4_METAL_GGUF_Q8_0) {
+        const uint vp_sg = tid >> 5u;
+        const uint vp_lane = tid & 31u;
+        const uint vp_nsg = nth >> 5u;
+        const uint ix = vp_lane >> 2u;
+        const uint il = vp_lane & 3u;
+        threadgroup const float4 *x0p = (threadgroup const float4 *)(lora_sum + (ix << 5u) + (il << 3u));
+        threadgroup const float4 *x1p = (threadgroup const float4 *)(lora_sum + ((ix + 8u) << 5u) + (il << 3u));
+        const float4 x00 = x0p[0], x01 = x0p[1];
+        const float4 x10 = x1p[0], x11 = x1p[1];
+        for (uint d = vp_sg; d < args.value_dim; d += vp_nsg) {
+            device const block_q8_0 *xb =
+                (device const block_q8_0 *)(value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes);
+            float4 q0, q1;
+            float s0, s1;
+            float part = 0.0f;
+            glm_q8_0_lane_load_halfblock(xb + ix, il, q0, q1, s0);
+            part += glm_q8_0_lane_halfblock_dot_f32(q0, q1, s0, x00, x01);
+            glm_q8_0_lane_load_halfblock(xb + (ix + 8u), il, q0, q1, s1);
+            part += glm_q8_0_lane_halfblock_dot_f32(q0, q1, s1, x10, x11);
+            const float sum = simd_sum(part);
+            if (vp_lane == 0u) {
+                out[d] = sum;
+            }
+        }
+    } else if (args.value_type == DS4_METAL_GGUF_Q4_K &&
         (args.kv_lora_dim & 255u) == 0u) {
         const uint vp_sg = tid >> 5u;
         const uint vp_lane = tid & 31u;
@@ -1960,6 +2063,172 @@ static __attribute__((noinline)) void kernel_glm_attention_indexed_decode_split_
             out[d] = glm_quant_dot_row_tg_f32(args.value_type, row, lora_sum, args.kv_lora_dim);
         }
     }
+}
+
+template<uint FIXED_BLOCKS>
+static __attribute__((noinline)) void kernel_glm_attention_indexed_decode_split_group8_reduce_mtok_impl(
+        constant ds4_metal_args_glm_attention_indexed_decode_split & args,
+        device const char *partial_lora,
+        device const char *partial_ms,
+        device const char *value_weight,
+        device char *heads,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg_u [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    const uint head = args.head_base + tgpig.x;
+    const uint n_tokens = max(args.n_tokens, 1u);
+    if (head >= args.n_head ||
+        args.n_selected == 0u ||
+        args.kv_lora_dim != 512u ||
+        args.n_blocks == 0u ||
+        args.n_blocks > 64u ||
+        n_tokens > 8u ||
+        (FIXED_BLOCKS != 0u && args.n_blocks != FIXED_BLOCKS)) {
+        return;
+    }
+
+    const uint nth = ntg_u.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint nsg = nth >> 5u;
+    threadgroup float *denom_tg = scratch;
+    threadgroup float *block_scale = scratch + 16u;
+    threadgroup float *lora_sum = scratch + 16u + n_tokens * 64u;
+
+    if (sg < n_tokens) {
+        const uint tok = sg;
+        const uint tok_blocks = FIXED_BLOCKS != 0u ? FIXED_BLOCKS :
+            (args.row_selected_step != 0u && args.block_rows != 0u ?
+                (args.n_selected + tok * args.row_selected_step + args.block_rows - 1u) / args.block_rows :
+                args.n_blocks);
+        if (tok_blocks > 0u && tok_blocks <= 64u) {
+            const float d = glm_split_reduce_ms_sg(
+                partial_ms, (uint64_t)tok * args.n_blocks, args.n_head, head,
+                tok_blocks, (ushort)lane, block_scale + tok * 64u);
+            if (lane == 0u) denom_tg[tok] = d;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr uint kv_vecs = 128u;
+    const uint64_t block_stride4 = (uint64_t)args.n_head * kv_vecs;
+    const uint total_vecs = n_tokens * kv_vecs;
+    threadgroup float4 *lora_sum4 = (threadgroup float4 *)lora_sum;
+    for (uint idx = tid; idx < total_vecs; idx += nth) {
+        const uint tok = idx >> 7u;
+        const uint j4 = idx & 127u;
+        const uint tok_blocks = FIXED_BLOCKS != 0u ? FIXED_BLOCKS :
+            (args.row_selected_step != 0u && args.block_rows != 0u ?
+                (args.n_selected + tok * args.row_selected_step + args.block_rows - 1u) / args.block_rows :
+                args.n_blocks);
+        const uint64_t part0 = (uint64_t)tok * args.n_blocks;
+        device const float4 *src =
+            (device const float4 *)partial_lora +
+            (part0 * args.n_head + head) * kv_vecs + j4;
+        threadgroup const float *bs = block_scale + tok * 64u;
+        float4 acc = float4(0.0f);
+        for (uint b = 0u; b < tok_blocks; b++, src += block_stride4) {
+            acc += (*src) * bs[b];
+        }
+        lora_sum4[idx] = acc / denom_tg[tok];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint64_t head_tok_stride = (uint64_t)args.n_head * args.value_dim;
+    device float *out_base = (device float *)heads + (uint64_t)head * args.value_dim;
+    if (args.value_type == DS4_METAL_GGUF_Q8_0) {
+        const uint ix = lane >> 2u;
+        const uint il = lane & 3u;
+        const uint xoff0 = (ix << 5u) + (il << 3u);
+        const uint xoff1 = ((ix + 8u) << 5u) + (il << 3u);
+        for (uint d = sg; d < args.value_dim; d += nsg) {
+            device const block_q8_0 *xb =
+                (device const block_q8_0 *)(value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes);
+            float4 qa0, qa1, qb0, qb1;
+            float s0, s1;
+            glm_q8_0_lane_load_halfblock(xb + ix, il, qa0, qa1, s0);
+            glm_q8_0_lane_load_halfblock(xb + (ix + 8u), il, qb0, qb1, s1);
+            for (uint tok = 0u; tok < n_tokens; tok++) {
+                threadgroup const float *ls = lora_sum + tok * 512u;
+                threadgroup const float4 *x0p = (threadgroup const float4 *)(ls + xoff0);
+                threadgroup const float4 *x1p = (threadgroup const float4 *)(ls + xoff1);
+                float part = 0.0f;
+                part += glm_q8_0_lane_halfblock_dot_f32(qa0, qa1, s0, x0p[0], x0p[1]);
+                part += glm_q8_0_lane_halfblock_dot_f32(qb0, qb1, s1, x1p[0], x1p[1]);
+                const float sum = simd_sum(part);
+                if (lane == 0u) {
+                    out_base[(uint64_t)tok * head_tok_stride + d] = sum;
+                }
+            }
+        }
+    } else if (args.value_type == DS4_METAL_GGUF_Q4_K) {
+        for (uint d = sg; d < args.value_dim; d += nsg) {
+            device const char *row =
+                value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes;
+            float wq[16];
+            FOR_UNROLL (uint b = 0u; b < 2u; b++) {
+                device const char *block_base = row + (uint64_t)b * 144u;
+                const float sc = (float)(*((device const half *)(block_base + 0u)));
+                const float dmin = (float)(*((device const half *)(block_base + 2u)));
+                device const uchar *scales = (device const uchar *)(block_base + 4u);
+                device const uchar *qs = (device const uchar *)(block_base + 16u);
+                FOR_UNROLL (uint g = 0u; g < 8u; g++) {
+                    const uchar2 sm = ds4_dense_q4_K_scale_min((int)g, 0, scales);
+                    const uint byte_off = (g >> 1u) * 32u + lane;
+                    const uint shift = (g & 1u) * 4u;
+                    const uint q = ((uint)qs[byte_off] >> shift) & 0x0fu;
+                    wq[(b << 3u) + g] = sc * (float)sm.x * (float)q - dmin * (float)sm.y;
+                }
+            }
+            for (uint tok = 0u; tok < n_tokens; tok++) {
+                threadgroup const float *ls = lora_sum + tok * 512u;
+                float part = 0.0f;
+                FOR_UNROLL (uint b = 0u; b < 2u; b++) {
+                    threadgroup const float *xb = ls + (b << 8u);
+                    FOR_UNROLL (uint g = 0u; g < 8u; g++) {
+                        part += wq[(b << 3u) + g] * xb[(g << 5u) + lane];
+                    }
+                }
+                const float sum = simd_sum(part);
+                if (lane == 0u) {
+                    out_base[(uint64_t)tok * head_tok_stride + d] = sum;
+                }
+            }
+        }
+    }
+}
+
+/* layer: own: GLM's absorbed MLA attention over its latent cache */
+kernel void kernel_glm_attention_indexed_decode_split_group8_reduce_mtok(
+        constant ds4_metal_args_glm_attention_indexed_decode_split & args,
+        device const char *partial_lora,
+        device const char *partial_ms,
+        device const char *value_weight,
+        device char *heads,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg_u [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    kernel_glm_attention_indexed_decode_split_group8_reduce_mtok_impl<0>(
+            args, partial_lora, partial_ms, value_weight, heads, scratch,
+            tid, ntg_u, tgpig);
+}
+
+/* layer: own: GLM's absorbed MLA attention over its latent cache */
+kernel void kernel_glm_attention_indexed_decode_split_group8_reduce16_mtok(
+        constant ds4_metal_args_glm_attention_indexed_decode_split & args,
+        device const char *partial_lora,
+        device const char *partial_ms,
+        device const char *value_weight,
+        device char *heads,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg_u [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    kernel_glm_attention_indexed_decode_split_group8_reduce_mtok_impl<16>(
+            args, partial_lora, partial_ms, value_weight, heads, scratch,
+            tid, ntg_u, tgpig);
 }
 
 kernel void kernel_glm_attention_indexed_decode_split_group8_reduce(
@@ -2420,15 +2689,29 @@ kernel void kernel_glm_attention_value_rows(
         const uint vp_sg = tid >> 5u;
         const uint vp_lane = tid & 31u;
         const uint vp_nsg = nth >> 5u;
-        for (uint d = vp_sg; d < args.value_dim; d += vp_nsg) {
-            device const char *vrow =
-                value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes;
-            const float part = glm_q4_K_dot_row_lane_f32(vrow, lora_sum,
-                                                         args.kv_lora_dim,
-                                                         (ushort)vp_lane);
-            const float sum = simd_sum(part);
-            if (vp_lane == 0u) {
-                out[d] = sum;
+        if (args.value_type == DS4_METAL_GGUF_Q8_0) {
+            for (uint d = vp_sg; d < args.value_dim; d += vp_nsg) {
+                device const char *vrow =
+                    value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes;
+                const float part = glm_q8_0_dot_row_lane_f32(vrow, lora_sum,
+                                                             args.kv_lora_dim,
+                                                             (ushort)vp_lane);
+                const float sum = simd_sum(part);
+                if (vp_lane == 0u) {
+                    out[d] = sum;
+                }
+            }
+        } else {
+            for (uint d = vp_sg; d < args.value_dim; d += vp_nsg) {
+                device const char *vrow =
+                    value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes;
+                const float part = glm_q4_K_dot_row_lane_f32(vrow, lora_sum,
+                                                             args.kv_lora_dim,
+                                                             (ushort)vp_lane);
+                const float sum = simd_sum(part);
+                if (vp_lane == 0u) {
+                    out[d] = sum;
+                }
             }
         }
     } else {

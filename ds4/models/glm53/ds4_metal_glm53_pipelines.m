@@ -23,6 +23,8 @@ static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_r
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_reduce_lora_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_reduce16_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_reduce16_lora_pipeline;
+static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_reduce_mtok_pipeline;
+static id<MTLComputePipelineState> g_glm_attention_indexed_decode_split_group8_reduce16_mtok_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_value_rows_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_batch_pipeline;
 static id<MTLComputePipelineState> g_glm_attention_indexed_batch_group2_pipeline;
@@ -113,6 +115,12 @@ static int ds4_metal_glm53_pipelines_init(id<MTLLibrary> library) {
     g_glm_attention_indexed_decode_split_group8_reduce16_lora_pipeline =
         ds4_gpu_get_pipeline("kernel_glm_attention_indexed_decode_split_group8_reduce16_lora");
 
+    g_glm_attention_indexed_decode_split_group8_reduce_mtok_pipeline =
+        ds4_gpu_get_pipeline("kernel_glm_attention_indexed_decode_split_group8_reduce_mtok");
+
+    g_glm_attention_indexed_decode_split_group8_reduce16_mtok_pipeline =
+        ds4_gpu_get_pipeline("kernel_glm_attention_indexed_decode_split_group8_reduce16_mtok");
+
     g_glm_attention_value_rows_pipeline =
         ds4_gpu_get_pipeline("kernel_glm_attention_value_rows");
 
@@ -172,6 +180,8 @@ static int ds4_metal_glm53_pipelines_init(id<MTLLibrary> library) {
         !g_glm_attention_indexed_decode_split_group8_reduce_lora_pipeline ||
         !g_glm_attention_indexed_decode_split_group8_reduce16_pipeline ||
         !g_glm_attention_indexed_decode_split_group8_reduce16_lora_pipeline ||
+        !g_glm_attention_indexed_decode_split_group8_reduce_mtok_pipeline ||
+        !g_glm_attention_indexed_decode_split_group8_reduce16_mtok_pipeline ||
         !g_glm_attention_value_rows_pipeline ||
         !g_glm_attention_indexed_batch_pipeline ||
         !g_glm_attention_indexed_batch_group2_pipeline ||
@@ -217,6 +227,8 @@ static void ds4_metal_glm53_pipelines_cleanup(void) {
     g_glm_attention_indexed_decode_split_group8_reduce_lora_pipeline = nil;
     g_glm_attention_indexed_decode_split_group8_reduce16_pipeline = nil;
     g_glm_attention_indexed_decode_split_group8_reduce16_lora_pipeline = nil;
+    g_glm_attention_indexed_decode_split_group8_reduce_mtok_pipeline = nil;
+    g_glm_attention_indexed_decode_split_group8_reduce16_mtok_pipeline = nil;
     g_glm_attention_value_rows_pipeline = nil;
     g_glm_attention_indexed_batch_pipeline = nil;
     g_glm_attention_indexed_batch_group2_pipeline = nil;

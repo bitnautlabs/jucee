@@ -6670,12 +6670,13 @@ static int ds4_gpu_core_matvec_q4_0_weights_impl(ds4_gpu_tensor *out, const ds4_
         mv_args.nb00 = 18;
         mv_args.nb01 = row_bytes;
         mv_args.nb02 = mv_args.nb03 = row_bytes * out_dim;
-        ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
-        mv_args.nr0 = mv_dispatch.nr0;
+        const int16_t nr0 = 2;
+        const int16_t nsg = 2;
+        mv_args.nr0 = nr0;
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
-            stop_flag ? "kernel_core_mv_q4_0_f32_gated" : "kernel_core_mv_q4_0_f32", mv_dispatch.nsg);
+            stop_flag ? "kernel_core_mv_q4_0_f32_gated" : "kernel_core_mv_q4_0_f32", nsg);
         if (!pipeline) return 0;
+        const NSUInteger rows_per_tg = (NSUInteger)nsg * (NSUInteger)nr0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
@@ -6683,9 +6684,8 @@ static int ds4_gpu_core_matvec_q4_0_weights_impl(ds4_gpu_tensor *out, const ds4_
         [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
         [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
         if (stop_flag) [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(stop_flag) atIndex:4];
-        [enc setThreadgroupMemoryLength:mv_dispatch.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) / (NSUInteger)mv_dispatch.nr0, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_per_tg - 1u) / rows_per_tg, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Q4_0 tensor-weight matvec") ? 1 : 0;
     }
@@ -6729,12 +6729,13 @@ int ds4_gpu_core_matvec_q4_0_swiglu_gated_tensor(ds4_gpu_tensor *out, const ds4_
         mv_args.nb00 = 18;
         mv_args.nb01 = row_bytes;
         mv_args.nb02 = mv_args.nb03 = row_bytes * out_dim;
-        ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
-        mv_args.nr0 = mv_dispatch.nr0;
+        const int16_t nr0 = 2;
+        const int16_t nsg = 2;
+        mv_args.nr0 = nr0;
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
-            stop_flag ? "kernel_core_mv_q4_0_swiglu_f32_gated" : "kernel_core_mv_q4_0_swiglu_f32", mv_dispatch.nsg);
+            stop_flag ? "kernel_core_mv_q4_0_swiglu_f32_gated" : "kernel_core_mv_q4_0_swiglu_f32", nsg);
         if (!pipeline) return 0;
+        const NSUInteger rows_per_tg = (NSUInteger)nsg * (NSUInteger)nr0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
@@ -6743,9 +6744,8 @@ int ds4_gpu_core_matvec_q4_0_swiglu_gated_tensor(ds4_gpu_tensor *out, const ds4_
         [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
         [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:4];
         if (stop_flag) [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(stop_flag) atIndex:5];
-        [enc setThreadgroupMemoryLength:2u * mv_dispatch.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) / (NSUInteger)mv_dispatch.nr0, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_per_tg - 1u) / rows_per_tg, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Q4_0 swiglu matvec") ? 1 : 0;
     }
@@ -6777,20 +6777,21 @@ int ds4_gpu_core_matvec_q4_0_pair_gated_tensor(ds4_gpu_tensor *out0, ds4_gpu_ten
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
-        ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out0_dim > 65536u || out1_dim > 65536u) mv_dispatch.nsg = 8;
+        const int16_t nr0 = 2;
+        const int16_t nsg = 2;
         ds4_gpu_q8_0_matvec_args a0 = ds4_gpu_make_q8_0_mv_args(in_dim, out0_dim);
         ds4_gpu_q8_0_matvec_args a1 = ds4_gpu_make_q8_0_mv_args(in_dim, out1_dim);
         a0.nb00 = a1.nb00 = 18;
         a0.nb01 = a1.nb01 = row_bytes;
         a0.nb02 = a0.nb03 = row_bytes * out0_dim;
         a1.nb02 = a1.nb03 = row_bytes * out1_dim;
-        a0.nr0 = a1.nr0 = mv_dispatch.nr0;
+        a0.nr0 = a1.nr0 = nr0;
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
-            stop_flag ? "kernel_core_mv_q4_0_pair_f32_gated" : "kernel_core_mv_q4_0_pair_f32", mv_dispatch.nsg);
+            stop_flag ? "kernel_core_mv_q4_0_pair_f32_gated" : "kernel_core_mv_q4_0_pair_f32", nsg);
         if (!pipeline) return 0;
-        const NSUInteger g0 = ((NSUInteger)out0_dim + (NSUInteger)mv_dispatch.nr0 - 1u) / (NSUInteger)mv_dispatch.nr0;
-        const NSUInteger g1 = ((NSUInteger)out1_dim + (NSUInteger)mv_dispatch.nr0 - 1u) / (NSUInteger)mv_dispatch.nr0;
+        const NSUInteger rows_per_tg = (NSUInteger)nsg * (NSUInteger)nr0;
+        const NSUInteger g0 = ((NSUInteger)out0_dim + rows_per_tg - 1u) / rows_per_tg;
+        const NSUInteger g1 = ((NSUInteger)out1_dim + rows_per_tg - 1u) / rows_per_tg;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&a0 length:sizeof(a0) atIndex:0];
@@ -6801,9 +6802,8 @@ int ds4_gpu_core_matvec_q4_0_pair_gated_tensor(ds4_gpu_tensor *out0, ds4_gpu_ten
         [enc setBuffer:o0buf offset:ds4_gpu_tensor_offset(out0) atIndex:5];
         [enc setBuffer:o1buf offset:ds4_gpu_tensor_offset(out1) atIndex:6];
         if (stop_flag) [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(stop_flag) atIndex:7];
-        [enc setThreadgroupMemoryLength:mv_dispatch.smem atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(g0 + g1, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Q4_0 pair matvec") ? 1 : 0;
     }
@@ -6834,12 +6834,13 @@ int ds4_gpu_core_matvec_q4_0_grouped_gated_tensor(ds4_gpu_tensor *out, const ds4
         mv_args.nb00 = 18;
         mv_args.nb01 = row_bytes;
         mv_args.nb02 = mv_args.nb03 = row_bytes * out_dim;
-        ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
-        mv_args.nr0 = mv_dispatch.nr0;
+        const int16_t nr0 = 2;
+        const int16_t nsg = 2;
+        mv_args.nr0 = nr0;
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
-            stop_flag ? "kernel_core_mv_q4_0_grouped_f32_gated" : "kernel_core_mv_q4_0_grouped_f32", mv_dispatch.nsg);
+            stop_flag ? "kernel_core_mv_q4_0_grouped_f32_gated" : "kernel_core_mv_q4_0_grouped_f32", nsg);
         if (!pipeline) return 0;
+        const NSUInteger rows_per_tg = (NSUInteger)nsg * (NSUInteger)nr0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
@@ -6847,9 +6848,8 @@ int ds4_gpu_core_matvec_q4_0_grouped_gated_tensor(ds4_gpu_tensor *out, const ds4
         [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
         [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
         if (stop_flag) [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(stop_flag) atIndex:4];
-        [enc setThreadgroupMemoryLength:mv_dispatch.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) / (NSUInteger)mv_dispatch.nr0, 1, n_groups)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_per_tg - 1u) / rows_per_tg, 1, n_groups)
+             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Q4_0 grouped matvec") ? 1 : 0;
     }
