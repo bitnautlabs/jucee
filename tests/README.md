@@ -8,7 +8,6 @@ End-to-end control-plane suites (`tests/`). None of these suites load a real mod
 - **`tests/c_supervisor.sh`**: wrapper ensuring `jucee-supervisor` is rebuilt before running a standalone script so stale binaries are never tested.
 - **`tests/console_ui_test.sh` / `node tests/console_ui_test.js --fixtures`**: jsdom + live supervisor UI contract tests (`--only <suite>`, `RERUN=failed`). Keep `DS4_TEST_STEP=0.1` decoupled from `DS4_TEST_SPEED` so live progress assertions observe intermediate states.
 - **`tests/fastest_route_e2e.sh`**: multi-interface peer route-selection test (`PEER`, `FILE`).
-- **`python3 -m unittest tests/batch_tools_test.py`**: unit tests for `scripts/gate_reach.py`, `scripts/quality-gate.py`, `scripts/long-path-gate.py`, `scripts/speed-gate.py`, and `clients/jw.py`.
 - **`tests/refresh_fixtures.sh`**: regenerates console mock fixtures and `tests/*_graph_bytes.json` references.
 
 ## Test Doubles
