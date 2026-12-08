@@ -394,6 +394,12 @@ test-joyai-tokenizer: tests/test_joyai_tokenizer tests/joyai_pretokenizer_cases.
 tests/test_hy4_escape: tests/test_hy4_escape.c ds4_unity.c ds4_tool_text.h $(ENGINE_SRCS) ds4_qwen4_unicode.inc $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/test_hy4_escape.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
 
+tests/test_family_contract: tests/test_family_contract.c ds4_unity.c $(ENGINE_SRCS) $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/test_family_contract.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
+
+test-family-contract: tests/test_family_contract
+	./tests/test_family_contract
+
 .PHONY: test-hy4-escape
 test-hy4-escape: tests/test_hy4_escape tests/hy4_marker_texts.txt
 	./tests/test_hy4_escape

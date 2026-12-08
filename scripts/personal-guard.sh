@@ -4,7 +4,7 @@ set -eu
 refuse() {
     echo "personal-guard: refusing commit" >&2
     echo "  $1" >&2
-    echo "The rule is CONTRIBUTING.md: nothing personal is committed." >&2
+    echo "The rule is CONTRIBUTING.md, \"Commit nothing personal.\"" >&2
     echo "Bypass with --no-verify only when the commit message says why." >&2
     exit 1
 }

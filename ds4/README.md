@@ -103,10 +103,10 @@ This engine is the `ds4/` directory of the Jucee repository. Build it with
 `make` here (`make -C ds4` from the repository root). The [Metal guide](docs/METAL.md) covers prerequisites,
 memory sizing, and machine-specific setups.
 
-For a first run on a 96 or 128 GB machine, download DeepSeek V4 Flash Q2:
+For a first run on a 128 GB machine, download GLM-5.3 Flash Q2:
 
 ```sh
-./download_model.sh ds4f-q2
+./download_model.sh glm53-q2
 ```
 
 Downloads go in `gguf/`. Repeat the command to resume an interrupted download.
@@ -255,7 +255,7 @@ and the last turn must be `ASSISTANT:`.
 These are DwarfStar integration checks, not official leaderboard scores.
 
 ```sh
-./ds4-eval -m ds4flash.gguf --trace /tmp/ds4-eval.txt
+./ds4-eval -m ds4flash.gguf --trace <work-dir>/ds4-eval.txt
 ./ds4-eval -m ds4flash.gguf --suite hard-smoke
 ./ds4-eval -m ds4flash.gguf --suite hard --retry-incomplete
 ```

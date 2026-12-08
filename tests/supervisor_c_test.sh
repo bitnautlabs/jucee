@@ -19038,10 +19038,14 @@ code2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content
 [ "$code" = "401" ] && [ "$code2" = "401" ] && grep -q 'login_required' "$WORK/ck-out" \
   && ok "reads and chat from another address are asked for the cluster's API key" \
   || bad "reads and chat from another address are asked for the cluster's API key" "read HTTP $code, chat HTTP $code2 $(head -c 160 "$WORK/ck-out")"
-code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/index.html")
+code=$(curl -s --noproxy '*' -D "$WORK/ck-idx-head" -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/index.html")
 code2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/health")
-[ "$code" = "200" ] && [ "$code2" = "200" ] && ok "and the console's own files and the health probe answer, so the login can be shown" \
-  || bad "and the console's own files and the health probe answer, so the login can be shown" "page HTTP $code, health HTTP $code2"
+code3=$(curl -s --noproxy '*' --path-as-is -H "Authorization: Bearer $ck_api" -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/mock/../app.js")
+[ "$code" = "200" ] && [ "$code2" = "200" ] \
+  && grep -qi "^Content-Security-Policy: default-src 'self'; script-src 'self';" "$WORK/ck-idx-head" \
+  && { [ "$code3" = "400" ] || [ "$code3" = "404" ]; } \
+  && ok "and the console's own files and the health probe answer with CSP, and .. traversal is refused" \
+  || bad "and the console's own files and the health probe answer with CSP, and .. traversal is refused" "page HTTP $code, health HTTP $code2, traversal HTTP $code3, head $(tr -d '\r' < "$WORK/ck-idx-head" | grep -i content-security-policy)"
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ck_api" "http://$ck_ip:$CK_A/supervisor")
 code2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ck_key" "http://$ck_ip:$CK_A/supervisor")
 [ "$code" = "200" ] && [ "$code2" = "401" ] && ok "the API key as a bearer opens them, and the cluster key itself does not" \
@@ -21345,6 +21349,47 @@ engine_body = sections.get('An engine process', '')
 for kind in engine_kinds:
     if '`%s`' % kind not in engine_body:
         problems.append('An engine process: the document does not list the kind %s' % kind)
+move_fn = re.search(r'static bool move_allowed\(.*?\n\}\n', status, re.S).group(0)
+kind_edges = {}
+cur_kinds = []
+for line in move_fn.splitlines():
+    km = re.findall(r'case DS4_STATUS_KIND_(\w+):', line)
+    if km:
+        cur_kinds.extend(k.lower().replace('_', '-') for k in km)
+        continue
+    if cur_kinds:
+        for fm, tm in re.findall(r'from == DS4_STATUS_(\w+)\s*&&\s*to == DS4_STATUS_(\w+)', line):
+            for k in cur_kinds:
+                kind_edges.setdefault(k, set()).add((fm.lower(), tm.lower()))
+        if ';' in line:
+            cur_kinds = []
+kind_table = tables(engine_body)[1][2:]
+doc_kind_edges = {}
+for row in kind_table:
+    ks = re.findall(r'`([\w-]+)`', row[0])
+    desc = row[1]
+    edges = set()
+    for seg in re.findall(r'((?:`\w+`\s*→\s*)+`\w+`)', desc):
+        seq = re.findall(r'`(\w+)`', seg)
+        for a, b in zip(seq, seq[1:]):
+            edges.add((a, b))
+    for m_back in re.finditer(r'back to `(\w+)`', desc):
+        if '`authenticating`' in desc and '`connecting`' in desc:
+            edges.add(('authenticating', m_back.group(1)))
+            edges.add(('serving', m_back.group(1)))
+        elif '`seated`' in desc:
+            edges.add(('seated', m_back.group(1)))
+        else:
+            edges.add(('serving', m_back.group(1)))
+    for m_then in re.finditer(r'then `(\w+)`', desc):
+        edges.add(('serving', m_then.group(1)))
+    for k in ks:
+        doc_kind_edges[k] = edges
+for k in engine_kinds:
+    if doc_kind_edges.get(k) != kind_edges.get(k):
+        problems.append('An engine process (%s): doc transitions %s != code %s' % (k, sorted(doc_kind_edges.get(k, set())), sorted(kind_edges.get(k, set()))))
+if 'leader_finished' not in engine_body.split('| Kind |')[0].split('to `stopping`')[-1]:
+    problems.append('An engine process: prose must include leader_finished -> stopping')
 labels = set(re.findall(r'^\s*(\w+):', re.search(r'const RUN_STATE_LABEL = \{(.*?)\};', console, re.S).group(1), re.M))
 if labels != run_names:
     problems.append('console: RUN_STATE_LABEL labels %s, the supervisor sends %s' % (sorted(labels), sorted(run_names)))

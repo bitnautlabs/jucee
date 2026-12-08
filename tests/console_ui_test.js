@@ -5744,6 +5744,35 @@ function cssVariablesSuite() {
     && /\.model-picker-btn\s*\{[^}]*height:\s*var\(--ctl-h\)/.test(css)
     && /height:\s*var\(--ctl-h\)/.test(seg),
     (fieldRule + ' | ' + seg).slice(0, 160) || 'there is no field rule');
+  ok('reduced motion disables spin animations and touch viewports enforce 16px inputs',
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)/.test(css)
+    && /animation:\s*none/.test(css)
+    && /font-size:\s*16px\s*!important/.test(css),
+    'missing prefers-reduced-motion or 16px touch input rule');
+  const html = fs.readFileSync(path.join(DIR, 'index.html'), 'utf8');
+  const fileInputs = html.match(/<input[^>]*type=["']file["'][^>]*>/gi) || [];
+  ok('no file input exists outside the chat image attachment picker',
+    fileInputs.every((tag) => /id="chat-image-file"/.test(tag)),
+    fileInputs.join(' | '));
+  const staticVisibleText = html.replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+  ok('static console markup uses plain user language without internal engine jargon',
+    !/\b(?:wired limit|coordinator|hand-back)\b/i.test(staticVisibleText),
+    (staticVisibleText.match(/\b(?:wired limit|coordinator|hand-back)\b/gi) || []).join(', '));
+  const tablist = win.document.querySelector('.rail-group[role="tablist"]');
+  const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+  const startTab = tabs[0].dataset.tab;
+  tabs[0].click();
+  tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  const afterDown = tabs.find((b) => b.getAttribute('aria-selected') === 'true')?.dataset.tab;
+  tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+  const afterEnd = tabs.find((b) => b.getAttribute('aria-selected') === 'true')?.dataset.tab;
+  tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+  const afterHome = tabs.find((b) => b.getAttribute('aria-selected') === 'true')?.dataset.tab;
+  ok('rail tablist moves across views with ArrowDown, End, and Home',
+    afterDown === tabs[1].dataset.tab && afterEnd === tabs[tabs.length - 1].dataset.tab && afterHome === startTab,
+    [afterDown, afterEnd, afterHome].join(' -> '));
 }
 
 

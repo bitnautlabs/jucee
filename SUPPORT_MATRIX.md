@@ -45,6 +45,8 @@ its role does not list stops the load:
 | Routed experts, DeepSeek V4 and V4.1, GLM | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `tensor_expect_routed_expert` (`ds4/ds4.c`), from `weights_validate_deepseek4_layout` (both DeepSeek families) and `ds4/models/glm53/` |
 | Routed experts, Qwen3.8 | The same, and `F16`, `F32`, `Q4_0` | `tensor_expect_qwen4_expert_layout` (`ds4/ds4.c`) |
 | Routed experts, Muse Spark | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `muse_expert_types` (`ds4/models/muse/ds4_muse.c`) |
+| Routed experts, HY4-Flash | `Q4_K` + `Q6_K`/`Q4_K`, or `Q8_0` | `hy4_expect_expert_types` (`ds4/models/hy4/ds4_hy4.c`) |
+| Routed experts, Amazon Ergo | `IQ2_XXS`, `Q2_K`, `MXFP4` (`BF16` dense/output, `F32` `token_embd`) | `ergo_expert_type_ok` (`ds4/models/ergo/ds4_ergo.c`) |
 | Dense projections, DeepSeek V4 and V4.1 | `Q8_0`, `Q4_K`, `Q4_0` | `tensor_type_is_dense_quant` (`ds4/ds4.c`) |
 | Dense projections, GLM | `Q8_0`, `Q4_K`, `Q4_0`, `BF16` | `tensor_type_is_glm_dense_quant` (`ds4/ds4.c`) |
 | Dense weights, Qwen3.8 | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, `F32` | `tensor_type_is_qwen4_dense` (`ds4/ds4.c`) |
@@ -91,7 +93,8 @@ under `jucee/*`.
 | `glm53-fp8` | GLM 5.3 Flash | Native FP8 | Packaged only: **the engine does not run it yet** | 305 | | |
 | `qwen38-q2` | Qwen3.8 Flash Next | `IQ2_XXS` · `Q2_K` (640 inputs padded to 768), imatrix | Higher-precision dense/control; MTP; BF16 n-grams on disk | 137.10 | | 41.73 |
 | `qwen38-q4k` | Qwen3.8 Flash Next | `Q4_K` · `MXFP4`, imatrix | MTP; BF16 n-grams on disk | 165.11 | 165.11 | 69.74 |
-| `muse-spark-iq2xxs` | Muse Spark Open (816B, 42B active) | `IQ2_XXS` gate/up and down, Unsloth imatrix | `Q8_0` attention gate, K, V and latent projections; `Q6_K` Q, output and head; `Q4_K` embedding; six shards joined into one file by the downloader. Runs on one machine (a 256 GB Mac), as a pipeline and as a tensor world (§3.2) | 210.06 | | 210.06 |
+| `muse-spark-iq2xxs` | Muse Spark Open (816B, 42B active) | `IQ2_XXS` gate/up and down, Unsloth imatrix | `Q8_0` attention gate, K, V and latent projections; `Q6_K` Q, output and head; `Q4_K` embedding; six shards joined into one file by the downloader. Runs on one machine (a 256 GB Mac), as a pipeline and as a tensor world (§3.2) | 210.08 | | 210.08 |
+| `muse-spark-q8-split` | Muse Spark Open (816B, 42B active) | `Q8_0` as published by `ggml-org` | Ten shards kept as a split folder with `imatrix_unsloth.gguf` (0.74 GiB) beside them; source archive for quantization/multi-Mac runs | 814 | | 814 |
 | `hy4-flash-q4km` | HY4-Flash (219B, 11.6B active) | `Q4_K` gate/up · `Q6_K` down on 19 layers, `Q4_K` on 22, AngelSlim's Q4_K_M | `Q8_0` attention, shared expert, latent projections and embedding; `BF16` output head and the drafter's source layer; F32 router and control; the Engram tables (59.01) read off the disk; two shards joined into one file by the downloader. Runs on one machine when its memory budget covers the weights and caches, as a pipeline and with tensor parallelism (§3.2). | 157 | 156.79 | 97.78 |
 | `hy4-flash-q8` | HY4-Flash (219B, 11.6B active) | `Q8_0` | `Q8_0` attention, shared expert, latent projections and embedding; `BF16` output head and the drafter's source layer; F32 router and control; the Engram tables (59.01) read off the disk; two shards joined into one file by the downloader from `jucee/Hy4-flash-GGUF`. Fits one 256 GB Mac resident or two 128 GB Macs as a pipeline or tensor world (§3.2). | 213.1 | 213.14 | 154.13 |
 | `ergo-q2` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · `Q2_K` down | `BF16` attention, shared expert, dense leading layers and output head; `F32` token embeddings (8.00) read off the disk; downloaded from `jucee/Amazon-Ergo-GGUF`. Fits one 512 GB Mac resident, across Macs as a tensor world or pipeline, or on 64 GB+ Macs with SSD streaming (§3.2). | 342.83 | 342.83 | 334.83 |
@@ -158,7 +161,7 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | GLM 5.3 (a fast follow: not offered in the app this release) | `glm-dsa` | IQ2_XXS/Q2_K, Q2_K-Q4_K mix | 197 | 257 | No | Built-in MTP, DFlash 2 (2.50) |
 | GLM 5.3 Flash | `glm5-next` | Q2, Q4 (`Q8_0` attention), FP8 (not runnable) | 90 | 173.23 | Yes, separate encoder | Built-in MTP, DFly2 (5.47) |
 | Qwen3.8 Flash Next | `qwen4exp` | Q2, Q4 | 137.10 (41.73 resident) | 165.11 (69.74 resident) | Yes, separate encoder | Built-in MTP |
-| Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS (downloaded and joined) | 210.06 | 210.06 | Yes, separate encoder (Unsloth's `mmproj-Q8_0.gguf`; not in the app's Downloads in v0.1.0) | DFlash 2 (4.43) |
+| Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS, Q8_0 (10-shard split) | 210.08 | 814 | Engine supports separate encoder (`mmproj-Q8_0.gguf`; not in Downloads) | DFlash 2 (4.43) |
 | HY4-Flash (219B, 11.6B active) | `hy_v4_flash` | Q4_K_M, Q8_0 | 157 (97.78 resident) | 213.14 (154.13 resident) | Yes, separate encoder | DFly2 (0.84) |
 | Amazon Ergo (1.1T, 55B active) | `ergo` | IQ2_XXS/Q2_K, MXFP4 | 342.83 (334.83 resident) | 583.00 (575.00 resident) | No | DSpark (`ergo-dspark`, 3.32) |
 
@@ -219,7 +222,7 @@ says so. The app gives each Thunderbolt port its own address itself
 | GLM 5.3 | Yes | Two Macs: the `IQ2_XXS`, `Q2_K` and `Q4_K` layouts are accepted, given the memory | Yes; DFlash 2 drafts across stages | No |
 | GLM 5.3 Flash | Yes | Two or more Macs; DFly2 (or built-in MTP fallback): the leader drafts the block and every rank verifies it | Yes; DFly2 (or built-in MTP fallback) drafts across stages | Yes |
 | Qwen3.8 Flash Next | No | Two or more Macs; MTP split across the ranks, the image input and steering on every rank; batched sessions run the native batch, each layer's FFN gate carrying every session's row | Yes; MTP drafts on the head stage and every stage verifies; the image input rides on the coordinator, the stage from layer 0 | Yes |
-| Muse Spark Open | Yes | Two or more Macs: whole experts a rank by the planner's shares, one FFN gate a layer; attention, the router and the head whole on every rank; DFlash 2: the leader drafts the block and every rank verifies it | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DFlash 2 drafts across stages | No |
+| Muse Spark Open | Yes | Two or more Macs: whole experts a rank by the planner's shares, one FFN gate a layer; attention, the router and the head whole on every rank; DFlash 2: the leader drafts the block and every rank verifies it | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DFlash 2 drafts across stages | Engine only (not in Downloads) |
 | HY4-Flash | Yes | Two or more Macs: by default the leader runs the whole graph and every other rank serves its share of the routed experts; with the attention split every rank runs the whole graph; DFly2 and the image input on every rank | Yes; DFly2 drafts across stages; the image input rides on the stage from layer 0 | Yes |
 | Amazon Ergo | Yes | Two or more Macs: asymmetric expert, KV-head, FFN, and vocab splits; DSpark drafts on the leader and every rank verifies through armed RDMA verify windows | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DSpark drafts across stages | No |
 

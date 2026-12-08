@@ -166,3 +166,4 @@ __pycache__/
 /tests/test_qwen4_prefill
 /tests/test_tp_mtl_reg
 /tests/test_hy4_batch
+/tests/test_family_contract

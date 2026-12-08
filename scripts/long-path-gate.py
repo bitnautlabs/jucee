@@ -72,7 +72,7 @@ launches a model:
       is made once, from its greedy answer, and kept). Run it when a landing
       moves one machine's numbers. The first score is the model's anchor and
       is never replaced; a later one is stored as the previous score and
-      refused more than 25% from the anchor, a broken path (CONTRIBUTING.md, "The
+      refused more than 25% from the anchor, a broken path (CONTRIBUTING.md, "Kernel
       quality budget").
   long-path-gate.py pair-only MODEL... --leader HOST   a model no machine
       holds alone (DeepSeek V4.1 MXFP4, 278 GiB) has no score to compare, so

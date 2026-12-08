@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install console test dependencies
+        run: cd tests && npm ci
+
+      - name: Repo lints and guards
+        run: make lint
+
+      - name: Supervisor E2E suite
+        run: make -C supervisor test
+
+      - name: Launcher contract tests
+        run: make -C launcher test
+
+      - name: Console fixture suite
+        run: node tests/console_ui_test.js --fixtures
+
+      - name: Engine family contract test
+        run: make -C ds4 test-family-contract
