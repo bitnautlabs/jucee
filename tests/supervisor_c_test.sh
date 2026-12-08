@@ -19241,6 +19241,41 @@ fp_b_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_B/supervisor")
   && ok "probing a keyed peer with an unroutable foreign-subnet secondary IP does not set localNetworkBlocked" \
   || bad "probing a keyed peer with an unroutable foreign-subnet secondary IP does not set localNetworkBlocked" \
          "$(printf '%s' "$fp_b_sup" | head -c 240)"
+FP_C=$((PORT + 122))
+mkdir -p "$WORK/fp-c" "$WORK/fp-c-home/.jucee"
+: > "$WORK/fp-c/models.ini"
+cat > "$WORK/fp-c/nodes.json" <<EOF
+[
+  {"nodeId": "dead000000000001", "name": "Offline Peer", "host": "198.51.100.1",
+   "port": $((PORT + 123)), "model": "", "seenAt": 0, "addresses": ["198.51.100.1"]},
+  {"nodeId": "live000000000001", "name": "Live Peer", "host": "127.0.0.1",
+   "port": $FP_B, "model": "", "seenAt": 0, "addresses": ["127.0.0.1"]}
+]
+EOF
+HOME="$WORK/fp-c-home" "$BIN" --port "$FP_C" --host 127.0.0.1 --allow-control --no-advertise \
+  --service "_ds4fpc$FP_C._tcp" --nodes-file "$WORK/fp-c/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --registry "$WORK/fp-c/models.ini" \
+  --log "$WORK/fp-c.log" --self "$WORK/child.sh" > "$WORK/fp-c.out" 2>&1 &
+SUP_FP_C=$!
+fp_c_flashed=""
+fp_c_settled=""
+for _ in $(seq 1 60); do
+  fp_c_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_C/supervisor" 2>/dev/null)
+  printf '%s' "$fp_c_sup" | grep -q '"localNetworkBlocked":true' && fp_c_flashed=yes
+  fp_c_peers=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_C/peers" 2>/dev/null)
+  if grep -q 'is not answering' "$WORK/fp-c.log" 2>/dev/null \
+     && printf '%s' "$fp_c_peers" | grep -q '"answered":true'; then
+    fp_c_settled=yes
+    break
+  fi
+  sleep 0.1
+done
+[ -z "$fp_c_flashed" ] && [ "$fp_c_settled" = "yes" ] \
+  && ok "an unreachable peer probed before a reachable peer on startup does not flash localNetworkBlocked" \
+  || bad "an unreachable peer probed before a reachable peer on startup does not flash localNetworkBlocked" \
+         "flashed=$fp_c_flashed settled=$fp_c_settled log=$(cat "$WORK/fp-c.log" 2>/dev/null | tr '\n' ' ' | head -c 240)"
+kill "$SUP_FP_C" 2>/dev/null
+wait "$SUP_FP_C" 2>/dev/null
 kill "$SUP_FP_A" "$SUP_FP_B" 2>/dev/null
 wait "$SUP_FP_A" "$SUP_FP_B" 2>/dev/null
 fi

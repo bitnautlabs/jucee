@@ -1699,13 +1699,6 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
             __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
             if (lan_reachable_out) *lan_reachable_out = true;
         } else if (saw_lan_blocked) {
-            bool any_answered = false;
-            pthread_mutex_lock(&g_peers_mu);
-            for (int k = 0; k < g_peer_count; k++)
-                if (g_peers[k].answered && !g_peers[k].offline) { any_answered = true; break; }
-            pthread_mutex_unlock(&g_peers_mu);
-            if (!any_answered)
-                __atomic_store_n(&g_local_net_blocked, 1, __ATOMIC_RELAXED);
             if (lan_blocked_out) *lan_blocked_out = true;
         }
         p->link_count = 0;
@@ -1829,9 +1822,25 @@ void peers_wake_probe(void) {
     pthread_mutex_unlock(&g_probe_wake_mu);
 }
 
+static int local_net_blocked_step(bool round_blocked, bool round_reachable,
+                                  double now, double *blocked_since, int *blocked_rounds) {
+    if (round_blocked && !round_reachable) {
+        if (*blocked_since == 0.0 || now < *blocked_since) *blocked_since = now;
+        (*blocked_rounds)++;
+        if (*blocked_rounds >= 3 && now - *blocked_since >= 10.0)
+            return 1;
+        return 0;
+    }
+    *blocked_since = 0.0;
+    *blocked_rounds = 0;
+    return 0;
+}
+
 void *probe_loop(void *arg) {
     (void)arg;
     int round = 0;
+    double blocked_since = 0.0;
+    int blocked_rounds = 0;
     for (;;) {
         pthread_mutex_lock(&g_probe_wake_mu);
         const unsigned long seen = g_probe_wake_seq;
@@ -1855,7 +1864,10 @@ void *probe_loop(void *arg) {
             if (count) peers_save();
             free(snap);
         }
-        if (round_reachable || !round_blocked)
+        if (local_net_blocked_step(round_blocked, round_reachable, now_sec(),
+                                   &blocked_since, &blocked_rounds))
+            __atomic_store_n(&g_local_net_blocked, 1, __ATOMIC_RELAXED);
+        else if (round_reachable || !round_blocked)
             __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
         cluster_host_refresh();
         if (++round % 12 == 0) {
@@ -1872,7 +1884,9 @@ void *probe_loop(void *arg) {
         }
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += 5;
+        const bool confirming_local_net =
+            blocked_since > 0.0 && !__atomic_load_n(&g_local_net_blocked, __ATOMIC_RELAXED);
+        until.tv_sec += confirming_local_net ? 2 : 5;
         pthread_mutex_lock(&g_probe_wake_mu);
         if (g_probe_wake_seq == seen)
             pthread_cond_timedwait(&g_probe_wake_cv, &g_probe_wake_mu, &until);
