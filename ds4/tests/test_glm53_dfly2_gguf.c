@@ -183,28 +183,33 @@ static int check_dfly_switches(void) {
     for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) unsetenv(vars[i]);
 
     int fail = 0;
-    if (glm_dfly_conf_tau() != 0.0f) { fprintf(stderr, "FAIL default conf_tau\n"); fail++; }
-    if (glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL default full_depth\n"); fail++; }
-    if (!glm_dfly_held_on()) { fprintf(stderr, "FAIL default held_on\n"); fail++; }
+    if (fabsf(glm_dfly_conf_tau() - 0.55f) > 1e-6f) { fprintf(stderr, "FAIL default conf_tau\n"); fail++; }
+    if (fabsf(glm_dfly_conf_keep_tau(0.55f) - 0.30f) > 1e-6f) { fprintf(stderr, "FAIL default keep_tau\n"); fail++; }
+    if (fabsf(glm_dfly_conf_keep_tau(0.20f) - 0.20f) > 1e-6f) { fprintf(stderr, "FAIL clamped keep_tau\n"); fail++; }
+    if (!glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL default full_depth\n"); fail++; }
+    if (glm_dfly_held_on()) { fprintf(stderr, "FAIL default conf auto-disables held\n"); fail++; }
     if (glm_dfly_draft_head_mode() != 1u) { fprintf(stderr, "FAIL default draft_head_mode\n"); fail++; }
     if (!glm_dfly_gpu_stop_on() || !glm_dfly_adapt_rows_on()) { fprintf(stderr, "FAIL default gpu_stop/adapt\n"); fail++; }
 
-    setenv("DS4_GLM_DFLY_CONF", "0.55", 1);
-    if (fabsf(glm_dfly_conf_tau() - 0.55f) > 1e-6f) { fprintf(stderr, "FAIL conf_tau=0.55\n"); fail++; }
-    if (fabsf(glm_dfly_conf_keep_tau(0.55f) - 0.30f) > 1e-6f) { fprintf(stderr, "FAIL default keep_tau\n"); fail++; }
-    if (fabsf(glm_dfly_conf_keep_tau(0.20f) - 0.20f) > 1e-6f) { fprintf(stderr, "FAIL clamped keep_tau\n"); fail++; }
-    if (glm_dfly_held_on()) { fprintf(stderr, "FAIL conf auto-disables held\n"); fail++; }
+    setenv("DS4_GLM_DFLY_CONF", "0", 1);
+    if (glm_dfly_conf_tau() != 0.0f) { fprintf(stderr, "FAIL conf_tau=0\n"); fail++; }
+    if (!glm_dfly_held_on()) { fprintf(stderr, "FAIL conf=0 restores held\n"); fail++; }
+    if (glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL conf=0 restores full_depth=0\n"); fail++; }
+    setenv("DS4_GLM_DFLY_FULL_DEPTH", "1", 1);
+    if (!glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL explicit full_depth=1 with conf=0\n"); fail++; }
+    unsetenv("DS4_GLM_DFLY_FULL_DEPTH");
+    unsetenv("DS4_GLM_DFLY_CONF");
 
     setenv("DS4_GLM_DFLY_CONF_KEEP", "0.15", 1);
     setenv("DS4_GLM_DFLY2_HELD", "1", 1);
     setenv("DS4_GLM_DFLY_GPU_STOP", "0", 1);
     setenv("DS4_GLM_DFLY_ADAPT_ROWS", "0", 1);
-    setenv("DS4_GLM_DFLY_FULL_DEPTH", "1", 1);
+    setenv("DS4_GLM_DFLY_FULL_DEPTH", "0", 1);
     setenv("DS4_GLM_DFLY2_DRAFT_HEAD_Q4", "2", 1);
     if (fabsf(glm_dfly_conf_keep_tau(0.55f) - 0.15f) > 1e-6f) { fprintf(stderr, "FAIL keep_tau=0.15\n"); fail++; }
     if (!glm_dfly_held_on()) { fprintf(stderr, "FAIL explicit held=1\n"); fail++; }
     if (glm_dfly_gpu_stop_on() || glm_dfly_adapt_rows_on()) { fprintf(stderr, "FAIL gpu_stop=0/adapt=0\n"); fail++; }
-    if (!glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL full_depth=1\n"); fail++; }
+    if (glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL explicit full_depth=0\n"); fail++; }
     if (glm_dfly_draft_head_mode() != 2u) { fprintf(stderr, "FAIL draft_head_mode=2\n"); fail++; }
 
     setenv("DS4_GLM_DFLY2_DRAFT_HEAD_Q4", "0", 1);

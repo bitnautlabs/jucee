@@ -19709,7 +19709,7 @@ static uint32_t glm_dfly_draft_head_mode(void) {
 
 static float glm_dfly_conf_tau(void) {
     const char *v = getenv("DS4_GLM_DFLY_CONF");
-    if (!v || !v[0]) return 0.0f;
+    if (!v || !v[0]) return 0.55f;
     const float tau = (float)atof(v);
     return isfinite(tau) && tau > 0.0f && tau <= 1.0f ? tau : 0.0f;
 }
@@ -19736,7 +19736,8 @@ static bool glm_dfly_adapt_rows_on(void) {
 
 static bool glm_dfly_full_depth_on(void) {
     const char *v = getenv("DS4_GLM_DFLY_FULL_DEPTH");
-    return v && v[0] && strcmp(v, "0") != 0;
+    if (v && v[0]) return strcmp(v, "0") != 0;
+    return glm_dfly_conf_tau() > 0.0f;
 }
 
 static bool glm_dfly_split_attn(void) {
