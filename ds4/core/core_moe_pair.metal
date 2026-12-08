@@ -490,6 +490,78 @@ kernel void kernel_core_moe_q2_K_addr_pair_swiglu2_f32_masked(
         tgpig, slot, token, selected_off, 0, tiisg, sgitg);
 }
 
+struct core_moe_q4_K_block_unpacked {
+    half     d0;
+    half     d1;
+    uint16_t sc16[4];
+    uint16_t q1[4];
+    uint16_t q2[4];
+};
+
+static inline void core_moe_q4_K_block_load(
+        device const block_q4_K *b,
+        short iq,
+        short ir,
+        thread core_moe_q4_K_block_unpacked &w) {
+    constexpr uint16_t kmask1 = 0x3f3f;
+    constexpr uint16_t kmask2 = 0x0f0f;
+    constexpr uint16_t kmask3 = 0xc0c0;
+    device const uint16_t *sc = (device const uint16_t *)b->scales + iq;
+    device const uint16_t *q1 = (device const uint16_t *)b->qs + 16 * iq + 4 * ir;
+    device const uint16_t *q2 = q1 + 32;
+    device const half *dh = &b->d;
+    w.d0 = dh[0];
+    w.d1 = dh[1];
+    w.sc16[0] = sc[0] & kmask1;
+    w.sc16[1] = sc[2] & kmask1;
+    w.sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+    w.sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        w.q1[i] = q1[i];
+        w.q2[i] = q2[i];
+    }
+}
+
+static inline void core_moe_q4_K_load_y(
+        device const float *yb,
+        thread float *yl,
+        thread float *yh,
+        thread float4 &sumy) {
+    sumy = {0.f, 0.f, 0.f, 0.f};
+    for (short i = 0; i < 8; ++i) {
+        yl[i + 0] = yb[i +   0]; sumy[0] += yl[i + 0];
+        yl[i + 8] = yb[i +  32]; sumy[1] += yl[i + 8];
+        yh[i + 0] = yb[i + 128]; sumy[2] += yh[i + 0];
+        yh[i + 8] = yb[i + 160]; sumy[3] += yh[i + 8];
+    }
+}
+
+static inline void core_moe_q4_K_block_accum_unpacked(
+        thread float &sum,
+        thread const core_moe_q4_K_block_unpacked &w,
+        thread const float *yl,
+        thread const float *yh,
+        float4 sumy) {
+    thread const uint8_t *sc8 = (thread const uint8_t *)w.sc16;
+    float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+    float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        acc1[0] += yl[2 * i + 0] * (w.q1[i] & 0x000F);
+        acc1[1] += yl[2 * i + 1] * (w.q1[i] & 0x0F00);
+        acc1[2] += yl[2 * i + 8] * (w.q1[i] & 0x00F0);
+        acc1[3] += yl[2 * i + 9] * (w.q1[i] & 0xF000);
+        acc2[0] += yh[2 * i + 0] * (w.q2[i] & 0x000F);
+        acc2[1] += yh[2 * i + 1] * (w.q2[i] & 0x0F00);
+        acc2[2] += yh[2 * i + 8] * (w.q2[i] & 0x00F0);
+        acc2[3] += yh[2 * i + 9] * (w.q2[i] & 0xF000);
+    }
+    sum += w.d0 * ((acc1[0] + 1.f / 256.f * acc1[1]) * sc8[0] +
+                   (acc1[2] + 1.f / 256.f * acc1[3]) * sc8[1] * 1.f / 16.f +
+                   (acc2[0] + 1.f / 256.f * acc2[1]) * sc8[4] +
+                   (acc2[2] + 1.f / 256.f * acc2[3]) * sc8[5] * 1.f / 16.f) -
+           w.d1 * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+}
+
 static inline float core_moe_q4_K_block_dot(device const block_q4_K *b, short iq, short ir,
                                             thread const float *yl, thread const float *yh, float4 sumy) {
     constexpr uint16_t kmask1 = 0x3f3f;
@@ -2412,4 +2484,108 @@ kernel void kernel_core_moe_q6_K_down_grouped_part(
             }
         }
     }
+}
+
+kernel void kernel_core_moe_q4_K_pair_swiglu1_grouped_f32(
+        constant ds4_metal_args_core_moe_pair &args,
+        device const char *gate,
+        device const char *up,
+        device const float *x,
+        device const ds4_core_moe_few_group_buf *grp_buf,
+        device const float *weights,
+        device float *mid,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const short NSG = 2;
+    const uint row0 = ((uint)tgpig.x * (uint)NSG + (uint)sgitg) * N_R0_GLM_Q4_PAIR2_K;
+    const uint u = tgpig.y;
+    if (row0 >= args.mid_dim || u >= grp_buf->n_groups) return;
+
+    device const ds4_core_moe_few_group_entry &entry = grp_buf->entries[u];
+    const int expert = entry.expert;
+    const uint count = entry.count;
+    if (expert < 0) {
+        if (tiisg == 0u) {
+            for (uint m = 0u; m < count; m++) {
+                const uint p = (uint)entry.tok_slot[m];
+                const uint tok = p / args.n_expert_used;
+                const uint slot = p - tok * args.n_expert_used;
+                const uint64_t mbase = (uint64_t)tok * args.mid_token_stride + (uint64_t)slot * args.mid_dim;
+                for (short row = 0; row < N_R0_GLM_Q4_PAIR2_K && row0 + (uint)row < args.mid_dim; row++) {
+                    mid[mbase + row0 + (uint)row] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    if (count == 1u) {
+        const uint p0 = (uint)entry.tok_slot[0];
+        const uint tok0 = p0 / args.n_expert_used;
+        const uint slot0 = p0 - tok0 * args.n_expert_used;
+        core_moe_q4_K_pair_swiglu_simd_f32_impl<N_R0_GLM_Q4_PAIR2_K>(
+            args, gate, up, x, weights, mid, scratch,
+            uint3(tgpig.x, slot0, tok0), slot0, tok0, (uint64_t)p0, expert, tiisg, sgitg);
+        return;
+    }
+
+    const short ix = tiisg / 8;
+    const short it = tiisg % 8;
+    const short iq = it / 4;
+    const short ir = it % 4;
+    const int nb = args.in_dim / QK_K;
+    const uint64_t expert_gate = (uint64_t)(uint)expert * args.gate_expert_bytes;
+    const uint64_t expert_up = (uint64_t)(uint)expert * args.up_expert_bytes;
+
+    for (uint m0 = 0u; m0 < count; m0 += 4u) {
+        const uint mc = min(4u, count - m0);
+        uint pm[4];
+        uint64_t mbase[4];
+        device const float *yb_base[4];
+        FOR_UNROLL (short m = 0; m < 4; ++m) {
+            const uint p = (uint)m < mc ? (uint)entry.tok_slot[m0 + (uint)m] : (uint)entry.tok_slot[m0];
+            const uint tok = p / args.n_expert_used;
+            const uint slot = p - tok * args.n_expert_used;
+            pm[m] = p;
+            mbase[m] = (uint64_t)tok * args.mid_token_stride + (uint64_t)slot * args.mid_dim;
+            yb_base[m] = x + (uint64_t)tok * args.in_dim + 64 * iq + 8 * ir;
+        }
+        for (short r = 0; r < N_R0_GLM_Q4_PAIR2_K && row0 + (uint)r < args.mid_dim; r++) {
+            const uint row = row0 + (uint)r;
+            device const block_q4_K *xg =
+                (device const block_q4_K *)(gate + expert_gate + (uint64_t)row * args.gate_row_bytes);
+            device const block_q4_K *xu =
+                (device const block_q4_K *)(up + expert_up + (uint64_t)row * args.up_row_bytes);
+            float g[4] = {0.f, 0.f, 0.f, 0.f};
+            float ua[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int ib = ix; ib < nb; ib += 4) {
+                core_moe_q4_K_block_unpacked wg, wu;
+                core_moe_q4_K_block_load(xg + ib, iq, ir, wg);
+                core_moe_q4_K_block_load(xu + ib, iq, ir, wu);
+                const uint64_t boff = (uint64_t)ib * QK_K;
+                FOR_UNROLL (short m = 0; m < 4; ++m) {
+                    if ((uint)m < mc) {
+                        float yl[16], yh[16];
+                        float4 sumy;
+                        core_moe_q4_K_load_y(yb_base[m] + boff, yl, yh, sumy);
+                        core_moe_q4_K_block_accum_unpacked(g[m], wg, yl, yh, sumy);
+                        core_moe_q4_K_block_accum_unpacked(ua[m], wu, yl, yh, sumy);
+                    }
+                }
+            }
+            FOR_UNROLL (short m = 0; m < 4; ++m) {
+                if ((uint)m < mc) {
+                    const float gv = simd_sum(g[m]);
+                    const float uv = simd_sum(ua[m]);
+                    if (tiisg == 0u) {
+                        mid[mbase[m] + row] =
+                            core_moe_pair_swiglu(gv, uv, args.swiglu_clamp) * weights[pm[m]];
+                    }
+                }
+            }
+        }
+    }
+    (void)scratch;
 }

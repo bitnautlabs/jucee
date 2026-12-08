@@ -11233,6 +11233,16 @@ static bool glm_graph_encode_ffn_batch(
     }
 #endif
     glm53_norm_bracket(g, g->batch_ffn_norm, n_tokens);
+    if (ok && g->dflash_verify && !g->held_encode && ds4_verify_expert_overlap_on()) {
+        const bool was_active = ds4_gpu_commands_active() != 0;
+        if (was_active && ds4_gpu_end_commands() == 0) {
+            ok = false;
+        } else {
+            ds4_verify_expert_overlap_note(
+                ds4_gpu_tensor_contents(g->batch_router_selected), n_tokens, DS4_N_EXPERT_USED, "GLM-5.3");
+            if (was_active && ds4_gpu_begin_commands() == 0) ok = false;
+        }
+    }
     if (n_tokens <= 8u && (glm_decode_ablate_mask() & DS4_GLM_ABLATE_ROUTED)) { } else
     if (ok) ok = glm_graph_routed_moe_batch_dispatch(
             g,

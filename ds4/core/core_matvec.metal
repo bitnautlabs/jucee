@@ -341,29 +341,37 @@ void kernel_mul_mv_q8_0_f32_tok_impl(
 
     const int ib0 = sgitg*NQ + ix;
 
-    constexpr short G = T == 8 ? 4 : T == 7 ? 3 : T;
-
     for (int ib = ib0; ib < nb; ib += NSG*NQ) {
-        FOR_UNROLL (short t0 = 0; t0 < T; t0 += G) {
-            float yl[G][NQ];
-            FOR_UNROLL (short u = 0; u < G; ++u) {
-                if (t0 + u < T) {
-                    device const float * yb = (device const float *) (src1 + (uint64_t)(t0 + u)*args.nb11) +
-                                              ib*QK8_0 + il*NQ;
-                    FOR_UNROLL (short i = 0; i < NQ; ++i) yl[u][i] = yb[i];
-                }
+        if constexpr (T <= 4) {
+            float yl[T][NQ];
+            FOR_UNROLL (short t = 0; t < T; ++t) {
+                device const float * yb = (device const float *) (src1 + (uint64_t)t*args.nb11) +
+                                          ib*QK8_0 + il*NQ;
+                FOR_UNROLL (short i = 0; i < NQ; ++i) yl[t][i] = yb[i];
             }
             FOR_UNROLL (short row = 0; row < NR0; row++) {
                 device const int8_t * qs = ax[row][ib].qs + il*NQ;
                 float q[NQ];
                 FOR_UNROLL (short i = 0; i < NQ; ++i) q[i] = qs[i];
                 const float d = ax[row][ib].d;
-                FOR_UNROLL (short u = 0; u < G; ++u) {
-                    if (t0 + u < T) {
-                        float sumq = 0.f;
-                        FOR_UNROLL (short i = 0; i < NQ; ++i) sumq += q[i] * yl[u][i];
-                        sumf[t0 + u][row] += sumq*d;
-                    }
+                FOR_UNROLL (short t = 0; t < T; ++t) {
+                    float sumq = 0.f;
+                    FOR_UNROLL (short i = 0; i < NQ; ++i) sumq += q[i] * yl[t][i];
+                    sumf[t][row] += sumq*d;
+                }
+            }
+        } else {
+            FOR_UNROLL (short row = 0; row < NR0; row++) {
+                device const int8_t * qs = ax[row][ib].qs + il*NQ;
+                float q[NQ];
+                FOR_UNROLL (short i = 0; i < NQ; ++i) q[i] = qs[i];
+                const float d = ax[row][ib].d;
+                FOR_UNROLL (short t = 0; t < T; ++t) {
+                    device const float * yb = (device const float *) (src1 + (uint64_t)t*args.nb11) +
+                                              ib*QK8_0 + il*NQ;
+                    float sumq = 0.f;
+                    FOR_UNROLL (short i = 0; i < NQ; ++i) sumq += q[i] * yb[i];
+                    sumf[t][row] += sumq*d;
                 }
             }
         }
@@ -911,18 +919,13 @@ void kernel_core_shared_gate_up_swiglu_q8_0_tok_impl(
     const short il = tiisg % (NW / NQ);
     const int ib0 = sgitg * NQ + ix;
 
-    constexpr short G = T >= 7 ? 1 : T >= 5 ? 2 : T;
-
     for (int ib = ib0; ib < nb; ib += NSG * NQ) {
-        FOR_UNROLL (short t0 = 0; t0 < T; t0 += G) {
-            float yl[G][NQ];
-            FOR_UNROLL (short u = 0; u < G; ++u) {
-                if (t0 + u < T) {
-                    device const float *yb = y + (uint64_t)(t0 + u) * args.ne00 + ib * QK8_0 + il * NQ;
-                    FOR_UNROLL (short i = 0; i < NQ; ++i) yl[u][i] = yb[i];
-                }
+        if constexpr (T <= 4) {
+            float yl[T][NQ];
+            FOR_UNROLL (short t = 0; t < T; ++t) {
+                device const float *yb = y + (uint64_t)t * args.ne00 + ib * QK8_0 + il * NQ;
+                FOR_UNROLL (short i = 0; i < NQ; ++i) yl[t][i] = yb[i];
             }
-
             FOR_UNROLL (short row = 0; row < NR0; ++row) {
                 device const int8_t *qg = ag[row][ib].qs + il * NQ;
                 device const int8_t *qu = au[row][ib].qs + il * NQ;
@@ -935,17 +938,41 @@ void kernel_core_shared_gate_up_swiglu_q8_0_tok_impl(
                 const float dg = ag[row][ib].d;
                 const float du = au[row][ib].d;
 
-                FOR_UNROLL (short u = 0; u < G; ++u) {
-                    if (t0 + u < T) {
-                        float sg = 0.f;
-                        float su = 0.f;
-                        FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                            sg += g8[i] * yl[u][i];
-                            su += u8[i] * yl[u][i];
-                        }
-                        sumg[t0 + u][row] += sg * dg;
-                        sumu[t0 + u][row] += su * du;
+                FOR_UNROLL (short t = 0; t < T; ++t) {
+                    float sg = 0.f;
+                    float su = 0.f;
+                    FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                        sg += g8[i] * yl[t][i];
+                        su += u8[i] * yl[t][i];
                     }
+                    sumg[t][row] += sg * dg;
+                    sumu[t][row] += su * du;
+                }
+            }
+        } else {
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                device const int8_t *qg = ag[row][ib].qs + il * NQ;
+                device const int8_t *qu = au[row][ib].qs + il * NQ;
+                float g8[NQ];
+                float u8[NQ];
+                FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                    g8[i] = qg[i];
+                    u8[i] = qu[i];
+                }
+                const float dg = ag[row][ib].d;
+                const float du = au[row][ib].d;
+
+                FOR_UNROLL (short t = 0; t < T; ++t) {
+                    device const float *yb = y + (uint64_t)t * args.ne00 + ib * QK8_0 + il * NQ;
+                    float sg = 0.f;
+                    float su = 0.f;
+                    FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                        const float yi = yb[i];
+                        sg += g8[i] * yi;
+                        su += u8[i] * yi;
+                    }
+                    sumg[t][row] += sg * dg;
+                    sumu[t][row] += su * du;
                 }
             }
         }
