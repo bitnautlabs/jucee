@@ -92,9 +92,20 @@ kill "$DECOY_PID" 2>/dev/null
     && ok "and the same build will not be tried again" \
     || bad "and the same build will not be tried again" "$(ls "$WORK" | tr '\n' ' ')"
 
+DUMMY_SLEEP="$WORK/dummy-sleep"
+cat > "$WORK/dummy-sleep.c" <<'EOF'
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    sleep(argc > 1 ? (unsigned)atoi(argv[1]) : 300);
+    return 0;
+}
+EOF
+/usr/bin/cc -O2 -o "$DUMMY_SLEEP" "$WORK/dummy-sleep.c" || { echo "could not build dummy sleep binary" >&2; exit 1; }
+
 running_app() {
     make_app "$1" "$2" "$3"
-    /bin/cp /bin/sleep "$1/Contents/MacOS/Jucee"
+    /bin/cp "$DUMMY_SLEEP" "$1/Contents/MacOS/Jucee"
     /usr/bin/codesign -f -s - "$1/Contents/MacOS/Jucee" >/dev/null 2>&1
     /usr/bin/codesign -f -s - "$1" >/dev/null 2>&1
 }

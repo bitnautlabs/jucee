@@ -165,7 +165,11 @@ if [ -d "$OLD" ]; then
             INSTALLED_REQ="anchor apple generic and certificate leaf[subject.OU] = \"$OLD_TEAM\""
         else
             INSTALLED_REQ=$(/usr/bin/codesign -dr - "$OLD" 2>&1 | /usr/bin/sed -n 's/^designated => //p' | /usr/bin/head -n 1)
-            if [ -z "$INSTALLED_REQ" ] && ! printf '%s\n' "$OLD_SIGN_INFO" | /usr/bin/grep -qx 'Signature=adhoc'; then
+            if printf '%s\n' "$OLD_SIGN_INFO" | /usr/bin/grep -qx 'Signature=adhoc'; then
+                case "$INSTALLED_REQ" in
+                    "cdhash "*) INSTALLED_REQ= ;;
+                esac
+            elif [ -z "$INSTALLED_REQ" ]; then
                 refuse "refusing the staged build: could not determine the signing requirement of the installed app"
             fi
         fi
