@@ -13,7 +13,7 @@ Packaging, launch, update, and Thunderbolt RDMA contracts shared by `launcher/` 
 
 - **Never overwrite a running bundle in place:** Overwriting `/Applications/Jucee.app` while running breaks macOS code signature validation and active memory mappings.
 - **Staging & handoff:** The supervisor stages an incoming build (archive + SHA-256 manifest, verifying cluster signature or GitHub release Developer ID + notarization; release ordering compares commit date, never string version). Tampered or unsigned bundles are refused, never re-signed.
-- **Idle-gated install:** A model loading or answering holds the install back (`installHeldBy`, `/update/hold`). Once idle, the app quits itself and a LaunchAgent (`jucee-install-update.sh`) verifies the SHA-256, backs up the previous bundle, installs the new bundle, launches it, waits for `/health`, and rolls back automatically on failure.
+- **Idle-gated install:** A model loading or answering holds the install back (`installHeldBy`, `/update/hold`). Once idle, the app quits itself and a LaunchAgent (`jucee-install-update.sh`) verifies the SHA-256, backs up the previous bundle, installs the new bundle, launches it, waits for `/health`, and rolls back automatically on failure. Relaunches start in the background (`--background`) by default, except when the update was pressed from the open Console window (signaled by a release-matched `~/.jucee/updates/Jucee.app.reopen` marker), which reopens the Console window on install, refusal, or rollback and removes the marker.
 - **Local-only developer installs:** `launcher/scripts/install-dmg.sh --local launcher/Jucee.app` strips `Contents/Resources/app/Jucee.app.zip` (`appBundle: false`) so peer Macs never pull an unshipped local build.
 
 ## Thunderbolt Setup for RDMA

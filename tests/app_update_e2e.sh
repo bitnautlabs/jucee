@@ -271,11 +271,19 @@ REL_MANIFEST="$WORK/rel-home/.jucee/updates/Jucee.app.json"
 kill "$REL" "$STRANGER" "$FEEDER" 2>/dev/null
 wait "$REL" "$STRANGER" "$FEEDER" 2>/dev/null
 REL=; STRANGER=; FEEDER=
+REL_REOPEN="$WORK/rel-home/.jucee/updates/Jucee.app.reopen"
+printf 'v9.9.9' > "$REL_REOPEN"
+printf '#!/bin/sh\nprintf "%%s %%s\\n" "$1" "$2" >> "%s"\n' "$WORK/rel-opened" > "$WORK/record-rel-open"
+chmod +x "$WORK/record-rel-open"
 HOME="$WORK/rel-home" "$INSTALLER" --manifest "$REL_MANIFEST" \
-  --install-root "$WORK/rel-install" --health-cmd true > "$WORK/rel-installer.out" 2>&1
+  --install-root "$WORK/rel-install" --health-cmd true \
+  --open-cmd "$WORK/record-rel-open" > "$WORK/rel-installer.out" 2>&1
 grep -q 'new build' "$WORK/rel-install/Jucee.app/Contents/Resources/marker.txt" 2>/dev/null \
   && ok "the installer puts the release in place, checked against that developer again" \
   || bad "the installer puts the release in place, checked against that developer again" "$(tail -n 3 "$WORK/rel-installer.out" | tr '\n' ' ')"
+grep -qx "$WORK/rel-install/Jucee.app console" "$WORK/rel-opened" 2>/dev/null && [ ! -e "$REL_REOPEN" ] \
+  && ok "a release pressed from the Console window reopens it and removes the marker" \
+  || bad "a release pressed from the Console window reopens it and removes the marker" "$(cat "$WORK/rel-opened" 2>/dev/null) | reopen=$(ls "$REL_REOPEN" 2>/dev/null || echo gone)"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = "0" ]

@@ -9,6 +9,7 @@ PID=
 PORT=0
 HEALTH_CMD=
 OPEN_CMD=
+OPEN_MODE=background
 PLIST=
 LABEL=
 LOG="$HOME/.jucee/update.log"
@@ -28,6 +29,9 @@ while [ $# -gt 0 ]; do
         *) echo "unknown argument: $1" >&2; exit 2;;
     esac
 done
+
+REOPEN=
+[ -n "$MANIFEST" ] && REOPEN="${MANIFEST%.json}.reopen"
 
 trap 'rm -f "$PLIST" 2>/dev/null; rm -rf "$WORK" 2>/dev/null' EXIT
 
@@ -58,7 +62,9 @@ fail() {
 
 open_app() {
     if [ -n "$OPEN_CMD" ]; then
-        /bin/sh -c "$OPEN_CMD \"\$1\"" sh "$1" >>"$LOG" 2>&1
+        /bin/sh -c "$OPEN_CMD \"\$1\" \"\$2\"" sh "$1" "$OPEN_MODE" >>"$LOG" 2>&1
+    elif [ "$OPEN_MODE" = console ]; then
+        /usr/bin/open -a "$1" 2>>"$LOG"
     else
         /usr/bin/open -g -a "$1" --args --background 2>>"$LOG"
     fi
@@ -76,6 +82,7 @@ start_installed() {
 
 refuse() {
     say "$1"
+    [ -n "$REOPEN" ] && /bin/rm -f "$REOPEN"
     [ -f "$MANIFEST" ] && /bin/mv "$MANIFEST" "$MANIFEST.rejected" 2>/dev/null
     start_installed
     finish
@@ -90,10 +97,17 @@ while [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; do
 done
 
 if [ ! -f "$MANIFEST" ]; then
+    [ -n "$REOPEN" ] && /bin/rm -f "$REOPEN"
     say "nothing staged; removing this agent"
     start_installed
     finish
     exit 0
+fi
+
+RELEASE=$(manifest_field "$MANIFEST" release)
+if [ -n "$RELEASE" ] && [ -n "$REOPEN" ] && [ -f "$REOPEN" ] \
+    && [ "$(/bin/cat "$REOPEN" 2>/dev/null)" = "$RELEASE" ]; then
+    OPEN_MODE=console
 fi
 
 ZIP=$(manifest_field "$MANIFEST" zip)
@@ -156,6 +170,7 @@ for pid in $(/usr/bin/pgrep -f "$OLD/Contents/MacOS/" 2>/dev/null); do
     exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     [ "$exe" = "$OLD/Contents/MacOS/$NAME" ] && fail "the app (pid $pid) is still running; leaving the update staged"
 done
+[ -n "$REOPEN" ] && /bin/rm -f "$REOPEN"
 if [ -d "$OLD" ]; then
     /bin/mv "$OLD" "$KEPT" || refuse "the installed app could not be moved aside"
 fi

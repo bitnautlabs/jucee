@@ -1261,22 +1261,45 @@ async function railSuite() {
     }
     if (!LIVE && !PLAIN && !LEGACY && !READONLY) {
       const update = $('#rail-update');
-      fixture.release = { tag: 'v1.4.0', state: 'ready',
-        notes: 'https://github.com/example/jucee/releases/tag/v1.4.0' };
-      await until(() => !update.hidden);
-      ok('a newer release, checked, is a button at the sidebar\u2019s foot that names it',
-        !update.hidden && !update.disabled && update.closest('.rail-foot')
-          && $('#rail-update-label').textContent === 'Update to v1.4.0'
-          && !$('#rail-update-notes').hidden
-          && $('#rail-update-notes').getAttribute('href') === fixture.release.notes,
-        update.outerHTML.slice(0, 200));
-      update.click();
-      await until(() => $('#rail-update-label').textContent === 'Installs when idle');
-      ok('and a press installs it, the button off while it waits',
-        fixture.releaseInstalls === 1 && update.disabled
-          && $('#rail-update-notes').hidden,
-        'installs=' + fixture.releaseInstalls + ' label=' + $('#rail-update-label').textContent);
-      delete fixture.release;
+      const savedWebkit = win.webkit;
+      const savedFlag = win.juceeSetupWindow;
+      const msgs = [];
+      try {
+        win.juceeSetupWindow = true;
+        win.webkit = { messageHandlers: { juceeSetup: { postMessage: (m) => msgs.push(m) } } };
+        fixture.release = { tag: 'v1.4.0', state: 'ready',
+          notes: 'https://github.com/example/jucee/releases/tag/v1.4.0' };
+        await until(() => !update.hidden);
+        ok('a newer release, checked, is a button at the sidebar\u2019s foot that names it',
+          !update.hidden && !update.disabled && update.closest('.rail-foot')
+            && $('#rail-update-label').textContent === 'Update to v1.4.0'
+            && !$('#rail-update-notes').hidden
+            && $('#rail-update-notes').getAttribute('href') === fixture.release.notes,
+          update.outerHTML.slice(0, 200));
+        update.click();
+        await until(() => $('#rail-update-label').textContent === 'Installs when idle');
+        ok('and a press installs it, the button off while it waits',
+          fixture.releaseInstalls === 1 && update.disabled
+            && $('#rail-update-notes').hidden,
+          'installs=' + fixture.releaseInstalls + ' label=' + $('#rail-update-label').textContent);
+        ok('a press in the app window tells the launcher which release to reopen for',
+          msgs.length === 1 && msgs[0] === 'update:v1.4.0',
+          JSON.stringify(msgs));
+        msgs.length = 0;
+        win.juceeSetupWindow = false;
+        fixture.release = { tag: 'v1.4.1', state: 'ready',
+          notes: 'https://github.com/example/jucee/releases/tag/v1.4.1' };
+        await until(() => !update.disabled && $('#rail-update-label').textContent === 'Update to v1.4.1');
+        update.click();
+        await until(() => $('#rail-update-label').textContent === 'Installs when idle');
+        ok('a press outside the app window posts nothing to the setup bridge',
+          fixture.releaseInstalls === 2 && msgs.length === 0,
+          'installs=' + fixture.releaseInstalls + ' msgs=' + JSON.stringify(msgs));
+      } finally {
+        win.webkit = savedWebkit;
+        win.juceeSetupWindow = savedFlag;
+        delete fixture.release;
+      }
       await until(() => update.hidden);
     }
   }

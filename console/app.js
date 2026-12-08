@@ -2093,6 +2093,9 @@ async function doReleaseInstall() {
   try {
     const r = await postJSON('app/release/install', {});
     if (sup && r && r.release) sup.release = r.release;
+    const bridge = setupWindowBridge();
+    const tag = r && r.release && r.release.tag;
+    if (bridge && tag) bridge.postMessage('update:' + tag);
   } catch (e) {
     setActionError(e.message);
   } finally {

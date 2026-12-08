@@ -28,5 +28,5 @@ UX, product, and presentation rules for the Jucee web console (`console/`). Mech
 
 ## Desktop Window & Mobile
 
-- **Desktop (`WKWebView`):** No native browser `alert`/`confirm`/`prompt`, no file inputs outside `#chat-image-file`, and respect `beforeunload` dirty checks (`launcher/README.md`).
+- **Desktop (`WKWebView`):** No native browser `alert`/`confirm`/`prompt`, no file inputs outside `#chat-image-file`, and respect `beforeunload` dirty checks (`launcher/README.md`). Pressing the sidebar update button from the open app window notifies the launcher so the Console window reopens after the update finishes (or after a refusal or rollback).
 - **Phone (`375×812`):** Component-level responsive rules keep every view free of horizontal overflow (`scrollWidth <= innerWidth`), enforce `16px` input font size to prevent iOS Safari auto-zoom, and keep Chat pinned to viewport height.

@@ -218,5 +218,99 @@ HOME="$WORK" "$SCRIPT" --manifest "$WORK/nothing-staged.json" \
 [ ! -e "$plist" ] && ok "and one that runs with nothing staged removes itself too" \
     || bad "and one that runs with nothing staged removes itself too" "$(ls "$(dirname "$plist")")"
 
+manifest_release() {
+    cat > "$1" <<EOF
+{"zip": "$WORK/Jucee.app.zip", "sha256": "$2", "bytes": 1, "stagedAt": 0,
+ "installRoot": "$install_root", "release": "$3"}
+EOF
+}
+
+echo "== a press from the Console window reopens it; other installs stay in the background =="
+mode_log="$WORK/open.modes"
+record_mode="rec() { printf '%s\n' \"\$2\" >> '$mode_log'; }; rec"
+reopen="$WORK/Jucee.app.reopen"
+
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
+make_app "$WORK/new/Jucee.app" "16.0-new" "$WORK/new16-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+sha=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | /usr/bin/awk '{print $1}')
+manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
+printf 'v1.4.0' > "$reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(cat "$mode_log")" = "console" ] && [ ! -e "$reopen" ] \
+    && ok "a matching reopen marker opens the Console window and clears the marker" \
+    || bad "a matching reopen marker opens the Console window and clears the marker" "mode=$(cat "$mode_log") reopen=$(ls "$reopen" 2>/dev/null || echo gone)"
+
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
+rm -f "$reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(cat "$mode_log")" = "background" ] \
+    && ok "with no marker a release install stays in the background" \
+    || bad "with no marker a release install stays in the background" "mode=$(cat "$mode_log")"
+
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
+printf 'v1.3.0' > "$reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(cat "$mode_log")" = "background" ] && [ ! -e "$reopen" ] \
+    && ok "a marker for an older release stays in the background and is removed" \
+    || bad "a marker for an older release stays in the background and is removed" "mode=$(cat "$mode_log") reopen=$(ls "$reopen" 2>/dev/null || echo gone)"
+
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+manifest "$WORK/Jucee.app.json" "$sha"
+printf 'v1.4.0' > "$reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(cat "$mode_log")" = "background" ] && [ ! -e "$reopen" ] \
+    && ok "a peer manifest without a release stays in the background and clears any stale marker" \
+    || bad "a peer manifest without a release stays in the background and clears any stale marker" "mode=$(cat "$mode_log") reopen=$(ls "$reopen" 2>/dev/null || echo gone)"
+
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+manifest_release "$WORK/Jucee.app.json" "0000000000000000000000000000000000000000000000000000000000000000" "v1.4.0"
+printf 'v1.4.0' > "$reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(cat "$mode_log")" = "console" ] && [ ! -e "$reopen" ] \
+    && ok "a refused release with a matching marker still reopens the Console and clears the marker" \
+    || bad "a refused release with a matching marker still reopens the Console and clears the marker" "mode=$(cat "$mode_log") reopen=$(ls "$reopen" 2>/dev/null || echo gone)"
+
+rm -rf "$install_root"; mkdir -p "$install_root"
+make_app "$install_root/Jucee.app" "15.0-old" "$WORK/old15-ran"
+( cd "$WORK/new" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/Jucee.app.zip" )
+manifest_release "$WORK/Jucee.app.json" "$sha" "v1.4.0"
+printf 'v1.4.0' > "$reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/Jucee.app.json" \
+    --install-root "$install_root" --health-cmd false --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(tr '\n' ',' < "$mode_log")" = "console,console," ] && [ ! -e "$reopen" ] \
+    && ok "a rolled-back release with a matching marker reopens the Console and clears the marker" \
+    || bad "a rolled-back release with a matching marker reopens the Console and clears the marker" "modes=$(tr '\n' ',' < "$mode_log") reopen=$(ls "$reopen" 2>/dev/null || echo gone)"
+
+printf 'v1.4.0' > "$WORK/nothing-staged.reopen"
+: > "$mode_log"
+HOME="$WORK" "$SCRIPT" --manifest "$WORK/nothing-staged.json" \
+    --install-root "$install_root" --health-cmd true --open-cmd "$record_mode" >/dev/null 2>&1
+[ "$(cat "$mode_log")" = "background" ] && [ ! -e "$WORK/nothing-staged.reopen" ] \
+    && ok "with nothing staged a stale marker is removed and the app opens in the background" \
+    || bad "with nothing staged a stale marker is removed and the app opens in the background" "mode=$(cat "$mode_log") reopen=$(ls "$WORK/nothing-staged.reopen" 2>/dev/null || echo gone)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]
