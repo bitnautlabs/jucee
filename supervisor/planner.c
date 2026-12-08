@@ -3561,7 +3561,18 @@ static psplit slice_split_at_cuts(const splitctx *s, const int *order, int n) {
                 if (k == n - 1 && s->model->dsparkCapture && from > s->model->dsparkFirst) continue;
                 const double cost = split_stage_cost(s, node, from, end - 1, k == n - 1, k == 0);
                 if (isnan(cost) || (s->streamed && stream_uses_sessions(s->model) && (!usable || !isfinite(cost)))) continue;
-                const double load = (!s->model->known || !usable) ? 0 : cost / usable;
+                double load = 0;
+                if (s->model->known && usable) {
+                    if (cost <= usable) {
+                        load = cost / usable;
+                    } else {
+                        const double cushion = !s->streamed && stage_has_overhead(s->model) ? 2.0 * GIB : 0.0;
+                        const double exact = fmax(0.0, cost - cushion);
+                        load = cushion > 0.0 && exact <= usable
+                            ? 1.0 + (cost - usable) / cushion
+                            : 2.0 + (exact - usable) / GIB;
+                    }
+                }
                 const double worst = fmax(prior, load);
                 const int at = k * M + j;
                 if (isnan(cuts[j].worst[cur]) || worst < cuts[j].worst[cur]) {

@@ -20975,8 +20975,13 @@ print("dspark_plans", not pd_pair["refusal"] and pd_pair["plan"]["ok"] and not p
       and not pd_tp3["refusal"] and pd_tp3["plan"]["ok"] and not pd_tp3["streams"]
       and not pd_ssd["refusal"] and pd_ssd["streams"] is True)
 
-def start_peer(gib):
-    payload = json.dumps({"role": "supervisor", "host": room(gib)}).encode()
+def start_peer(gib, kv=None, tp_balance=None):
+    obj = {"role": "supervisor", "host": room(gib)}
+    if kv:
+        obj["kvMemCache"] = kv
+    if tp_balance is not None:
+        obj["tpBalance"] = tp_balance
+    payload = json.dumps(obj, separators=(",", ":")).encode()
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def do_GET(self):
@@ -21010,6 +21015,25 @@ s_n3_m2, p_n3_m2 = start_peer(67.5)
 s_n3_e0, p_n3_e0 = start_peer(129.0)
 s_n3_e1, p_n3_e1 = start_peer(121.0)
 s_n3_e2, p_n3_e2 = start_peer(120.0)
+s_stu_kv, p_stu_kv = start_peer(243.25, kv="20GB")
+s_mbp_1145, p_mbp_1145 = start_peer(114.5)
+s_mbp_1115, p_mbp_1115 = start_peer(111.5)
+s_sym_kv, p_sym_kv = start_peer(190.0, kv="20GB")
+s_sym_big, p_sym_big = start_peer(220.0)
+def tp_bal(share, ffn_us, attn_us, pf_ffn_us=None, pf_attn_us=None):
+    row = {"n": 256, "topk": 8, "layers": 63, "bytes": exp_per,
+           "gbps": 800.0, "share": share, "computeUs": ffn_us + attn_us, "tokens": 256,
+           "attnUs": attn_us, "ffnUs": ffn_us, "denseFrac": share / 256.0, "world": 2}
+    if pf_ffn_us is not None:
+        row.update({"pfRows": 4096.0, "pfShare": share, "pfWorld": 2,
+                    "pfFfnUs": pf_ffn_us, "pfAttnUs": pf_attn_us or 0.0,
+                    "pfComputeUs": pf_ffn_us + (pf_attn_us or 0.0)})
+    return {"ergo-live-dspark": row}
+s_stu_meas_kv, p_stu_meas_kv = start_peer(243.25, kv="20GB", tp_balance=tp_bal(174, 20000.0, 12000.0, 8.0, 3.0))
+s_mbp_meas_115, p_mbp_meas_115 = start_peer(115.0, tp_balance=tp_bal(82, 48000.0, 20000.0, 22.0, 7.0))
+s_n3_kv0, p_n3_kv0 = start_peer(135.0, kv="20GB")
+s_n3_kv1, p_n3_kv1 = start_peer(150.0)
+s_n3_kv2, p_n3_kv2 = start_peer(150.0)
 def tp_shares(model, ports, ctx):
     ranks = ",".join("127.0.0.1:%d" % p for p in ports)
     url = "http://127.0.0.1:%s/tensor/shares?model=%s&ranks=%s&ctx=%d" % (port, model, ranks, ctx)
@@ -21047,9 +21071,24 @@ exp_mx = 63 * 256 * (4096 * (8192 // 32) * 17 + 8192 * (4096 // 32) * 17)
 sh_mx = tp_shares("ergo-live-mxfp4", [p_big, p_studio], 131072)
 p_mx_tp = ask("tensor", 474, [237], extra={"model": "/m/Ergo-MXFP4.gguf", "gguf": gm}, shares=sh_mx)
 p_mx_ssd = ask("single", 237, [], extra={"model": "/m/Ergo-MXFP4.gguf", "gguf": gm}, stream=True)
+sh_kv_1145 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1145], 131072)
+sh_kv_1115 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1115], 131072)
+sh_kv_sym = tp_shares("ergo-live", [p_sym_kv, p_sym_big], 131072)
+sh_kv_meas = tp_shares("ergo-live-dspark", [p_stu_meas_kv, p_mbp_meas_115], 131072)
+sh_kv_n3 = tp_shares("ergo-live", [p_n3_kv0, p_n3_kv1, p_n3_kv2], 131072)
+p_kv_1145 = ask("tensor", 243.25, [114.5], extra=dspark_extra, shares=sh_kv_1145)
+p_kv_meas = ask("tensor", 243.25, [115.0], extra=dspark_extra, shares=sh_kv_meas)
+per_kv_1145 = {x["id"]: x for x in p_kv_1145["plan"]["per"]}
+per_kv_meas = {x["id"]: x for x in p_kv_meas["plan"]["per"]}
+pd_live_131k = ask("pipeline", 243.25, [113.28], extra=dspark_extra)
+pd_asym_131k = ask("pipeline", 245.5, [112.8], extra=dspark_extra)
+pd_dec7_131k = ask("pipeline", 243.25, [111.18], extra=dspark_extra)
+pd_roomy_131k = ask("pipeline", 255.0, [122.0], extra=dspark_extra)
 for srv in (s_studio, s_stu238, s_mbp, s_mbp2, s_mbp_lo, s_mbp_hi, s_big, s_tiny,
             s_sym100a, s_sym100b, s_n3_50a, s_n3_50b, s_n3_80a, s_n3_80b, s_n3_80c,
-            s_n3_m0, s_n3_m1, s_n3_m2, s_n3_e0, s_n3_e1, s_n3_e2):
+            s_n3_m0, s_n3_m1, s_n3_m2, s_n3_e0, s_n3_e1, s_n3_e2,
+            s_stu_kv, s_mbp_1145, s_mbp_1115, s_sym_kv, s_sym_big, s_stu_meas_kv, s_mbp_meas_115,
+            s_n3_kv0, s_n3_kv1, s_n3_kv2):
     srv.shutdown()
 
 self_host = json.load(urllib.request.urlopen("http://127.0.0.1:%s/supervisor" % port))["host"]
@@ -21236,6 +21275,37 @@ print("dspark_reg", m_auto.get("dspark") is True
       and (m_exp.get("mtpModel") or "").endswith("Ergo-DSpark-Q8.gguf")
       and m_off.get("dspark") is False
       and (m_off.get("mtpModel") or "").endswith("Ergo-DSpark-Q8.gguf"))
+def pipe_layers(p):
+    per = {x["id"]: x["layers"] for x in p["plan"]["per"]}
+    return per.get("lead"), per.get("mbp")
+print("ergo_pipe_margin",
+      pipe_layers(pd_live_131k) == ("0:43", "44:output")
+      and pipe_layers(pd_asym_131k) == ("0:43", "44:output")
+      and pipe_layers(pd_dec7_131k) == ("0:43", "44:output")
+      and pd_roomy_131k["plan"]["fits"] is True
+      and all(x["over"] == 0 for x in pd_roomy_131k["plan"]["per"]),
+      {"live": pipe_layers(pd_live_131k), "asym": pipe_layers(pd_asym_131k),
+       "dec7": pipe_layers(pd_dec7_131k), "roomy": pd_roomy_131k["plan"]["per"]})
+print("ergo_tp_kv_reserve",
+      "short" not in sh_kv_1145 and sum(sh_kv_1145.get("shares") or []) == 256
+      and sh_kv_1145["shares"][0] <= 173
+      and 243.25 * GIB - per_kv_1145["lead"]["cost"] >= 4.0 * GIB
+      and per_kv_1145["mbp"]["over"] == 0
+      and "short" not in sh_kv_1115 and sum(sh_kv_1115.get("shares") or []) == 256
+      and "short" not in sh_kv_sym and len(sh_kv_sym.get("shares") or []) == 2
+      and sum(sh_kv_sym["shares"]) == 256 and sh_kv_sym["shares"][0] < sh_kv_sym["shares"][1]
+      and "short" not in sh_kv_meas and sh_kv_meas.get("measured") is True
+      and sum(sh_kv_meas.get("shares") or []) == 256
+      and sh_kv_meas["shares"][0] <= 173
+      and (not sh_kv_meas.get("prefillShares") or sh_kv_meas["prefillShares"][0] <= 173)
+      and 243.25 * GIB - per_kv_meas["lead"]["cost"] >= 4.0 * GIB
+      and per_kv_meas["mbp"]["over"] == 0
+      and "short" not in sh_kv_n3 and len(sh_kv_n3.get("shares") or []) == 3
+      and sum(sh_kv_n3["shares"]) == 256 and sh_kv_n3["shares"][0] < 85,
+      {"kv1145": sh_kv_1145, "kv1115": sh_kv_1115, "kvsym": sh_kv_sym, "kvmeas": sh_kv_meas,
+       "kvn3": sh_kv_n3,
+       "hr1145": round((243.25 * GIB - per_kv_1145["lead"]["cost"]) / GIB, 2),
+       "hrmeas": round((243.25 * GIB - per_kv_meas["lead"]["cost"]) / GIB, 2)})
 PY
 )
 kill $SUP_ERGO 2>/dev/null; SUP_ERGO=
@@ -21260,6 +21330,10 @@ printf '%s\n' "$ergo_out" | grep -qx 'single_ssd True' \
   && printf '%s\n' "$ergo_out" | grep -q '^agg_guard True ' \
   && ok "Amazon Ergo offers SSD streaming on a single 256 GB Studio, supports Co-Prefill, shares its prefill workspace across sessions, and hints when Aggressive memory guard bridges a balanced shortfall" \
   || bad "Amazon Ergo offers SSD streaming on a single 256 GB Studio, supports Co-Prefill, shares its prefill workspace across sessions, and hints when Aggressive memory guard bridges a balanced shortfall" "$ergo_out"
+printf '%s\n' "$ergo_out" | grep -q '^ergo_pipe_margin True ' \
+  && printf '%s\n' "$ergo_out" | grep -q '^ergo_tp_kv_reserve True ' \
+  && ok "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" \
+  || bad "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" "$ergo_out"
 
 echo "== the states the code keeps are the states docs/STATES.md lists =="
 states_out=$(python3 - "$HERE/.." <<'PYEOF' 2>&1

@@ -21970,6 +21970,37 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
     return argv[++(*i)];
 }
 
+static uint64_t server_further_session_bytes(const ds4_context_memory *m,
+                                             bool                      shares_workspace) {
+    const uint64_t kv = m->raw_bytes <= UINT64_MAX - m->compressed_bytes
+                            ? m->raw_bytes + m->compressed_bytes
+                            : UINT64_MAX;
+    const uint64_t workspace = shares_workspace ? m->shared_scratch_bytes : 0;
+    const uint64_t process = m->process_scratch_bytes;
+    const uint64_t shared =
+        (process <= m->scratch_bytes && workspace <= m->scratch_bytes - process)
+            ? process + workspace
+            : 0;
+    const uint64_t private_scratch = m->scratch_bytes - shared;
+    return kv <= UINT64_MAX - private_scratch ? kv + private_scratch : UINT64_MAX;
+}
+
+static uint64_t server_planned_bytes_for_made(uint64_t planned,
+                                              uint32_t planned_sessions,
+                                              int      made,
+                                              uint64_t per_extra) {
+    if (made <= 0 || (uint32_t)made >= planned_sessions || per_extra == 0 ||
+        planned == UINT64_MAX || per_extra == UINT64_MAX) {
+        return planned;
+    }
+    const uint64_t dropped = (uint64_t)(planned_sessions - (uint32_t)made);
+    const uint64_t total_extra = (uint64_t)(planned_sessions - 1u);
+    if (per_extra > UINT64_MAX / total_extra || planned < total_extra * per_extra) {
+        return planned;
+    }
+    return planned - dropped * per_extra;
+}
+
 static void log_context_memory(ds4_engine *engine, ds4_backend backend, int ctx_size,
                                int session_count) {
     const ds4_context_memory m = ds4_engine_session_memory(engine, ctx_size);
@@ -21983,12 +22014,9 @@ static void log_context_memory(ds4_engine *engine, ds4_backend backend, int ctx_
                m.comp_cap);
     if (session_count > 1) {
         const double gib = 1024.0 * 1024.0 * 1024.0;
-        const uint64_t workspace =
-            ds4_engine_shares_session_workspace(engine) ? m.shared_scratch_bytes : 0;
-        const uint64_t process = m.process_scratch_bytes;
-        const uint64_t scratch = m.scratch_bytes < m.total_bytes ? m.scratch_bytes : m.total_bytes;
-        const bool shares_scratch = process <= scratch && workspace <= scratch - process;
-        const double further = (double)(shares_scratch ? m.total_bytes - process - workspace : m.total_bytes);
+        const bool shares_workspace = ds4_engine_shares_session_workspace(engine);
+        const uint64_t workspace = shares_workspace ? m.shared_scratch_bytes : 0;
+        const double further = (double)server_further_session_bytes(&m, shares_workspace);
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: %d resident sessions request %.2f GiB of context buffers: "
                    "%.2f GiB for the first and %.2f GiB for each further one%s",
@@ -22714,7 +22742,14 @@ int main(int argc, char **argv) {
     if (warm_defer) ds4_disk_table_warm_flush(true);
 
     if (cfg.kv_mem_bytes > 0 && cfg.engine.memory_ceiling_bytes > 0) {
-        const uint64_t planned = ds4_engine_planned_bytes(engine, cfg.engine.context_size);
+        uint64_t planned = ds4_engine_planned_bytes(engine, cfg.engine.context_size);
+        const uint32_t planned_sessions = ds4_engine_session_count(engine);
+        if (made > 0 && (uint32_t)made < planned_sessions) {
+            const ds4_context_memory mem = ds4_engine_session_memory(engine, cfg.engine.context_size);
+            const uint64_t per_extra =
+                server_further_session_bytes(&mem, ds4_engine_shares_session_workspace(engine));
+            planned = server_planned_bytes_for_made(planned, planned_sessions, made, per_extra);
+        }
         const uint64_t room = cfg.engine.memory_ceiling_bytes > planned ? cfg.engine.memory_ceiling_bytes - planned : 0;
         if (cfg.kv_mem_bytes > room) {
             const double gib = 1024.0 * 1024.0 * 1024.0;
@@ -36573,6 +36608,35 @@ static void test_muse_stream_channels(void) {
     }
 }
 
+static void test_kv_memory_cache_planned_bytes_for_made(void) {
+    const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+    ds4_context_memory m = {0};
+    m.raw_bytes = 5 * gib;
+    m.compressed_bytes = 256ULL * 1024ULL * 1024ULL;
+    m.scratch_bytes = 3 * gib;
+    m.shared_scratch_bytes = 1 * gib;
+    m.process_scratch_bytes = 512ULL * 1024ULL * 1024ULL;
+    m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
+
+    const uint64_t shared_extra = server_further_session_bytes(&m, true);
+    TEST_ASSERT(shared_extra == 5 * gib + 256ULL * 1024ULL * 1024ULL + (3 * gib - 1 * gib - 512ULL * 1024ULL * 1024ULL));
+    const uint64_t base = 239 * gib;
+    TEST_ASSERT(server_planned_bytes_for_made(base + shared_extra, 2, 1, shared_extra) == base);
+
+    const uint64_t unshared_extra = server_further_session_bytes(&m, false);
+    TEST_ASSERT(unshared_extra == shared_extra + 1 * gib);
+    TEST_ASSERT(server_planned_bytes_for_made(base + 3 * unshared_extra, 4, 2, unshared_extra) ==
+                base + unshared_extra);
+
+    TEST_ASSERT(server_planned_bytes_for_made(base + shared_extra, 2, 2, shared_extra) == base + shared_extra);
+    TEST_ASSERT(server_planned_bytes_for_made(base + shared_extra, 2, 0, shared_extra) == base + shared_extra);
+    TEST_ASSERT(server_planned_bytes_for_made(base + shared_extra, 2, 1, 0) == base + shared_extra);
+    TEST_ASSERT(server_planned_bytes_for_made(UINT64_MAX, 2, 1, shared_extra) == UINT64_MAX);
+    TEST_ASSERT(server_planned_bytes_for_made(base + shared_extra, 2, 1, UINT64_MAX) == base + shared_extra);
+    TEST_ASSERT(server_planned_bytes_for_made(shared_extra, 3, 1, shared_extra) == shared_extra);
+    TEST_ASSERT(server_planned_bytes_for_made(base, 3, 1, (UINT64_MAX / 2ULL) + 1ULL) == base);
+}
+
 static void hy4_test_markers_load(void) {
     FILE *fp = fopen("tests/hy4_marker_texts.txt", "rb");
     TEST_ASSERT(fp != NULL);
@@ -36859,6 +36923,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_memory_record_round_trips_disk_layout();
     test_kv_cache_image_text_tells_pixels_apart();
     test_kv_memory_cache_writes_no_files();
+    test_kv_memory_cache_planned_bytes_for_made();
     test_kv_tool_map_restores_from_memory();
     test_request_stats_records_prompt_cache_and_decode_step();
     ds4_marker_list_free(&hy4_marker_list);
