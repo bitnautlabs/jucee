@@ -6,26 +6,69 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  checks:
+  lint-and-fast:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install console test dependencies
-        run: cd tests && npm ci
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
       - name: Repo lints and guards
         run: make lint
 
-      - name: Supervisor E2E suite
-        run: make -C supervisor test
+      - name: Check PR diff for personal or private paths
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          base="origin/${GITHUB_BASE_REF}"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${GITHUB_BASE_REF}"
+          bad_files=$(git diff --name-only --diff-filter=ACMR "${base}...HEAD" | grep -E '^(reference/|.*/Users/)' || true)
+          if [ -n "$bad_files" ]; then
+            echo "::error::PR stages disallowed private or personal paths:"
+            printf '%s\n' "$bad_files"
+            exit 1
+          fi
+          bad_lines=$(git diff --no-ext-diff -U0 "${base}...HEAD" | grep -E '^\+[^+]' | grep -E '/Users/[A-Za-z0-9_.-]+/' || true)
+          if [ -n "$bad_lines" ]; then
+            echo "::error::PR adds a macOS home path:"
+            printf '%s\n' "$bad_lines"
+            exit 1
+          fi
+
+      - name: Clean-environment syntax check on bundled shell scripts
+        run: |
+          set -euo pipefail
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n ds4/download_model.sh
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n launcher/Sources/Jucee/Resources/installer/jucee-install-update.sh
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash -n launcher/Sources/Jucee/Resources/installer/jucee-thunderbolt-setup.sh
 
       - name: Launcher contract tests
         run: make -C launcher test
 
       - name: Console fixture suite
-        run: node tests/console_ui_test.js --fixtures
+        run: cd tests && npm ci && DS4_TEST_SPEED=0.1 node console_ui_test.js --fixtures
+
+      - name: Build engine binaries
+        run: make -C ds4 -j"$(sysctl -n hw.ncpu)" ds4 ds4-server ds4-gguf-join
 
       - name: Engine family contract test
         run: make -C ds4 test-family-contract
+
+      - name: Downloader and GGUF joiner unit suite
+        run: make -C ds4 test-download-model
+
+  supervisor-e2e:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build supervisor
+        run: make -C supervisor
+
+      - name: Supervisor E2E suite
+        run: make -C supervisor test

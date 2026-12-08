@@ -1,12 +1,16 @@
 # Contributing to Jucee
 
-Rules for every contributor — human or agent — across `launcher/`, `supervisor/`, `console/`, `ds4/`, `recipes/`, and `clients/`. Run `make lint` before pushing; local hooks live in `scripts/` (`personal-guard.sh`, `comment-guard.sh`, `layer-guard.sh`, `citation-guard.sh`, `branch-drift-check.sh`).
+Rules for every contributor (human or agent) across `launcher/`, `supervisor/`, `console/`, `ds4/`, `recipes/`, and `clients/`. Run `make lint` before pushing; local hooks live in `scripts/` (`personal-guard.sh`, `comment-guard.sh`, `layer-guard.sh`, `citation-guard.sh`, `branch-drift-check.sh`).
 
 ## Submitting a Pull Request
 
-1. Branch from `main`, keeping each PR focused on one fix or feature. Open an issue first for large features or engine changes.
-2. Run `make lint` and the suites for what you touched (`make -C supervisor test`, `make -C launcher test`, `node tests/console_ui_test.js --fixtures`, `tests/console_ui_test.sh`, `make -C ds4 test-family-contract`, and targeted `ds4/` kernel tests / real-model app checks).
-3. Explain what was wrong or missing, why it changed, and the exact checks or measurements you ran. Report security issues privately via [`SECURITY.md`](SECURITY.md).
+1. Branch from `main`, keeping each PR focused on one fix or feature. Open an issue or Discussion first for large features or engine changes.
+2. Run `make lint` and the suites for what you touched (`make -C supervisor test`, `make -C launcher test`, `DS4_TEST_SPEED=0.1 node tests/console_ui_test.js --fixtures`, `tests/console_ui_test.sh`, `make -C ds4 test-family-contract`, `make -C ds4 test-download-model`, and targeted `ds4/` kernel tests / real-model app checks).
+3. Include concrete verification evidence in the PR description: what was wrong or missing, why it changed, your Mac hardware and macOS version, and the exact commands and outputs you ran. For `ds4/` performance or kernel changes, include before/after speed and quality numbers on real Apple Silicon hardware. Report security issues privately via [`SECURITY.md`](SECURITY.md).
+
+## AI-Assisted Contributions
+
+AI-assisted pull requests are welcome when a human has reviewed every line, kept the diff minimal and scoped, and verified the result by running the relevant tests and hardware checks. Unverified drive-by PRs without pasted execution evidence, or PRs that fail `make lint` or invent speculative flags/abstractions, may be closed without review.
 
 ## Core Rules
 
@@ -35,4 +39,4 @@ Rules for every contributor — human or agent — across `launcher/`, `supervis
 
 ## Building & Cluster Safety
 
-Build the full macOS app bundle with `make dmg` (pass `DS4_ENGINE=<path>` for an alternate engine checkout). Console suites require `cd tests && npm install` once in the main checkout; worktrees reuse it. Never install software onto another Mac by hand — updates travel only through [`docs/APP_BUNDLE.md`](docs/APP_BUNDLE.md); see [`SECURITY.md`](SECURITY.md) for the network trust model.
+Build the full macOS app bundle with `make dmg` (pass `DS4_ENGINE=<path>` for an alternate engine checkout). Console suites require `cd tests && npm install` once in the main checkout; worktrees reuse it. Never install software onto another Mac by hand; updates travel only through [`docs/APP_BUNDLE.md`](docs/APP_BUNDLE.md). See [`SECURITY.md`](SECURITY.md) for the network trust model.

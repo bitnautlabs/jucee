@@ -2,8 +2,19 @@
 
 ## Why
 
-## Testing
+## Environment
 
-- [ ] `make lint`
-- [ ] Tests for touched components pass (`make -C supervisor test`, `make -C launcher test`, `node tests/console_ui_test.js --fixtures`, `make -C ds4 test-family-contract`, or real-model app gates for engine changes)
+- Mac(s), chip, and RAM:
+- macOS version:
+- Cluster setup (single Mac, pair, or 3+ Macs, if relevant):
+
+## Verification
+
+Paste the exact commands and observed outputs you ran. For `ds4/` engine or kernel changes, include before/after speed and quality gate numbers.
+
+## Checklist
+
+- [ ] `make lint` passes locally
+- [ ] Tests for touched components pass (`make -C launcher test`, `make -C supervisor test`, `DS4_TEST_SPEED=0.1 node tests/console_ui_test.js --fixtures`, `make -C ds4 test-family-contract`, `make -C ds4 test-download-model`, or real-model app gates for `ds4/` changes)
 - [ ] Owning docs updated where contracts changed
+- [ ] If AI-assisted, I reviewed every line, kept the diff minimal, and ran the checks above myself

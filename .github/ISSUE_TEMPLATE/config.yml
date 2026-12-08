@@ -1,5 +1,11 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
+  - name: Ask a question
+    url: https://github.com/bitnautlabs/jucee/discussions/categories/q-a
+    about: Setup help, cluster tuning, and general questions belong in Discussions Q&A.
+  - name: Suggest a feature or idea
+    url: https://github.com/bitnautlabs/jucee/discussions/categories/ideas
+    about: Propose new features, model requests, or workflow ideas in Discussions Ideas.
   - name: Report a security problem
     url: https://github.com/bitnautlabs/jucee/security/advisories/new
     about: Privately, through the repository's Security tab.

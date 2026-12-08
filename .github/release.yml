@@ -1,0 +1,35 @@
+changelog:
+  exclude:
+    labels:
+      - chore
+      - internal
+  categories:
+    - title: Features
+      labels:
+        - feature
+        - enhancement
+    - title: Performance
+      labels:
+        - performance
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Launcher & Packaging
+      labels:
+        - launcher
+    - title: Supervisor & Cluster
+      labels:
+        - supervisor
+    - title: Console
+      labels:
+        - console
+    - title: Engine (DS4)
+      labels:
+        - engine
+    - title: Documentation
+      labels:
+        - docs
+        - documentation
+    - title: Other Changes
+      labels:
+        - "*"
