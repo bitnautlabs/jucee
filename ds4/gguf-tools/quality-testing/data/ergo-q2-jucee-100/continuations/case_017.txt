@@ -1,0 +1,1 @@
+La decodifica speculativa accelera la generazione usando un modello “draft” più piccolo che propone alcuni token, poi un modello “target” più grande li verifica in parallelo. L’output resta esatto perché i token proposti vengono accettati solo quando coincidono con ciò che il modello target avrebbe prodotto

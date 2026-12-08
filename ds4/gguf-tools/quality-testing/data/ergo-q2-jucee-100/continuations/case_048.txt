@@ -1,0 +1,6 @@
+# Checklist for Validating Instruction-Following in a Quantized Model
+
+## 1. Baseline Comparison
+- [ ] Run the same instruction-following test suite on both the original and quantized models
+- [ ] Compare outputs side-by-side for semantic equivalence, not just exact match
+- [ ] Record any

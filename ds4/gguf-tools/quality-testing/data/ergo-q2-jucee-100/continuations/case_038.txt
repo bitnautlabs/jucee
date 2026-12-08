@@ -1,0 +1,3 @@
+Raggruppare gli esperti in un modello **Mixture-of-Experts (MoE)** può accelerare il **prefill** perché trasforma un carico di lavoro irregolare e frammentato in operazioni più dense e regolari.
+
+Durante il prefill, il modello elabora tutti i token del prompt

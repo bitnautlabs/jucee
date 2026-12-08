@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-5c58a79129828894285d0442",
+  "object": "chat.completion",
+  "created": 1796716692,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Il vantaggio principale della cache è la velocità di accesso ai dati."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 13,
+    "total_tokens": 73,
+    "prompt_tokens_details": {
+      "cached_tokens": 45,
+      "cache_write_tokens": 15
+    }
+  }
+}

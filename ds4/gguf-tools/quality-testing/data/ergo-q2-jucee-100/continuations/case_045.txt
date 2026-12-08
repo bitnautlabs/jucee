@@ -1,0 +1,4 @@
+In Metal, a single large buffer with multiple views can be worse than multiple overlapping views due to several factors:
+
+1. **Memory Management**: A large buffer requires contiguous memory allocation, which can lead to fragmentation and inefficient use of memory. Multiple smaller views can be allocated in a more flexible manner, reducing fragmentation.
+

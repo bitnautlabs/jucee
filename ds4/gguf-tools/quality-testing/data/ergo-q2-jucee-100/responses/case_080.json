@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-16551d66f32f684f96d50e9a",
+  "object": "chat.completion",
+  "created": 1796716690,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A good benchmark should measure what matters, not just what is easy to count."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 58,
+    "completion_tokens": 16,
+    "total_tokens": 74,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 15
+    }
+  }
+}

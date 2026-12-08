@@ -1,0 +1,5 @@
+Ecco tre invarianti per una tabella di token speciali:
+
+1. **Unicità del token**: Ogni token speciale deve avere un identificatore univoco nella tabella; non sono ammessi duplicati.
+
+2. **Immutabilità del significato**: Una volta definito, il significato o la funzione di un

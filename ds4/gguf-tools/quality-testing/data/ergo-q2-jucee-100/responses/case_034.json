@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-7d96e4ffaf201d300c53267f",
+  "object": "chat.completion",
+  "created": 1796716566,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Un formato sicuro per l’header di un checkpoint può essere un blocco JSON canonico con questi campi:\n\n- `magic`: identificatore del formato, ad esempio `\"MODEL_CKPT\"`.\n- `version`: versione dello schema dell’header.\n- `header_size`: lunghezza in byte dell"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

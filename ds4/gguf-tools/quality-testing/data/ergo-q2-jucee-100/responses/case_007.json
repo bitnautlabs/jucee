@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ad9f522a75ee9bf9f3e9a178",
+  "object": "chat.completion",
+  "created": 1796716492,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Speculative decoding preserves exact greedy output by using a small draft model to propose several tokens, then having the target model verify them in parallel. It accepts the longest prefix whose tokens match the target model’s greedy choices, and corrects the first mismatch using the target model’s own prediction. Because every emitted token is ultimately"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

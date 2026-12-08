@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-96f497ace2441705bdb6520b",
+  "object": "chat.completion",
+  "created": 1796716693,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Il modello dovrebbe rispondere solo dopo aver letto l'intero prompt."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 13,
+    "total_tokens": 77,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

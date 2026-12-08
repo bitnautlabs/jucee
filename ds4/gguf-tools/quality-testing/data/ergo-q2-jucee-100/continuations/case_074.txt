@@ -1,0 +1,3 @@
+Latenza e throughput sono due metriche diverse per valutare le prestazioni di un sistema:
+
+- **Latenza**: è il tempo che intercorre tra una richiesta e la sua risposta. Misura quanto velocemente il sistema risponde a una singola operazione. Ad esempio, in una rete, la latenza

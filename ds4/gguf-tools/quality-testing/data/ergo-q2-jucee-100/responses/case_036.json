@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-06acf977a5f71f3dab3d77a7",
+  "object": "chat.completion",
+  "created": 1796716571,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Ecco un piano breve per testare il chunking di prompt lunghi:\n\n1. **Definire i casi di test**: prompt brevi, lunghi e molto lunghi, con contenuti ripetuti, codice e testo multilingua.\n2. **Impostare il chunking**: dividere il prompt in"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

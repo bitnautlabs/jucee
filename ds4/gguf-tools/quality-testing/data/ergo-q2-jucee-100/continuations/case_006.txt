@@ -1,0 +1,5 @@
+Top-p sampling and temperature-zero decoding differ mainly in how they balance diversity against determinism.
+
+**Top-p (nucleus) sampling**
+- Selects from the smallest set of tokens whose cumulative probability exceeds a threshold *p* (e.g., 0.9).
+- **Pros:**

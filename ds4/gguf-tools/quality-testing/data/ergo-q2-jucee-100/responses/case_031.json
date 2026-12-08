@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-1c98605fc4f0da18f009848f",
+  "object": "chat.completion",
+  "created": 1796716557,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```c\nint limita(int valore, int minimo, int massimo) {\n    if (valore < minimo) return minimo;\n    if (valore > massimo) return massimo;\n    return valore;\n}\n```"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 49,
+    "total_tokens": 113,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

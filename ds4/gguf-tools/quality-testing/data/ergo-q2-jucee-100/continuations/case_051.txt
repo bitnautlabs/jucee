@@ -1,0 +1,5 @@
+I logit sono i punteggi grezzi che il modello assegna a ogni possibile token successivo. La continuazione greedy sceglie semplicemente il token con il logit più alto.
+
+Se due token hanno logit molto vicini, una piccola differenza nei valori può cambiare quale token risulta primo. Per esempio:
+
+- Token A

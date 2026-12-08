@@ -1,0 +1,5 @@
+L’**online softmax** è un modo per calcolare la softmax **incrementalmente**, senza dover prima raccogliere tutti i valori. È utile nell’attenzione perché permette di elaborare i punteggi un blocco alla volta, riducendo memoria e accessi ai dati.
+
+### Softmax normale
+
+Per

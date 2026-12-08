@@ -1,0 +1,8 @@
+```text
+inserisci(heap, elemento):
+    heap.aggiungiInCoda(elemento)
+    i = heap.dimensione - 1
+
+    finché i > 0:
+        genitore = (i - 1) / 2
+        se heap[i] <=

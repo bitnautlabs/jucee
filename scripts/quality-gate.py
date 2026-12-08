@@ -19,9 +19,9 @@ REPO = Path(__file__).resolve().parents[1]
 STORE = Path.home() / ".jucee" / "quality-gate.json"
 REFS = (STORE.with_name("speed-gate.json"), STORE.with_name("long-path-gate.json"))
 MAIN = "refs/heads/main"
-RELEASE_FAMILIES = {"dsv41", "glm53", "qwen4", "muse", "hy4"}
+RELEASE_FAMILIES = {"dsv41", "glm53", "qwen4", "muse", "hy4", "ergo"}
 KNOWN_FAMILIES = set(gate_reach.FAMILY_OF_ARCH.values())
-NONRELEASE_DIRS = {"dsv4", "qwen35", "ergo"}
+NONRELEASE_DIRS = {"dsv4", "qwen35"}
 KERNEL_SOURCE_EXTENSIONS = {".c", ".h", ".inc", ".m", ".metal"}
 SHARED_KERNEL_SOURCES = {
     "ds4/ds4.c", "ds4/ds4.h", "ds4/ds4_internal.h", "ds4/ds4_unity.c",
@@ -405,31 +405,44 @@ def captured_commit(repo, build):
     return resolved
 
 
+def captured_detail_commit(repo, detail, *, allow_pair=False):
+    machines = detail.get("machines")
+    strategy = obj(detail.get("summary")).get("strategy")
+    if allow_pair and strategy == "tensor":
+        if not isinstance(machines, list) or len(machines) < 2:
+            raise ValueError("tensor Benchmark lacks clean machine build SHAs")
+        builds = [captured_commit(repo, obj(obj(m).get("build")).get("git")) for m in machines]
+        if len(set(builds)) != 1:
+            raise ValueError("tensor Benchmark machines ran different supervisor build SHAs")
+        return builds[0]
+    return captured_commit(repo, raw_build(detail))
+
+
 @lru_cache(maxsize=128)
 def suite_at(repo, build, arch):
     return official_suite(repo, build, arch)
 
 
-def matched_score(repo, studio, model, bid, want):
+def matched_score(repo, studio, model, bid, want, *, allow_pair=False):
     detail = studio.detail(bid)
-    build = captured_commit(repo, raw_build(detail))
+    build = captured_detail_commit(repo, detail, allow_pair=allow_pair)
     actual = suite_at(repo, build, arch_of(model))
     if actual.key != want.key:
         raise ValueError(f"{bid}: official suite differs from {want.id} on {want.build[:9]}")
-    return read_score(detail, model, actual, studio.node)
+    return read_score(detail, model, actual, studio.node, allow_pair=allow_pair)
 
 
-def accepted_score(repo, studio, model, bid, want, releases, accepted):
+def accepted_score(repo, studio, model, bid, want, releases, accepted, *, allow_pair=False):
     release = releases[bid]
     if release not in accepted:
         raise ValueError(f"{bid}: {release[:9]} is not on accepted main history")
-    score = matched_score(repo, studio, model, bid, want)
+    score = matched_score(repo, studio, model, bid, want, allow_pair=allow_pair)
     if tree(repo, score.build) != accepted[release] and not same_kernel_build(repo, score.build, release, arch_of(model)):
         raise ValueError(f"{bid}: captured build is not the tree of accepted main {release[:9]}")
     return score
 
 
-def baseline_pair(repo, studio, model, target, suite, state, accepted):
+def baseline_pair(repo, studio, model, target, suite, state, accepted, *, allow_pair=False):
     mid, arch = model["id"], arch_of(model)
     entry = state["models"].get(mid, {}).get(suite.baseline_id)
     if entry is None:
@@ -439,7 +452,7 @@ def baseline_pair(repo, studio, model, target, suite, state, accepted):
     pin = bootstrap_source(repo, model, entry, releases, accepted)
     if pin:
         accepted = {**accepted, pin: tree(repo, pin)}
-    anchor = accepted_score(repo, studio, model, anchor_id, suite, releases, accepted)
+    anchor = accepted_score(repo, studio, model, anchor_id, suite, releases, accepted, allow_pair=allow_pair)
     for bid in reversed(entry["records"]):
         release = releases[bid]
         if release not in accepted:
@@ -448,14 +461,14 @@ def baseline_pair(repo, studio, model, target, suite, state, accepted):
             continue
         if model_reached(kernel_paths(repo, release, target), arch):
             break
-        previous = anchor if bid == anchor_id else accepted_score(repo, studio, model, bid, suite, releases, accepted)
+        previous = anchor if bid == anchor_id else accepted_score(repo, studio, model, bid, suite, releases, accepted, allow_pair=allow_pair)
         if previous.config != anchor.config or (bid != anchor_id and previous.started_at < anchor.ended_at):
             raise ValueError(f"{mid}: previous score {bid} does not match the immutable anchor's configuration or time order")
         return anchor, previous
     raise ValueError(f"{mid}: no accepted unchanged baseline reaches build {target[:9]} for {suite.id}; the stored score predates a relevant change or uses a different tree")
 
 
-def baseline(model_id, build=None, *, repo=REPO, store=STORE, hosts=None, call=None):
+def baseline(model_id, build=None, *, repo=REPO, store=STORE, refs=REFS, hosts=None, call=None):
     if build is not None and not sha(build):
         raise ValueError("--build must name a clean build SHA")
     target = commit(repo, build or MAIN)
@@ -467,17 +480,19 @@ def baseline(model_id, build=None, *, repo=REPO, store=STORE, hosts=None, call=N
         studio = Studio(hosts, call)
         model = studio.model(model_id)
         suite = suite_at(repo, target, arch_of(model))
-        anchor, previous = baseline_pair(repo, studio, model, target, suite, state, dict(main_history(repo, main)))
+        allow_pair = model_id in pair_only_ids(refs)
+        anchor, previous = baseline_pair(repo, studio, model, target, suite, state, dict(main_history(repo, main)), allow_pair=allow_pair)
     except ValueError as error:
         raise baseline_error(model_id, error) from error
     print(f"PASS {model_id} {suite.id} at {target[:9]}: verified previous Benchmark {previous.id} ({previous.build[:9]}), immutable anchor {anchor.id}")
 
 
-def record(model_id, benchmark_id, *, repo=REPO, store=STORE, hosts=None, call=None):
+def record(model_id, benchmark_id, *, repo=REPO, store=STORE, refs=REFS, hosts=None, call=None):
     main = commit(repo, MAIN)
     studio = Studio(hosts, call)
     model = studio.model(model_id)
-    build = captured_commit(repo, raw_build(studio.detail(benchmark_id)))
+    allow_pair = model_id in pair_only_ids(refs)
+    build = captured_detail_commit(repo, studio.detail(benchmark_id), allow_pair=allow_pair)
     build_tree = tree(repo, build)
     release = next((rev for rev, root in main_history(repo, main) if root == build_tree), None)
     arch = arch_of(model)
@@ -493,7 +508,7 @@ def record(model_id, benchmark_id, *, repo=REPO, store=STORE, hosts=None, call=N
     elif model_reached(kernel_paths(repo, release, main), arch):
         raise ValueError(f"{benchmark_id}: {model_id} changed between accepted {release[:9]} and main {main[:9]}; record the unchanged released build")
     suite = suite_at(repo, release if bootstrap else main, arch)
-    score = matched_score(repo, studio, model, benchmark_id, suite)
+    score = matched_score(repo, studio, model, benchmark_id, suite, allow_pair=allow_pair)
     with locked(store):
         if commit(repo, MAIN) != main:
             raise ValueError("main moved during quality baseline verification; start again")
@@ -536,6 +551,21 @@ def reference_ids(refs):
     return models
 
 
+def pair_only_ids(refs):
+    refs = list(refs)
+    models = set()
+    for path in refs[1:]:
+        try:
+            with open(path) as stream:
+                data = json.load(stream)
+        except FileNotFoundError:
+            continue
+        if not isinstance(data, dict):
+            raise ValueError(f"cannot determine gate models from {path}")
+        models.update(mid for mid, policy in data.items() if obj(policy).get("pairOnly"))
+    return models
+
+
 def source_families(repo, old, new, paths):
     families = {own_family(p) for p in paths}
     if None in families:
@@ -568,12 +598,22 @@ def affected_models(families, studio, state, refs):
         if not gate_reach.family_of(arch):
             raise ValueError(f"{mid}: unknown quality reach for Studio GGUF architecture {arch}")
         reference_rows[mid] = model
+    pair_rows = {}
+    for mid in sorted(pair_only_ids(refs)):
+        if mid not in studio.models:
+            continue
+        model = studio.model(mid)
+        arch = arch_of(model)
+        if arch in PARKED_ARCHES or not gate_reach.family_of(arch):
+            continue
+        pair_rows[mid] = model
     selected = []
     for family in sorted(families):
         registered = [m for m in studio.models.values() if gate_reach.family_of(arch_of(m)) == family
                       and arch_of(m) not in PARKED_ARCHES]
         picks = [m for m in registered if m["id"] in reference_rows]
         picks = picks or [m for m in registered if m["id"] in state["models"]]
+        picks = picks or [m for m in registered if m["id"] in pair_rows]
         if not picks:
             available = [m for m in registered if m.get("onDisk") is True and not m.get("sliced") and not m.get("blend")]
             if len(available) != 1:
@@ -601,22 +641,24 @@ def revision_points(repo, main, tip, mode, paths):
     return points
 
 
-def summary_matches(row, studio, model, suite, since):
+def summary_matches(row, studio, model, suite, since, *, allow_pair=False):
     started = row.get("startedAt")
     intel = row.get("intelligence")
+    strategy = row.get("strategy")
     return (row.get("modelId") == model["id"] and row.get("status") == "done"
-            and row.get("ranOnNode") == studio.node and row.get("strategy") == "single"
+            and row.get("ranOnNode") == studio.node
+            and (strategy == "single" or (allow_pair and strategy == "tensor"))
             and type(started) in (int, float) and math.isfinite(started) and started >= since
             and bench_id(row.get("id")) and isinstance(intel, list) and any(
                 obj(test).get("set") == suite.id and test.get("kind") == "score"
                 and test.get("asked") == test.get("of") == len(suite.case_ids) for test in intel))
 
 
-def candidate_score(repo, studio, model, revision, suite, since, explicit, anchor_config=None):
+def candidate_score(repo, studio, model, revision, suite, since, explicit, anchor_config=None, *, allow_pair=False):
     arch = arch_of(model)
     listed = studio.summaries()
     explicit_set = set(explicit)
-    rows = {row["id"]: row for row in listed if summary_matches(row, studio, model, suite, since)}
+    rows = {row["id"]: row for row in listed if summary_matches(row, studio, model, suite, since, allow_pair=allow_pair)}
     rows.update({bid: obj(studio.detail(bid).get("summary")) for bid in explicit})
     rejected = []
     ordered = sorted(
@@ -628,18 +670,20 @@ def candidate_score(repo, studio, model, revision, suite, since, explicit, ancho
         ),
     )
     for bid, row in ordered:
-        if not summary_matches(row, studio, model, suite, since):
+        if not summary_matches(row, studio, model, suite, since, allow_pair=allow_pair):
             continue
         builds = row.get("builds")
         try:
-            if isinstance(builds, list) and len(builds) == 1:
-                if not same_kernel_build(repo, captured_commit(repo, builds[0]), revision, arch):
+            if isinstance(builds, list) and builds:
+                if not allow_pair and len(builds) != 1:
+                    continue
+                if any(not same_kernel_build(repo, captured_commit(repo, b), revision, arch) for b in builds):
                     continue
             detail = studio.detail(bid)
-            build = captured_commit(repo, raw_build(detail))
+            build = captured_detail_commit(repo, detail, allow_pair=allow_pair)
             if not same_kernel_build(repo, build, revision, arch):
                 continue
-            score = matched_score(repo, studio, model, bid, suite)
+            score = matched_score(repo, studio, model, bid, suite, allow_pair=allow_pair)
             if score.started_at < since:
                 continue
             if anchor_config is not None and score.config != anchor_config:
@@ -679,10 +723,12 @@ def check(branch, mode="exact", *, repo=REPO, store=STORE, refs=REFS, hosts=None
         raise ValueError(f"{labels}: {error}" if labels else str(error)) from error
     studio = Studio(hosts, call)
     models = affected_models(families, studio, state, refs)
+    pair_only = pair_only_ids(refs)
     accepted = dict(main_history(repo, main))
     verified = {}
     for model in models:
         mid, arch = model["id"], arch_of(model)
+        allow_pair = mid in pair_only
         control = main
         try:
             end_suite = suite_at(repo, tip, arch)
@@ -696,7 +742,7 @@ def check(branch, mode="exact", *, repo=REPO, store=STORE, refs=REFS, hosts=None
             base_suite = suite_at(repo, control, arch)
             if base_suite.key != end_suite.key:
                 raise ValueError(f"{mid}: the official suite changes between control and candidate; no comparable pre-change baseline")
-            anchor, previous = baseline_pair(repo, studio, model, control, base_suite, state, accepted)
+            anchor, previous = baseline_pair(repo, studio, model, control, base_suite, state, accepted, allow_pair=allow_pair)
         except ValueError as error:
             raise baseline_error(arch, error) from error
         if baseline_only:
@@ -718,7 +764,7 @@ def check(branch, mode="exact", *, repo=REPO, store=STORE, refs=REFS, hosts=None
                 raise ValueError(f"{mid}: official suite at {rev[:9]} does not match the accepted baseline")
             try:
                 score = candidate_score(repo, studio, model, rev, suite, max(anchor.ended_at, previous.ended_at),
-                                        benchmark_ids, anchor.config)
+                                        benchmark_ids, anchor.config, allow_pair=allow_pair)
                 compare(anchor, previous, score, mode)
             except ValueError as error:
                 if mode == "budget" and len(revisions) > 1:
@@ -851,9 +897,54 @@ def typed_setting(text):
     return text
 
 
+TP_PIN_FLAGS = (
+    ("--tp-expert-shares", "tpShares"),
+    ("--tp-dense-shares", "tpDenseShares"),
+    ("--tp-prefill-expert-shares", "tpPrefillShares"),
+    ("--tp-prefill-dense-shares", "tpPrefillDenseShares"),
+    ("--tp-prefill-rows-shares", "tpPrefillRowsShares"),
+    ("--tp-expert-windows", "tpWindows"),
+)
+
+
+def argv_value(argv, flag):
+    if not isinstance(argv, list):
+        return None
+    for index, word in enumerate(argv):
+        if word == flag and index + 1 < len(argv):
+            return argv[index + 1]
+        if isinstance(word, str) and word.startswith(flag + "="):
+            return word.split("=", 1)[1]
+    return None
+
+
+def anchor_leader_machine(anchor_detail):
+    machines = anchor_detail.get("machines")
+    if not isinstance(machines, list) or not machines:
+        return {}
+    return next((obj(m) for m in machines if obj(m).get("leads") is True), obj(machines[0]))
+
+
+def anchor_tp_pins(anchor_detail):
+    anchor_launch = obj(anchor_detail.get("launch"))
+    leader_argv = obj(anchor_leader_machine(anchor_detail).get("instance")).get("launch")
+    pins = {}
+    for flag, key in TP_PIN_FLAGS:
+        value = argv_value(leader_argv, flag) or anchor_launch.get(key)
+        if isinstance(value, str) and value:
+            pins[key] = value
+    transport = argv_value(leader_argv, "--transport") or anchor_launch.get("transport") or "auto"
+    listen = anchor_launch.get("listen") or "0.0.0.0 9911"
+    return pins, transport, listen
+
+
 def check_arm_matches_anchor(anchor_detail, model, body, arm_settings=None):
     diffs = []
     mid = model["id"]
+    anchor_strategy = obj(anchor_detail.get("summary")).get("strategy") or "single"
+    arm_strategy = body.get("strategy") or "single"
+    if arm_strategy != anchor_strategy:
+        diffs.append(f"strategy: arm={arm_strategy!r} != anchor={anchor_strategy!r}")
     anchor_launch = obj(anchor_detail.get("launch"))
     arm_launch = obj(body.get("launch"))
     anchor_ctx = str(anchor_launch.get("ctx", ""))
@@ -862,6 +953,17 @@ def check_arm_matches_anchor(anchor_detail, model, body, arm_settings=None):
         diffs.append(f"ctx: arm={arm_ctx!r} != anchor={anchor_ctx!r}")
     if arm_launch.get("batchedSessions") != 1:
         diffs.append(f"batchedSessions: arm={arm_launch.get('batchedSessions')!r} != anchor=1")
+    if anchor_strategy == "tensor":
+        anchor_machines = anchor_detail.get("machines") or []
+        arm_machines = body.get("machines") or []
+        if len(arm_machines) != len(anchor_machines):
+            diffs.append(f"machines: arm={len(arm_machines)} != anchor={len(anchor_machines)}")
+        pins, _, _ = anchor_tp_pins(anchor_detail)
+        for _, key in TP_PIN_FLAGS:
+            want_pin = pins.get(key, "")
+            got_pin = str(arm_launch.get(key) or "")
+            if got_pin != want_pin:
+                diffs.append(f"{key}: arm={got_pin!r} != anchor={want_pin!r}")
     anchor_entry = parse_entry_ini(anchor_detail.get("entry"))
     overrides = obj(obj(arm_settings).get(mid))
     if "ssdStreaming" in arm_launch and "ssd_streaming" in anchor_entry:
@@ -884,8 +986,7 @@ def check_arm_matches_anchor(anchor_detail, model, body, arm_settings=None):
 
 
 def studio_machine_row(studio, anchor_detail):
-    machines = anchor_detail.get("machines")
-    first = obj(machines[0]) if isinstance(machines, list) and machines else {}
+    first = anchor_leader_machine(anchor_detail)
     sup = {}
     try:
         sup = studio.get("/supervisor")
@@ -895,6 +996,32 @@ def studio_machine_row(studio, anchor_detail):
     name = obj(sup.get("node")).get("friendlyName") or first.get("name") or "Studio"
     port = first.get("port") if isinstance(first.get("port"), int) and first.get("port") > 0 else 8000
     return {"nodeId": studio.node, "name": name, "host": host, "port": port}
+
+
+def tensor_machine_rows(studio, anchor_detail):
+    leader = studio_machine_row(studio, anchor_detail)
+    peers = {}
+    try:
+        for row in studio.get("/peers").get("peers") or []:
+            if isinstance(row, dict) and row.get("nodeId"):
+                peers[row["nodeId"]] = row
+    except ValueError:
+        pass
+    workers = []
+    for machine in anchor_detail.get("machines") or []:
+        m = obj(machine)
+        if m.get("leads") is True:
+            continue
+        nid = m.get("nodeId")
+        live = obj(peers.get(nid))
+        host = obj(live.get("route")).get("addr") or live.get("ip") or m.get("host")
+        port = live.get("port") if isinstance(live.get("port"), int) and live.get("port") > 0 else m.get("port", 8000)
+        name = live.get("name") or m.get("name") or host
+        rank_raw = argv_value(obj(m.get("instance")).get("launch"), "--tp-rank")
+        rank = int(rank_raw) if isinstance(rank_raw, str) and rank_raw.isdigit() else 999
+        workers.append((rank, {"nodeId": nid, "name": name, "host": host, "port": port}))
+    workers.sort(key=lambda item: (item[0], item[1].get("nodeId") or ""))
+    return [leader, *(row for _, row in workers)]
 
 
 def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, store=STORE, refs=REFS, hosts=None, call=None):
@@ -927,27 +1054,68 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
             raise baseline_error(arch, f"{mid}: no registered immutable anchor for {suite.baseline_id}")
         anchor_id = entry["anchor"]
         anchor_detail = studio.detail(anchor_id)
+        anchor_strategy = obj(anchor_detail.get("summary")).get("strategy") or "single"
         anchor_launch = obj(anchor_detail.get("launch"))
         anchor_ctx = str(anchor_launch.get("ctx") or suite.context)
         anchor_entry = parse_entry_ini(anchor_detail.get("entry"))
         ssd_streaming = anchor_entry.get("ssd_streaming", "false") in ("true", "1")
-        machine = studio_machine_row(studio, anchor_detail)
-        body = {
-            "modelId": mid,
-            "strategy": "single",
-            "blend": None,
-            "launch": {
+        if anchor_strategy == "tensor":
+            machines = tensor_machine_rows(studio, anchor_detail)
+            pins, transport, listen = anchor_tp_pins(anchor_detail)
+            launch = {
                 "modelId": mid,
+                "role": "coordinator",
+                "coordinator": "",
+                "listen": listen,
+                "tensorParallel": True,
+                "transport": transport,
+                "tpWorkers": len(machines),
+                "workers": [
+                    {
+                        "host": wm["host"],
+                        "port": wm["port"],
+                        "node": wm["nodeId"],
+                        "modelId": mid,
+                        "role": "worker",
+                        "tensorParallel": True,
+                        "transport": transport,
+                    }
+                    for wm in machines[1:]
+                ],
                 "ctx": anchor_ctx,
                 "batchedSessions": 1,
                 "ssdStreaming": ssd_streaming,
-            },
-            "leader": machine,
-            "machines": [machine],
-            "plan": None,
-            "performance": None,
-            "intelligence": {"sets": {suite.id: len(suite.case_ids)}, "thinking": False},
-        }
+            }
+            launch.update(pins)
+            body = {
+                "modelId": mid,
+                "strategy": "tensor",
+                "blend": None,
+                "launch": launch,
+                "leader": machines[0],
+                "machines": machines,
+                "plan": None,
+                "performance": None,
+                "intelligence": {"sets": {suite.id: len(suite.case_ids)}, "thinking": False},
+            }
+        else:
+            machine = studio_machine_row(studio, anchor_detail)
+            body = {
+                "modelId": mid,
+                "strategy": "single",
+                "blend": None,
+                "launch": {
+                    "modelId": mid,
+                    "ctx": anchor_ctx,
+                    "batchedSessions": 1,
+                    "ssdStreaming": ssd_streaming,
+                },
+                "leader": machine,
+                "machines": [machine],
+                "plan": None,
+                "performance": None,
+                "intelligence": {"sets": {suite.id: len(suite.case_ids)}, "thinking": False},
+            }
         overrides = {}
         for ini_k in sorted(set(anchor_entry) - INI_SKIP_KEYS - INI_TRANSIENT_KEYS):
             model_k = INI_TO_MODEL_KEY.get(ini_k, ini_k)
@@ -964,7 +1132,8 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
             arm["settings"] = {mid: overrides}
         arms.append(arm)
         extra = f" settings={overrides}" if overrides else ""
-        print(f"ARM {mid} ({suite.id}, anchor {anchor_id}): ctx={anchor_ctx}{extra}", flush=True)
+        mode_note = " strategy=tensor" if anchor_strategy == "tensor" else ""
+        print(f"ARM {mid} ({suite.id}, anchor {anchor_id}):{mode_note} ctx={anchor_ctx}{extra}", flush=True)
     arms_file = out_path / "arms-quality.json"
     with open(arms_file, "w") as stream:
         json.dump({"arms": arms}, stream, indent=2)

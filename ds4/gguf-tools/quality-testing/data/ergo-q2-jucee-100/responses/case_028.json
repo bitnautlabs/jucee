@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-c9d242aa9198a502424cb520",
+  "object": "chat.completion",
+  "created": 1796716550,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Grouped MoE expert execution can improve prefill because prefill is often compute-bound: the model processes many prompt tokens at once, and each token may activate a different subset of experts. Grouping tokens by their selected experts lets the system run larger, denser matrix operations instead of many tiny expert calls, improving GPU utilization and"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

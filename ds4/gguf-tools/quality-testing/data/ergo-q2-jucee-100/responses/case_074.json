@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-19fc5edb4b535da1c98f48fd",
+  "object": "chat.completion",
+  "created": 1796716675,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Latenza e throughput sono due metriche diverse per valutare le prestazioni di un sistema:\n\n- **Latenza**: è il tempo che intercorre tra una richiesta e la sua risposta. Misura quanto velocemente il sistema risponde a una singola operazione. Ad esempio, in una rete, la latenza"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

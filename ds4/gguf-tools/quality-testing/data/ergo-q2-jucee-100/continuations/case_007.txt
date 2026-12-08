@@ -1,0 +1,1 @@
+Speculative decoding preserves exact greedy output by using a small draft model to propose several tokens, then having the target model verify them in parallel. It accepts the longest prefix whose tokens match the target model’s greedy choices, and corrects the first mismatch using the target model’s own prediction. Because every emitted token is ultimately

@@ -1,0 +1,5 @@
+Calibration data is a representative dataset used to guide the quantization process, which converts a neural network’s weights and activations from high-precision formats (like FP32) to lower-precision ones (like INT8).
+
+Its main roles are:
+
+- **Determining activation ranges:** For activations, the values vary

@@ -1,0 +1,5 @@
+La **ricerca binaria del punto di inserimento** serve a trovare la posizione in cui inserire un nuovo elemento in una lista ordinata, mantenendo l’ordine.
+
+### Procedura
+
+1. Si considerano due estremi: `sinistro = 0` e `destro = lunghezza della

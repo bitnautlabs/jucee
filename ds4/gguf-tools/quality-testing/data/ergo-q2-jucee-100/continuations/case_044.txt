@@ -1,0 +1,5 @@
+I would test it by observing the mapping lifecycle rather than just the file contents.
+
+1. **Count mapping operations.** Instrument the code or use syscall tracing to count `mmap`, `munmap`, and related remapping calls. The test should fail if a supposedly stable mapping is repeatedly torn down and recreated.
+
+2

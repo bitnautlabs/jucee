@@ -1,0 +1,6 @@
+A **mutex** and an **atomic counter** both help manage shared data in concurrent programs, but they solve different problems.
+
+### Mutex
+A mutex is a **locking mechanism**. It ensures that only one thread at a time can enter a critical section—a block of code that accesses shared resources.
+
+- Protect

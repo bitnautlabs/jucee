@@ -1,0 +1,5 @@
+Un **ring buffer** (buffer circolare) è una struttura dati che usa un array come se fosse un cerchio: quando si arriva alla fine, si ricomincia dall’inizio. È molto usato per code, streaming di dati e comunicazione tra produttori e consumatori.
+
+### Come funziona
+
+Si usano

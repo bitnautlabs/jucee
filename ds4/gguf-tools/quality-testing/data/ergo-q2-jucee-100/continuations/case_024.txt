@@ -1,0 +1,8 @@
+A safe checkpoint header format should be **fixed-size, versioned, and validated before use**.
+
+### Recommended layout
+
+| Field | Size | Purpose |
+|---|---:|---|
+| Magic bytes | 4 bytes | Identifies the file type, e.g. `MCKP` |
+| Format version

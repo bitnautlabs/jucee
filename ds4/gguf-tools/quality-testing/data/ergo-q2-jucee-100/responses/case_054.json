@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-bc4e8be49422ed8969fe1be3",
+  "object": "chat.completion",
+  "created": 1796716619,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Se vuoi verificare che un file mappato con `mmap` non venga rimappato ripetutamente, puoi seguire questi passaggi:\n\n1. **Strumenta il codice**: aggiungi un contatore o un log ogni volta che chiami `mmap` sul file.\n2. **Esegui un test"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

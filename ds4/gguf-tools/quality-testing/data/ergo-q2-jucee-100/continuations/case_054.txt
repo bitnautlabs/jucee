@@ -1,0 +1,4 @@
+Se vuoi verificare che un file mappato con `mmap` non venga rimappato ripetutamente, puoi seguire questi passaggi:
+
+1. **Strumenta il codice**: aggiungi un contatore o un log ogni volta che chiami `mmap` sul file.
+2. **Esegui un test

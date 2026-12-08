@@ -1,0 +1,6 @@
+Ecco una breve checklist per revisionare la gestione della memoria in una PR:
+
+### Checklist lifetime di memoria
+
+- [ ] **Ownership chiara**: ogni allocazione ha un proprietario esplicito; evitare ownership ambigua o condivisa senza sincronizzazione.
+- [ ] **Allocazione/deallocazione

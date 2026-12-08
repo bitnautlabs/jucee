@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3a459a7edda677576dc1c85f",
+  "object": "chat.completion",
+  "created": 1796716631,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Le **righe KV raw** sono le righe originali della tabella KV, memorizzate senza alcuna trasformazione o compressione. Ogni riga contiene direttamente la coppia chiave-valore così com’è, quindi il contenuto è leggibile e utilizzabile senza passaggi intermedi.\n\nLe **righe KV compresse"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

@@ -1,0 +1,6 @@
+## TCP Echo Server Design
+
+### Architecture
+- **Event-driven, non-blocking I/O** using `epoll` (Linux) or `kqueue` (BSD/macOS)
+- Single-threaded event loop with per-connection state machines
+- No thread-per-connection model (av

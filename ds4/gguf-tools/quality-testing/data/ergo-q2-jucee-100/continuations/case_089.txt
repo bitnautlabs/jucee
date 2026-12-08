@@ -1,0 +1,5 @@
+A hash table handles collisions by allowing multiple entries to occupy the same bucket when different keys produce the same hash value.
+
+The main approaches are:
+
+- **Separate chaining:** Each bucket contains a list (or another structure) of entries. On collision, the new entry is added to that bucket’s list.

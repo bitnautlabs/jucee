@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-55e5f7b2d6d311d584c2794b",
+  "object": "chat.completion",
+  "created": 1796716669,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "La **consistenza eventuale** (*eventual consistency*) è un modello di coerenza usato nei database distribuiti: dopo un aggiornamento, le diverse repliche possono temporaneamente contenere valori differenti, ma, se non arrivano nuovi aggiornamenti, nel tempo convergono verso lo stesso valore.\n\nIn"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

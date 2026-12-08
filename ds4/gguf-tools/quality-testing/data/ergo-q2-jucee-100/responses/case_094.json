@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-a5cca11eeb432c37763d75cf",
+  "object": "chat.completion",
+  "created": 1796716717,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Tokyo."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 2,
+    "total_tokens": 63,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

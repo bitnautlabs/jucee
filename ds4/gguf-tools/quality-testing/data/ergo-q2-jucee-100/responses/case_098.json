@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-9a5e2f0a7bf189de60793cbb",
+  "object": "chat.completion",
+  "created": 1796716720,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "391"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 3,
+    "total_tokens": 67,
+    "prompt_tokens_details": {
+      "cached_tokens": 48,
+      "cache_write_tokens": 16
+    }
+  }
+}

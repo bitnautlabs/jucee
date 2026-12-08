@@ -1,0 +1,5 @@
+Special tags should be treated carefully because they often carry structural or semantic meaning that ordinary text does not. A tokenizer that splits, normalizes, or strips them carelessly can change how downstream systems interpret the input.
+
+For example:
+
+- **Markup tags** such as `<tag>` may need to remain intact so that a

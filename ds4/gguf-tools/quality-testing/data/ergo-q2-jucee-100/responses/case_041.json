@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-7805290529cba58c6ba6b7a2",
+  "object": "chat.completion",
+  "created": 1796716586,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Small logit differences can change a greedy continuation because greedy decoding selects the token with the highest logit at each step. If two tokens have nearly identical logits, even a tiny difference determines which token is chosen. The selected token then becomes part of the context for subsequent predictions, so a small initial difference can lead to a completely different"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-5dc6f3aa1c0d442b47ca9925",
+  "object": "chat.completion",
+  "created": 1796716525,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Ecco tre invarianti per una tabella di token speciali:\n\n1. **Unicità del token**: Ogni token speciale deve avere un identificatore univoco nella tabella; non sono ammessi duplicati.\n\n2. **Immutabilità del significato**: Una volta definito, il significato o la funzione di un"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

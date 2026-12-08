@@ -1,0 +1,1 @@
+Quantization error can affect rare experts more than common experts because rare experts have fewer calibration samples, so their weight and activation statistics are estimated less reliably. As a result, quantization parameters such as scales and zero-points may be poorly matched to the expert’s actual distribution, causing larger rounding or clipping errors. Common experts

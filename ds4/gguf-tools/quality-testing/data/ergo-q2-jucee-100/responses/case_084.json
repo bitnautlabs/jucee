@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-70ebf65234cb6dee0b88171b",
+  "object": "chat.completion",
+  "created": 1796716693,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Quantization reduces memory usage but can alter the logits."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 67,
+    "completion_tokens": 11,
+    "total_tokens": 78,
+    "prompt_tokens_details": {
+      "cached_tokens": 45,
+      "cache_write_tokens": 22
+    }
+  }
+}

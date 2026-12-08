@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-78cefd2819b982c53d822da3",
+  "object": "chat.completion",
+  "created": 1796716653,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Testing a command-line parser with edge cases involves several strategies:\n\n**1. Boundary Value Analysis**\nTest inputs at the boundaries of valid ranges:\n- Empty input: `\"\"` or no arguments\n- Single character: `\"a\"`\n- Maximum length strings\n- Just below/above limits: if"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

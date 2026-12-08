@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ac28aa84b7e0c9d0c6641c68",
+  "object": "chat.completion",
+  "created": 1796716538,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A safe checkpoint header format should be **fixed-size, versioned, and validated before use**.\n\n### Recommended layout\n\n| Field | Size | Purpose |\n|---|---:|---|\n| Magic bytes | 4 bytes | Identifies the file type, e.g. `MCKP` |\n| Format version"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 64,
+    "total_tokens": 124,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

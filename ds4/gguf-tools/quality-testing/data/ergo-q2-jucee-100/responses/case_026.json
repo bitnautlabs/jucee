@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-2267dce0983b8fbf55145c41",
+  "object": "chat.completion",
+  "created": 1796716544,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "**Plan for Testing Long-Context Prompt Chunking**\n\n1. **Define objectives:** Identify target context lengths, chunking strategies (fixed-size, semantic, sliding window), and success metrics (accuracy, latency, coherence).\n\n2. **Prepare test data:** Use representative prompts spanning the full context window, including edge"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

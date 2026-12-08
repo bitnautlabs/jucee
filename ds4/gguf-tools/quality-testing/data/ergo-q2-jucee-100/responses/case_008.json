@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3b68dcdb5d05fc7aaf364b25",
+  "object": "chat.completion",
+  "created": 1796716495,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A GPU prefill path can be faster than single-token decode because prefill processes many prompt tokens together, allowing the GPU to use large matrix operations and parallel computation efficiently. Single-token decode, by contrast, generates one token at a time, so each step has limited parallelism and is often bottlenecked by memory access"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

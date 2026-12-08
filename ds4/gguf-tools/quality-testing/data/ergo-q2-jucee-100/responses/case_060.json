@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-2735d7eb63e8ff0007ae92db",
+  "object": "chat.completion",
+  "created": 1796716637,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```python\ndef median3(a, b, c):\n    return sorted([a, b, c])[1]\n```"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 28,
+    "total_tokens": 90,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

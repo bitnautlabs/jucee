@@ -1,0 +1,7 @@
+RMSNorm normalizes a vector \(x\) by its root-mean-square magnitude:
+
+\[
+y_i=\frac{x_i}{\sqrt{\frac{1}{d}\sum_{j=1}^{d}x_j^2+\varepsilon}}\,\gamma_i .
+\]
+
+The

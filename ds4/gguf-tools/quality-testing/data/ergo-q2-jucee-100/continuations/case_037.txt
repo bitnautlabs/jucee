@@ -1,0 +1,1 @@
+Una **matrice di importanza** nella quantizzazione low-bit è una struttura che assegna a ciascun peso (o gruppo di pesi) un punteggio che ne stima la rilevanza per il comportamento del modello. In pratica, serve a decidere **quali parametri possono essere compressi più aggressivamente** e

@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-52d6c8fc5c4a3152749ae717",
+  "object": "chat.completion",
+  "created": 1796716716,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A page cache can make a second file read faster because the operating system keeps recently read file data in memory. On the first read, data usually comes from storage; on the second read, the same data may be served directly from RAM, avoiding another storage access. This assumes the file has not changed and the relevant pages"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

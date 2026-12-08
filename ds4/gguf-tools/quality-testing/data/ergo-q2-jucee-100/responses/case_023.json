@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-df606e5d6b5610719905ed02",
+  "object": "chat.completion",
+  "created": 1796716535,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Backpressure in a network server is a flow-control mechanism where a server signals to clients or upstream components that it cannot keep up with incoming data, causing senders to slow down or pause.\n\n**Why it happens:** Every server has finite resources—memory buffers, CPU capacity, and downstream processing speed. When incoming requests"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

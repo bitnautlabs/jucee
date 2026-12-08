@@ -1,0 +1,3 @@
+A trie represents a set of strings as a tree in which each edge is labeled with a character, and each root-to-node path spells out a prefix. A node is marked as terminal when the path from the root to that node is a complete string in the set.
+
+For example, inserting `"cat"`

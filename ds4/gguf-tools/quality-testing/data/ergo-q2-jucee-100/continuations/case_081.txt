@@ -1,0 +1,1 @@
+/* This lock protects the shared data structure; all accesses must be performed while holding the lock. */

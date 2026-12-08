@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-26c7536663ee7e854c61e9cb",
+  "object": "chat.completion",
+  "created": 1796716699,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Checksums catch accidental corruption by providing a compact mathematical fingerprint of data that can be independently verified. When data is stored or transmitted, a checksum is computed from the original content and either stored alongside it or sent with it. Later, the same algorithm recalculates the checksum from the received or retrieved data; if the result"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 48,
+      "cache_write_tokens": 13
+    }
+  }
+}

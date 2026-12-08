@@ -1,0 +1,7 @@
+```c
+int limita(int valore, int minimo, int massimo) {
+    if (valore < minimo) return minimo;
+    if (valore > massimo) return massimo;
+    return valore;
+}
+```

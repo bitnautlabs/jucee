@@ -75,6 +75,14 @@ FAMILY_GRAPH_FIXTURES = {
     "hy4": "tests/hy4_graph_bytes.json",
     "ergo": "tests/ergo_graph_bytes.json",
 }
+CATALOG_PREFIX_TO_FAMILY = (
+    ("ds41f-", "dsv41"),
+    ("glm53-", "glm53"),
+    ("qwen38-", "qwen4"),
+    ("hy4-", "hy4"),
+    ("muse-spark-", "muse"),
+    ("ergo-", "ergo"),
+)
 
 
 def load_module(name, rel_path):
@@ -402,11 +410,33 @@ def check_downloader_and_catalogs(errors):
         return
     expected_cols = len(real_rows[0])
     real_ids = []
+    catalog_fams = {}
     for row in real_rows:
         if len(row) != expected_cols or row[-1] not in ("0", "1"):
             errors.append(f"ds4/download_model.sh --list-tsv malformed row: {row[0] if row else row}")
         else:
             real_ids.append(row[0])
+            if row[-1] == "1":
+                fam = next((f for p, f in CATALOG_PREFIX_TO_FAMILY if row[0].startswith(p)), None)
+                if not fam:
+                    errors.append(
+                        f"ds4/download_model.sh: runnable catalog target `{row[0]}` has no family mapping in scripts/repo-lint.py"
+                    )
+                else:
+                    catalog_fams.setdefault(fam, []).append(row[0])
+
+    qg = load_module("quality_gate_catalog", "scripts/quality-gate.py")
+    release_fams = set(qg.RELEASE_FAMILIES)
+    nonrelease_dirs = set(qg.NONRELEASE_DIRS)
+    for fam, tids in sorted(catalog_fams.items()):
+        if fam in nonrelease_dirs:
+            errors.append(
+                f"scripts/quality-gate.py: runnable catalog family `{fam}` ({', '.join(tids)}) is still in NONRELEASE_DIRS"
+            )
+        if fam not in release_fams:
+            errors.append(
+                f"scripts/quality-gate.py: runnable catalog family `{fam}` ({', '.join(tids)}) is missing from RELEASE_FAMILIES"
+            )
 
     for line in fake.stdout.splitlines():
         if not line:

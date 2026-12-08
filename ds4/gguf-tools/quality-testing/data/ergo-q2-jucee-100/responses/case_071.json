@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-529098c219a93e07151abe54",
+  "object": "chat.completion",
+  "created": 1796716667,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Gli **array ordinati** rendono più veloce la ricerca di appartenenza perché permettono di usare la **ricerca binaria** (*binary search*), che ha complessità **O(log n)** invece di **O(n)** della scansione lineare.\n\n### Come funziona\n\n1. Si guarda"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 68,
+    "completion_tokens": 64,
+    "total_tokens": 132,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 25
+    }
+  }
+}

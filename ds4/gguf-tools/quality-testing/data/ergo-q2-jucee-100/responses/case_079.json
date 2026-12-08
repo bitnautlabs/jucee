@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-bbdec5f55430ff1784110ad7",
+  "object": "chat.completion",
+  "created": 1796716689,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Ecco una breve checklist per revisionare la gestione della memoria in una PR:\n\n### Checklist lifetime di memoria\n\n- [ ] **Ownership chiara**: ogni allocazione ha un proprietario esplicito; evitare ownership ambigua o condivisa senza sincronizzazione.\n- [ ] **Allocazione/deallocazione"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

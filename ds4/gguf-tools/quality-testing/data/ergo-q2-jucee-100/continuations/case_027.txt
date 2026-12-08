@@ -1,0 +1,3 @@
+An **importance matrix** (imatrix) in low-bit quantization is a calibration-derived record of which weights or activations matter most for a model’s outputs. It is used to guide quantization so that important values are preserved more accurately while less important values can tolerate larger low-bit rounding errors.
+
+In practice

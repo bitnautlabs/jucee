@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-9945e387c00e65f88bccbfae",
+  "object": "chat.completion",
+  "created": 1796716712,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A confidence interval is a range of values that likely contains the true value of something you’re measuring.\n\nFor example, if a survey estimates that 60% of people prefer a product, with a 95% confidence interval of 55%–65%, it means the method used would produce intervals"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

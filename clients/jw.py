@@ -1232,25 +1232,61 @@ def arm_settings_now(lead, mid, arm):
     return {k: setting_norm(k, e.get(k)) for k in SETTING_KEYS}
 
 
-def arm_score_capture(arm, body, configured, installed, build):
-    if (body.get("performance") is not None or body.get("strategy") != "single" or
+SINGLE_SCORE_LAUNCH_KEYS = {"modelId", "ctx", "batchedSessions", "sessionsFit", "ssdStreaming"}
+TENSOR_SCORE_LAUNCH_KEYS = SINGLE_SCORE_LAUNCH_KEYS | {
+    "role", "coordinator", "listen", "tensorParallel", "transport", "tpWorkers", "workers",
+    "tpShares", "tpDenseShares", "tpPrefillShares", "tpPrefillDenseShares",
+    "tpPrefillRowsShares", "tpWindows", "tpRowsHome",
+}
+
+
+def build_matches_installed(build, installed):
+    if not isinstance(build, dict) or not isinstance(build.get("app"), str) or "-" in build["app"]:
+        return False
+    sup = build.get("git")
+    sup = sup.removeprefix("jucee-supervisor-") if isinstance(sup, str) else ""
+    return bool(re.fullmatch(r"[0-9a-f]{9,64}", sup)) and installed.startswith(sup)
+
+
+def arm_score_capture(arm, body, configured, installed, build, *, allow_pair=False, all_builds=None):
+    strategy = body.get("strategy")
+    is_tensor = allow_pair and strategy == "tensor"
+    if (body.get("performance") is not None or (strategy != "single" and not is_tensor) or
             body.get("blend") is not None or arm.get("textsEqual") or arm.get("textsCompare") or arm.get("settings") or
             body["modelId"] in configured):
         return False
     launch = body["launch"]
     sessions = launch.get("batchedSessions")
     context = str(launch.get("ctx", ""))
-    if (set(launch) - {"modelId", "ctx", "batchedSessions", "sessionsFit", "ssdStreaming"} or
+    allowed = TENSOR_SCORE_LAUNCH_KEYS if is_tensor else SINGLE_SCORE_LAUNCH_KEYS
+    if (set(launch) - allowed or
             launch.get("modelId") != body["modelId"] or type(sessions) is not int or sessions != 1 or
             not re.fullmatch(r"[1-9][0-9]{0,8}", context) or
             ("sessionsFit" in launch and not re.fullmatch(r"[1-9][0-9]{0,8}", str(launch["sessionsFit"])))):
         return False
     lead = body["leader"]
-    only = body["machines"][0]
-    if (len(body["machines"]) != 1 or only.get("host") != lead["host"] or
-            only.get("nodeId") != lead.get("nodeId") or not lead.get("nodeId") or
-            "-" in build["app"]):
+    machines = body["machines"]
+    if not lead.get("nodeId"):
         return False
+    if is_tensor:
+        workers = launch.get("workers")
+        node_ids = [m.get("nodeId") for m in machines]
+        if (len(machines) < 2 or any(not nid for nid in node_ids) or len(set(node_ids)) != len(node_ids) or
+                not any(m.get("host") == lead["host"] and m.get("nodeId") == lead["nodeId"] for m in machines) or
+                launch.get("tensorParallel") is not True or launch.get("role") != "coordinator" or
+                launch.get("tpWorkers") != len(machines) or not isinstance(workers, list) or
+                len(workers) != len(machines) - 1 or
+                any(not isinstance(w, dict) or w.get("modelId") != body["modelId"] or
+                    w.get("role") != "worker" or w.get("tensorParallel") is not True for w in workers)):
+            return False
+        check_builds = all_builds if all_builds is not None else [build]
+        if not check_builds or any(not build_matches_installed(b, installed) for b in check_builds):
+            return False
+    else:
+        only = machines[0]
+        if (len(machines) != 1 or only.get("host") != lead["host"] or
+                only.get("nodeId") != lead["nodeId"] or not build_matches_installed(build, installed)):
+            return False
     intel = body.get("intelligence")
     if not isinstance(intel, dict) or set(intel) != {"sets", "thinking"} or intel["thinking"] is not False:
         return False
@@ -1258,13 +1294,13 @@ def arm_score_capture(arm, body, configured, installed, build):
     if not isinstance(sets, dict) or len(sets) != 1:
         return False
     ident, count = next(iter(sets.items()))
-    sup = build.get("git")
-    sup = sup.removeprefix("jucee-supervisor-") if isinstance(sup, str) else ""
-    return (isinstance(ident, str) and ident.endswith("-official") and type(count) is int
-            and bool(re.fullmatch(r"[0-9a-f]{9,64}", sup)) and installed.startswith(sup))
+    return isinstance(ident, str) and ident.endswith("-official") and type(count) is int
 
 
-def arm_quality_capture(body, gate, studio, model, installed):
+def arm_quality_capture(body, gate, studio, model, installed, *, allow_pair=False):
+    strategy = body.get("strategy")
+    if strategy != "single" and not (allow_pair and strategy == "tensor"):
+        return False
     lead, launch = body["leader"], body["launch"]
     if lead["host"] != studio.host or lead["nodeId"] != studio.node:
         return False
@@ -1341,15 +1377,19 @@ def arms_quality_baselines(arms):
                     except ValueError as e:
                         raise ValueError(f"{host}: {e}") from e
             installed = experiments[lead][0]
-            capture = arm_score_capture(arm, body, configured, installed, builds[lead])
+            if pair_only is None:
+                pair_only = pair_only_models(gate)
+            capture = arm_score_capture(
+                arm, body, configured, installed, builds[lead],
+                allow_pair=body.get("modelId") in pair_only,
+                all_builds=[builds[h] for h in participants],
+            )
             if capture:
                 arm["_quality_build"] = installed
             if not overrides and not any(experiments[host][2] for host in participants):
                 continue
             if source is None:
                 source = gate.Studio({"studio": studio()}, call)
-            if pair_only is None:
-                pair_only = pair_only_models(gate)
             perf_only = arm_perf_only(body)
             nonrelease = getattr(gate, "NONRELEASE_DIRS", ())
             for mid in dict.fromkeys(models):
@@ -1376,8 +1416,10 @@ def arms_quality_baselines(arms):
                         if key not in controls:
                             controls[key] = gate.control_build(REPO, check_mid, check_arch, installed, main, base)
                         control, target = controls[key]
-                        if (capture and control and mid not in overrides and check_mid == body["modelId"] and host == lead
-                                and arm_quality_capture(body, gate, source, check_model, installed)):
+                        if (capture and control and mid not in overrides and check_mid == body["modelId"]
+                                and (host == lead or (body.get("strategy") == "tensor" and check_mid in pair_only))
+                                and arm_quality_capture(body, gate, source, check_model, installed,
+                                                        allow_pair=check_mid in pair_only)):
                             continue
                         required.add((check_mid, target))
         except (OSError, ValueError, SystemExit) as e:
@@ -1395,13 +1437,15 @@ def arms_quality_baselines(arms):
             body = arm["_body"]
             intel = body.get("intelligence")
             sets = intel.get("sets") if isinstance(intel, dict) else None
-            if (body.get("strategy") != "single" or body.get("performance") is not None or
+            if (body.get("strategy") not in ("single", "tensor") or body.get("performance") is not None or
                     body.get("blend") is not None or not isinstance(sets, dict) or len(sets) != 1):
                 continue
             suite_name = next(iter(sets))
             if not isinstance(suite_name, str) or not suite_name.endswith("-official"):
                 continue
             mid = body.get("modelId")
+            if mid not in state.get("models", {}):
+                continue
             lead = body["leader"]["host"]
             installed = experiments[lead][0]
             try:
@@ -1472,8 +1516,12 @@ def measured_before(lead, arm, body, records):
         if arm.get("_quality_build"):
             version = arm["_quality_build"]
             builds = [b.removeprefix("jucee-supervisor-") for b in row.get("builds") or [] if isinstance(b, str)]
-            if not any(re.fullmatch(r"[0-9a-f]{9,64}", b) and (b.startswith(version) or version.startswith(b))
-                       for b in builds):
+            matched = [re.fullmatch(r"[0-9a-f]{9,64}", b) and (b.startswith(version) or version.startswith(b))
+                       for b in builds]
+            if body.get("strategy") == "tensor":
+                if not matched or not all(matched):
+                    continue
+            elif not any(matched):
                 continue
         rec = bench_record(lead, row.get("id"), records)
         if rec is None:

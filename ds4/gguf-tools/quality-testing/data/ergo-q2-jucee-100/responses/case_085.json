@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-60cf543a7ea2e86607912b6f",
+  "object": "chat.completion",
+  "created": 1796716696,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A compiler uses an abstract syntax tree (AST) as a structured representation of a program’s syntax, where each node corresponds to a construct such as an expression, statement, or declaration, and the tree’s hierarchy reflects how those constructs nest. After parsing source code into an AST, the compiler performs semantic analysis on"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

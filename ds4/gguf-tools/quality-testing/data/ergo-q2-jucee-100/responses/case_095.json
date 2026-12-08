@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3efbca64dfd863ceedee5e92",
+  "object": "chat.completion",
+  "created": 1796716718,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The derivative of \\(x^2\\) is \\(2x\\)."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 13,
+    "total_tokens": 75,
+    "prompt_tokens_details": {
+      "cached_tokens": 51,
+      "cache_write_tokens": 11
+    }
+  }
+}

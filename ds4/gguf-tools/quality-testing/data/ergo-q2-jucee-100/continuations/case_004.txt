@@ -1,0 +1,3 @@
+KV cache checkpointing helps agentic sessions by preserving the model’s reusable attention state so the session can resume without recomputing the entire prefix.
+
+- **What it saves:** For each processed token, the transformer stores key/value tensors for every layer. A checkpoint captures those tensors plus the token/position metadata needed

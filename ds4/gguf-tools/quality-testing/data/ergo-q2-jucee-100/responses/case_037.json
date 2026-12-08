@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ff480f44c5eb0fa964d492db",
+  "object": "chat.completion",
+  "created": 1796716574,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Una **matrice di importanza** nella quantizzazione low-bit è una struttura che assegna a ciascun peso (o gruppo di pesi) un punteggio che ne stima la rilevanza per il comportamento del modello. In pratica, serve a decidere **quali parametri possono essere compressi più aggressivamente** e"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

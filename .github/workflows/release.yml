@@ -23,6 +23,9 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
+      - name: Check repository contracts and release quality suites
+        run: python3 scripts/repo-lint.py
+
       - name: A keychain of the run's own, with the Developer ID and the notary key
         env:
           APP_P12: ${{ secrets.DEVELOPER_ID_APPLICATION_P12 }}

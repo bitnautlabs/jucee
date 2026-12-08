@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3eeda7697f2ca6e910cd5f78",
+  "object": "chat.completion",
+  "created": 1796716617,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"name\": \"nome_tool\",\n  \"arguments\": {}\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 19,
+    "total_tokens": 83,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

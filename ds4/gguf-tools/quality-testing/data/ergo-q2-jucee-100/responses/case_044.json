@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-8d3b84b714e9234c32966a50",
+  "object": "chat.completion",
+  "created": 1796716593,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I would test it by observing the mapping lifecycle rather than just the file contents.\n\n1. **Count mapping operations.** Instrument the code or use syscall tracing to count `mmap`, `munmap`, and related remapping calls. The test should fail if a supposedly stable mapping is repeatedly torn down and recreated.\n\n2"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

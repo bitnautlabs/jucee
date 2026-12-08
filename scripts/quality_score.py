@@ -164,6 +164,12 @@ _CACHE_ARGV_FLAGS = frozenset({'--kv-cache-reject-different-quant'})
 _CACHE_ARGV_VALUE_FLAGS = frozenset({'--kv-mem-cache'})
 _OVERRIDES = {'env', 'environment', 'extra_env', 'extra_args', 'extraEnv', 'extraArgs'}
 _PLACEMENT = {'role', 'layers', 'coordinator', 'listen', 'transport', 'tensor_parallel', 'tensorParallel'}
+_SINGLE_LAUNCH_KEYS = {'modelId', 'ctx', 'batchedSessions', 'ssdStreaming', 'sessionsFit'}
+_TENSOR_LAUNCH_KEYS = _SINGLE_LAUNCH_KEYS | {
+    'role', 'coordinator', 'listen', 'tensorParallel', 'transport', 'tpWorkers', 'workers',
+    'tpShares', 'tpDenseShares', 'tpPrefillShares', 'tpPrefillDenseShares',
+    'tpPrefillRowsShares', 'tpWindows', 'tpRowsHome',
+}
 
 
 def _has_overrides(settings):
@@ -219,10 +225,39 @@ def official_context(model, suite):
     return ctx
 
 
-def _configuration(record, model, instance, suite):
+def _clean_argv(argv, *, is_tensor=False):
+    cleaned = []
+    skip = 0
+    for word in argv:
+        if skip > 0:
+            skip -= 1
+            continue
+        if word in ('--port', '--memory-ceiling-mb'):
+            if word == '--memory-ceiling-mb':
+                ceiling = _arg(argv, word)
+                if ceiling is not None:
+                    _positive_int(ceiling, 'engine memory ceiling')
+            skip = 1
+            continue
+        if is_tensor and word in ('--listen', '--coordinator'):
+            skip = 2
+            continue
+        if word in _DRAFTER_ARGV_VALUE_FLAGS or word in _CACHE_ARGV_VALUE_FLAGS:
+            skip = 1
+            continue
+        if any(word.startswith(flag + '=') for flag in _DRAFTER_ARGV_VALUE_FLAGS | _CACHE_ARGV_VALUE_FLAGS):
+            continue
+        if word in _DRAFTER_ARGV_FLAGS or word in _CACHE_ARGV_FLAGS:
+            continue
+        cleaned.append(word)
+    return tuple(cleaned)
+
+
+def _configuration(record, model, instance, suite, *, pair_machines=None):
     config = _entry_config(record.get('entry'), model)
     launch = _object(record.get('launch'), 'benchmark launch')
-    _only(launch, {'modelId', 'ctx', 'batchedSessions', 'ssdStreaming', 'sessionsFit'}, 'benchmark launch')
+    is_tensor = pair_machines is not None
+    _only(launch, _TENSOR_LAUNCH_KEYS if is_tensor else _SINGLE_LAUNCH_KEYS, 'benchmark launch')
     context = _positive_int(launch.get('ctx'), 'benchmark context')
     _require(launch.get('modelId') == model['id'] and type(launch.get('batchedSessions')) is int
              and launch['batchedSessions'] == 1 and context >= suite.context
@@ -233,18 +268,33 @@ def _configuration(record, model, instance, suite):
     if 'ssdStreaming' in launch:
         _require(launch['ssdStreaming'] is (config.get('ssd_streaming', 'false') in ('true', '1')),
                  'benchmark launch overrides registry SSD streaming')
+    if is_tensor:
+        workers = launch.get('workers')
+        _require(launch.get('tensorParallel') is True and launch.get('role') == 'coordinator'
+                 and type(launch.get('tpWorkers')) is int and launch['tpWorkers'] == len(pair_machines)
+                 and isinstance(workers, list) and len(workers) == len(pair_machines) - 1
+                 and all(isinstance(w, dict) and w.get('modelId') == model['id']
+                         and w.get('role') == 'worker' and w.get('tensorParallel') is True for w in workers),
+                 'tensor benchmark launch does not match participating machines')
     plan = record['plan']
     if plan is not None:
         plan = _object(plan, 'benchmark plan')
         machines = plan.get('machines')
-        _require(plan.get('strategy') == 'single' and plan.get('context') == context
-                 and isinstance(machines, list) and len(machines) == 1
-                 and _object(machines[0], 'planned machine').get('nodeId') == record['summary']['ranOnNode']
-                 and machines[0].get('leads') is True, 'benchmark plan is not standalone on Studio')
+        if is_tensor:
+            _require(plan.get('strategy') == 'tensor' and plan.get('context') == context
+                     and isinstance(machines, list) and len(machines) == len(pair_machines)
+                     and any(_object(m, 'planned machine').get('nodeId') == record['summary']['ranOnNode']
+                             and m.get('leads') is True for m in machines),
+                     'benchmark plan is not a matching tensor pair led by Studio')
+        else:
+            _require(plan.get('strategy') == 'single' and plan.get('context') == context
+                     and isinstance(machines, list) and len(machines) == 1
+                     and _object(machines[0], 'planned machine').get('nodeId') == record['summary']['ranOnNode']
+                     and machines[0].get('leads') is True, 'benchmark plan is not standalone on Studio')
     ran = _object(instance.get('ranWith'), 'actual engine settings')
     argv = instance.get('launch')
     _require(isinstance(argv, list) and argv and all(isinstance(word, str) and word for word in argv)
-             and posixpath.basename(argv[0]) == 'ds4-server', 'missing standalone ds4-server argv')
+             and posixpath.basename(argv[0]) == 'ds4-server', 'missing ds4-server argv')
     _require(type(ran.get('batchedSessions')) is int and ran['batchedSessions'] == 1
              and not _has_overrides(ran) and _arg(argv, '--batched-session') in (None, '1')
              and _arg(argv, '--ctx', required=True) == str(context),
@@ -263,30 +313,46 @@ def _configuration(record, model, instance, suite):
     port = instance.get('port')
     _require(type(port) is int and 0 < port < 65536 and _arg(argv, '--port', required=True) == str(port),
              'actual engine arguments do not identify the benchmark instance port')
-    cleaned = []
-    skip_next = False
-    for word in argv:
-        if skip_next:
-            skip_next = False
-            continue
-        if word in ('--port', '--memory-ceiling-mb'):
-            if word == '--memory-ceiling-mb':
-                ceiling = _arg(argv, word)
-                if ceiling is not None:
-                    _positive_int(ceiling, 'engine memory ceiling')
-            skip_next = True
-            continue
-        if word in _DRAFTER_ARGV_VALUE_FLAGS or word in _CACHE_ARGV_VALUE_FLAGS:
-            skip_next = True
-            continue
-        if any(word.startswith(flag + '=') for flag in _DRAFTER_ARGV_VALUE_FLAGS | _CACHE_ARGV_VALUE_FLAGS):
-            continue
-        if word in _DRAFTER_ARGV_FLAGS or word in _CACHE_ARGV_FLAGS:
-            continue
-        cleaned.append(word)
+    cleaned = _clean_argv(argv, is_tensor=is_tensor)
     ran_cmp = {k: v for k, v in ran.items() if k not in _DRAFTER_RAN_KEYS}
-    return (model['id'], record['summary']['ranOnNode'], context, tuple(sorted(config.items())),
-            json.dumps(ran_cmp, sort_keys=True, allow_nan=False), tuple(cleaned))
+    if not is_tensor:
+        return (model['id'], record['summary']['ranOnNode'], context, tuple(sorted(config.items())),
+                json.dumps(ran_cmp, sort_keys=True, allow_nan=False), cleaned)
+    _require(_arg(argv, '--role', required=True) == 'coordinator' and '--tensor-parallel' in argv
+             and _arg(argv, '--tp-workers', required=True) == str(len(pair_machines)),
+             'actual leader engine arguments do not identify tensor coordinator')
+    leader_node = record['summary']['ranOnNode']
+    worker_rows = []
+    for machine in pair_machines:
+        if machine.get('leads') is True:
+            continue
+        w_inst = _object(machine.get('instance'), 'worker engine snapshot')
+        w_ran = _object(w_inst.get('ranWith'), 'actual worker engine settings')
+        w_argv = w_inst.get('launch')
+        _require(isinstance(w_argv, list) and w_argv and all(isinstance(word, str) and word for word in w_argv)
+                 and posixpath.basename(w_argv[0]) == 'ds4', 'missing tensor worker ds4 argv')
+        _require(type(w_inst.get('ctx')) is int and w_inst['ctx'] == context
+                 and type(w_ran.get('batchedSessions')) is int and w_ran['batchedSessions'] == 1
+                 and not _has_overrides(w_ran) and _arg(w_argv, '--batched-session') in (None, '1')
+                 and _arg(w_argv, '--ctx', required=True) == str(context)
+                 and _arg(w_argv, '--role', required=True) == 'worker' and '--tensor-parallel' in w_argv
+                 and _arg(w_argv, '--tp-workers', required=True) == str(len(pair_machines)),
+                 'actual worker engine settings differ from tensor benchmark')
+        if 'ssdStreaming' in launch:
+            _require(launch['ssdStreaming'] is w_ran.get('ssdStreaming'),
+                     'actual worker SSD streaming differs from launch')
+        w_model = _arg(w_argv, '--model', required=True)
+        _require(_file_matches(posixpath.basename(model['model']), w_model),
+                 'actual worker model file does not match the Studio registry')
+        rank = _positive_int(_arg(w_argv, '--tp-rank', required=True), 'worker TP rank')
+        w_ran_cmp = {k: v for k, v in w_ran.items() if k not in _DRAFTER_RAN_KEYS}
+        worker_rows.append((rank, machine['nodeId'], w_ran_cmp, _clean_argv(w_argv, is_tensor=True)))
+    worker_rows.sort(key=lambda item: (item[0], item[1]))
+    nodes_key = ','.join([leader_node, *(item[1] for item in worker_rows)])
+    all_ran = [ran_cmp, *(item[2] for item in worker_rows)]
+    all_argv = (cleaned, *(item[3] for item in worker_rows))
+    return (model['id'], nodes_key, context, tuple(sorted(config.items())),
+            json.dumps(all_ran, sort_keys=True, allow_nan=False), all_argv)
 
 
 def _moments(values):
@@ -305,7 +371,7 @@ def _reported(value, expected, what, rounding):
              f'{what}: reported {value:g}, recomputed {expected:g}')
 
 
-def read_score(record, model, suite, studio_node):
+def read_score(record, model, suite, studio_node, *, allow_pair=False):
     record = _object(record, 'full benchmark detail')
     model = _object(model, 'Studio model row')
     _require({'summary', 'tests', 'machines', 'launch', 'plan', 'entry', 'items'} <= record.keys(),
@@ -322,30 +388,72 @@ def read_score(record, model, suite, studio_node):
     end = _number(summary.get('finishedAt'), 'benchmark finish time')
     _require(0 < start < end and summary.get('status') == 'done' and 'error' in summary
              and summary['error'] is None, f'benchmark {ident} did not successfully finish')
+    strategy = summary.get('strategy')
+    is_tensor = allow_pair and strategy == 'tensor'
     _require(isinstance(studio_node, str) and studio_node and summary.get('ranOnNode') == studio_node
-             and summary.get('modelId') == model_id and summary.get('strategy') == 'single'
+             and summary.get('modelId') == model_id and (strategy == 'single' or is_tensor)
              and 'blend' in summary and summary['blend'] is None and summary.get('decodeLeader') is False
-             and summary.get('promptScheme') == 'exact', f'benchmark {ident} is not a standalone Studio run')
+             and summary.get('promptScheme') == 'exact',
+             f'benchmark {ident} is not a {"Studio-led tensor or standalone" if allow_pair else "standalone Studio"} run')
     machines = record.get('machines')
-    _require(isinstance(machines, list) and len(machines) == 1, 'benchmark did not run on one machine')
-    machine = _object(machines[0], 'Studio machine snapshot')
-    _require(machine.get('nodeId') == studio_node and machine.get('leads') is True
-             and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == studio_node
-             and not machine.get('tp'), 'benchmark leader is not standalone Studio')
-    build = _object(machine.get('build'), 'machine build snapshot')
-    git = build.get('git')
-    _require(isinstance(git, str) and git.startswith('jucee-supervisor-')
-             and _same_build(git, suite) and ('app' not in build or _same_build(build['app'], suite)),
-             f'benchmark {ident} was not run on clean build {suite.build[:12]}')
-    instance = _object(machine.get('instance'), 'actual engine snapshot')
-    _require(instance.get('benchmark') == ident and instance.get('modelId') == model_id
-             and instance.get('state') == 'ready' and isinstance(instance.get('runId'), str) and instance['runId']
-             and all(k in instance and instance[k] is None for k in ('role', 'layers'))
-             and all(instance.get(k) is False for k in ('tensorParallel', 'helper', 'decodeLeader'))
-             and not instance.get('ranks')
-             and not any(instance.get(k) for k in ('env', 'environment', 'extraEnv', 'extraArgs', 'settings')),
-             f'benchmark {ident} has no matching standalone engine run')
-    config = _configuration(record, model, instance, suite)
+    if is_tensor:
+        _require(isinstance(machines, list) and len(machines) >= 2, 'tensor benchmark did not run across multiple machines')
+        leaders = [m for m in machines if isinstance(m, dict) and m.get('leads') is True]
+        _require(len(leaders) == 1, 'tensor benchmark must have one leading machine')
+        machine = _object(leaders[0], 'Studio machine snapshot')
+        _require(machine.get('nodeId') == studio_node
+                 and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == studio_node,
+                 'tensor benchmark leader is not Studio')
+        leader_run = _object(machine.get('instance'), 'actual engine snapshot').get('runId')
+        _require(isinstance(leader_run, str) and leader_run, f'benchmark {ident} has no leader runId')
+        seen_nodes = set()
+        for peer in machines:
+            peer = _object(peer, 'tensor machine snapshot')
+            nid = peer.get('nodeId')
+            _require(isinstance(nid, str) and nid and nid not in seen_nodes
+                     and _object(peer.get('node'), 'machine node snapshot').get('nodeId') == nid,
+                     'tensor benchmark has missing or duplicate machine node snapshot')
+            seen_nodes.add(nid)
+            tp = _object(peer.get('tp'), 'tensor machine TP snapshot')
+            _require(tp.get('enabled') is True and tp.get('failed') is False,
+                     f'benchmark {ident} did not complete healthy tensor parallelism on {nid}')
+            build = _object(peer.get('build'), 'machine build snapshot')
+            git = build.get('git')
+            _require(isinstance(git, str) and git.startswith('jucee-supervisor-')
+                     and _same_build(git, suite) and ('app' not in build or _same_build(build['app'], suite)),
+                     f'benchmark {ident} was not run on clean build {suite.build[:12]}')
+            inst = _object(peer.get('instance'), 'actual engine snapshot')
+            want_role = 'coordinator' if peer is machine else 'worker'
+            _require(inst.get('benchmark') == ident and inst.get('modelId') == model_id
+                     and inst.get('state') == 'ready' and inst.get('runId') == leader_run
+                     and inst.get('role') == want_role and 'layers' in inst and inst['layers'] is None
+                     and inst.get('tensorParallel') is True
+                     and all(inst.get(k) is False for k in ('helper', 'decodeLeader'))
+                     and not inst.get('ranks')
+                     and not any(inst.get(k) for k in ('env', 'environment', 'extraEnv', 'extraArgs', 'settings')),
+                     f'benchmark {ident} has no matching tensor engine run')
+        instance = machine['instance']
+        config = _configuration(record, model, instance, suite, pair_machines=machines)
+    else:
+        _require(isinstance(machines, list) and len(machines) == 1, 'benchmark did not run on one machine')
+        machine = _object(machines[0], 'Studio machine snapshot')
+        _require(machine.get('nodeId') == studio_node and machine.get('leads') is True
+                 and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == studio_node
+                 and not machine.get('tp'), 'benchmark leader is not standalone Studio')
+        build = _object(machine.get('build'), 'machine build snapshot')
+        git = build.get('git')
+        _require(isinstance(git, str) and git.startswith('jucee-supervisor-')
+                 and _same_build(git, suite) and ('app' not in build or _same_build(build['app'], suite)),
+                 f'benchmark {ident} was not run on clean build {suite.build[:12]}')
+        instance = _object(machine.get('instance'), 'actual engine snapshot')
+        _require(instance.get('benchmark') == ident and instance.get('modelId') == model_id
+                 and instance.get('state') == 'ready' and isinstance(instance.get('runId'), str) and instance['runId']
+                 and all(k in instance and instance[k] is None for k in ('role', 'layers'))
+                 and all(instance.get(k) is False for k in ('tensorParallel', 'helper', 'decodeLeader'))
+                 and not instance.get('ranks')
+                 and not any(instance.get(k) for k in ('env', 'environment', 'extraEnv', 'extraArgs', 'settings')),
+                 f'benchmark {ident} has no matching standalone engine run')
+        config = _configuration(record, model, instance, suite)
     count = len(suite.case_ids)
     tests = _object(record.get('tests'), 'benchmark test selection')
     intel = _object(tests.get('intelligence'), 'benchmark intelligence selection')

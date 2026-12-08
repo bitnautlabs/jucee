@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-43443308c204a7f647ee220b",
+  "object": "chat.completion",
+  "created": 1796716577,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Raggruppare gli esperti in un modello **Mixture-of-Experts (MoE)** può accelerare il **prefill** perché trasforma un carico di lavoro irregolare e frammentato in operazioni più dense e regolari.\n\nDurante il prefill, il modello elabora tutti i token del prompt"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 68,
+    "completion_tokens": 64,
+    "total_tokens": 132,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 25
+    }
+  }
+}

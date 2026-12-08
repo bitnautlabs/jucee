@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-24f7018028e89c14e77d2748",
+  "object": "chat.completion",
+  "created": 1796716482,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "RMSNorm normalizes a vector \\(x\\) by its root-mean-square magnitude:\n\n\\[\ny_i=\\frac{x_i}{\\sqrt{\\frac{1}{d}\\sum_{j=1}^{d}x_j^2+\\varepsilon}}\\,\\gamma_i .\n\\]\n\nThe"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

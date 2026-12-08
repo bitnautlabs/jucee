@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-d839983609b4861b31f97cbf",
+  "object": "chat.completion",
+  "created": 1796716512,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "La **cache KV su disco** salva su storage persistente le coppie Key/Value già calcolate dai layer di attenzione, così una sessione agentica può riprendere il lavoro senza ricalcolare tutto il prefisso.\n\n### Perché aiuta\n- **Meno prefill ripetuto:** system prompt,"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 66,
+    "completion_tokens": 64,
+    "total_tokens": 130,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 23
+    }
+  }
+}

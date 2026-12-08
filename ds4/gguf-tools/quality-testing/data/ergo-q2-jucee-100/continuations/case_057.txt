@@ -1,0 +1,3 @@
+Le **righe KV raw** sono le righe originali della tabella KV, memorizzate senza alcuna trasformazione o compressione. Ogni riga contiene direttamente la coppia chiave-valore così com’è, quindi il contenuto è leggibile e utilizzabile senza passaggi intermedi.
+
+Le **righe KV compresse

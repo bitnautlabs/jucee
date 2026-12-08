@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3f4e9d12301e8c37f831700e",
+  "object": "chat.completion",
+  "created": 1796716503,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Ecco un progetto conciso per un server TCP echo con client lenti:\n\n## Obiettivo\nRealizzare un server TCP che accetta connessioni da client lenti, legge i dati in streaming e restituisce l’echo senza bloccare il thread principale.\n\n## Architettura\n- **Server**: socket"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

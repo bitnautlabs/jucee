@@ -1,0 +1,3 @@
+Eventual consistency means that if no new updates are made to a piece of data, all replicas will **eventually converge to the same value**. Immediately after a write, different nodes may temporarily return different values, but the system does not guarantee that every read will instantly reflect the latest write.
+
+This typically arises in distributed databases

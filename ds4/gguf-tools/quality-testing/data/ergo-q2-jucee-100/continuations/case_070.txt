@@ -1,0 +1,8 @@
+Ecco una piccola funzione Python che restituisce la mediana di tre numeri:
+
+```python
+def mediana(a, b, c):
+    return sorted([a, b, c])[1]
+```
+
+La funzione ordina i tre numeri e restituisce quello centrale.

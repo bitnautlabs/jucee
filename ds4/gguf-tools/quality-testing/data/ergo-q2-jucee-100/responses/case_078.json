@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-7ba72b881b30af2ce325b30a",
+  "object": "chat.completion",
+  "created": 1796716686,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "L’errore di quantizzazione può colpire maggiormente gli esperti rari perché questi ricevono meno dati e aggiornamenti, quindi il rumore introdotto dalla riduzione di precisione pesa di più rispetto al segnale utile. Inoltre, se un esperto è attivato raramente, piccoli errori nei pesi o nelle"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 71,
+    "completion_tokens": 64,
+    "total_tokens": 135,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 28
+    }
+  }
+}

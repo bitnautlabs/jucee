@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-c84186ead5dc5e137e2057f5",
+  "object": "chat.completion",
+  "created": 1796716710,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Calibration data is a representative dataset used to guide the quantization process, which converts a neural network’s weights and activations from high-precision formats (like FP32) to lower-precision ones (like INT8).\n\nIts main roles are:\n\n- **Determining activation ranges:** For activations, the values vary"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

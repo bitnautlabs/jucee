@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-e12664e27a41ddf20a65d1e6",
+  "object": "chat.completion",
+  "created": 1796716680,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Per testare un parser da riga di comando con casi limite, puoi seguire questi passaggi:\n\n1. **Identifica i casi limite**: Considera input vuoti, argomenti mancanti, opzioni sconosciute, valori non validi e combinazioni di opzioni.\n2. **Crea test"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

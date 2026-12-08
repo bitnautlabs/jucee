@@ -1,0 +1,5 @@
+Un formato sicuro per l’header di un checkpoint può essere un blocco JSON canonico con questi campi:
+
+- `magic`: identificatore del formato, ad esempio `"MODEL_CKPT"`.
+- `version`: versione dello schema dell’header.
+- `header_size`: lunghezza in byte dell

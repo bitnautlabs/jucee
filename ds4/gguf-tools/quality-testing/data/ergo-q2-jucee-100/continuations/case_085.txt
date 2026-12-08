@@ -1,0 +1,1 @@
+A compiler uses an abstract syntax tree (AST) as a structured representation of a program’s syntax, where each node corresponds to a construct such as an expression, statement, or declaration, and the tree’s hierarchy reflects how those constructs nest. After parsing source code into an AST, the compiler performs semantic analysis on

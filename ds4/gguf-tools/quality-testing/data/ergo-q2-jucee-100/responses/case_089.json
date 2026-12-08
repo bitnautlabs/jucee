@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-494f360a2877a439e9e325a0",
+  "object": "chat.completion",
+  "created": 1796716707,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A hash table handles collisions by allowing multiple entries to occupy the same bucket when different keys produce the same hash value.\n\nThe main approaches are:\n\n- **Separate chaining:** Each bucket contains a list (or another structure) of entries. On collision, the new entry is added to that bucket’s list.\n"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 57,
+    "completion_tokens": 64,
+    "total_tokens": 121,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 14
+    }
+  }
+}

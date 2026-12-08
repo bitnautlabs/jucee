@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-8d0e3f6c477c2a1592f8ee29",
+  "object": "chat.completion",
+  "created": 1796716480,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "On macOS, `mmap` and private copies differ mainly in paging behavior, memory pressure, and startup cost.\n\n### `mmap` of model weights\n\n- **Fast startup:** Pages are loaded lazily as inference touches them.\n- **Shared file cache:** The OS can reuse cached pages across processes and runs.\n"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

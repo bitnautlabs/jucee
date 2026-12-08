@@ -1,0 +1,10 @@
+Online softmax lets attention compute normalization incrementally, without storing all scores.
+
+Let \(s_i\) be the score for key \(i\), and let \(m\) be the running maximum. For each new score:
+
+\[
+m' = \max(m, s_i)
+\]
+
+\[
+Z

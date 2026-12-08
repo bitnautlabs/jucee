@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-32f9b11af67283a224232348",
+  "object": "chat.completion",
+  "created": 1796716659,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Quantization error can affect rare experts more than common experts because rare experts have fewer calibration samples, so their weight and activation statistics are estimated less reliably. As a result, quantization parameters such as scales and zero-points may be poorly matched to the expert’s actual distribution, causing larger rounding or clipping errors. Common experts"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

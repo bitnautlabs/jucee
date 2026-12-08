@@ -1,0 +1,4 @@
+Per confrontare due quantizzazioni senza affidarsi a una sola risposta, usa una valutazione multilivello:
+
+1. **Definizione del compito**: fissa prompt, contesto, temperatura e criteri di successo prima del confronto.
+2. **Test ripetuti**: esegui più volte lo stesso input e registra variabilità

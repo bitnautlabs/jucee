@@ -1,0 +1,1 @@
+In un server di rete, **backpressure** è un meccanismo di controllo del flusso: quando un componente a valle non riesce a elaborare dati alla stessa velocità con cui li riceve, segnala a monte di rallentare o sospendere temporaneamente l’invio, così da evitare code unbounded, memoria

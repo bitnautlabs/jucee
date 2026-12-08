@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-fcefe3802505923af1a90334",
+  "object": "chat.completion",
+  "created": 1796716559,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Un **mutex** e un **contatore atomico** risolvono problemi diversi, anche se entrambi servono a gestire la concorrenza.\n\n### Mutex\nUn mutex (*mutual exclusion*) è un meccanismo di sincronizzazione che garantisce che **una sola thread alla volta** possa eseguire una sezione critica.\n\n-"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

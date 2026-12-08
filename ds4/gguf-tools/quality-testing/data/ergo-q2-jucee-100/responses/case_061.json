@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ce0cb357175d5572c7e2ffaa",
+  "object": "chat.completion",
+  "created": 1796716640,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Sorted arrays make membership tests faster because their order lets binary search eliminate large portions of the data at each step.\n\nIn an unsorted array, checking whether a value exists generally requires scanning elements one by one, which takes **O(n)** time in the worst case.\n\nIn a sorted array, binary search compares"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

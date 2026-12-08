@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-97492d1221cbdc187b49e180",
+  "object": "chat.completion",
+  "created": 1796716563,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "In un server di rete, **backpressure** è un meccanismo di controllo del flusso: quando un componente a valle non riesce a elaborare dati alla stessa velocità con cui li riceve, segnala a monte di rallentare o sospendere temporaneamente l’invio, così da evitare code unbounded, memoria"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 64,
+    "total_tokens": 124,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

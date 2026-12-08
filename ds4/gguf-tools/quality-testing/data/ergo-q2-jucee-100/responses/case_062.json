@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3421f4017f0dd27f339d6972",
+  "object": "chat.completion",
+  "created": 1796716643,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Eventual consistency means that if no new updates are made to a piece of data, all replicas will **eventually converge to the same value**. Immediately after a write, different nodes may temporarily return different values, but the system does not guarantee that every read will instantly reflect the latest write.\n\nThis typically arises in distributed databases"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

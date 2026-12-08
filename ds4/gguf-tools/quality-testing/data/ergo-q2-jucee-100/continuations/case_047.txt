@@ -1,0 +1,1 @@
+I'll infer the context. The user asks "Describe the difference between raw KV rows and compressed KV rows." Could this be about a key-value store, a transformer KV cache, or database rows? I should determine the likely meaning. The user might be referring to "raw KV rows" and "compressed KV

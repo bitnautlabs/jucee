@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-5009ffee42b731932ce6376f",
+  "object": "chat.completion",
+  "created": 1796716519,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "La decodifica speculativa accelera la generazione usando un modello “draft” più piccolo che propone alcuni token, poi un modello “target” più grande li verifica in parallelo. L’output resta esatto perché i token proposti vengono accettati solo quando coincidono con ciò che il modello target avrebbe prodotto"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 70,
+    "completion_tokens": 64,
+    "total_tokens": 134,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 27
+    }
+  }
+}

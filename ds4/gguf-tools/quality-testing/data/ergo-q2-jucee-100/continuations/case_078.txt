@@ -1,0 +1,1 @@
+L’errore di quantizzazione può colpire maggiormente gli esperti rari perché questi ricevono meno dati e aggiornamenti, quindi il rumore introdotto dalla riduzione di precisione pesa di più rispetto al segnale utile. Inoltre, se un esperto è attivato raramente, piccoli errori nei pesi o nelle

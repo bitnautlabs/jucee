@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-17f435f3d7ba2b80ee5783fe",
+  "object": "chat.completion",
+  "created": 1796716588,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Online softmax lets attention compute normalization incrementally, without storing all scores.\n\nLet \\(s_i\\) be the score for key \\(i\\), and let \\(m\\) be the running maximum. For each new score:\n\n\\[\nm' = \\max(m, s_i)\n\\]\n\n\\[\nZ"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 58,
+    "completion_tokens": 64,
+    "total_tokens": 122,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 15
+    }
+  }
+}

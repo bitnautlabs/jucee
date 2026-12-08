@@ -1,0 +1,8 @@
+A **ring buffer** (circular buffer) is a fixed-size array used as a FIFO queue. It maintains two indices:
+
+- **Head (read index):** points to the oldest unread element.
+- **Tail (write index):** points to the next free slot.
+
+### How wrapping works
+
+After each

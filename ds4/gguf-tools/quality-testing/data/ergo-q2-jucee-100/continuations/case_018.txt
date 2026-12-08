@@ -1,0 +1,5 @@
+Il **prefill GPU** elabora molti token del prompt in parallelo, mentre il **decode** genera un token alla volta in modo sequenziale.
+
+### Prefill
+- Tutti i token del prompt sono disponibili insieme.
+- Le operazioni su matrici grandi sfruttano bene il parallelismo della GPU.

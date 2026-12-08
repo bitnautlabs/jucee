@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-86b3274250d55670882bd935",
+  "object": "chat.completion",
+  "created": 1796716508,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "RMSNorm normalizza un vettore \\(x\\in\\mathbb{R}^d\\) usando la media dei quadrati:\n\n\\[\ny_i=\\frac{x_i}{\\sqrt{\\frac1d\\sum_{j=1}^d x_j^2+\\varepsilon}}\\,\\gamma_i ."
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

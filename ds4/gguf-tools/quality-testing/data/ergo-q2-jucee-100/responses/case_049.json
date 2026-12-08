@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-f6c988df1ba8d7c6c5e60d0b",
+  "object": "chat.completion",
+  "created": 1796716607,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Evaluating 50 prompts is more informative than relying on one favorite prompt because it provides broader coverage, reduces variance, and reveals patterns that a single example cannot. A single prompt may reflect personal preference or a narrow use case, while a diverse set of 50 prompts captures different intents, complexities, and edge cases."
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

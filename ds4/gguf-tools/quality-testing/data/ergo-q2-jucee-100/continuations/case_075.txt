@@ -1,0 +1,5 @@
+Un **trie** (albero prefisso) rappresenta un insieme di stringhe come un albero in cui:
+
+- Ogni **nodo** corrisponde a un prefisso comune
+- Ogni **arco** è etichettato con un carattere
+- La **radice** rappresenta la stringa vuota

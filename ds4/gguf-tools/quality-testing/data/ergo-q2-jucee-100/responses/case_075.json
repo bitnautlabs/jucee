@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-c881fba8f01bd34a11938245",
+  "object": "chat.completion",
+  "created": 1796716677,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Un **trie** (albero prefisso) rappresenta un insieme di stringhe come un albero in cui:\n\n- Ogni **nodo** corrisponde a un prefisso comune\n- Ogni **arco** è etichettato con un carattere\n- La **radice** rappresenta la stringa vuota"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

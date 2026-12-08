@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-cfa04447749b3f0ac2f741dd",
+  "object": "chat.completion",
+  "created": 1796716702,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "1. **CPU utilization** — percentage of processor capacity in use; sustained high values can indicate overload or inefficient workloads.\n\n2. **Memory utilization** — fraction of RAM currently used; helps detect memory pressure, leaks, or swapping that degrades performance.\n\n3. **Request latency** — time taken to process requests"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 57,
+    "completion_tokens": 64,
+    "total_tokens": 121,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 14
+    }
+  }
+}

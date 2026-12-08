@@ -1,0 +1,3 @@
+`mmap` can reserve a large virtual address range without making all of it resident in physical memory. Pages are typically populated on demand: the kernel creates mappings and page-table entries, while physical pages are allocated or fetched only when accessed, subject to the mapping type and system policy.
+
+A mapping may also be file

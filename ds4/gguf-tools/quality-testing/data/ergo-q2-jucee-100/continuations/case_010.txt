@@ -1,0 +1,7 @@
+Un **B-tree** è una struttura dati ad albero bilanciato in cui ogni nodo può contenere molte chiavi e figli. È usato soprattutto nei database e nei filesystem perché riduce il numero di accessi al disco.
+
+## Inserimento
+
+Per inserire una chiave:
+
+1. Si cerca
