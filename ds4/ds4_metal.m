@@ -3793,10 +3793,9 @@ static void ds4_gpu_detect_metal4_features(void) {
         snprintf(g_metal_device_name, sizeof(g_metal_device_name), "%s", name);
     }
 
-    const int metal4_disabled = ds4_gpu_env_bool("DS4_METAL_DISABLE_METAL4") > 0;
-
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
+        const int metal4_disabled = ds4_gpu_env_bool("DS4_METAL_DISABLE_METAL4") > 0;
         g_metal4_runtime_available = 1;
         g_metal4_family_supported =
             !metal4_disabled && [g_device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;

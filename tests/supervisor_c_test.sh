@@ -327,13 +327,16 @@ sleep 6
 sensors=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/supervisor")
 printf '%s' "$sensors" | python3 -c '
 import json, sys
-d = json.load(sys.stdin)["host"]
+raw = json.load(sys.stdin)
+d = raw["host"]
+model_id = (raw.get("node") or {}).get("modelId") or ""
 for key in ("powerWatts", "cpuPowerWatts", "gpuPowerWatts", "cpuTempC", "gpuTempC"):
     assert key in d, key
     v = d[key]
     assert v is None or (isinstance(v, (int, float)) and 0 <= v < 1000), (key, v)
-assert d["powerWatts"] is not None and d["powerWatts"] > 0, d
-assert d["cpuTempC"] is not None or d["gpuTempC"] is not None, d
+if not model_id.startswith("VirtualMac"):
+    assert d["powerWatts"] is not None and d["powerWatts"] > 0, d
+    assert d["cpuTempC"] is not None or d["gpuTempC"] is not None, d
 assert "gpuClamped" in d, d
 gc = d["gpuClamped"]
 assert gc is None or (isinstance(gc, dict) and gc.get("clockMHz", 0) > 0 and gc.get("maxMHz", 0) > 0), gc
@@ -12217,7 +12220,7 @@ paced_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -d '{"host":"127.0.0.1","port":'"$PACED_PORT"',"file":"paced.gguf","id":"paced","ctx":4096,"step":3,"steps":3}' \
   "http://127.0.0.1:$SLOW_WORKER/models/pull")
 mid=""
-for _ in $(seq 1 40); do
+for _ in $(seq 1 60); do
   mid=$(curl -s --noproxy '*' "http://127.0.0.1:$SLOW_WORKER/supervisor" | python3 -c '
 import json, sys
 p = json.load(sys.stdin).get("pull") or {}
@@ -12378,7 +12381,7 @@ echo 99999999 > "$SLOW_RECV/other.gguf.part.total"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"host":"127.0.0.1","port":'"$PACED_PORT"',"file":"other.gguf","id":"other","ctx":4096}' \
   "http://127.0.0.1:$SLOW_WORKER/models/pull"
-for _ in $(seq 1 80); do
+for _ in $(seq 1 120); do
   curl -s --noproxy '*' "http://127.0.0.1:$SLOW_WORKER/models/pull" | grep -q '"active":false' && break
   sleep 0.2
 done

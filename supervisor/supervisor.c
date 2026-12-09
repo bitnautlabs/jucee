@@ -415,6 +415,7 @@ static void *client_thread(void *arg) {
         ((strcmp(method, "POST") == 0 && strcmp(path, "/instance") == 0) ||
          (strcmp(method, "GET") == 0 &&
           (strcmp(path, "/models") == 0 || strcmp(path, "/instance") == 0 ||
+           strcmp(path, "/supervisor") == 0 || strcmp(path, "/registry/here") == 0 ||
            strncmp(path, "/models/file/meta?", sizeof("/models/file/meta?") - 1) == 0 ||
            strncmp(path, "/models/pull?ticket=", sizeof("/models/pull?ticket=") - 1) == 0)));
     if ((!peer_is_loopback(fd) || peer_proof) && !c2_open(method, path) && cluster_key(c2_key)) {
