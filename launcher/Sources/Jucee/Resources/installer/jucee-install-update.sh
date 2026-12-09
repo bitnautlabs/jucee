@@ -9,6 +9,7 @@ PID=
 PORT=0
 HEALTH_CMD=
 OPEN_CMD=
+OPEN_MODE=background
 PLIST=
 LABEL=
 LOG="$HOME/.jucee/update.log"
@@ -29,6 +30,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+REOPEN=
+[ -n "$MANIFEST" ] && REOPEN="${MANIFEST%.json}.reopen"
+
 trap 'rm -f "$PLIST" 2>/dev/null; rm -rf "$WORK" 2>/dev/null' EXIT
 
 say() {
@@ -47,7 +51,8 @@ plist_field() {
 }
 
 manifest_field() {
-    /usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null
+    _val=$(/usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null) || return 1
+    printf '%s\n' "$_val"
 }
 
 fail() {
@@ -58,7 +63,9 @@ fail() {
 
 open_app() {
     if [ -n "$OPEN_CMD" ]; then
-        /bin/sh -c "$OPEN_CMD \"\$1\"" sh "$1" >>"$LOG" 2>&1
+        /bin/sh -c "$OPEN_CMD \"\$1\" \"\$2\"" sh "$1" "$OPEN_MODE" >>"$LOG" 2>&1
+    elif [ "$OPEN_MODE" = console ]; then
+        /usr/bin/open -a "$1" 2>>"$LOG"
     else
         /usr/bin/open -g -a "$1" --args --background 2>>"$LOG"
     fi
@@ -76,6 +83,7 @@ start_installed() {
 
 refuse() {
     say "$1"
+    [ -n "$REOPEN" ] && /bin/rm -f "$REOPEN"
     [ -f "$MANIFEST" ] && /bin/mv "$MANIFEST" "$MANIFEST.rejected" 2>/dev/null
     start_installed
     finish
@@ -90,10 +98,17 @@ while [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; do
 done
 
 if [ ! -f "$MANIFEST" ]; then
+    [ -n "$REOPEN" ] && /bin/rm -f "$REOPEN"
     say "nothing staged; removing this agent"
     start_installed
     finish
     exit 0
+fi
+
+RELEASE=$(manifest_field "$MANIFEST" release)
+if [ -n "$RELEASE" ] && [ -n "$REOPEN" ] && [ -f "$REOPEN" ] \
+    && [ "$(/bin/cat "$REOPEN" 2>/dev/null)" = "$RELEASE" ]; then
+    OPEN_MODE=console
 fi
 
 ZIP=$(manifest_field "$MANIFEST" zip)
@@ -136,12 +151,37 @@ if [ -n "$BAD_LINK" ]; then
     refuse "the staged build contains a link out of the bundle"
 fi
 
-if ! /usr/bin/codesign -v "$NEW" >/dev/null 2>&1; then
+OLD="$INSTALL_ROOT/Jucee.app"
+if ! /usr/bin/codesign --verify --deep --strict "$NEW" >/dev/null 2>&1; then
     refuse "refusing the staged build: its signature does not verify"
 fi
+INSTALLED_REQ=
+if [ -d "$OLD" ]; then
+    if OLD_SIGN_INFO=$(/usr/bin/codesign -dv "$OLD" 2>&1); then
+        OLD_TEAM=$(printf '%s\n' "$OLD_SIGN_INFO" | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/head -n 1)
+        case "$OLD_TEAM" in
+            ""|*[!A-Za-z0-9]*) OLD_TEAM= ;;
+        esac
+        if [ -n "$OLD_TEAM" ]; then
+            INSTALLED_REQ="anchor apple generic and certificate leaf[subject.OU] = \"$OLD_TEAM\""
+        else
+            INSTALLED_REQ=$(/usr/bin/codesign -dr - "$OLD" 2>&1 | /usr/bin/sed -n 's/^designated => //p' | /usr/bin/head -n 1)
+            if printf '%s\n' "$OLD_SIGN_INFO" | /usr/bin/grep -qx 'Signature=adhoc'; then
+                case "$INSTALLED_REQ" in
+                    *"cdhash "*) INSTALLED_REQ= ;;
+                esac
+            elif [ -z "$INSTALLED_REQ" ]; then
+                refuse "refusing the staged build: could not determine the signing requirement of the installed app"
+            fi
+        fi
+    fi
+fi
 REQUIREMENT=$(manifest_field "$MANIFEST" requirement)
+if [ -n "$INSTALLED_REQ" ] && ! /usr/bin/codesign --verify --deep --strict -R "=$INSTALLED_REQ" "$NEW" >/dev/null 2>&1; then
+    refuse "refusing the staged build: it does not match the developer signature of the installed app ($INSTALLED_REQ)"
+fi
 if [ -n "$REQUIREMENT" ] && ! /usr/bin/codesign --verify --deep --strict -R "=$REQUIREMENT" "$NEW" >/dev/null 2>&1; then
-    refuse "refusing the staged build: it is not signed by the developer its release names ($REQUIREMENT)"
+    refuse "refusing the staged build: it is not signed by the developer its manifest names ($REQUIREMENT)"
 fi
 NAME=$(plist_field "$NEW/Contents/Info.plist" CFBundleExecutable)
 if [ -z "$NAME" ] || [ ! -x "$NEW/Contents/MacOS/$NAME" ]; then
@@ -149,13 +189,13 @@ if [ -z "$NAME" ] || [ ! -x "$NEW/Contents/MacOS/$NAME" ]; then
 fi
 VERSION=$(plist_field "$NEW/Contents/Info.plist" CFBundleShortVersionString)
 
-OLD="$INSTALL_ROOT/Jucee.app"
 STAMP=$(date '+%Y%m%d%H%M%S')
 KEPT="$INSTALL_ROOT/.Jucee.app.$STAMP"
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/MacOS/" 2>/dev/null); do
     exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     [ "$exe" = "$OLD/Contents/MacOS/$NAME" ] && fail "the app (pid $pid) is still running; leaving the update staged"
 done
+[ -n "$REOPEN" ] && /bin/rm -f "$REOPEN"
 if [ -d "$OLD" ]; then
     /bin/mv "$OLD" "$KEPT" || refuse "the installed app could not be moved aside"
 fi

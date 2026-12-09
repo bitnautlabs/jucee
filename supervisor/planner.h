@@ -23,6 +23,15 @@ typedef struct { int first, last; } muse_restore_span;
 bool planner_muse_restore_bytes(const jv *model, const jv *drafter, int ctx, bool coordinator,
                                 const muse_restore_span *spans, int local_ranks, double bytes[2]);
 
+typedef struct {
+    bool known;
+    double cost;
+    double exact;
+} planner_launch_budget;
+
+bool planner_launch_stage_budget(const jv *world, const char *model_id, const char *layers, const char *role,
+                                 double ctx, bool streamed, planner_launch_budget *out);
+
 bool planner_streams_offered(const char *arch);
 
 char *planner_kinds(const jv *world);

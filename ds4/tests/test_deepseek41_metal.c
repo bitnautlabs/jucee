@@ -8839,6 +8839,127 @@ static int check_dfly2_kernels(void) {
 #endif
 }
 
+typedef struct {
+    float val;
+    int32_t id;
+} upstream_topk_item;
+
+static uint32_t upstream_topk_key_cpu(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return 0u;
+    if ((u & 0x7fffffffu) == 0u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static int upstream_topk_cmp(const void *ap, const void *bp) {
+    const upstream_topk_item *a = ap, *b = bp;
+    const uint32_t ka = upstream_topk_key_cpu(a->val), kb = upstream_topk_key_cpu(b->val);
+    if (ka != kb) return ka > kb ? -1 : 1;
+    return (a->id > b->id) - (a->id < b->id);
+}
+
+static int check_upstream_ports(void) {
+#ifndef __APPLE__
+    return 1;
+#else
+    enum { MAX_COMP = 32773 };
+    upstream_topk_item *items = malloc((size_t)MAX_COMP * sizeof(*items));
+    float *row_buf = malloc((size_t)2 * MAX_COMP * sizeof(float));
+    int32_t *got_ids = malloc((size_t)2 * 1024u * sizeof(int32_t));
+    CHECK(items && row_buf && got_ids);
+    ds4_gpu_tensor *sel_a = upload(NULL, 2u * 1024u * sizeof(int32_t));
+    ds4_gpu_tensor *sc2 = upload(NULL, (size_t)2 * MAX_COMP * sizeof(float));
+    CHECK(sel_a && sc2);
+    static const uint32_t widths[] = { 16384u, 16391u, MAX_COMP };
+    static const uint32_t ks[] = { 512u, 1024u };
+    setenv("DS4_METAL_DISABLE_V41_TOPK_SELECT", "1", 1);
+    CHECK(!ds4_gpu_core_indexer_topk_select_tensor(sel_a, sc2, 16384u, 1u, 512u));
+    setenv("DS4_METAL_DISABLE_V41_TOPK_SELECT", "0", 1);
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(*widths); wi++) {
+        const uint32_t w = widths[wi];
+        for (size_t ki = 0; ki < sizeof(ks) / sizeof(*ks); ki++) {
+            const uint32_t k = ks[ki];
+            const uint32_t nr = ki == 0 ? 2u : 1u;
+            for (uint32_t r = 0; r < nr; r++) {
+                for (uint32_t i = 0; i < w; i++) {
+                    if (i % 19u == 0u) row_buf[(size_t)r * w + i] = -INFINITY;
+                    else if (i % 37u == 0u) row_buf[(size_t)r * w + i] = (i & 1u) ? -0.0f : 0.0f;
+                    else if (i % 29u == 0u) row_buf[(size_t)r * w + i] = 1.25f;
+                    else row_buf[(size_t)r * w + i] = random_value() * 2.0f;
+                }
+            }
+            CHECK(ds4_gpu_tensor_write(sc2, 0, row_buf, (size_t)nr * w * sizeof(float)));
+            CHECK(ds4_gpu_core_indexer_topk_select_tensor(sel_a, sc2, w, nr, k));
+            CHECK(ds4_gpu_synchronize());
+            CHECK(ds4_gpu_tensor_read(sel_a, 0, got_ids, (size_t)nr * k * sizeof(int32_t)));
+            for (uint32_t r = 0; r < nr; r++) {
+                for (uint32_t i = 0; i < w; i++) {
+                    items[i].val = row_buf[(size_t)r * w + i];
+                    items[i].id = (int32_t)i;
+                }
+                qsort(items, w, sizeof(*items), upstream_topk_cmp);
+                for (uint32_t i = 0; i < k; i++)
+                    CHECK(got_ids[(size_t)r * k + i] == items[i].id);
+            }
+        }
+    }
+    {
+        const uint32_t tw = 21996u, tk = 512u;
+        ds4_gpu_tensor *tsc[3], *tsel[3];
+        float *thost[3];
+        void *tapes[3];
+        for (uint32_t r = 0; r < 3u; r++) {
+            thost[r] = malloc((size_t)tw * sizeof(float));
+            CHECK(thost[r]);
+            for (uint32_t i = 0; i < tw; i++) {
+                if ((i + r) % 23u == 0u) thost[r][i] = -INFINITY;
+                else if ((i + r) % 31u == 0u) thost[r][i] = (i & 1u) ? -0.0f : 0.0f;
+                else if ((i + r) % 17u == 0u) thost[r][i] = 0.75f + (float)r * 0.25f;
+                else thost[r][i] = random_value() * 2.0f;
+            }
+            tsc[r] = upload(thost[r], (size_t)tw * sizeof(float));
+            tsel[r] = upload(NULL, (size_t)tk * sizeof(int32_t));
+            CHECK(tsc[r] && tsel[r]);
+        }
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t r = 0; r < 3u; r++) {
+            CHECK(ds4_gpu_tape_begin_row(r));
+            CHECK(ds4_gpu_core_indexer_topk_select_tensor(tsel[r], tsc[r], tw, 1u, tk));
+            tapes[r] = ds4_gpu_tape_end();
+            CHECK(tapes[r]);
+        }
+        CHECK(ds4_gpu_tapes_replay(tapes, 3u));
+        CHECK(ds4_gpu_core_indexer_topk_select_tensor(sel_a, tsc[0], tw, 1u, tk));
+        CHECK(ds4_gpu_end_commands());
+        for (uint32_t r = 0; r < 3u; r++) {
+            ds4_gpu_tape_free(tapes[r]);
+            CHECK(ds4_gpu_tensor_read(tsel[r], 0, got_ids, (size_t)tk * sizeof(int32_t)));
+            for (uint32_t i = 0; i < tw; i++) {
+                items[i].val = thost[r][i];
+                items[i].id = (int32_t)i;
+            }
+            qsort(items, tw, sizeof(*items), upstream_topk_cmp);
+            for (uint32_t i = 0; i < tk; i++) CHECK(got_ids[i] == items[i].id);
+            if (r == 0u) {
+                int32_t untaped[512];
+                CHECK(ds4_gpu_tensor_read(sel_a, 0, untaped, sizeof(untaped)));
+                for (uint32_t i = 0; i < tk; i++) CHECK(untaped[i] == items[i].id);
+            }
+            ds4_gpu_tensor_free(tsc[r]);
+            ds4_gpu_tensor_free(tsel[r]);
+            free(thost[r]);
+        }
+    }
+    unsetenv("DS4_METAL_DISABLE_V41_TOPK_SELECT");
+    ds4_gpu_tensor_free(sel_a);
+    ds4_gpu_tensor_free(sc2);
+    free(row_buf); free(got_ids); free(items);
+    fprintf(stderr, "V4.1 T2 radix top-k select (sort512 + sort, ties, -0/+0/-inf, row switch, taped replay): PASS\n");
+    return 1;
+#endif
+}
+
 static int arm_exit(int argc, char **argv, int ok) {
     if (!ok) fprintf(stderr, "FAIL V4.1 Metal %s\n", argc == 2 ? argv[1] : "default checks");
     return ok ? 0 : 1;
@@ -9175,6 +9296,11 @@ int main(int argc, char **argv) {
         ds4_gpu_cleanup();
         return arm_exit(argc, argv, ok);
     }
+    if (argc == 2 && !strcmp(argv[1], "--upstream-ports")) {
+        const int ok = ds4_gpu_init() && check_upstream_ports();
+        ds4_gpu_cleanup();
+        return arm_exit(argc, argv, ok);
+    }
     if (argc != 1) return 2;
     int ok = ds4_gpu_init() && check_router() && check_quantization() && check_engram() && check_engram_rows() && check_rope_stride() && check_pool() &&
              check_candidates() && check_sparse_gather() && check_indexer_batch() &&
@@ -9183,7 +9309,7 @@ int main(int argc, char **argv) {
              check_decode_fusions() && check_router_wide() && check_seam_prev_pre() && check_seam_fold() && check_router_seam_fold() && check_rope_front() && check_router_shared_fused() &&
              check_index_decode() && check_index_keys_packed() && check_comp_kv_packed() && check_topk_select() && check_prefill_candidates() && check_index_verify_rows() && check_e4m3_matvec() && check_router_bf16w() && check_bf16w_shapes() &&
              check_overlapped_commit() && check_held_embed() && check_router_shared_rows() && check_routed_spair_rows() &&
-             check_rows_loops() && check_draft_rows() && check_dfly2_kernels() && time_routed_spair_rows();
+             check_rows_loops() && check_draft_rows() && check_dfly2_kernels() && check_upstream_ports() && time_routed_spair_rows();
     ds4_gpu_cleanup();
     return arm_exit(argc, argv, ok);
 }

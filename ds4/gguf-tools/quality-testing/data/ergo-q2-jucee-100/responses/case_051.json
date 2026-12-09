@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-a716b563167ed6e4173aeace",
+  "object": "chat.completion",
+  "created": 1796716613,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I logit sono i punteggi grezzi che il modello assegna a ogni possibile token successivo. La continuazione greedy sceglie semplicemente il token con il logit più alto.\n\nSe due token hanno logit molto vicini, una piccola differenza nei valori può cambiare quale token risulta primo. Per esempio:\n\n- Token A"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

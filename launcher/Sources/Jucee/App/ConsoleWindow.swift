@@ -241,6 +241,22 @@ final class ConsoleWindow: NSObject {
         terminating = true
     }
 
+    static func writeUpdateReopenMarker(tag: String, home: URL = ServerLauncher.homeDirectory) {
+        let data = Data(tag.utf8)
+        guard !data.isEmpty, data.count <= 64,
+              !tag.contains("/"), !tag.contains("\n"), !tag.contains("\r"), !data.contains(0) else {
+            return
+        }
+        let dir = home.appendingPathComponent(".jucee/updates", isDirectory: true)
+        let marker = dir.appendingPathComponent("Jucee.app.reopen")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: marker, options: .atomic)
+        } catch {
+            os_log(.error, "could not write update reopen marker: %{public}@", "\(error)")
+        }
+    }
+
     private static func isOwnConsole(host: String?, port: Int?) -> Bool {
         guard let host, ownHosts.contains(host),
               let served = ServerLauncher.shared.consoleURL?.port else { return false }
@@ -778,6 +794,8 @@ extension ConsoleWindow: WKScriptMessageHandler {
             else if body == "close" {
                 FirstRun.shared.markCompleted()
                 setSetupMode(false)
+            } else if body.hasPrefix("update:") {
+                Self.writeUpdateReopenMarker(tag: String(body.dropFirst(7)))
             }
             return
         }

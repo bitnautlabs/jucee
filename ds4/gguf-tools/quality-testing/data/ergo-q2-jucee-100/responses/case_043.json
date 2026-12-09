@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-f5075cdc23f71aa2b8a3fb21",
+  "object": "chat.completion",
+  "created": 1796716590,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"name\": { \"type\": \"string\" },\n    \"arguments\": { \"type\": \"object\" }\n  },\n  \"required\": [\"name\", \"arguments\"]\n}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 57,
+    "total_tokens": 120,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

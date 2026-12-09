@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-4b031605eb54f408161bef55",
+  "object": "chat.completion",
+  "created": 1796716633,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Ecco una checklist pratica per verificare che un modello quantizzato segua ancora le istruzioni:\n\n## 1. Preparazione del test\n- [ ] Usa un set di prompt con istruzioni esplicite e verificabili.\n- [ ] Includi casi semplici, complessi e ambigui.\n"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 68,
+    "completion_tokens": 64,
+    "total_tokens": 132,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 25
+    }
+  }
+}

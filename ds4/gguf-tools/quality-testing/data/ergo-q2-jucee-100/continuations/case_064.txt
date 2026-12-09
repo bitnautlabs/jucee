@@ -1,0 +1,4 @@
+Latency and throughput describe different aspects of system performance:
+
+- **Latency** is the time it takes to complete a single operation—for example, how long a request takes from start to finish. Lower latency means faster individual responses.
+- **Throughput** is the amount of work completed per unit of time—for example

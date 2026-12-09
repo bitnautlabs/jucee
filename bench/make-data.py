@@ -39,6 +39,7 @@ SCORE_SETS = [
      {"reasoning_effort": "high", "score_prompt_date": "2026-10-19"}),
     ("v4-official", "V4 Flash official", "deepseek4", ["data/flash-vision-exp-openrouter-novita-100"], None),
     ("hy4-official", "HY4 Flash official", "hy_v4_flash", ["data/hy4-flash-llamacpp-q4km-108"], None),
+    ("ergo-official", "Amazon Ergo official", "ergo", ["data/ergo-q2-jucee-100"], None),
 ]
 
 SCORE_HEAD = "## Score sets"
@@ -343,6 +344,12 @@ def score_sets(data_dir):
                        " It served `Hy4-flash-Q4_K_M.gguf` from [AngelSlim's pinned GGUF release]"
                        "(https://huggingface.co/AngelSlim/Hy4-flash-GGUF/tree/b85056a1a1eacae21317df7481d3c0f06912ae02)."
                        " `collection.json` records the shard and input hashes and collection settings."
+                       % context)
+        elif set_id == "ergo-official":
+            credit += (" 100 short prompts with greedy 64-token `thinking: false` continuations self-anchored from"
+                       " `ergo-q2` (`Ergo-IQ2_XXS-Q2_K.gguf`) through Jucee build `7f4283177` (`main` `416837b`) on"
+                       " Studio + MBP resident tensor parallelism, because no independent hosted Amazon Ergo teacher"
+                       " endpoint is available. Its longest case is %d tokens with its continuation."
                        % context)
         else:
             credit += (" Its longest case is %d tokens with its continuation, by the collecting"

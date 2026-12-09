@@ -1,0 +1,4 @@
+Valutare 50 prompt è più utile perché:
+
+- **Copre più casi d’uso**: un singolo prompt può funzionare bene solo in un contesto specifico.
+- **Riduce il rischio di overfitting**: con 50 prompt vedi se il modello è robusto, non solo “fortun

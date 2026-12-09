@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-852e2852080f09a6c9945669",
+  "object": "chat.completion",
+  "created": 1796716598,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A router in a mixture-of-experts (MoE) layer determines which experts should process each input token.\n\nFor each token, the router typically:\n\n1. Computes scores for all available experts.\n2. Selects the top-k experts, often k = 1 or k = 2."
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

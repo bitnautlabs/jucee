@@ -34,7 +34,7 @@
 #include "core/ds4_core_moe_exact.h"
 
 #if (defined(__APPLE__) || defined(__linux__)) && defined(__has_include)
-#if __has_include(<infiniband/verbs.h>)
+#if __has_include(<infiniband/verbs.h>) && !defined(DS4_TP_NO_VERBS)
 #include <infiniband/verbs.h>
 #include <dlfcn.h>
 #define DS4_TP_HAVE_VERBS 1
@@ -43,6 +43,7 @@
 
 #define DS4_TP_MAGIC UINT32_C(0x44533454)
 #define DS4_TP_MAX_CABLES 4u
+#define DS4_TP_RDMA_MAX_MSG 16384
 #define DS4_TP_BATCH_MAGIC UINT32_C(0x44533442)
 #define DS4_TP_PROTOCOL_VERSION 65u
 #define DS4_TP_HY4_PROTOCOL_VERSION 66u
@@ -188,7 +189,6 @@ typedef struct {
     int (*query_qp)(struct ibv_qp *, struct ibv_qp_attr *, int, struct ibv_qp_init_attr *);
 } ds4_tp_verbs_api;
 
-#define DS4_TP_RDMA_MAX_MSG 16384
 #define DS4_TP_STRIPE_MIN_BYTES (40u * 1024u)
 #define DS4_TP_RDMA_RECV_WINDOW 16
 #define DS4_TP_RDMA_BULK_SLOTS 64
@@ -371,11 +371,13 @@ static uint32_t tp_msg_agreed(uint32_t mine, uint32_t theirs) {
     return mine && theirs ? (mine < theirs ? mine : theirs) : DS4_TP_RDMA_MAX_MSG;
 }
 
+#ifdef DS4_TP_HAVE_VERBS
 static uint32_t tp_rdma_queue_frames(void) {
     const char *v = getenv("DS4_TP_RDMA_QUEUE_FRAMES");
     const long n = v && v[0] ? strtol(v, NULL, 10) : 4095;
     return n >= 64 && n <= 4095 ? (uint32_t)n : 4095u;
 }
+#endif
 
 static uint32_t tp_cable_cap(void) {
     const char *v = getenv("DS4_TP_CABLES");
@@ -390,6 +392,7 @@ static double tp_now_sec(void) {
 }
 
 static uint64_t tp_big_gate_wait_ms(const ds4_tp *tp);
+static ds4_tp *tp_leader_link(ds4_tp *tp, uint32_t k);
 
 static void tp_set_err(char *err, size_t errlen, const char *fmt, ...) {
     if (!err || !errlen) return;
@@ -769,7 +772,7 @@ static bool tp_name_listed(const char *list, const char *name) {
     return false;
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(DS4_TP_HAVE_VERBS)
 static bool tp_route_iface_once(uint32_t addr_be, unsigned *ifindex) {
     return ds4_net_resolved_interface_once(addr_be, ifindex);
 }
@@ -2770,6 +2773,7 @@ static const char *tp_wc_status_str(int status) {
     snprintf(buf, sizeof(buf), "wc status %d", status);
     return buf;
 }
+#endif
 
 static uint32_t tp_gate_slot(const ds4_tp *tp, uint64_t seq) {
     const uint32_t per = tp->gates_per_token ? tp->gates_per_token : tp->n_slots;
@@ -2806,6 +2810,7 @@ static bool tp_layout_has_select(const ds4_tp *tp) {
     return false;
 }
 
+#ifdef DS4_TP_HAVE_VERBS
 static bool tp_slot_in_decode_schedule(const ds4_tp *tp, uint32_t slot) {
     if (slot >= tp->n_slots) return false;
     bool masked = false;
@@ -3110,8 +3115,6 @@ static int tp_rdma_block_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t
     }
     return ok;
 }
-
-static ds4_tp *tp_leader_link(ds4_tp *tp, uint32_t k);
 
 static int tp_rdma_link_batch_send_rows(ds4_tp *tp, uint32_t layer, uint32_t rows) {
     ds4_tp_rdma *r = &tp->rdma;
@@ -3560,6 +3563,7 @@ static int tp_rdma_drain_decode_window(ds4_tp *tp) {
     pthread_mutex_unlock(&r->post_lock);
     return 1;
 }
+#endif
 
 static unsigned g_window_count;
 static unsigned g_bulk_count;
@@ -3607,6 +3611,7 @@ static int tp_link_barrier(ds4_tp *tp, int fd, uint8_t tag, const void *mine, vo
     return 1;
 }
 
+#ifdef DS4_TP_HAVE_VERBS
 static int tp_rdma_window_barrier_with(ds4_tp *tp, uint8_t tag, const void *mine, void *theirs,
                                        size_t len) {
     return tp_link_barrier(tp, tp->data_fd, tag, mine, theirs, len);
@@ -3630,6 +3635,7 @@ static int tp_rdma_decode_window_barrier(ds4_tp *tp) {
     return tp_rdma_window_barrier_with(tp, 0xD1u, &mine, &theirs, sizeof(mine)) &&
         tp_split_epochs_agree(tp, mine, theirs, "decode");
 }
+#endif
 
 int ds4_tp_agree_min_u32_carry(ds4_tp *tp, uint32_t *value, const void *mine, void *by_rank, size_t len) {
     if (!tp || !value || tp->world <= 1u) return 1;
@@ -3660,6 +3666,7 @@ int ds4_tp_agree_min_u32(ds4_tp *tp, uint32_t *value) {
     return ds4_tp_agree_min_u32_carry(tp, value, NULL, NULL, 0);
 }
 
+#ifdef DS4_TP_HAVE_VERBS
 static int tp_rdma_verify_window_barrier(ds4_tp *tp, uint32_t rows, const uint32_t *slots,
                                          uint32_t n_slots) {
     const ds4_tp_rdma *r = &tp->rdma;
@@ -5398,11 +5405,15 @@ static int tp_mesh_links_exchange(ds4_tp *tp, tp_mesh_kind kind, uint32_t layer,
                                   uint64_t seq, const uint8_t *out, void *const in[8],
                                   uint64_t bytes, uint32_t peers, const char *what) {
     const uint32_t W = tp->world, me = (uint32_t)tp->rank;
+#ifdef DS4_TP_HAVE_VERBS
     const uint32_t rows = kind == TP_MESH_BATCH ? (uint32_t)(bytes / ds4_tp_gate_row_bytes(tp, layer)) : 0u;
+#endif
     if (!peers) return 1;
     bool tcp_any = false;
     void *tcp_in[8] = { NULL };
+#ifdef DS4_TP_HAVE_VERBS
     bool by_socket[8] = { false };
+#endif
     for (uint32_t p = 0; p < W; p++) {
         if (p == me || !(peers & (1u << p))) continue;
         ds4_tp *link = tp_mesh_link_to(tp, p);
@@ -6851,13 +6862,13 @@ static int tp_link_rehome_worker(ds4_tp *tp) {
     return 0;
 }
 
+#ifdef DS4_TP_HAVE_VERBS
 static int tp_link_rehome(ds4_tp *link) {
     if (!link || (link->self_rank > 0 && link->peer_rank > 0)) return 0;
     if (link->opt.role == DS4_TP_WORKER) return tp_link_rehome_worker(link);
     return tp_link_rehome_leader(link->root ? link->root : link, link);
 }
 
-#ifdef DS4_TP_HAVE_VERBS
 static int tp_rdma_recover_link(ds4_tp *link, bool reset_qps) {
     if (!link || !link->rdma_active) return 0;
     if (!tp_link_can_rehome(link)) return 0;

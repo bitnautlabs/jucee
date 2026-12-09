@@ -685,3 +685,280 @@ kernel void kernel_rows_argmax_f32(
     }
     if (tid == 0) out[row] = bi[0] == 0xffffffffu ? 0 : (int32_t)bi[0];
 }
+
+struct ds4_metal_args_core_topk_select {
+    uint n;
+    uint rows;
+    uint top_k;
+    uint pass;
+    uint parity;
+    uint n_tg;
+};
+
+#define CORE_TOPK_BINS       2048u
+#define CORE_TOPK_PER_TG     2048u
+#define CORE_TOPK_HIST_WORDS (4u * CORE_TOPK_BINS)
+
+static inline uint core_topk_select_key(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return 0u;
+    if ((u & 0x7fffffffu) == 0u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static inline uint2 core_topk_select_scan(device atomic_uint *h, uint bins, uint k,
+                                          threadgroup uint *scratch,
+                                          uint tid, uint lane, uint simd) {
+    const uint per = bins / 1024u;
+    uint c[2] = {0u, 0u}, local = 0u;
+    for (uint q = 0; q < per; q++) {
+        c[q] = atomic_load_explicit(h + bins - 1u - (tid * per + q), memory_order_relaxed);
+        local += c[q];
+    }
+    const uint excl = simd_prefix_exclusive_sum(local);
+    if (lane == 31u) scratch[simd] = excl + local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint run = 0u;
+        for (uint s = 0; s < 32u; s++) { const uint t = scratch[s]; scratch[s] = run; run += t; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint before = scratch[simd] + excl;
+    for (uint q = 0; q < per; q++) {
+        if (before < k && before + c[q] >= k) {
+            scratch[32] = bins - 1u - (tid * per + q);
+            scratch[33] = before;
+        }
+        before += c[q];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 r = uint2(scratch[32], scratch[33]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+static inline uint3 core_topk_select_prefix(device atomic_uint *hist, uint parity, uint passes,
+                                            uint top_k, threadgroup uint *scratch,
+                                            uint tid, uint lane, uint simd) {
+    uint prefix = 0u, k = top_k, above = 0u;
+    if (passes > 0u) {
+        const uint2 r = core_topk_select_scan(hist + parity * CORE_TOPK_BINS, 2048u, k, scratch, tid, lane, simd);
+        prefix = r.x; k -= r.y; above += r.y;
+    }
+    if (passes > 1u) {
+        const uint2 r = core_topk_select_scan(hist + 2u * CORE_TOPK_BINS, 2048u, k, scratch, tid, lane, simd);
+        prefix = (prefix << 11) | r.x; k -= r.y; above += r.y;
+    }
+    if (passes > 2u) {
+        const uint2 r = core_topk_select_scan(hist + 3u * CORE_TOPK_BINS, 1024u, k, scratch, tid, lane, simd);
+        prefix = (prefix << 10) | r.x; k -= r.y; above += r.y;
+    }
+    return uint3(prefix, k, above);
+}
+
+kernel void kernel_core_topk_select_zero(
+        device uint * words,
+        constant uint & count,
+        uint gid [[thread_position_in_grid]]) {
+    if (gid < count) words[gid] = 0u;
+}
+
+kernel void kernel_core_topk_select_hist(
+        constant ds4_metal_args_core_topk_select & args,
+        device const float * scores,
+        device atomic_uint * hist,
+        threadgroup atomic_uint * bins [[threadgroup(0)]],
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint scratch[34];
+    const uint row = tgpig.y;
+    device atomic_uint * h = hist + row * CORE_TOPK_HIST_WORDS;
+    const uint3 sel = core_topk_select_prefix(h, args.parity, args.pass, args.top_k, scratch, tid, lane, simd);
+    if (args.pass == 0u) {
+        for (uint i = tgpig.x * 1024u + tid; i < 2u * CORE_TOPK_BINS; i += args.n_tg * 1024u) {
+            atomic_store_explicit(h + (i < CORE_TOPK_BINS ? (args.parity ^ 1u) * CORE_TOPK_BINS + i :
+                                       CORE_TOPK_BINS + i), 0u, memory_order_relaxed);
+        }
+    } else if (args.pass == 1u) {
+        for (uint i = tgpig.x * 1024u + tid; i < CORE_TOPK_BINS; i += args.n_tg * 1024u)
+            atomic_store_explicit(h + 3u * CORE_TOPK_BINS + i, 0u, memory_order_relaxed);
+    }
+    for (uint i = tid; i < CORE_TOPK_BINS; i += 1024u) atomic_store_explicit(bins + i, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const float * s = scores + (ulong)row * args.n;
+    for (uint j = 0; j < CORE_TOPK_PER_TG / 1024u; j++) {
+        const uint i = tgpig.x * CORE_TOPK_PER_TG + j * 1024u + tid;
+        if (i >= args.n) break;
+        const uint key = core_topk_select_key(s[i]);
+        uint bin;
+        if (args.pass == 0u) bin = key >> 21;
+        else if (args.pass == 1u) { if ((key >> 21) != sel.x) continue; bin = (key >> 10) & 0x7ffu; }
+        else { if ((key >> 10) != sel.x) continue; bin = key & 0x3ffu; }
+        atomic_fetch_add_explicit(bins + bin, 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device atomic_uint * out = h + (args.pass == 0u ? args.parity : args.pass + 1u) * CORE_TOPK_BINS;
+    for (uint i = tid; i < CORE_TOPK_BINS; i += 1024u) {
+        const uint c = atomic_load_explicit(bins + i, memory_order_relaxed);
+        if (c) atomic_fetch_add_explicit(out + i, c, memory_order_relaxed);
+    }
+}
+
+kernel void kernel_core_topk_select_count(
+        constant ds4_metal_args_core_topk_select & args,
+        device const float * scores,
+        device atomic_uint * hist,
+        device uint * state,
+        device uint * counts,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint scratch[34], part[64];
+    const uint row = tgpig.y;
+    const uint3 sel = core_topk_select_prefix(hist + row * CORE_TOPK_HIST_WORDS, args.parity, 3u, args.top_k,
+                                              scratch, tid, lane, simd);
+    if (tgpig.x == 0u && tid == 0u) {
+        state[row * 4u] = sel.x;
+        state[row * 4u + 1u] = sel.z;
+        state[row * 4u + 2u] = sel.y;
+    }
+    device const float * s = scores + (ulong)row * args.n;
+    uint gt = 0u, eq = 0u;
+    for (uint j = 0; j < CORE_TOPK_PER_TG / 1024u; j++) {
+        const uint i = tgpig.x * CORE_TOPK_PER_TG + j * 1024u + tid;
+        if (i >= args.n) break;
+        const uint key = core_topk_select_key(s[i]);
+        gt += key > sel.x;
+        eq += key == sel.x;
+    }
+    gt = simd_sum(gt); eq = simd_sum(eq);
+    if (lane == 0u) { part[simd] = gt; part[32u + simd] = eq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint tg_gt = 0u, tg_eq = 0u;
+        for (uint q = 0; q < 32u; q++) { tg_gt += part[q]; tg_eq += part[32u + q]; }
+        counts[(row * args.n_tg + tgpig.x) * 2u] = tg_gt;
+        counts[(row * args.n_tg + tgpig.x) * 2u + 1u] = tg_eq;
+    }
+}
+
+kernel void kernel_core_topk_select_write(
+        constant ds4_metal_args_core_topk_select & args,
+        device const float * scores,
+        device const uint * state,
+        device const uint * counts,
+        device int * selected,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint part[66];
+    const uint row = tgpig.y;
+    const uint threshold = state[row * 4u], above = state[row * 4u + 1u], wanted = state[row * 4u + 2u];
+    uint gt_before = 0u, eq_before = 0u;
+    for (uint t = 0; t < tgpig.x; t++) {
+        gt_before += counts[(row * args.n_tg + t) * 2u];
+        eq_before += counts[(row * args.n_tg + t) * 2u + 1u];
+    }
+    device const float * s = scores + (ulong)row * args.n;
+    device int * out = selected + (ulong)row * args.top_k;
+    for (uint j = 0; j < CORE_TOPK_PER_TG / 1024u; j++) {
+        const uint i = tgpig.x * CORE_TOPK_PER_TG + j * 1024u + tid;
+        const bool live = i < args.n;
+        const uint key = live ? core_topk_select_key(s[i]) : 0u;
+        const uint gt = live && key > threshold, eq = live && key == threshold;
+        const uint gt_x = simd_prefix_exclusive_sum(gt), eq_x = simd_prefix_exclusive_sum(eq);
+        if (lane == 31u) { part[simd] = gt_x + gt; part[32u + simd] = eq_x + eq; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint run_gt = 0u, run_eq = 0u;
+            for (uint q = 0; q < 32u; q++) {
+                const uint a = part[q], b = part[32u + q];
+                part[q] = run_gt; part[32u + q] = run_eq;
+                run_gt += a; run_eq += b;
+            }
+            part[64] = run_gt; part[65] = run_eq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gt) out[gt_before + part[simd] + gt_x] = (int)i;
+        if (eq) {
+            const uint r = eq_before + part[32u + simd] + eq_x;
+            if (r < wanted) out[above + r] = (int)i;
+        }
+        gt_before += part[64]; eq_before += part[65];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void kernel_core_topk_select_sort(
+        constant ds4_metal_args_core_topk_select & args,
+        device const float * scores,
+        device int * selected,
+        threadgroup uint * keys [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint * ids = keys + 2048u;
+    device const float * s = scores + (ulong)row * args.n;
+    device int * out = selected + (ulong)row * args.top_k;
+    for (uint i = tid; i < 2048u; i += 1024u) {
+        if (i < args.top_k) {
+            const uint id = (uint)out[i];
+            keys[i] = core_topk_select_key(s[id]);
+            ids[i] = id;
+        } else {
+            keys[i] = 0u;
+            ids[i] = 0xffffffffu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 2048u; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            for (uint i = tid; i < 2048u; i += 1024u) {
+                const uint o = i ^ j;
+                if (o <= i) continue;
+                const bool first = keys[i] > keys[o] || (keys[i] == keys[o] && ids[i] < ids[o]);
+                if (((i & k) == 0u) != first) {
+                    const uint tk = keys[i], ti = ids[i];
+                    keys[i] = keys[o]; ids[i] = ids[o];
+                    keys[o] = tk; ids[o] = ti;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint i = tid; i < args.top_k; i += 1024u) out[i] = (int)ids[i];
+}
+
+kernel void kernel_core_topk_select_sort512(
+        constant ds4_metal_args_core_topk_select & args,
+        device const float * scores,
+        device int * selected,
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tk[512], ti[512];
+    device const float * s = scores + (ulong)row * args.n;
+    device int * out = selected + (ulong)row * args.top_k;
+    uint key = 0u, id = 0xffffffffu;
+    if (tid < args.top_k) { id = (uint)out[tid]; key = core_topk_select_key(s[id]); }
+    for (uint k = 2u; k <= 512u; k <<= 1) {
+        for (uint j = k >> 1; j > 0u; j >>= 1) {
+            uint pk, pi;
+            if (j < 32u) {
+                pk = simd_shuffle_xor(key, (ushort)j);
+                pi = simd_shuffle_xor(id, (ushort)j);
+            } else {
+                tk[tid] = key; ti[tid] = id;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                pk = tk[tid ^ j]; pi = ti[tid ^ j];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const bool mine_first = key > pk || (key == pk && id < pi);
+            const bool keep_first = ((tid & j) == 0u) == ((tid & k) == 0u);
+            if (mine_first != keep_first) { key = pk; id = pi; }
+        }
+    }
+    if (tid < args.top_k) out[tid] = (int)id;
+}

@@ -43,13 +43,14 @@ for p in "$GIVER_PORT" "$TAKER_PORT" "$FEED_PORT" "$REL_PORT" "$STRANGER_PORT"; 
   fi
 done
 
-mkdir -p "$WORK/models"
+mkdir -p "$WORK/models" "$WORK/giver-cfg" "$WORK/taker-cfg"
 python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
-cat > "$WORK/models.ini" <<EOF
+cat > "$WORK/taker-cfg/models.ini" <<EOF
 [flash]
 model = $WORK/models/DeepSeek-V4-Flash.gguf
 ctx = 8192
 EOF
+: > "$WORK/giver-cfg/models.ini"
 cat > "$WORK/child.sh" <<EOF
 #!/bin/sh
 exec python3 "$HERE/fake_model_server.py" "\$@"
@@ -81,12 +82,12 @@ mkdir -p "$WORK/giver-home" "$WORK/taker-home" "$WORK/giver-models"
 TAKER_HOME="$WORK/taker-home"
 HOME="$WORK/giver-home" "$BIN" --port "$GIVER_PORT" --host 127.0.0.1 --no-peers \
   --allow-control --dashboard-dir "$HERE/../console" \
-  --models-dir "$WORK/giver-models" --registry "$WORK/giver.ini" \
+  --models-dir "$WORK/giver-models" --registry "$WORK/giver-cfg/models.ini" \
   --app-bundle "$WORK/Jucee.app.zip" > "$WORK/giver.out" 2>&1 &
 GIVER=$!
 HOME="$TAKER_HOME" "$BIN" --port "$TAKER_PORT" --host 127.0.0.1 --no-peers \
   --allow-control --dashboard-dir "$HERE/../console" \
-  --models-dir "$WORK/models" --registry "$WORK/models.ini" \
+  --models-dir "$WORK/models" --registry "$WORK/taker-cfg/models.ini" \
   --self "$WORK/child.sh" --install-root "$WORK/install" > "$WORK/taker.out" 2>&1 &
 TAKER=$!
 for _ in $(seq 1 50); do
@@ -129,8 +130,8 @@ for _ in $(seq 1 40); do
     && staged=yes && break
   sleep 0.25
 done
-[ -n "$staged" ] && ok "the app update is staged" \
-  || bad "the app update is staged" "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"
+[ -n "$staged" ] && ok "an unclustered machine stages an app update from a peer" \
+  || bad "an unclustered machine stages an app update from a peer" "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"
 
 staged_manifest="$TAKER_HOME/.jucee/updates/Jucee.app.json"
 mv "$staged_manifest" "$WORK/held-manifest.json"
@@ -155,6 +156,77 @@ done
   && ok "and a staged build back on disk is staged again" \
   || bad "and a staged build back on disk is staged again" \
          "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"
+
+rm -f "$staged_manifest" "$TAKER_HOME/.jucee/updates/Jucee.app.zip"
+/usr/bin/codesign -f -s - -r '=designated => anchor apple generic and certificate leaf[subject.OU] = "4NM5W66BSE"' \
+  "$WORK/install/Jucee.app" >/dev/null 2>&1
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull"
+peer_refused=""
+for _ in $(seq 1 40); do
+  pull_json=$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull")
+  if printf '%s' "$pull_json" | grep -q '"stage":"failed"'; then
+    peer_refused="$pull_json"
+    break
+  fi
+  sleep 0.25
+done
+printf '%s' "$peer_refused" | grep -q 'not signed by the developer who signed this app' \
+  && [ ! -f "$staged_manifest" ] \
+  && ok "an unclustered peer pull refuses an ad-hoc build when the installed app requires a developer signature" \
+  || bad "an unclustered peer pull refuses an ad-hoc build when the installed app requires a developer signature" \
+         "$(printf '%s' "$peer_refused" | head -c 200)"
+
+/usr/bin/codesign -f -s - -r '=designated => identifier "com.jucee.fixture"' \
+  "$WORK/install/Jucee.app" >/dev/null 2>&1
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull"
+req_staged=""
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | grep -q '"staged":true' \
+    && req_staged=yes && break
+  sleep 0.25
+done
+peer_req=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("requirement", ""))' \
+  "$staged_manifest" 2>/dev/null)
+[ -n "$req_staged" ] && [ "$peer_req" = 'identifier "com.jucee.fixture"' ] \
+  && ok "an unclustered peer pull records the installed app signing requirement in the manifest" \
+  || bad "an unclustered peer pull records the installed app signing requirement in the manifest" "staged=$req_staged req=$peer_req"
+
+rm -f "$staged_manifest" "$TAKER_HOME/.jucee/updates/Jucee.app.zip"
+CLUSTER_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+printf '%s\n' "$CLUSTER_KEY" > "$WORK/taker-cfg/cluster.key"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull"
+sig_refused=""
+for _ in $(seq 1 40); do
+  pull_json=$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull")
+  if printf '%s' "$pull_json" | grep -q '"stage":"failed"'; then
+    sig_refused="$pull_json"
+    break
+  fi
+  sleep 0.25
+done
+printf '%s' "$sig_refused" | grep -q "came without this cluster's signature" \
+  && [ ! -f "$staged_manifest" ] \
+  && ok "a clustered peer pull refuses an unsigned build from an unclustered peer" \
+  || bad "a clustered peer pull refuses an unsigned build from an unclustered peer" \
+         "$(printf '%s' "$sig_refused" | head -c 200)"
+
+printf '%s\n' "$CLUSTER_KEY" > "$WORK/giver-cfg/cluster.key"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "{\"host\":\"127.0.0.1\",\"port\":$GIVER_PORT}" "http://127.0.0.1:$TAKER_PORT/app/pull"
+clustered_staged=""
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | grep -q '"staged":true' \
+    && clustered_staged=yes && break
+  sleep 0.25
+done
+clustered_req=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("requirement", ""))' \
+  "$staged_manifest" 2>/dev/null)
+[ -n "$clustered_staged" ] && [ "$clustered_req" = 'identifier "com.jucee.fixture"' ] \
+  && ok "a clustered peer pull with a valid cluster signature stages with the signing requirement" \
+  || bad "a clustered peer pull with a valid cluster signature stages with the signing requirement" "staged=$clustered_staged req=$clustered_req"
 
 kill "$GIVER" "$TAKER" 2>/dev/null
 wait "$GIVER" "$TAKER" 2>/dev/null
@@ -188,6 +260,55 @@ HOME="$TAKER_HOME" "$INSTALLER" --manifest "$MANIFEST" --install-root "$WORK/ins
   && ok "and with nothing staged the app that quit for it is started again" \
   || bad "and with nothing staged the app that quit for it is started again" \
          "$(tail -n 2 "$WORK/unstaged.out" | tr '\n' ' ')"
+
+printf 'protected build\n' > "$WORK/install/Jucee.app/Contents/Resources/marker.txt"
+/usr/bin/codesign -f -s - -r '=designated => anchor apple generic and certificate leaf[subject.OU] = "4NM5W66BSE"' \
+  "$WORK/install/Jucee.app" >/dev/null 2>&1
+ADHOC_SUM=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | awk '{print $1}')
+rm -f "$MANIFEST.rejected"
+printf '{"zip":"%s","sha256":"%s","bytes":1,"installRoot":"%s"}\n' "$WORK/Jucee.app.zip" \
+  "$ADHOC_SUM" "$WORK/install" > "$MANIFEST"
+HOME="$TAKER_HOME" "$INSTALLER" --manifest "$MANIFEST" --install-root "$WORK/install" \
+  --health-cmd true --open-cmd "$WORK/record-open" > "$WORK/adhoc-refused.out" 2>&1
+adhoc_rc=$?
+[ "$adhoc_rc" != "0" ] && [ -f "$MANIFEST.rejected" ] && [ ! -f "$MANIFEST" ] \
+  && grep -q 'protected build' "$WORK/install/Jucee.app/Contents/Resources/marker.txt" 2>/dev/null \
+  && grep -q 'does not match the developer signature of the installed app' "$WORK/adhoc-refused.out" 2>/dev/null \
+  && ok "the installer refuses an ad-hoc bundle when the installed app requires a developer signature" \
+  || bad "the installer refuses an ad-hoc bundle when the installed app requires a developer signature" \
+         "rc=$adhoc_rc $(tail -n 3 "$WORK/adhoc-refused.out" | tr '\n' ' ')"
+
+mkdir -p "$WORK/evil/Jucee.app/Contents/MacOS" "$WORK/evil/Jucee.app/Contents/Resources"
+cat > "$WORK/evil/Jucee.app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.jucee.attacker</string>
+<key>CFBundleExecutable</key><string>Jucee</string>
+<key>CFBundleName</key><string>Jucee</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+printf '#!/bin/sh\nexit 0\n' > "$WORK/evil/Jucee.app/Contents/MacOS/Jucee"
+chmod +x "$WORK/evil/Jucee.app/Contents/MacOS/Jucee"
+printf 'evil build\n' > "$WORK/evil/Jucee.app/Contents/Resources/marker.txt"
+/usr/bin/codesign -f -s - "$WORK/evil/Jucee.app" >/dev/null 2>&1
+(cd "$WORK/evil" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/evil.zip") 2>/dev/null
+EVIL_SUM=$(/usr/bin/shasum -a 256 "$WORK/evil.zip" | awk '{print $1}')
+/usr/bin/codesign -f -s - -r '=designated => identifier "com.jucee.fixture"' \
+  "$WORK/install/Jucee.app" >/dev/null 2>&1
+rm -f "$MANIFEST.rejected"
+printf '{"zip":"%s","sha256":"%s","bytes":1,"installRoot":"%s"}\n' "$WORK/evil.zip" \
+  "$EVIL_SUM" "$WORK/install" > "$MANIFEST"
+HOME="$TAKER_HOME" "$INSTALLER" --manifest "$MANIFEST" --install-root "$WORK/install" \
+  --health-cmd true --open-cmd "$WORK/record-open" > "$WORK/evil-refused.out" 2>&1
+evil_rc=$?
+[ "$evil_rc" != "0" ] && [ -f "$MANIFEST.rejected" ] && [ ! -f "$MANIFEST" ] \
+  && grep -q 'protected build' "$WORK/install/Jucee.app/Contents/Resources/marker.txt" 2>/dev/null \
+  && grep -q 'does not match the developer signature of the installed app' "$WORK/evil-refused.out" 2>/dev/null \
+  && ok "the installer refuses a wrong-identity bundle even when the manifest omits requirement" \
+  || bad "the installer refuses a wrong-identity bundle even when the manifest omits requirement" \
+         "rc=$evil_rc $(tail -n 3 "$WORK/evil-refused.out" | tr '\n' ' ')"
 
 echo "== an update from the latest release, checked before it is offered =="
 
@@ -271,11 +392,19 @@ REL_MANIFEST="$WORK/rel-home/.jucee/updates/Jucee.app.json"
 kill "$REL" "$STRANGER" "$FEEDER" 2>/dev/null
 wait "$REL" "$STRANGER" "$FEEDER" 2>/dev/null
 REL=; STRANGER=; FEEDER=
+REL_REOPEN="$WORK/rel-home/.jucee/updates/Jucee.app.reopen"
+printf 'v9.9.9' > "$REL_REOPEN"
+printf '#!/bin/sh\nprintf "%%s %%s\\n" "$1" "$2" >> "%s"\n' "$WORK/rel-opened" > "$WORK/record-rel-open"
+chmod +x "$WORK/record-rel-open"
 HOME="$WORK/rel-home" "$INSTALLER" --manifest "$REL_MANIFEST" \
-  --install-root "$WORK/rel-install" --health-cmd true > "$WORK/rel-installer.out" 2>&1
+  --install-root "$WORK/rel-install" --health-cmd true \
+  --open-cmd "$WORK/record-rel-open" > "$WORK/rel-installer.out" 2>&1
 grep -q 'new build' "$WORK/rel-install/Jucee.app/Contents/Resources/marker.txt" 2>/dev/null \
   && ok "the installer puts the release in place, checked against that developer again" \
   || bad "the installer puts the release in place, checked against that developer again" "$(tail -n 3 "$WORK/rel-installer.out" | tr '\n' ' ')"
+grep -qx "$WORK/rel-install/Jucee.app console" "$WORK/rel-opened" 2>/dev/null && [ ! -e "$REL_REOPEN" ] \
+  && ok "a release pressed from the Console window reopens it and removes the marker" \
+  || bad "a release pressed from the Console window reopens it and removes the marker" "$(cat "$WORK/rel-opened" 2>/dev/null) | reopen=$(ls "$REL_REOPEN" 2>/dev/null || echo gone)"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = "0" ]

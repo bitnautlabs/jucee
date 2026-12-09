@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-352aee3451c0c49f5dc98004",
+  "object": "chat.completion",
+  "created": 1796716583,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "1. **Time to first token (TTFT)** — measure prefill latency separately from decode latency.\n2. **Per-token decode latency** — track tokens/second as context length grows to identify the slowdown curve.\n3. **KV cache memory usage** — check GPU memory consumption and whether cache eviction"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 66,
+    "completion_tokens": 64,
+    "total_tokens": 130,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 23
+    }
+  }
+}

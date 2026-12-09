@@ -1,0 +1,7 @@
+Ecco un progetto conciso per un server TCP echo con client lenti:
+
+## Obiettivo
+Realizzare un server TCP che accetta connessioni da client lenti, legge i dati in streaming e restituisce l’echo senza bloccare il thread principale.
+
+## Architettura
+- **Server**: socket

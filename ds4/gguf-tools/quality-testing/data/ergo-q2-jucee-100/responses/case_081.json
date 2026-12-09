@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-6c945b6848b79de3aa2d4857",
+  "object": "chat.completion",
+  "created": 1796716691,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "/* This lock protects the shared data structure; all accesses must be performed while holding the lock. */"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 58,
+    "completion_tokens": 20,
+    "total_tokens": 78,
+    "prompt_tokens_details": {
+      "cached_tokens": 45,
+      "cache_write_tokens": 13
+    }
+  }
+}

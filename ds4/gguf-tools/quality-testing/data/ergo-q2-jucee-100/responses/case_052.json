@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-7dd03b649b7b5753a7b0b7f5",
+  "object": "chat.completion",
+  "created": 1796716616,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "L’**online softmax** è un modo per calcolare la softmax **incrementalmente**, senza dover prima raccogliere tutti i valori. È utile nell’attenzione perché permette di elaborare i punteggi un blocco alla volta, riducendo memoria e accessi ai dati.\n\n### Softmax normale\n\nPer"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 64,
+    "total_tokens": 124,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

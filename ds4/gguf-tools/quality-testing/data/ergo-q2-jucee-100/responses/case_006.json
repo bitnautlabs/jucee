@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-b147808e25bf271c744860f9",
+  "object": "chat.completion",
+  "created": 1796716490,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Top-p sampling and temperature-zero decoding differ mainly in how they balance diversity against determinism.\n\n**Top-p (nucleus) sampling**\n- Selects from the smallest set of tokens whose cumulative probability exceeds a threshold *p* (e.g., 0.9).\n- **Pros:**"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

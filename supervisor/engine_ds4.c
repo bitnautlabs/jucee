@@ -736,7 +736,15 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
             continue;
         }
         char capped[16];
+        char expanded_dir[1024];
         if (strcmp(f->key, "batched_session") == 0) v = batched_sessions_value(l, v, capped, sizeof(capped));
+        else if (strcmp(f->key, "kv_disk_dir") == 0 && v[0] == '~' && (v[1] == '/' || v[1] == '\0')) {
+            const char *home = getenv("HOME");
+            if (home && home[0]) {
+                snprintf(expanded_dir, sizeof(expanded_dir), "%s%s", home, v + 1);
+                v = expanded_dir;
+            }
+        }
         argv_add_pair(cmd, f->flag, v);
     }
     if (skipped_kv && !l->quiet)

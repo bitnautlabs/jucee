@@ -1,0 +1,5 @@
+Gli **array ordinati** rendono più veloce la ricerca di appartenenza perché permettono di usare la **ricerca binaria** (*binary search*), che ha complessità **O(log n)** invece di **O(n)** della scansione lineare.
+
+### Come funziona
+
+1. Si guarda

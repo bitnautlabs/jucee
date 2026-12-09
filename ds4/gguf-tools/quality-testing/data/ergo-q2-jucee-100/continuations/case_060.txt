@@ -1,0 +1,4 @@
+```python
+def median3(a, b, c):
+    return sorted([a, b, c])[1]
+```

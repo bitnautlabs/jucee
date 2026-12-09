@@ -1,0 +1,5 @@
+Il confronto tra **top-p** e **temperatura zero** dipende dall’obiettivo: top-p interviene sulla selezione dei token, mentre la temperatura modifica la distribuzione delle probabilità.
+
+### Top-p (nucleus sampling)
+**Pro**
+- Limita la scelta ai token che costituiscono

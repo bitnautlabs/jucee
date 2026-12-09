@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3d65619340e4467e56246be5",
+  "object": "chat.completion",
+  "created": 1796716662,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "### Memory-Lifetime PR Review Checklist\n\n- [ ] **Ownership is clear:** Every allocation has a defined owner responsible for freeing it.\n- [ ] **Acquire/release are paired:** Allocations, locks, and resources are released on all paths, including errors.\n- [ ] **Failure paths are safe:**"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

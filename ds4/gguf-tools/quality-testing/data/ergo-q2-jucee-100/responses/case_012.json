@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-cd944ce56a724d76a1a8b3ae",
+  "object": "chat.completion",
+  "created": 1796716506,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Su macOS, `mmap` dei pesi e una copia completa dei pesi non sono equivalenti:\n\n- **`mmap`**: mappa il file in memoria virtuale; le pagine vengono caricate dal kernel su richiesta. Evita una copia iniziale esplicita, ma non garantisce che tutti i pesi siano"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-e68a4e5dea631e9fd9718fe5",
+  "object": "chat.completion",
+  "created": 1796716474,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A **B-tree** is a balanced search tree designed for systems that read and write large blocks of data, such as databases and file systems. Unlike a binary search tree, each node can contain many keys and children, which keeps the tree shallow and reduces expensive disk accesses.\n\n## Core properties\n\nFor a B"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 63
+    }
+  }
+}

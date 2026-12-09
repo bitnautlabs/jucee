@@ -105,6 +105,7 @@ enum ThunderboltSetupPrompt {
     }
 
     static func tell(_ alert: NSAlert) {
+        if alert.buttons.isEmpty { alert.addButton(withTitle: "OK") }
         alert.layout()
         let window = alert.window
         window.isReleasedWhenClosed = false

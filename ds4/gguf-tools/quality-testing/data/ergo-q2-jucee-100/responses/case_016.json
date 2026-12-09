@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-9f9c6805a6729be27fb2f283",
+  "object": "chat.completion",
+  "created": 1796716517,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Il confronto tra **top-p** e **temperatura zero** dipende dall’obiettivo: top-p interviene sulla selezione dei token, mentre la temperatura modifica la distribuzione delle probabilità.\n\n### Top-p (nucleus sampling)\n**Pro**\n- Limita la scelta ai token che costituiscono"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

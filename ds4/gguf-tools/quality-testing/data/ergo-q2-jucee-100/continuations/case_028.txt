@@ -1,0 +1,1 @@
+Grouped MoE expert execution can improve prefill because prefill is often compute-bound: the model processes many prompt tokens at once, and each token may activate a different subset of experts. Grouping tokens by their selected experts lets the system run larger, denser matrix operations instead of many tiny expert calls, improving GPU utilization and

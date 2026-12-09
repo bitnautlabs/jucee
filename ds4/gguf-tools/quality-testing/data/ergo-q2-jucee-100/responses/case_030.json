@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-2263af906f0fc481f0c03a87",
+  "object": "chat.completion",
+  "created": 1796716555,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "La **ricerca binaria del punto di inserimento** serve a trovare la posizione in cui inserire un nuovo elemento in una lista ordinata, mantenendo l’ordine.\n\n### Procedura\n\n1. Si considerano due estremi: `sinistro = 0` e `destro = lunghezza della"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 67,
+    "completion_tokens": 64,
+    "total_tokens": 131,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 24
+    }
+  }
+}

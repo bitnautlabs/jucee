@@ -11,3 +11,4 @@ qwen38-official	Qwen3.8 Flash official	score	100	data/score-qwen38-official.json
 muse-official	Muse Spark official	score	100	data/score-muse-official.jsonl	muse-spark	229
 v4-official	V4 Flash official	score	100	data/score-v4-official.jsonl	deepseek4	92
 hy4-official	HY4 Flash official	score	108	data/score-hy4-official.jsonl	hy_v4_flash	6421
+ergo-official	Amazon Ergo official	score	100	data/score-ergo-official.jsonl	ergo	135

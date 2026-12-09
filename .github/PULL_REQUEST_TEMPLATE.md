@@ -1,18 +1,20 @@
 ## What changed
 
-<!-- Briefly describe what this PR fixes or adds. -->
-
 ## Why
 
-<!-- What was broken or missing, and why this approach? -->
+## Environment
 
-## Testing
+- Mac(s), chip, and RAM:
+- macOS version:
+- Cluster setup (single Mac, pair, or 3+ Macs, if relevant):
 
-<!-- List the exact commands and results you ran (e.g. `make -C supervisor test`, `tests/console_ui_test.sh`, `make -C ds4 test-*`, or real-model Benchmark runs). -->
+## Verification
+
+Paste the exact commands and observed outputs you ran. For `ds4/` engine or kernel changes, include before/after speed and quality gate numbers.
 
 ## Checklist
 
-- [ ] Tested the component(s) touched (`supervisor/`, `console/`, `launcher/`, or `ds4/`)
-- [ ] Passed `scripts/comment-guard.sh check` (no non-exempt code comments) and `python3 scripts/doc-lint.py`
-- [ ] Updated owning docs if any user-visible behavior, API, or contract changed
-- [ ] No personal paths, machine names, or secrets included
+- [ ] `make lint` passes locally
+- [ ] Tests for touched components pass (`make -C launcher test`, `make -C supervisor test`, `DS4_TEST_SPEED=0.1 node tests/console_ui_test.js --fixtures`, `make -C ds4 test-family-contract`, `make -C ds4 test-download-model`, or real-model app gates for `ds4/` changes)
+- [ ] Owning docs updated where contracts changed
+- [ ] If AI-assisted, I reviewed every line, kept the diff minimal, and ran the checks above myself

@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-5b9ea6c27bd38b7d1a836055",
+  "object": "chat.completion",
+  "created": 1796716477,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "## TCP Echo Server Design\n\n### Architecture\n- **Event-driven, non-blocking I/O** using `epoll` (Linux) or `kqueue` (BSD/macOS)\n- Single-threaded event loop with per-connection state machines\n- No thread-per-connection model (av"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

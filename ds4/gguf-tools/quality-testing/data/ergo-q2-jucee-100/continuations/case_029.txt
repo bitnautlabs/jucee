@@ -1,0 +1,8 @@
+Compare two model quantizations using a **multi-prompt evaluation**, not a single answer.
+
+1. **Define the comparison criteria**
+   - Task accuracy or quality
+   - Inference latency and throughput
+   - Memory usage and model size
+   - Robustness across different inputs
+   - Failure modes and edge

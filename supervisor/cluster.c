@@ -154,6 +154,10 @@ static __thread int t_connect_err = 0;
 
 static __thread bool t_connect_ok = false;
 
+static __thread int t_connect_tried = 0;
+
+static __thread double t_connect_elapsed = 0.0;
+
 #define PEER_ROUTE_SECONDS 30.0
 
 peer g_peers[PEER_MAX];
@@ -1193,14 +1197,14 @@ bool cluster_host_set(const char *raw, long epoch, bool from_peer, char *host_ou
     }
     char path[MAX_PATH_LEN];
     cluster_host_path(path, sizeof(path));
-    FILE *f = fopen(path, "w");
-    if (!f) {
+    char line[128];
+    const int line_len = snprintf(line, sizeof(line), "%s %ld\n", norm[0] ? norm : "-", next_epoch);
+    if (line_len <= 0 || (size_t)line_len >= sizeof(line) ||
+        !write_file_atomic(path, line, (size_t)line_len)) {
         pthread_mutex_unlock(&g_cluster_host_mu);
         if (why && why_cap) snprintf(why, why_cap, "This machine could not write its cluster name.");
         return false;
     }
-    fprintf(f, "%s %ld\n", norm[0] ? norm : "-", next_epoch);
-    fclose(f);
     snprintf(g_cluster_host, sizeof(g_cluster_host), "%s", norm);
     g_cluster_host_epoch = next_epoch;
     g_cluster_host_conflict = false;
@@ -1699,13 +1703,6 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
             __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
             if (lan_reachable_out) *lan_reachable_out = true;
         } else if (saw_lan_blocked) {
-            bool any_answered = false;
-            pthread_mutex_lock(&g_peers_mu);
-            for (int k = 0; k < g_peer_count; k++)
-                if (g_peers[k].answered && !g_peers[k].offline) { any_answered = true; break; }
-            pthread_mutex_unlock(&g_peers_mu);
-            if (!any_answered)
-                __atomic_store_n(&g_local_net_blocked, 1, __ATOMIC_RELAXED);
             if (lan_blocked_out) *lan_blocked_out = true;
         }
         p->link_count = 0;
@@ -1829,9 +1826,25 @@ void peers_wake_probe(void) {
     pthread_mutex_unlock(&g_probe_wake_mu);
 }
 
+static int local_net_blocked_step(bool round_blocked, bool round_reachable,
+                                  double now, double *blocked_since, int *blocked_rounds) {
+    if (round_blocked && !round_reachable) {
+        if (*blocked_since == 0.0 || now < *blocked_since) *blocked_since = now;
+        (*blocked_rounds)++;
+        if (*blocked_rounds >= 3 && now - *blocked_since >= 10.0)
+            return 1;
+        return 0;
+    }
+    *blocked_since = 0.0;
+    *blocked_rounds = 0;
+    return 0;
+}
+
 void *probe_loop(void *arg) {
     (void)arg;
     int round = 0;
+    double blocked_since = 0.0;
+    int blocked_rounds = 0;
     for (;;) {
         pthread_mutex_lock(&g_probe_wake_mu);
         const unsigned long seen = g_probe_wake_seq;
@@ -1855,7 +1868,10 @@ void *probe_loop(void *arg) {
             if (count) peers_save();
             free(snap);
         }
-        if (round_reachable || !round_blocked)
+        if (local_net_blocked_step(round_blocked, round_reachable, now_sec(),
+                                   &blocked_since, &blocked_rounds))
+            __atomic_store_n(&g_local_net_blocked, 1, __ATOMIC_RELAXED);
+        else if (round_reachable || !round_blocked)
             __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
         cluster_host_refresh();
         if (++round % 12 == 0) {
@@ -1872,7 +1888,9 @@ void *probe_loop(void *arg) {
         }
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += 5;
+        const bool confirming_local_net =
+            blocked_since > 0.0 && !__atomic_load_n(&g_local_net_blocked, __ATOMIC_RELAXED);
+        until.tv_sec += confirming_local_net ? 2 : 5;
         pthread_mutex_lock(&g_probe_wake_mu);
         if (g_probe_wake_seq == seen)
             pthread_cond_timedwait(&g_probe_wake_cv, &g_probe_wake_mu, &until);
@@ -2994,6 +3012,7 @@ void *await_ready(void *arg) {
                     model_stopped_sentence(was, 0, code, g_instance.last_error, sizeof(g_instance.last_error));
                     run_move(RUN_FAILED);
                     g_child_pid = 0;
+                    if (g_child_pid_path[0]) unlink(g_child_pid_path);
                 }
                 pthread_mutex_unlock(&g_instance_mu);
                 if (still_mine)
@@ -3308,8 +3327,12 @@ int connect_raw(const char *host, int port, unsigned ifindex, int timeout_ms) {
     char ip[64];
     if (port <= 0 || !resolve_v4(host, ip, sizeof(ip))) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        t_connect_err = errno;
+        return -1;
+    }
     if (ifindex && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex)) != 0) {
+        t_connect_err = errno;
         close(fd);
         return -1;
     }
@@ -3778,7 +3801,22 @@ static int lan_cand_add(char out[][64], int count, int cap, const char *ip, bool
     return count + 1;
 }
 
+int connect_last_error(void) {
+    return t_connect_err;
+}
+
+int connect_last_tried(void) {
+    return t_connect_tried;
+}
+
+double connect_last_elapsed(void) {
+    return t_connect_elapsed;
+}
+
 int connect_peer_lan(const char *host, int port, int timeout_ms) {
+    const double t0 = now_sec();
+    t_connect_tried = 0;
+    t_connect_elapsed = 0.0;
     char cands[PEER_ALT_MAX + 2][64];
     int count = 0;
     count = lan_cand_add(cands, count, PEER_ALT_MAX + 2, host, false);
@@ -3804,15 +3842,28 @@ int connect_peer_lan(const char *host, int port, int timeout_ms) {
     count = lan_cand_add(cands, count, PEER_ALT_MAX + 2, peer_ip, true);
     for (int a = 0; a < peer_alt_count; a++)
         count = lan_cand_add(cands, count, PEER_ALT_MAX + 2, peer_alts[a], true);
-    const double deadline = now_sec() + (double)(timeout_ms > 0 ? timeout_ms : 4000) / 1000.0;
+    const double deadline = t0 + (double)(timeout_ms > 0 ? timeout_ms : 4000) / 1000.0;
+    int tried = 0;
+    int last_err = 0;
     for (int i = 0; i < count; i++) {
         const int left_ms = (int)((deadline - now_sec()) * 1000.0);
         if (left_ms <= 0) break;
         const int try_ms = left_ms < 1000 ? left_ms : 1000;
+        tried++;
         const int fd = connect_raw(cands[i], port, 0, try_ms);
-        if (fd >= 0) return fd;
+        if (fd >= 0) {
+            t_connect_tried = tried;
+            t_connect_elapsed = now_sec() - t0;
+            return fd;
+        }
+        if (t_connect_err) last_err = t_connect_err;
     }
-    return connect_on(host, port, 0, timeout_ms);
+    tried++;
+    const int fd = connect_on(host, port, 0, timeout_ms);
+    if (fd < 0 && !t_connect_err && last_err) t_connect_err = last_err;
+    t_connect_tried = tried;
+    t_connect_elapsed = now_sec() - t0;
+    return fd;
 }
 
 static void cluster_key_path(char *out, size_t cap) {

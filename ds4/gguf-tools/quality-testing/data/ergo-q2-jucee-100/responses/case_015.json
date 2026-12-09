@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-525d0e51c261c2a4fa3cb1a1",
+  "object": "chat.completion",
+  "created": 1796716514,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```text\ninserisci(heap, elemento):\n    heap.aggiungiInCoda(elemento)\n    i = heap.dimensione - 1\n\n    finché i > 0:\n        genitore = (i - 1) / 2\n        se heap[i] <="
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 66,
+    "completion_tokens": 64,
+    "total_tokens": 130,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 23
+    }
+  }
+}

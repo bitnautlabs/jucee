@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-cd503b29e294566c43026253",
+  "object": "chat.completion",
+  "created": 1796716636,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Valutare 50 prompt è più utile perché:\n\n- **Copre più casi d’uso**: un singolo prompt può funzionare bene solo in un contesto specifico.\n- **Riduce il rischio di overfitting**: con 50 prompt vedi se il modello è robusto, non solo “fortun"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 67,
+    "completion_tokens": 64,
+    "total_tokens": 131,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 24
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-b3ebcdfd900e51b2d9532c66",
+  "object": "chat.completion",
+  "created": 1796716714,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```sql\nSELECT category, COUNT(*) AS row_count\nFROM your_table\nGROUP BY category;\n```"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 24,
+    "total_tokens": 84,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

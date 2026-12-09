@@ -1,0 +1,5 @@
+Il **router** in un layer **Mixture-of-Experts (MoE)** è il componente che decide **quali esperti** devono elaborare ciascun token.
+
+In pratica:
+
+1. **Calcola i punteggi di instradamento**: per ogni token, il router produce un punteggio

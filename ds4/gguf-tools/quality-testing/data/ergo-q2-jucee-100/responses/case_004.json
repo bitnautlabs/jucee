@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-c40a0b01e7ffd8559a75da09",
+  "object": "chat.completion",
+  "created": 1796716485,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "KV cache checkpointing helps agentic sessions by preserving the model’s reusable attention state so the session can resume without recomputing the entire prefix.\n\n- **What it saves:** For each processed token, the transformer stores key/value tensors for every layer. A checkpoint captures those tensors plus the token/position metadata needed"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

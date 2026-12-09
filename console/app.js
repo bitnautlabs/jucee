@@ -2093,6 +2093,9 @@ async function doReleaseInstall() {
   try {
     const r = await postJSON('app/release/install', {});
     if (sup && r && r.release) sup.release = r.release;
+    const bridge = setupWindowBridge();
+    const tag = r && r.release && r.release.tag;
+    if (bridge && tag) bridge.postMessage('update:' + tag);
   } catch (e) {
     setActionError(e.message);
   } finally {
@@ -4036,12 +4039,12 @@ function specDraftModel() {
   const files = ((scan && Array.isArray(scan.files)) ? scan.files : [])
     .filter((f) => f.gguf && f.gguf.readable);
   const arch = (f) => String((f.gguf || {}).arch || '').toLowerCase();
-  const named = files.find((f) => f.file === DRAFT_MODEL);
+  const named = files.find((f) => f.file === DRAFT_MODEL && arch(f) === 'qwen35');
   if (named) return named.file;
   const drafts = files.filter((f) => arch(f) === 'qwen35' && /0\.8b/i.test(String(f.file || '')));
   if (drafts.length) return drafts[0].file;
   const qwen = files.filter((f) => arch(f) === 'qwen35');
-  return qwen.length === 1 ? qwen[0].file : DRAFT_MODEL;
+  return qwen.length === 1 ? qwen[0].file : '';
 }
 
 function specPrefillDefaults(mainCtx) {
@@ -5146,6 +5149,17 @@ function tpSwitchFamily(row) {
   return null;
 }
 
+function streamFullLayersOffered(row) {
+  return streamsOffered(row) && tpSwitchFamily(row) === 'glm';
+}
+
+const NGRAM_FAMILIES = ['qwen', 'v41', 'hy4'];
+function ngramTablesOffered(row) {
+  const family = tpSwitchFamily(row);
+  return measured(row && row.gguf && row.gguf.diskOnlyBytes) > 0
+    && !!family && NGRAM_FAMILIES.includes(family);
+}
+
 const CONFIG_SAMPLING = [
   { id: 'config-temperature', label: 'Temperature' },
   { id: 'config-top_p', label: 'Top-p' },
@@ -5343,9 +5357,10 @@ function renderConfigPanel() {
   $('config-spec').closest('.sec-card').hidden = !anyDrafter;
   const streamOffered = streamsOffered(row);
   const streamOn = streamOffered && row.ssdStreaming === true;
+  const fullLayersOffered = streamFullLayersOffered(row);
   $('config-stream').checked = streamOn;
   $('config-stream-cache').value = streamOffered ? row.ssdStreamingCacheExperts || '' : '';
-  $('config-stream-layers').value = !streamOffered ? ''
+  $('config-stream-layers').value = !fullLayersOffered ? ''
     : row.ssdStreamingFullLayers === 0 || row.ssdStreamingFullLayers
       ? String(row.ssdStreamingFullLayers) : '';
   $('config-args').value = row.extraArgs || '';
@@ -5363,15 +5378,15 @@ function renderConfigPanel() {
     $('config-' + key).value = own === 0 || own ? String(own) : '';
   }
   $('config-max_tokens').value = row.maxTokens > 0 ? String(row.maxTokens) : '';
-  const hasTables = measured(row.gguf && row.gguf.diskOnlyBytes) > 0;
+  const hasTables = ngramTablesOffered(row);
   $('config-ngrams').closest('label').hidden = !hasTables;
   $('config-ngrams').value = hasTables && (row.ngramTables === 'ram' || row.ngramTables === 'ssd')
     ? row.ngramTables : '';
   $('config-stream').closest('label').hidden = !streamOffered;
-  ['config-stream-cache', 'config-stream-layers'].forEach((elId) => {
-    $(elId).disabled = !streamOn;
-    $(elId).closest('label').hidden = !streamOn;
-  });
+  $('config-stream-cache').disabled = !streamOn;
+  $('config-stream-cache').closest('label').hidden = !streamOn;
+  $('config-stream-layers').disabled = !(streamOn && fullLayersOffered);
+  $('config-stream-layers').closest('label').hidden = !(streamOn && fullLayersOffered);
   const changed = [$('config-warm').checked, $('config-ngrams').value !== '',
     !$('config-spec').closest('label').hidden && $('config-spec').checked,
     $('config-ttl').value !== '', $('config-args').value !== '', $('config-env').value !== '']
@@ -6276,8 +6291,8 @@ async function doConfigSave(event) {
     return Number.isFinite(n) && n > 0 ? n : 0;
   };
   const specHidden = $('config-spec').closest('label').hidden;
-  const specOn = specHidden ? row.specPrefill === true : $('config-spec').checked;
   const spec = specHidden ? null : specPrefillDefaults(num('config-ctx'));
+  const specOn = specHidden ? row.specPrefill === true : ($('config-spec').checked && !!(spec && spec.model));
   const body = {
     model: baseName(row.file || row.model),
     id,
@@ -12969,7 +12984,9 @@ function chatSave() {
   try {
     const keep = (chat.messages || []).slice(-200)
       .map((m) => ({ role: m.role, text: m.text, reasoning: m.reasoning, meta: m.meta,
-        error: m.error, image: m.thumb || null }));
+        error: m.error, stopped: m.stopped || undefined,
+        hasImage: (m.hasImage || !!(m.thumb || m.image)) || undefined,
+        image: m.thumb || m.image || null }));
     localStorage.setItem(CHAT_KEY, JSON.stringify(keep));
   } catch (e) { }
 }
@@ -13541,10 +13558,10 @@ async function samplingAsk(modelId) {
   const recommended = (row.gguf && row.gguf.recommended) || {};
   const ask = {};
   for (const key of ['temperature', 'top_p', 'top_k', 'min_p']) {
-    const value = (row[key] !== undefined && row[key] !== null) ? row[key]
-      : recommended[key] !== undefined ? recommended[key] : (machine ? machine[key] : undefined);
+    const value = [row[key], machine ? machine[key] : undefined, recommended[key]]
+      .find((v) => v !== undefined && v !== null && v !== '');
     const n = Number(value);
-    if (value !== undefined && value !== null && value !== '' && Number.isFinite(n)) ask[key] = n;
+    if (value !== undefined && Number.isFinite(n)) ask[key] = n;
   }
   return ask;
 }
@@ -13612,7 +13629,48 @@ function chatContentParts(text, image) {
     .concat(image ? [{ type: 'image_url', image_url: { url: image } }] : []);
 }
 
-async function sendChat(text, image) {
+function chatPayloadMessages(currentUser, image) {
+  const out = [];
+  for (const m of chat.messages) {
+    if (m === currentUser) {
+      const curText = typeof m.text === 'string' ? m.text : '';
+      const last = out.length ? out[out.length - 1] : null;
+      if (last && last.role === 'user') {
+        const merged = curText ? last.content + '\n\n' + curText : last.content;
+        last.content = image ? chatContentParts(merged, image) : merged;
+      } else {
+        out.push({
+          role: 'user',
+          content: image ? chatContentParts(curText, image) : curText,
+        });
+      }
+      break;
+    }
+    if (!m || m.pending || m.error) continue;
+    if (m.role === 'user') {
+      const text = typeof m.text === 'string' ? m.text : '';
+      const content = text.trim() ? text : ((m.hasImage || m.thumb || m.image) ? '[image]' : '');
+      if (!content) continue;
+      if (out.length && out[out.length - 1].role === 'user') {
+        out[out.length - 1].content += '\n\n' + content;
+      } else {
+        out.push({ role: 'user', content });
+      }
+    } else if (m.role === 'assistant') {
+      if (m.stopped || (m.meta === 'stopped' && m.text === 'Stopped.')) continue;
+      const content = typeof m.text === 'string' ? m.text : '';
+      if (!content.trim() || !out.length) continue;
+      if (out[out.length - 1].role === 'assistant') {
+        out[out.length - 1].content += '\n\n' + content;
+      } else {
+        out.push({ role: 'assistant', content });
+      }
+    }
+  }
+  return out;
+}
+
+async function sendChat(text, image, thumb) {
   const target = chatTarget();
   const inst0 = target.inst;
   const able = (isSupervisor(sup) || target.node)
@@ -13641,7 +13699,7 @@ async function sendChat(text, image) {
   const startedAt = performance.now();
   const sentTo = (sup && sup.instance) || null;
   const wasReady = runUp(sentTo);
-  const mine = { role: 'user', text, image: image || null, thumb: chat.thumb || null };
+  const mine = { role: 'user', text, image: image || null, thumb: thumb || null, hasImage: !!image };
   chat.messages.push(mine);
   const reply = { role: 'assistant', text: '', reasoning: '', meta: 'streaming', pending: true };
   chat.messages.push(reply);
@@ -13672,7 +13730,7 @@ async function sendChat(text, image) {
       signal: chatAbort ? chatAbort.signal : undefined,
       body: JSON.stringify({
         model: modelId,
-        messages: [{ role: 'user', content: image ? chatContentParts(text, image) : text }],
+        messages: chatPayloadMessages(mine, image),
         stream: true,
         ...ask,
       }),
@@ -13754,10 +13812,16 @@ async function sendChat(text, image) {
   } catch (err) {
     const raw = String(err && err.message ? err.message : err);
     if (err && err.name === 'AbortError') {
-      reply.text = chatStopReason === 'idle'
-        ? 'No answer for ' + Math.round(CHAT_IDLE_MS / 1000) + ' seconds, so the request was stopped.'
-        : 'Stopped.';
-      reply.error = chatStopReason === 'idle';
+      if (chatStopReason === 'idle') {
+        reply.text = 'No answer for ' + Math.round(CHAT_IDLE_MS / 1000) + ' seconds, so the request was stopped.';
+        reply.error = true;
+      } else if (!reply.error) {
+        if (!reply.text || !reply.text.trim()) {
+          reply.text = 'Stopped.';
+          reply.stopped = true;
+        }
+        reply.error = false;
+      }
       reply.meta = 'stopped';
     } else {
       const networkish = /fetch|network|load failed|aborted|terminated/i.test(raw);
@@ -18064,10 +18128,11 @@ function wire() {
     chat.follow = true;
     input.value = '';
     const image = chat.image;
+    const thumb = chat.thumb;
     chat.image = null;
     chat.thumb = null;
     renderChatImage();
-    sendChat(text, image);
+    sendChat(text, image, thumb);
   });
   $('chat-attach').append(svgIcon('image'));
   $('chat-image-clear').append(svgIcon('close'));
@@ -18541,10 +18606,12 @@ function wire() {
   });
   $('config-stream').addEventListener('change', () => {
     const on = $('config-stream').checked;
-    ['config-stream-cache', 'config-stream-layers'].forEach((elId) => {
-      $(elId).disabled = !on;
-      $(elId).closest('label').hidden = !on;
-    });
+    const row = modelRows().find((r) => r.id === ui.configId && r.configured);
+    const fullLayersOn = on && streamFullLayersOffered(row);
+    $('config-stream-cache').disabled = !on;
+    $('config-stream-cache').closest('label').hidden = !on;
+    $('config-stream-layers').disabled = !fullLayersOn;
+    $('config-stream-layers').closest('label').hidden = !fullLayersOn;
   });
   $('models-add-form').addEventListener('submit', doAdd);
   $('add-model').addEventListener('change', () => { syncAddHints(); });

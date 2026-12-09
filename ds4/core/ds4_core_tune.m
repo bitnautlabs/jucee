@@ -133,16 +133,20 @@ static void ds4_core_tune_machine_key(char *out, size_t cap) {
     size_t len = sizeof(macos);
     if (sysctlbyname("kern.osversion", macos, &len, NULL, 0) != 0)
         snprintf(macos, sizeof(macos), "unknown");
+    int apple10 = 0;
     int metal4 = 0;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-    if (@available(macOS 26.0, *)) metal4 = [g_device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
+    if (@available(macOS 26.0, *)) {
+        apple10 = [g_device supportsFamily:MTLGPUFamilyApple10] ? 1 : 0;
+        metal4 = [g_device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
+    }
 #endif
     snprintf(out, cap,
              "apple7=%d apple8=%d apple9=%d apple10=%d metal4=%d tgmem=%llu working=%llu macos=%s build=%s %s",
              [g_device supportsFamily:MTLGPUFamilyApple7] ? 1 : 0,
              [g_device supportsFamily:MTLGPUFamilyApple8] ? 1 : 0,
              [g_device supportsFamily:MTLGPUFamilyApple9] ? 1 : 0,
-             [g_device supportsFamily:MTLGPUFamilyApple10] ? 1 : 0,
+             apple10,
              metal4,
              (unsigned long long)[g_device maxThreadgroupMemoryLength],
              (unsigned long long)[g_device recommendedMaxWorkingSetSize],

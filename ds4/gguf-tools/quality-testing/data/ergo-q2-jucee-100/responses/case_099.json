@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ecafa74a5cca78129cdf34f2",
+  "object": "chat.completion",
+  "created": 1796716720,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Dante Alighieri."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 6,
+    "total_tokens": 69,
+    "prompt_tokens_details": {
+      "cached_tokens": 48,
+      "cache_write_tokens": 15
+    }
+  }
+}

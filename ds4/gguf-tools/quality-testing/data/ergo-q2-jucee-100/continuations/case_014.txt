@@ -1,0 +1,4 @@
+La **cache KV su disco** salva su storage persistente le coppie Key/Value già calcolate dai layer di attenzione, così una sessione agentica può riprendere il lavoro senza ricalcolare tutto il prefisso.
+
+### Perché aiuta
+- **Meno prefill ripetuto:** system prompt,

@@ -1,0 +1,1 @@
+A GPU prefill path can be faster than single-token decode because prefill processes many prompt tokens together, allowing the GPU to use large matrix operations and parallel computation efficiently. Single-token decode, by contrast, generates one token at a time, so each step has limited parallelism and is often bottlenecked by memory access

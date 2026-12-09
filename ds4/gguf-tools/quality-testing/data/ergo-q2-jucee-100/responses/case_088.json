@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-15f61e28dc8b911e49250170",
+  "object": "chat.completion",
+  "created": 1796716704,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Special tags should be treated carefully because they often carry structural or semantic meaning that ordinary text does not. A tokenizer that splits, normalizes, or strips them carelessly can change how downstream systems interpret the input.\n\nFor example:\n\n- **Markup tags** such as `<tag>` may need to remain intact so that a"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 58,
+    "completion_tokens": 64,
+    "total_tokens": 122,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 15
+    }
+  }
+}

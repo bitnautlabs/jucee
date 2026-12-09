@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-5a423ceb80a98ed976f28898",
+  "object": "chat.completion",
+  "created": 1796716683,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "La dimensione virtuale di una regione `mmap` e la sua residenza fisica non coincidono necessariamente, perché la mappatura può essere più grande dell’insieme delle pagine effettivamente materializzate.\n\n- **Lazy allocation / demand paging**: le pagine vengono allocate solo al primo accesso. Una regione grande può quindi avere una"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 66,
+    "completion_tokens": 64,
+    "total_tokens": 130,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 23
+    }
+  }
+}

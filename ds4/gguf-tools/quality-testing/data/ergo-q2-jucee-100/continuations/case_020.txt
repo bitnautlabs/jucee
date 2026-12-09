@@ -1,0 +1,4 @@
+Binary search finds the insertion point by repeatedly comparing the target with the middle element and narrowing the search interval.
+
+- If `target < arr[mid]`, the insertion point lies in the left half, so move the right boundary to `mid`.
+- If `target > arr[mid]`, it lies in the right

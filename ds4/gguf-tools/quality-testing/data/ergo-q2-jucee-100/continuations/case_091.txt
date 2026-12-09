@@ -1,0 +1,3 @@
+A confidence interval is a range of values that likely contains the true value of something you’re measuring.
+
+For example, if a survey estimates that 60% of people prefer a product, with a 95% confidence interval of 55%–65%, it means the method used would produce intervals

@@ -180,6 +180,7 @@ const fixture = {
   runError: null,
   consoleVersion: 'fixture-build',
   seedBlend: null,
+  seedChat: null,
   logs: {
     node: 'c3db55a17267f12d', name: 'macbook', path: '~/.jucee/supervisor.log',
     bytes: 4096, runOffset: 1024, truncated: false, all: false,
@@ -362,31 +363,49 @@ function fixtureFetch(url, opts) {
     const answer = () => planFetch(opts && opts.body, send);
     return fixture.planHold ? fixture.planHold.then(answer) : answer();
   }
-  const stream = (status, chunks, waitMs) => Promise.resolve({
-    ok: status < 300,
-    status,
-    body: {
-      getReader() {
-        let i = 0;
-        return {
-          read: async () => {
-            if (i === 0 && waitMs) {
-              await new Promise((r) => setTimeout(r, Math.max(1, Math.round(waitMs * SPEED))));
-            }
-            if (fixture.chatHoldAfter !== null && i >= fixture.chatHoldAfter) {
-              await new Promise((r) => {
-                fixture.chatRelease = () => { fixture.chatRelease = null; r(); };
-              });
-            }
-            return i < chunks.length
-              ? { done: false, value: new TextEncoder().encode(chunks[i++]) }
-              : { done: true };
-          },
-        };
+  const abortError = () => {
+    const e = new Error('The operation was aborted.');
+    e.name = 'AbortError';
+    return e;
+  };
+  const stream = (status, chunks, waitMs) => {
+    const signal = opts && opts.signal;
+    if (signal && signal.aborted) return Promise.reject(abortError());
+    return Promise.resolve({
+      ok: status < 300,
+      status,
+      body: {
+        getReader() {
+          let i = 0;
+          return {
+            read: async () => {
+              if (signal && signal.aborted) throw abortError();
+              const raceAbort = (p) => (!signal ? p : new Promise((resolve, reject) => {
+                const onAbort = () => { fixture.chatRelease = null; reject(abortError()); };
+                if (signal.aborted) { onAbort(); return; }
+                signal.addEventListener('abort', onAbort, { once: true });
+                p.then((v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+                  (err) => { signal.removeEventListener('abort', onAbort); reject(err); });
+              }));
+              if (i === 0 && waitMs) {
+                await raceAbort(new Promise((r) => setTimeout(r, Math.max(1, Math.round(waitMs * SPEED)))));
+              }
+              if (fixture.chatHoldAfter !== null && i >= fixture.chatHoldAfter) {
+                await raceAbort(new Promise((r) => {
+                  fixture.chatRelease = () => { fixture.chatRelease = null; r(); };
+                }));
+              }
+              if (signal && signal.aborted) throw abortError();
+              return i < chunks.length
+                ? { done: false, value: new TextEncoder().encode(chunks[i++]) }
+                : { done: true };
+            },
+          };
+        },
       },
-    },
-    text: async () => chunks.join(''),
-  });
+      text: async () => chunks.join(''),
+    });
+  };
   const read = (name) => fs.readFileSync(path.join(DIR, 'mock', name), 'utf8');
   if (method === 'GET') {
     if (NOMODEL && (p === 'state' || p === 'state.json')) {
@@ -858,6 +877,21 @@ function fixtureFetch(url, opts) {
         'data: [DONE]\n\n',
       ], fixture.chatWait || 0);
     }
+    if (fixture.chatMode === 'partial') {
+      return stream(200, [
+        'data: {"choices":[{"delta":{"reasoning_content":"drafting"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Part one. "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Part two."}}]}\n\n',
+        'data: [DONE]\n\n',
+      ], fixture.chatWait || 0);
+    }
+    if (fixture.chatMode === 'whitespace') {
+      return stream(200, [
+        'data: {"choices":[{"delta":{"content":"\\n\\n  "}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"Real answer"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ], fixture.chatWait || 0);
+    }
     return stream(200, [
       'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
       'data: [DONE]\n\n',
@@ -1071,6 +1105,10 @@ async function boot() {
         try { window.localStorage.setItem('ds4-console-selected-blend', fixture.seedBlend); }
         catch (e) { }
       }
+      if (fixture.seedChat) {
+        try { window.localStorage.setItem('ds4-chat-' + window.location.origin, fixture.seedChat); }
+        catch (e) { }
+      }
       window.matchMedia = window.matchMedia || (() => ({ matches: false, addListener() {}, removeListener() {} }));
       window.SVGElement.prototype.getBBox = window.SVGElement.prototype.getBBox
         || function () { return { x: 0, y: 0, width: 0, height: 0 }; };
@@ -1223,22 +1261,45 @@ async function railSuite() {
     }
     if (!LIVE && !PLAIN && !LEGACY && !READONLY) {
       const update = $('#rail-update');
-      fixture.release = { tag: 'v1.4.0', state: 'ready',
-        notes: 'https://github.com/example/jucee/releases/tag/v1.4.0' };
-      await until(() => !update.hidden);
-      ok('a newer release, checked, is a button at the sidebar\u2019s foot that names it',
-        !update.hidden && !update.disabled && update.closest('.rail-foot')
-          && $('#rail-update-label').textContent === 'Update to v1.4.0'
-          && !$('#rail-update-notes').hidden
-          && $('#rail-update-notes').getAttribute('href') === fixture.release.notes,
-        update.outerHTML.slice(0, 200));
-      update.click();
-      await until(() => $('#rail-update-label').textContent === 'Installs when idle');
-      ok('and a press installs it, the button off while it waits',
-        fixture.releaseInstalls === 1 && update.disabled
-          && $('#rail-update-notes').hidden,
-        'installs=' + fixture.releaseInstalls + ' label=' + $('#rail-update-label').textContent);
-      delete fixture.release;
+      const savedWebkit = win.webkit;
+      const savedFlag = win.juceeSetupWindow;
+      const msgs = [];
+      try {
+        win.juceeSetupWindow = true;
+        win.webkit = { messageHandlers: { juceeSetup: { postMessage: (m) => msgs.push(m) } } };
+        fixture.release = { tag: 'v1.4.0', state: 'ready',
+          notes: 'https://github.com/example/jucee/releases/tag/v1.4.0' };
+        await until(() => !update.hidden);
+        ok('a newer release, checked, is a button at the sidebar\u2019s foot that names it',
+          !update.hidden && !update.disabled && update.closest('.rail-foot')
+            && $('#rail-update-label').textContent === 'Update to v1.4.0'
+            && !$('#rail-update-notes').hidden
+            && $('#rail-update-notes').getAttribute('href') === fixture.release.notes,
+          update.outerHTML.slice(0, 200));
+        update.click();
+        await until(() => $('#rail-update-label').textContent === 'Installs when idle');
+        ok('and a press installs it, the button off while it waits',
+          fixture.releaseInstalls === 1 && update.disabled
+            && $('#rail-update-notes').hidden,
+          'installs=' + fixture.releaseInstalls + ' label=' + $('#rail-update-label').textContent);
+        ok('a press in the app window tells the launcher which release to reopen for',
+          msgs.length === 1 && msgs[0] === 'update:v1.4.0',
+          JSON.stringify(msgs));
+        msgs.length = 0;
+        win.juceeSetupWindow = false;
+        fixture.release = { tag: 'v1.4.1', state: 'ready',
+          notes: 'https://github.com/example/jucee/releases/tag/v1.4.1' };
+        await until(() => !update.disabled && $('#rail-update-label').textContent === 'Update to v1.4.1');
+        update.click();
+        await until(() => $('#rail-update-label').textContent === 'Installs when idle');
+        ok('a press outside the app window posts nothing to the setup bridge',
+          fixture.releaseInstalls === 2 && msgs.length === 0,
+          'installs=' + fixture.releaseInstalls + ' msgs=' + JSON.stringify(msgs));
+      } finally {
+        win.webkit = savedWebkit;
+        win.juceeSetupWindow = savedFlag;
+        delete fixture.release;
+      }
       await until(() => update.hidden);
     }
   }
@@ -1704,7 +1765,8 @@ async function supervisorSuite() {
           id: 'glm-5.3-flash', model: '/Volumes/Models/gguf/GLM-5.3-Flash-Q4_K-AttnQ8.gguf',
           ctx: 65536, vision: null, mtpModel: 'GLM-5.3-Flash-DFly2-Q4_K.gguf', mtpDraft: 0,
           prefillChunk: 0, batchedSession: 0, threads: 0, mtp: true, warmWeights: false,
-          ssdStreaming: true, ttl: 0, running: false, onDisk: true,
+          ssdStreaming: true, ssdStreamingCacheExperts: '8GB', ssdStreamingFullLayers: '0',
+          ttl: 0, running: false, onDisk: true,
           gguf: { readable: true, arch: 'glm5-next', name: 'GLM 5.3 Flash', blockCount: 45,
                   contextLength: 1048576, tensorCount: 1412, fileBytes: 186002597184,
                   residentBytes: 186002597184, diskOnlyBytes: 0, expertBytes: 175305129984,
@@ -1715,13 +1777,28 @@ async function supervisorSuite() {
         ok('a streamed GLM-5.3 Flash still offers its DFlash selection, alongside the resident MTP setting',
           drafterSwitches() === '#config-mtp,#config-dflash'
           && $('#config-stream').checked && $('#config-mtp').checked && $('#config-dflash').checked, drafterSwitches());
+        ok('a streamed GLM model shows Full layers with its value and toggles it with SSD streaming',
+          !$('#config-stream-layers').closest('label').hidden
+          && !$('#config-stream-layers').disabled
+          && $('#config-stream-layers').value === '0',
+          'hidden=' + $('#config-stream-layers').closest('label').hidden
+          + ' val=' + JSON.stringify($('#config-stream-layers').value));
+        $('#config-stream').click();
+        await sleep(120);
+        const glmOffHidden = $('#config-stream-layers').disabled && $('#config-stream-layers').closest('label').hidden;
+        $('#config-stream').click();
+        await sleep(120);
+        ok('toggling SSD streaming off and on hides and restores Full layers on GLM',
+          glmOffHidden && !$('#config-stream-layers').disabled && !$('#config-stream-layers').closest('label').hidden,
+          'offHidden=' + glmOffHidden + ' onHidden=' + $('#config-stream-layers').closest('label').hidden);
         fixture.lastModelsBody = null;
         $('#config-save').click();
         await sleep(700);
         const dflashed = fixture.lastModelsBody || {};
-        ok('the same save preserves target streaming and DFlash alongside the family’s MTP preference',
-          dflashed.ssdStreaming === true && dflashed.dflash === true && dflashed.mtp === true && dflashed.dspark === undefined,
-          JSON.stringify({ stream: dflashed.ssdStreaming, dflash: dflashed.dflash, mtp: dflashed.mtp }));
+        ok('the same save preserves target streaming, Full layers zero, and DFlash alongside the family’s MTP preference',
+          dflashed.ssdStreaming === true && dflashed.ssdStreamingFullLayers === '0'
+          && dflashed.dflash === true && dflashed.mtp === true && dflashed.dspark === undefined,
+          JSON.stringify({ stream: dflashed.ssdStreaming, layers: dflashed.ssdStreamingFullLayers, dflash: dflashed.dflash, mtp: dflashed.mtp }));
         $('#config-dflash').checked = false;
         $('#config-dflash').dispatchEvent(new win.Event('change', { bubbles: true }));
         fixture.lastModelsBody = null;
@@ -1744,6 +1821,15 @@ async function supervisorSuite() {
         await sleep(1700);
         rowWith('glm-5.3-full').click();
         await sleep(300);
+        const glmFullOffHidden = $('#config-stream-layers').closest('label').hidden;
+        $('#config-stream').click();
+        await sleep(120);
+        const glmFullOnShown = !$('#config-stream-layers').closest('label').hidden && !$('#config-stream-layers').disabled;
+        $('#config-stream').click();
+        await sleep(120);
+        ok('glm-dsa also offers Full layers when SSD streaming is enabled',
+          glmFullOffHidden && glmFullOnShown && $('#config-stream-layers').closest('label').hidden,
+          'off=' + glmFullOffHidden + ' on=' + glmFullOnShown);
         fixture.lastModelsBody = null;
         $('#config-save').click();
         await sleep(700);
@@ -1785,12 +1871,37 @@ async function supervisorSuite() {
           && (drafterSwitches() === 'none'),
           (['kda', 'dense', 'vocab', 'attn', 'shared', 'delta', 'rows', 'merge']
             .map((k) => k + ':' + tpShown('config-tp-' + k)).join(' ')) + " | " + (drafterSwitches()));
+        $('#config-stream').click();
+        await sleep(100);
+        ok('Muse Spark keeps Full layers hidden even when SSD streaming is toggled on',
+          !$('#config-stream-cache').closest('label').hidden
+          && $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled,
+          'layersHidden=' + $('#config-stream-layers').closest('label').hidden);
+        $('#config-stream').click();
+        await sleep(100);
         fixture.models = Object.assign({}, beforeDflash, { models: beforeDflash.models.concat([{
           id: 'hy4-alias-test', model: '/Volumes/Models/gguf/Hy4-flash-Q4_K_M.gguf',
           ctx: 65536, mtpModel: 'Hy4-flash-DFly2-Q8_0.gguf', dflash: true, onDisk: true,
+          ssdStreaming: true,
           gguf: { readable: true, arch: 'hy4', name: 'HY4-Flash', blockCount: 42,
                   contextLength: 1048576, fileBytes: 168347133440, residentBytes: 104986517504,
-                  ds4Family: true } }]) });
+                  diskOnlyBytes: 63360615936, ds4Family: true } }, {
+          id: 'ds41-test', model: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-Q4.gguf',
+          ctx: 65536, onDisk: true, ssdStreaming: true,
+          gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Flash', blockCount: 40,
+                  contextLength: 1048576, fileBytes: 518596067328, residentBytes: 315838021632,
+                  diskOnlyBytes: 202758045696, ds4Family: true } }, {
+          id: 'qwen38-tables-test', model: '/Volumes/Models/gguf/Qwen3.8-Flash-Next-Q4.gguf',
+          ctx: 65536, onDisk: true, streamsOffered: true, ssdStreaming: true,
+          gguf: { readable: true, arch: 'qwen4exp', name: 'Qwen3.8 Flash Next', blockCount: 30,
+                  contextLength: 262144, fileBytes: 202400000000, residentBytes: 100000000000,
+                  diskOnlyBytes: 102400000000, ds4Family: true } }, {
+          id: 'ergo-test', model: '/Volumes/Models/gguf/Ergo-IQ4_XS.gguf',
+          ctx: 65536, onDisk: true, ssdStreaming: true,
+          gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 48,
+                  contextLength: 131072, fileBytes: 90000000000, residentBytes: 75000000000,
+                  diskOnlyBytes: 15000000000, ds4Family: true } }]) });
         await sleep(1700);
         rowWith('hy4-alias-test').click();
         await sleep(300);
@@ -1800,20 +1911,37 @@ async function supervisorSuite() {
           && drafterSwitches() === '#config-dflash' && $('#config-dflash').checked
           && ['config-tp-attn', 'config-kv-f32'].every(tpShown),
           $('#config-facts').textContent + ' | ' + drafterSwitches());
+        const hy4Ok = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && !$('#config-ngrams').closest('label').hidden;
+        rowWith('ds41-test').click();
+        await sleep(300);
+        const ds41Ok = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && !$('#config-ngrams').closest('label').hidden;
+        rowWith('qwen38-tables-test').click();
+        await sleep(300);
+        const qwenOk = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && !$('#config-ngrams').closest('label').hidden;
+        rowWith('ergo-test').click();
+        await sleep(300);
+        const ergoOk = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && $('#config-ngrams').closest('label').hidden;
+        $('#config-stream').click();
+        await sleep(100);
+        $('#config-stream').click();
+        await sleep(100);
+        const ergoToggleOk = $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled;
+        ok('Full layers is hidden for non-GLM families and N-grams is shown for Qwen3.8, V4.1, HY4-Flash but hidden for Ergo',
+          hy4Ok && ds41Ok && qwenOk && ergoOk && ergoToggleOk,
+          JSON.stringify({ hy4Ok, ds41Ok, qwenOk, ergoOk, ergoToggleOk }));
         fixture.models = beforeDflash;
         await sleep(1700);
         rowWith('deepseek-v4-flash').click();
         await sleep(300);
-      }
-      const settingsSwitches = ['#config-warm', '#config-spec', '#config-stream',
-                                '#config-mtp', '#config-dspark', '#config-dflash'];
-      {
-        const sheet = fs.readFileSync(path.join(DIR, 'styles.css'), 'utf8');
-        const loose = $$('#models-config-form input, #models-config-form select')
-          .filter((f) => !f.closest('label.field-row')?.closest('.sec-card'))
-          .map((f) => f.id);
-        const listRule = (sheet.match(/^\.field-list\s*\{[^}]*\}/m) || [''])[0];
-        const rowRule = (sheet.match(/^\.field-row\s*\{[^}]*\}/m) || [''])[0];
       }
       ok("there is a field for the engine\\'s own arguments; the streaming values follow their switch",
         ($('#config-args') && $('#config-args').type === 'text')
@@ -1823,10 +1951,12 @@ async function supervisorSuite() {
         (String($('#config-args'))) + " | " + ('checked=' + $('#config-stream').checked));
 
       if (!LIVE) {
-        ok('a model that streams is drawn with its streaming settings',
+        ok('a non-GLM model that streams draws its expert cache while keeping Full layers hidden',
           $('#config-stream').checked && $('#config-stream-cache').value === '8GB'
-          && $('#config-stream-layers').value === '0',
-          $('#config-stream-cache').value + ' / ' + $('#config-stream-layers').value);
+          && $('#config-stream-layers').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && $('#config-stream-layers').value === '',
+          $('#config-stream-cache').value + ' / layersHidden=' + $('#config-stream-layers').closest('label').hidden);
         $('#config-args').value = '--nothink --mtp-exact-sampling';
         $('#config-args').dispatchEvent(new doc.defaultView.Event('input', {bubbles:true}));
         fixture.lastModelsBody = null;
@@ -1865,6 +1995,47 @@ async function supervisorSuite() {
           await sleep(700);
           rowWith('deepseek-v4-flash').click();
           await sleep(300);
+        }
+        {
+          const specLabel = $('#config-spec').closest('label');
+          specLabel.hidden = false;
+          $('#config-spec').checked = true;
+          $('#config-spec').dispatchEvent(new doc.defaultView.Event('change', {bubbles:true}));
+          fixture.lastModelsBody = null;
+          $('#config-save').click();
+          await sleep(700);
+          const noDraft = fixture.lastModelsBody || {};
+          ok('saving never writes an absent prefill draft name when no readable qwen35 draft is on disk',
+            noDraft.specPrefill === false && noDraft.specPrefillModel === ''
+            && noDraft.specPrefillDraftCtx === 0 && noDraft.specPrefillMinBytes === 0,
+            JSON.stringify(noDraft).slice(0, 240));
+          const beforeScan = fixture.scan;
+          try {
+            const baseScan = beforeScan || JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'scan.json'), 'utf8'));
+            fixture.scan = Object.assign({}, baseScan, {
+              files: (baseScan.files || []).concat([{
+                file: 'Qwen3.5-0.8B-Q4_K_M.gguf',
+                path: '/Volumes/Models/gguf/Qwen3.5-0.8B-Q4_K_M.gguf',
+                bytes: 415 * 1024 * 1024,
+                configured: false,
+                gguf: { readable: true, arch: 'qwen35', name: 'Qwen3.5-0.8B', blockCount: 24,
+                        contextLength: 262144, tensorCount: 200, fileBytes: 415 * 1024 * 1024,
+                        residentBytes: 415 * 1024 * 1024, ds4Family: true },
+              }]),
+            });
+            await sleep(1700);
+            rowWith('deepseek-v4-flash').click();
+            await sleep(300);
+            ok('speculative prefill stays hidden even when a readable qwen35 draft is on disk, and the draft stays out of unconfigured models',
+              $('#config-spec').closest('label').hidden === true
+              && !rowWith('Qwen3.5-0.8B-Q4_K_M.gguf'),
+              'hidden=' + $('#config-spec').closest('label').hidden);
+          } finally {
+            fixture.scan = beforeScan;
+            await sleep(1700);
+            rowWith('deepseek-v4-flash').click();
+            await sleep(300);
+          }
         }
         $('#config-ttl').value = '1800';
         $('#config-ttl').dispatchEvent(new doc.defaultView.Event('input', {bubbles:true}));
@@ -1946,16 +2117,18 @@ async function supervisorSuite() {
           $('#config-stream-cache').disabled && $('#config-stream-cache').closest('label').hidden);
         $('#config-stream').click();
         await sleep(120);
-        ok('and turning it back on offers them again',
+        ok('and turning it back on offers expert cache again while keeping Full layers hidden for non-GLM',
           !$('#config-stream-cache').disabled
-          && !$('#config-stream-layers').closest('label').hidden);
+          && !$('#config-stream-cache').closest('label').hidden
+          && $('#config-stream-layers').disabled
+          && $('#config-stream-layers').closest('label').hidden);
         fixture.lastModelsBody = null;
         $('#config-save').click();
         await sleep(700);
         const stream = fixture.lastModelsBody || {};
-        ok('the save carries the streaming settings, zero and all',
+        ok('the save carries expert cache and leaves Full layers empty on non-GLM',
           stream.ssdStreaming === true && stream.ssdStreamingCacheExperts === '8GB'
-          && stream.ssdStreamingFullLayers === '0',
+          && stream.ssdStreamingFullLayers === '',
           JSON.stringify(stream).slice(0, 300));
         rowWith('qwen38-flash-next').click();
         await sleep(400);
@@ -4854,11 +5027,24 @@ async function peersSuite() {
         open && !held.disabled && held.focused && held.value === 'half a question', JSON.stringify(Object.assign({ open }, held)));
     }
     if (!LIVE && !NOMODEL) {
-      fixture.engine = { top_p: '0.9' };
+      const chatRow = fixture.models.models.find((m) => m.id === 'deepseek-v4-flash');
+      const savedRec = chatRow && chatRow.gguf ? chatRow.gguf.recommended : undefined;
+      if (chatRow && chatRow.gguf) {
+        chatRow.gguf.recommended = { temperature: 1.0, top_p: 0.95, top_k: 20 };
+      }
+      await sleep(1700);
+      fixture.engine = { temperature: '0.7', top_p: '0.8', top_k: '' };
       fixture.chatMode = 'ok';
       fixture.lastChatBody = null;
       await ask();
       const asked = fixture.lastChatBody || {};
+      ok('chat sampling applies model > machine Engine settings > family recommended default',
+        asked.temperature === 0 && asked.top_p === 0.8 && asked.top_k === 20 && asked.min_p === 0.1,
+        JSON.stringify({ temperature: asked.temperature, top_p: asked.top_p, top_k: asked.top_k, min_p: asked.min_p }));
+      if (chatRow && chatRow.gguf) {
+        if (savedRec === undefined) delete chatRow.gguf.recommended;
+        else chatRow.gguf.recommended = savedRec;
+      }
       fixture.engine = null;
     }
     if (LIVE) {
@@ -5174,6 +5360,227 @@ async function peersSuite() {
       && ($$('#chat-log .msg').length === 0),
       (String(win.localStorage.getItem(chatKey))) + " | " + (String($$('#chat-log .msg').length)));
 
+    {
+      const sendPrompt = async (text) => {
+        $('#chat-input').value = text;
+        $('#chat-form').dispatchEvent(
+          new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+        await until(() => $('#chat-stop').hidden === true && !$('#chat-send').disabled, 4000);
+        await sleep(150);
+      };
+      const savedInst = fixture.instance;
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'ready', modelId: 'flash', port: 8000, log: '' });
+      fixture.chatMode = 'ok';
+      await sleep(1100);
+
+      await sendPrompt('My name is Ada.');
+      fixture.lastChatBody = null;
+      await sendPrompt('What is my name?');
+      const multiTurn = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('each message carries the conversation so far',
+        multiTurn.length === 3
+          && multiTurn[0].role === 'user' && multiTurn[0].content === 'My name is Ada.'
+          && multiTurn[1].role === 'assistant' && multiTurn[1].content === 'hi'
+          && multiTurn[2].role === 'user' && multiTurn[2].content === 'What is my name?'
+          && multiTurn.every((m) => !('reasoning_content' in m)),
+        JSON.stringify(multiTurn));
+
+      fixture.chatMode = 'partial';
+      fixture.chatHoldAfter = 2;
+      $('#chat-input').value = 'Write a poem';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const gotPartial = await until(() => {
+        const b = $('#chat-log .msg:last-child .msg-body');
+        return b && /Part one\./.test(b.textContent) && !$('#chat-stop').hidden;
+      }, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const partialKept = ($('#chat-log .msg:last-child .msg-body') || {}).textContent || '';
+      const partialMeta = ($('#chat-log .msg:last-child .msg-meta') || {}).textContent || '';
+
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'off', modelId: null, port: 0, processId: null });
+      await sleep(1100);
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'ready', modelId: 'qwen38-mixed', port: 8000, processId: 4242 });
+      fixture.chatMode = 'ok';
+      await sleep(1100);
+      fixture.lastChatBody = null;
+      await sendPrompt('Continue the poem');
+      const afterPartialSwitch = fixture.lastChatBody || {};
+      const partialMsgs = afterPartialSwitch.messages || [];
+      ok('stopping mid-stream keeps the partial answer and sends the conversation across a model switch',
+        gotPartial
+          && /Part one\./.test(partialKept) && !/Stopped\./.test(partialKept) && partialMeta === 'stopped'
+          && afterPartialSwitch.model === 'qwen38-mixed'
+          && partialMsgs.some((m) => m.role === 'user' && m.content === 'My name is Ada.')
+          && partialMsgs.some((m) => m.role === 'user' && m.content === 'Write a poem')
+          && partialMsgs.some((m) => m.role === 'assistant' && m.content === 'Part one. ')
+          && partialMsgs[partialMsgs.length - 1].content === 'Continue the poem'
+          && partialMsgs.every((m) => !('reasoning_content' in m)),
+        JSON.stringify({ gotPartial, partialKept, partialMeta, model: afterPartialSwitch.model, partialMsgs }));
+
+      fixture.chatMode = 'partial';
+      fixture.chatHoldAfter = 0;
+      $('#chat-input').value = 'Explain quantum spin';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const waitingStop = await until(() => !$('#chat-stop').hidden && !$('#chat-stop').disabled, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const zeroStopBody = $('#chat-log .msg:last-child .msg-body');
+      const zeroStopText = zeroStopBody ? zeroStopBody.textContent : '';
+      const zeroStopErr = zeroStopBody ? zeroStopBody.classList.contains('err') : true;
+
+      const strictTurns = (msgs) => msgs.length > 0
+        && msgs.every((m, idx) => m.role === (idx % 2 === 0 ? 'user' : 'assistant'))
+        && msgs[msgs.length - 1].role === 'user';
+
+      fixture.instance = Object.assign({}, fixture.instance,
+        { state: 'ready', modelId: 'glm', port: 8000, processId: 4243 });
+      fixture.chatMode = 'ok';
+      await sleep(1100);
+      fixture.lastChatBody = null;
+      await sendPrompt('Try again briefly');
+      const afterZeroStop = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('stopping before any answer shows Stopped. without sending that placeholder to the next model',
+        waitingStop && zeroStopText === 'Stopped.' && !zeroStopErr
+          && strictTurns(afterZeroStop)
+          && /Explain quantum spin/.test(String(afterZeroStop[afterZeroStop.length - 1].content))
+          && /Try again briefly/.test(String(afterZeroStop[afterZeroStop.length - 1].content))
+          && afterZeroStop.every((m) => m.content !== 'Stopped.'),
+        JSON.stringify({ waitingStop, zeroStopText, zeroStopErr, afterZeroStop }));
+
+      fixture.chatMode = 'whitespace';
+      fixture.chatHoldAfter = 1;
+      $('#chat-input').value = 'Whitespace stop prompt';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const gotWhitespace = await until(() => !$('#chat-log .typing') && !$('#chat-stop').hidden, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const wsStopBody = $('#chat-log .msg:last-child .msg-body');
+      const wsStopText = wsStopBody ? wsStopBody.textContent : '';
+      fixture.chatMode = 'ok';
+      fixture.lastChatBody = null;
+      await sendPrompt('After whitespace stop');
+      const afterWsStop = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('stopping after only whitespace shows Stopped. and never sends a blank assistant turn',
+        gotWhitespace && wsStopText === 'Stopped.'
+          && strictTurns(afterWsStop)
+          && afterWsStop.every((m) => String(m.content).trim().length > 0 && m.content !== 'Stopped.')
+          && /Whitespace stop prompt/.test(String(afterWsStop[afterWsStop.length - 1].content))
+          && /After whitespace stop/.test(String(afterWsStop[afterWsStop.length - 1].content)),
+        JSON.stringify({ gotWhitespace, wsStopText, afterWsStop }));
+
+      fixture.chatMode = 'repeat';
+      fixture.chatHoldAfter = 3;
+      $('#chat-input').value = 'Trigger SSE error then stop';
+      $('#chat-form').dispatchEvent(
+        new doc.defaultView.Event('submit', { bubbles: true, cancelable: true }));
+      const gotSseErr = await until(() => {
+        const b = $('#chat-log .msg:last-child .msg-body');
+        return b && /The model stopped early:/.test(b.textContent) && !$('#chat-stop').hidden;
+      }, 4000);
+      $('#chat-stop').click();
+      await until(() => $('#chat-stop').hidden === true, 4000);
+      await sleep(150);
+      fixture.chatHoldAfter = null;
+      const sseStopBody = $('#chat-log .msg:last-child .msg-body');
+      const sseStopErr = sseStopBody ? sseStopBody.classList.contains('err') : false;
+      const sseStopText = sseStopBody ? sseStopBody.textContent : '';
+      fixture.chatMode = 'ok';
+      fixture.lastChatBody = null;
+      await sendPrompt('After SSE error stop');
+      const afterSseStop = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('stopping after an SSE error preserves the error state and omits it from later requests',
+        gotSseErr && sseStopErr && /The model stopped early:/.test(sseStopText)
+          && strictTurns(afterSseStop)
+          && afterSseStop.every((m) => !/The model stopped early:|deeply entrenched/.test(String(m.content))),
+        JSON.stringify({ gotSseErr, sseStopErr, sseStopText: sseStopText.slice(-80), afterSseStop }));
+
+      fixture.chatMode = 'refuse';
+      await sendPrompt('Will fail');
+      fixture.chatMode = 'ok';
+      fixture.lastChatBody = null;
+      await sendPrompt('After failure');
+      const afterFailure = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('error replies stay out of later requests',
+        strictTurns(afterFailure)
+          && afterFailure.every((m) => !/Rejected \(HTTP 503\)/.test(String(m.content)))
+          && /After failure/.test(String(afterFailure[afterFailure.length - 1].content)),
+        JSON.stringify(afterFailure));
+
+      const savedTranscript = win.localStorage.getItem(chatKey);
+      fixture.seedChat = savedTranscript;
+      try { win.stopPolling(); } catch (e) { }
+      await boot();
+      await sleep(1200);
+      $('#tab-chat').click();
+      await sleep(400);
+      fixture.lastChatBody = null;
+      await sendPrompt('After reload');
+      const afterReload = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('reloading restores the kept transcript as conversation context without stopped or error placeholders',
+        strictTurns(afterReload)
+          && afterReload.some((m) => m.role === 'user' && m.content === 'My name is Ada.')
+          && afterReload.some((m) => m.role === 'assistant' && m.content === 'Part one. ')
+          && afterReload.some((m) => m.role === 'user' && /Explain quantum spin/.test(m.content))
+          && afterReload[afterReload.length - 1].content === 'After reload'
+          && afterReload.every((m) => m.content !== 'Stopped.' && !/Rejected \(HTTP 503\)/.test(String(m.content))),
+        JSON.stringify(afterReload));
+
+      fixture.seedChat = JSON.stringify([
+        { role: 'assistant', text: 'Truncated leading reply' },
+        { role: 'user', text: '', hasImage: true, image: 'data:image/jpeg;base64,AA==' },
+        { role: 'assistant', text: 'I see a cat.' },
+        { role: 'user', text: 'Legacy stop prompt' },
+        { role: 'assistant', text: 'Stopped.', meta: 'stopped', error: false },
+      ]);
+      try { win.stopPolling(); } catch (e) { }
+      await boot();
+      await sleep(1200);
+      $('#tab-chat').click();
+      await sleep(400);
+      fixture.lastChatBody = null;
+      await sendPrompt('What color was it?');
+      const afterLegacy = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('restored transcripts drop leading assistant replies, keep image-only user turns as [image], and omit legacy Stopped. placeholders',
+        strictTurns(afterLegacy)
+          && afterLegacy.length === 3
+          && afterLegacy[0].role === 'user' && afterLegacy[0].content === '[image]'
+          && afterLegacy[1].role === 'assistant' && afterLegacy[1].content === 'I see a cat.'
+          && afterLegacy[2].role === 'user'
+          && afterLegacy[2].content === 'Legacy stop prompt\n\nWhat color was it?'
+          && afterLegacy.every((m) => m.content !== 'Truncated leading reply' && m.content !== 'Stopped.'),
+        JSON.stringify(afterLegacy));
+
+      $('#chat-clear').click();
+      await sleep(250);
+      fixture.lastChatBody = null;
+      await sendPrompt('Fresh start');
+      const afterClear = (fixture.lastChatBody && fixture.lastChatBody.messages) || [];
+      ok('clearing chat starts the next request with a fresh history',
+        afterClear.length === 1 && afterClear[0].role === 'user' && afterClear[0].content === 'Fresh start',
+        JSON.stringify(afterClear));
+
+      $('#chat-clear').click();
+      await sleep(250);
+      fixture.seedChat = null;
+      fixture.chatHoldAfter = null;
+      fixture.chatMode = 'ok';
+      fixture.instance = savedInst;
+      await sleep(1100);
+    }
+
     fixture.instance = Object.assign({}, fixture.instance,
       { state: 'failed', modelId: 'deepseek-32k', port: 0 });
     await sleep(1200);
@@ -5485,6 +5892,35 @@ function cssVariablesSuite() {
     && /\.model-picker-btn\s*\{[^}]*height:\s*var\(--ctl-h\)/.test(css)
     && /height:\s*var\(--ctl-h\)/.test(seg),
     (fieldRule + ' | ' + seg).slice(0, 160) || 'there is no field rule');
+  ok('reduced motion disables spin animations and touch viewports enforce 16px inputs',
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)/.test(css)
+    && /animation:\s*none/.test(css)
+    && /font-size:\s*16px\s*!important/.test(css),
+    'missing prefers-reduced-motion or 16px touch input rule');
+  const html = fs.readFileSync(path.join(DIR, 'index.html'), 'utf8');
+  const fileInputs = html.match(/<input[^>]*type=["']file["'][^>]*>/gi) || [];
+  ok('no file input exists outside the chat image attachment picker',
+    fileInputs.every((tag) => /id="chat-image-file"/.test(tag)),
+    fileInputs.join(' | '));
+  const staticVisibleText = html.replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ');
+  ok('static console markup uses plain user language without internal engine jargon',
+    !/\b(?:wired limit|coordinator|hand-back)\b/i.test(staticVisibleText),
+    (staticVisibleText.match(/\b(?:wired limit|coordinator|hand-back)\b/gi) || []).join(', '));
+  const tablist = win.document.querySelector('.rail-group[role="tablist"]');
+  const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+  const startTab = tabs[0].dataset.tab;
+  tabs[0].click();
+  tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  const afterDown = tabs.find((b) => b.getAttribute('aria-selected') === 'true')?.dataset.tab;
+  tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+  const afterEnd = tabs.find((b) => b.getAttribute('aria-selected') === 'true')?.dataset.tab;
+  tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+  const afterHome = tabs.find((b) => b.getAttribute('aria-selected') === 'true')?.dataset.tab;
+  ok('rail tablist moves across views with ArrowDown, End, and Home',
+    afterDown === tabs[1].dataset.tab && afterEnd === tabs[tabs.length - 1].dataset.tab && afterHome === startTab,
+    [afterDown, afterEnd, afterHome].join(' -> '));
 }
 
 
@@ -7118,13 +7554,15 @@ async function topologySuite() {
         await asPlan('pipeline');
         const heavy = $('#topo-plan').textContent.replace(/\s+/g, ' ');
         const shortRows = [...heavy.matchAll(/([\w-]+) needs ([\d.]+) GiB for (\d+) layers; it can hold ([\d.]+) GiB/g)]
-          .map((m) => ({ name: m[1], layers: +m[3], room: +m[4] }));
-        const leastRoom = shortRows.slice().sort((a, b) => a.room - b.room)[0];
-        ok('a plan no sizing covers shares the layers by what each machine holds, and warns, not refuses',
+          .map((m) => ({ name: m[1], need: +m[2], layers: +m[3], room: +m[4] }));
+        const byRoom = shortRows.slice().sort((a, b) => a.room - b.room);
+        const excesses = shortRows.map((r) => r.need - r.room);
+        ok('a plan no sizing covers shares the load by what each machine holds, and warns, not refuses',
           /Splits 45 layers into 3 stages \(\d+ \/ \d+ \/ \d+\), in proportion to what each machine can hold/.test(heavy)
           && !/15 \/ 15 \/ 15/.test(heavy)
           && shortRows.length === 3
-          && leastRoom.layers === Math.min(...shortRows.map((r) => r.layers))
+          && byRoom[0].need < byRoom[1].need && byRoom[1].need < byRoom[2].need
+          && Math.max(...excesses) - Math.min(...excesses) < 4
           && $('#model-launch').disabled === false,
           heavy.slice(0, 300) + ' | ' + $('#model-launch').title);
 

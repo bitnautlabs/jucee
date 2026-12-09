@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-1909d55d6cf5cecbc2d12b34",
+  "object": "chat.completion",
+  "created": 1796716610,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "1. **Latenza per token** — tempo medio di decode per token a diverse lunghezze di contesto.\n2. **Throughput** — token generati al secondo durante il decode.\n3. **Utilizzo memoria** — consumo RAM/VRAM, inclusa la KV cache.\n4. **"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 66,
+    "completion_tokens": 64,
+    "total_tokens": 130,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 23
+    }
+  }
+}

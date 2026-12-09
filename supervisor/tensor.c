@@ -1114,6 +1114,46 @@ static double tp_balance_number(const char *obj, const char *key) {
     return at ? strtod(at + strlen(needle), NULL) : 0.0;
 }
 
+static bool tp_balance_string(const char *obj, const char *key, char *out, size_t cap) {
+    if (!obj || !key || !out || !cap) return false;
+    out[0] = '\0';
+    char needle[48];
+    snprintf(needle, sizeof(needle), "\"%s\":", key);
+    const char *at = strstr(obj, needle);
+    if (!at) return false;
+    at += strlen(needle);
+    while (*at == ' ' || *at == '\t') at++;
+    if (*at != '"') return false;
+    at++;
+    size_t n = 0;
+    while (*at && *at != '"' && n + 1 < cap) {
+        if (*at == '\\' && at[1]) at++;
+        out[n++] = *at++;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
+static double tp_size_bytes(const char *raw) {
+    if (!raw) return 0.0;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    size_t n = strlen(raw);
+    while (n && (raw[n - 1] == ' ' || raw[n - 1] == '\t')) n--;
+    if (!n) return 0.0;
+    size_t i = 0;
+    double v = 0.0;
+    while (i < n && raw[i] >= '0' && raw[i] <= '9') v = v * 10.0 + (double)(raw[i++] - '0');
+    if (!i || i >= n) return 0.0;
+    const char u = (char)(raw[i] & ~0x20);
+    const int shift = u == 'K' ? 10 : u == 'M' ? 20 : u == 'G' ? 30 : u == 'T' ? 40 : -1;
+    if (shift < 0) return 0.0;
+    i++;
+    if (i < n && (raw[i] == 'i' || raw[i] == 'I')) i++;
+    if (i < n && (raw[i] == 'b' || raw[i] == 'B')) i++;
+    if (i != n) return 0.0;
+    return v * ldexp(1.0, shift);
+}
+
 static bool tp_balance_from_body(const char *body, const char *model, tp_balance_entry *out,
                                  double *budget) {
     *budget = tp_balance_number(body ? body : "", "memoryCeilingBytes");
@@ -1874,6 +1914,7 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
     tp_balance_entry e[8];
     bool have[8];
     double budget[8], usable[8];
+    double leader_kv_bytes = 0.0;
     char name[8][160];
     int self_rank = -1;
     char *body = malloc(PEER_SUPERVISOR_BODY);
@@ -1898,6 +1939,11 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             budget[r] = (double)(ceiling ? ceiling : m.gpu_budget);
             usable[r] = (double)(m.usable ? m.usable : m.physical);
             have[r] = have[r] && e[r].compute_us > 0.0;
+            if (r == 0) {
+                char kv[64] = "";
+                engine_setting_copy("kv_mem_cache", kv, sizeof(kv));
+                leader_kv_bytes = tp_size_bytes(kv);
+            }
         } else {
             bool found = false;
             snprintf(name[r], sizeof(name[r]), "%s", host);
@@ -1917,6 +1963,11 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
                 const double served = tp_balance_number(body, "memoryUsableBytes");
                 usable[r] = served > 0.0 ? served : tp_balance_number(body, "memoryPhysicalBytes");
                 have[r] = tp_balance_from_body(body, model, &e[r], &budget[r]);
+                if (r == 0) {
+                    char kv[64] = "";
+                    if (tp_balance_string(body, "kvMemCache", kv, sizeof(kv)))
+                        leader_kv_bytes = tp_size_bytes(kv);
+                }
             }
         }
         if (have[r] && e[r].world != (unsigned)world) have[r] = false;
@@ -2300,8 +2351,17 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             if (capx[r] < ceil((double)n / world)) even_fits = false;
             if (em.on && even_fits) {
                 const double lim = tp_ergo_ceiling(budget[r], usable[r]);
-                if (lim > 0.0 && tp_ergo_rank_bytes(&em, world, NULL, NULL, n, r, NULL, NULL) > lim)
+                const double tot = lim > 0.0 ? tp_ergo_rank_bytes(&em, world, NULL, NULL, n, r, NULL, NULL) : 0.0;
+                if (lim > 0.0 && tot > lim)
                     even_fits = false;
+                else if (r == 0 && leader_kv_bytes > 0.0 && lim > 0.0 && lim - tot < leader_kv_bytes) {
+                    for (int q = 1; q < world; q++) {
+                        const double q_even = q == world - 1
+                            ? (double)(n - (n / (unsigned)world) * (unsigned)(world - 1))
+                            : (double)(n / (unsigned)world);
+                        if (capx[q] > q_even) { even_fits = false; break; }
+                    }
+                }
             }
         }
         if (even_fits) {
@@ -2322,9 +2382,25 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             return false;
         }
     }
+    double water_cap[8];
+    for (int r = 0; r < world; r++) water_cap[r] = capx[r];
+    if (em.on && leader_kv_bytes > 0.0) {
+        const double lim0 = tp_ergo_ceiling(budget[0], usable[0]);
+        if (lim0 > 0.0) {
+            const double kv_room0 = room[0] - leader_kv_bytes;
+            double kv_cap0 = kv_room0 > 0.0 ? floor(kv_room0 / per_expert) : 1.0;
+            if (kv_cap0 < 1.0) kv_cap0 = 1.0;
+            double other_cap = 0.0;
+            for (int r = 1; r < world; r++)
+                other_cap += capx[r] < (double)n ? capx[r] : (double)n;
+            const double min_r0 = (double)n > other_cap ? (double)n - other_cap : 1.0;
+            if (kv_cap0 < min_r0) kv_cap0 = min_r0;
+            if (kv_cap0 < water_cap[0]) water_cap[0] = kv_cap0;
+        }
+    }
     double c[8];
     bool held = false, pf_held = false, band = false;
-    tp_water_fill(world, (double)n, k, f, capx, c);
+    tp_water_fill(world, (double)n, k, f, water_cap, c);
     bool pf_measured = measured;
     for (int r = 0; r < world; r++)
         if (e[r].pf_rows <= 0.0 || e[r].pf_ffn_us <= 0.0 || e[r].pf_attn_us < 0.0 ||
@@ -2353,7 +2429,7 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             }
         }
         if (pf_measured) {
-            tp_water_fill(world, (double)n, kp, fp, capx, c_pf);
+            tp_water_fill(world, (double)n, kp, fp, water_cap, c_pf);
             for (int r = 0; r < world; r++)
                 if (e[r].pf_share > 0)
                     c_pf[r] = tp_share_bounded(0.5 * (c_pf[r] + (double)e[r].pf_share), e[r].pf_share,
@@ -2379,14 +2455,14 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
     unsigned share[8], sum = 0;
     for (int r = 0; r < world; r++) {
         double v = c[r] < 1.0 ? 1.0 : c[r];
-        if (v > capx[r]) v = capx[r];
+        if (v > water_cap[r]) v = water_cap[r];
         share[r] = (unsigned)v;
         sum += share[r];
     }
     while (sum != n) {
         int best = -1;
         for (int r = 0; r < world; r++) {
-            if (sum < n && (double)share[r] + 1.0 > capx[r]) continue;
+            if (sum < n && (double)share[r] + 1.0 > water_cap[r]) continue;
             if (sum > n && share[r] <= 1u) continue;
             if (best < 0 || (sum < n ? k[r] < k[best] : k[r] > k[best])) best = r;
         }
@@ -2441,6 +2517,39 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             share[over]--;
             share[best_to]++;
         }
+        if (leader_kv_bytes > 0.0 && share[0] > 1u) {
+            const double lim0 = tp_ergo_ceiling(budget[0], usable[0]);
+            for (unsigned step = 0; lim0 > 0.0 && step < n && share[0] > 1u; step++) {
+                const double tot0 = tp_ergo_rank_bytes(&em, world, share, dense_ptr, n, 0, NULL, NULL);
+                if (lim0 - tot0 >= leader_kv_bytes) break;
+                int best_to = -1;
+                double best_hr = -1e30;
+                for (int r = 1; r < world; r++) {
+                    const double lim_r = tp_ergo_ceiling(budget[r], usable[r]);
+                    share[0]--;
+                    share[r]++;
+                    const double tot_r = tp_ergo_rank_bytes(&em, world, share, dense_ptr, n, r, NULL, NULL);
+                    const double tot0_after = tp_ergo_rank_bytes(&em, world, share, dense_ptr, n, 0, NULL, NULL);
+                    bool safe = (!(lim_r > 0.0) || tot_r <= lim_r) && tot0_after <= lim0;
+                    for (int q = 1; safe && q < world; q++) {
+                        if (q == r) continue;
+                        const double lim_q = tp_ergo_ceiling(budget[q], usable[q]);
+                        if (lim_q > 0.0 && tp_ergo_rank_bytes(&em, world, share, dense_ptr, n, q, NULL, NULL) > lim_q)
+                            safe = false;
+                    }
+                    share[r]--;
+                    share[0]++;
+                    const double hr = lim_r > 0.0 ? lim_r - tot_r : 1e20;
+                    if (safe && hr > best_hr) {
+                        best_hr = hr;
+                        best_to = r;
+                    }
+                }
+                if (best_to < 0) break;
+                share[0]--;
+                share[best_to]++;
+            }
+        }
         int still_over = -1, over_count = 0;
         double over_w = 0.0, over_b = 0.0, over_lim = 0.0;
         for (int r = 0; r < world; r++) {
@@ -2486,20 +2595,41 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             if (exact_cap > (double)n) exact_cap = (double)n;
             capx[r] = sp->cap[r] = exact_cap;
         }
+        if (leader_kv_bytes > 0.0 && exp_unit > 0.0) {
+            const double lim0 = tp_ergo_ceiling(budget[0], usable[0]);
+            if (lim0 > 0.0) {
+                const double tot0 = tp_ergo_rank_bytes(&em, world, share, dense_ptr, n, 0, NULL, NULL);
+                const double non_exp0 = tot0 - exp_unit * (double)share[0];
+                double kv_cap0 = lim0 - leader_kv_bytes > non_exp0
+                    ? floor((lim0 - leader_kv_bytes - non_exp0) / exp_unit) : 1.0;
+                if (kv_cap0 < (double)share[0]) kv_cap0 = (double)share[0];
+                double other_cap = 0.0;
+                for (int r = 1; r < world; r++)
+                    other_cap += capx[r] < (double)n ? capx[r] : (double)n;
+                const double min_r0 = (double)n > other_cap ? (double)n - other_cap : 1.0;
+                if (kv_cap0 < min_r0) kv_cap0 = min_r0;
+                water_cap[0] = kv_cap0 < capx[0] ? kv_cap0 : capx[0];
+                for (int r = 1; r < world; r++) water_cap[r] = capx[r];
+            }
+        } else {
+            for (int r = 0; r < world; r++) water_cap[r] = capx[r];
+        }
+    } else {
+        for (int r = 0; r < world; r++) water_cap[r] = capx[r];
     }
     unsigned pf_share[8];
     if (pf_table) {
         unsigned pf_sum = 0;
         for (int r = 0; r < world; r++) {
             double v = c_pf[r] < 1.0 ? 1.0 : c_pf[r];
-            if (v > capx[r]) v = capx[r];
+            if (v > water_cap[r]) v = water_cap[r];
             pf_share[r] = (unsigned)v;
             pf_sum += pf_share[r];
         }
         while (pf_sum != n) {
             int best = -1;
             for (int r = 0; r < world; r++) {
-                if (pf_sum < n && (double)pf_share[r] + 1.0 > capx[r]) continue;
+                if (pf_sum < n && (double)pf_share[r] + 1.0 > water_cap[r]) continue;
                 if (pf_sum > n && pf_share[r] <= 1u) continue;
                 if (best < 0 || (pf_sum < n ? kp[r] < kp[best] : kp[r] > kp[best])) best = r;
             }

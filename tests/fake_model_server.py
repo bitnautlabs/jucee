@@ -5,11 +5,18 @@ import json
 import os
 import re
 import signal
+import socketserver
 import sys
 import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def jd(obj):
@@ -472,10 +479,6 @@ def main():
         sys.stderr.flush()
         status("exited")
         sys.exit(0)
-    if os.environ.get("FAKE_TERM_IGNORE"):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    else:
-        signal.signal(signal.SIGTERM, on_term)
     argv_log = os.environ.get("FAKE_ARGV_LOG")
     if argv_log:
         with open(argv_log, "a") as out:
@@ -488,10 +491,14 @@ def main():
                 if key.startswith("DS4_"):
                     out.write("%s=%s\n" % (key, os.environ[key]))
             out.flush()
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler, bind_and_activate=False)
+    server = LocalThreadingHTTPServer(("127.0.0.1", port), Handler, bind_and_activate=False)
     server.request_queue_size = 128
     server.server_bind()
     server.server_activate()
+    if os.environ.get("FAKE_TERM_IGNORE"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGTERM, on_term)
     if STATUS_KIND == "helper":
         status("listening")
         status("seated")

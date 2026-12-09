@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-c59094ff9820fbcd0fa95d4e",
+  "object": "chat.completion",
+  "created": 1796716553,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Compare two model quantizations using a **multi-prompt evaluation**, not a single answer.\n\n1. **Define the comparison criteria**\n   - Task accuracy or quality\n   - Inference latency and throughput\n   - Memory usage and model size\n   - Robustness across different inputs\n   - Failure modes and edge"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

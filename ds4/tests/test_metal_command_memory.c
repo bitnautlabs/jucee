@@ -183,16 +183,28 @@ done:
     return rc;
 }
 
+extern int ds4_gpu_test_metal_encode_caches(void);
+
+static int check_encode_caches(void) {
+    int rc = 1;
+    CHECK(ds4_gpu_test_metal_encode_caches());
+    puts("Metal encode caches, model view index and view pool: PASS");
+    rc = 0;
+done:
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
-        if (!strcmp(argv[1], "buffers")) return check_tensor_memory() || check_model_view_overlap();
+        if (!strcmp(argv[1], "caches")) return check_encode_caches();
+        if (!strcmp(argv[1], "buffers")) return check_tensor_memory() || check_model_view_overlap() || check_encode_caches();
         if (!strcmp(argv[1], "overlap")) return check_model_view_overlap();
         const char *modes[] = {"row", "session", "batch", "big"};
         for (int i = 0; i < 4; i++)
             if (!strcmp(argv[1], modes[i])) return check_tp_memory(i);
     }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [buffers|overlap|row|session|batch|big]\n", argv[0]);
+        fprintf(stderr, "usage: %s [caches|buffers|overlap|row|session|batch|big]\n", argv[0]);
         return 2;
     }
     ds4_gpu_tensor *a = NULL, *b = NULL;

@@ -133,18 +133,43 @@ final class CodingTerminal {
         choosingFolder = true
         picker.beginSheetModal(for: window) { [weak self, weak webView, weak window] result in
             guard let self else { return }
-            self.choosingFolder = false
             guard result == .OK, let directory = picker.url,
-                  let webView, let window, self.page === webView else { return }
-            do {
-                try self.start(in: directory, webView: webView)
-            } catch {
-                NSAlert(error: error).beginSheetModal(for: window)
+                  let webView, let window, self.page === webView else {
+                self.choosingFolder = false
+                return
+            }
+            self.runningModelArguments { [weak self, weak webView, weak window] arguments in
+                guard let self else { return }
+                self.choosingFolder = false
+                guard let webView, let window, self.exitMonitor == nil, self.page === webView else { return }
+                do {
+                    try self.start(in: directory, webView: webView, sessionArguments: arguments)
+                } catch {
+                    NSAlert(error: error).beginSheetModal(for: window)
+                }
             }
         }
     }
 
-    private func start(in directory: URL, webView: WKWebView) throws {
+    private func runningModelArguments(_ completion: @escaping ([String]) -> Void) {
+        guard let origin = ServerLauncher.shared.consoleURL,
+              let url = URL(string: "/v1/models", relativeTo: origin) else {
+            completion([])
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1.0
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            let arguments = ok ? OmpLaunchPolicy.sessionArguments(fromModelsData: data) : []
+            DispatchQueue.main.async {
+                completion(arguments)
+            }
+        }.resume()
+    }
+
+    private func start(in directory: URL, webView: WKWebView, sessionArguments: [String]) throws {
         guard let origin = ServerLauncher.shared.consoleURL, let content = webView.superview else { return }
         guard let program = Self.program, let resources = Bundle.main.resourceURL else {
             throw CocoaError(.executableNotLoadable)
@@ -190,6 +215,7 @@ final class CodingTerminal {
                 args = ["--extension", bundledExtension.path]
             }
         }
+        args.append(contentsOf: sessionArguments)
         if program.bundled || (env["JUCEE_ORIGIN"] == nil && env["JUCEE_SUPERVISOR_URL"] == nil) {
             env["JUCEE_ORIGIN"] = origin.absoluteString
         }

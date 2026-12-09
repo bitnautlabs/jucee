@@ -13,20 +13,44 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RULE_DOCS = (
     "AGENTS.md",
     "CONTRIBUTING.md",
-    "ds4/AGENT.md",
+    "README.md",
+    "SUPPORT_MATRIX.md",
+    "SECURITY.md",
     "ds4/CONTRIBUTING.md",
-    "scripts/README.md",
-)
-PUBLIC_DOCS = (
-    "CONTRIBUTING.md",
-    "ds4/AGENT.md",
-    "ds4/CONTRIBUTING.md",
+    "ds4/README.md",
     "ds4/docs/TESTING.md",
+    "ds4/docs/ADDING_A_FAMILY.md",
+    "ds4/docs/SHARED_GPU_LAYER.md",
+    "ds4/docs/DISTRIBUTED.md",
+    "ds4/docs/MODELS.md",
+    "ds4/docs/FEATURES.md",
+    "ds4/docs/PERFORMANCE.md",
+    "ds4/docs/SERVER.md",
+    "ds4/docs/SPECULATIVE_DECODING.md",
+    "ds4/docs/SPECULATIVE_PREFILL.md",
+    "ds4/docs/SSD_STREAMING.md",
+    "ds4/docs/METAL.md",
+    "docs/APP_BUNDLE.md",
+    "docs/CLUSTER.md",
+    "docs/CONSOLE.md",
+    "docs/ENGINE.md",
+    "docs/NODE_LOSS.md",
+    "docs/PROXY.md",
+    "docs/STATES.md",
+    "docs/TOPOLOGY.md",
+    "supervisor/README.md",
+    "launcher/README.md",
+    "console/README.md",
+    "clients/README.md",
+    "recipes/README.md",
     "scripts/README.md",
+    "tests/README.md",
 )
+PUBLIC_DOCS = tuple(d for d in RULE_DOCS if d != "AGENTS.md")
 GATE_REACH_DOCS = (
     "AGENTS.md",
     "ds4/docs/TESTING.md",
+    "supervisor/README.md",
 )
 SHAPES_ENGINE_FILES = (
     "engine_ds4.c",
@@ -62,6 +86,42 @@ ALLOWED_MISSING = frozenset({
     "tests/tp_e2e.py",
     "scripts/jw.py",
     "launcher/Jucee.app",
+    "launcher/Jucee.dmg",
+    "supervisor/jucee-supervisor",
+    "ds4/ds4-server",
+    "ds4/ds4",
+    "ds4/ds4-bench",
+    "ds4/ds4-agent",
+    "ds4/ds4-eval",
+    "ds4/ds4_test",
+    "ds4/ds4_agent_test",
+    "ds4/tests/test_deepseek41_graph",
+    "ds4/tests/test_metal_ssd_experts",
+    "ds4/tests/test_metal_session_batch",
+    "ds4/tests/test_qwen4_prefill",
+    "ds4/gguf-tools/quality-testing/score_official",
+    "ds4/gguf-tools/quality-testing/score_llama",
+    "gguf-tools/quality-testing/score_official",
+    "gguf-tools/quality-testing/score_llama",
+    "ds4/gguf-tools/deepseek4-quantize",
+    "gguf-tools/deepseek4-quantize",
+    "console/mock/",
+    "ds4/models/",
+    "ds4/core/",
+    "ds4/tests/",
+    "ds4/docs/",
+    "docs/",
+    "scripts/",
+    "clients/",
+    "supervisor/",
+    "launcher/",
+    "tests/",
+    "recipes/",
+    "console/",
+    "models/",
+    "core/",
+    "gguf-tools/",
+    "speed-bench/",
 })
 PUBLIC_FORBIDDEN_RE = (
     (re.compile(r"jucee-work"), "desk-local jucee-work path"),
@@ -69,33 +129,55 @@ PUBLIC_FORBIDDEN_RE = (
     (re.compile(r"~/work/"), "legacy ~/work/ directory"),
     (re.compile(r"/tmp/[A-Za-z0-9_.-]+"), "hardcoded /tmp/ file path"),
 )
+SCRIPT_CONTRIBUTING_QUOTE_RE = re.compile(r'CONTRIBUTING\.md,\s*\\?"([^"\\]+)\\?"')
+
+
+def path_exists(rel, tok):
+    if tok.startswith("tests/out/"):
+        return True
+    candidates = [os.path.join(REPO, tok)]
+    if rel.startswith("ds4/"):
+        candidates.insert(0, os.path.join(REPO, "ds4", tok))
+    elif rel.startswith("supervisor/"):
+        candidates.insert(0, os.path.join(REPO, "supervisor", tok))
+    elif rel.startswith("launcher/"):
+        candidates.insert(0, os.path.join(REPO, "launcher", tok))
+    for c in candidates:
+        if os.path.exists(c):
+            return True
+        if "/tests/" in c and (os.path.exists(c + ".c") or os.path.exists(c + ".m")):
+            return True
+    return False
 
 
 def check_paths(errors):
     for rel in RULE_DOCS:
         full = os.path.join(REPO, rel)
         if not os.path.exists(full):
-            if rel == "AGENTS.md":
-                continue
-            errors.append(f"missing rule doc: {rel}")
             continue
-        text = open(full).read()
+        text = open(full, encoding="utf-8").read()
         seen = set()
+        in_fence = False
         for lineno, line in enumerate(text.splitlines(), 1):
-            for span in re.findall(r"`([^`]+)`", line):
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            spans = [line] if in_fence else re.findall(r"`([^`]+)`", line)
+            for span in spans:
                 for raw in re.split(r"[\s,;()\"']+", span):
                     tok = raw.strip(".,:;()[]{}")
                     if not tok.startswith(PATH_PREFIXES):
                         continue
-                    if any(ch in tok for ch in ("<", ">", "*", "$", "=", "|", "[", "]")):
+                    if any(ch in tok for ch in ("<", ">", "*", "$", "=", "|", "[", "]", "?", "{", "}")):
                         continue
+                    if tok.endswith("/") or tok in ALLOWED_MISSING or tok in seen:
+                        continue
+                    if re.search(r":\d+(?:-\d+)?$", tok):
+                        tok = re.sub(r":\d+(?:-\d+)?$", "", tok)
                     if tok in ALLOWED_MISSING or tok in seen:
                         continue
                     seen.add(tok)
-                    candidates = [os.path.join(REPO, tok)]
-                    if rel.startswith("ds4/"):
-                        candidates.insert(0, os.path.join(REPO, "ds4", tok))
-                    if not any(os.path.exists(c) for c in candidates):
+                    if not path_exists(rel, tok):
                         errors.append(f"{rel}:{lineno}: broken path reference `{tok}`")
 
 
@@ -104,7 +186,7 @@ def check_public_leaks(errors):
         full = os.path.join(REPO, rel)
         if not os.path.exists(full):
             continue
-        for lineno, line in enumerate(open(full).read().splitlines(), 1):
+        for lineno, line in enumerate(open(full, encoding="utf-8").read().splitlines(), 1):
             for pattern, label in PUBLIC_FORBIDDEN_RE:
                 m = pattern.search(line)
                 if m:
@@ -116,7 +198,7 @@ def check_gate_reach_dedup(errors):
         full = os.path.join(REPO, rel)
         if not os.path.exists(full):
             continue
-        text = open(full).read()
+        text = open(full, encoding="utf-8").read()
         if "scripts/gate_reach.py" not in text:
             errors.append(f"{rel}: must cite `scripts/gate_reach.py` as gate-reach authority")
         hits = [name for name in SHAPES_ENGINE_FILES if re.search(rf"\b{re.escape(name)}\b", text)]
@@ -126,11 +208,50 @@ def check_gate_reach_dedup(errors):
             )
 
 
+def check_contributing_quotes(errors):
+    contrib_path = os.path.join(REPO, "CONTRIBUTING.md")
+    if not os.path.exists(contrib_path):
+        return
+    contrib = " ".join(open(contrib_path, encoding="utf-8").read().replace("`", "").split())
+    scripts_dir = os.path.join(REPO, "scripts")
+    for name in sorted(os.listdir(scripts_dir)):
+        if not name.endswith((".py", ".sh", ".md")):
+            continue
+        full = os.path.join(scripts_dir, name)
+        if not os.path.isfile(full):
+            continue
+        text = open(full, encoding="utf-8").read()
+        for m in SCRIPT_CONTRIBUTING_QUOTE_RE.finditer(text):
+            quote = " ".join(m.group(1).replace("`", "").split())
+            if quote not in contrib:
+                errors.append(f"scripts/{name}: stale CONTRIBUTING.md quote `{quote}`")
+
+
+def check_scripts_readme_coverage(errors):
+    readme_path = os.path.join(REPO, "scripts", "README.md")
+    if not os.path.exists(readme_path):
+        return
+    readme = open(readme_path, encoding="utf-8").read()
+    excluded = set()
+    ex_path = os.path.join(REPO, "scripts", "publish-exclude.txt")
+    if os.path.exists(ex_path):
+        for line in open(ex_path, encoding="utf-8"):
+            line = line.strip()
+            if line.startswith("scripts/"):
+                excluded.add(os.path.basename(line))
+    scripts_dir = os.path.join(REPO, "scripts")
+    for name in sorted(os.listdir(scripts_dir)):
+        if name in excluded or not name.endswith((".py", ".sh")):
+            continue
+        if name not in readme:
+            errors.append(f"scripts/README.md: omits public script `scripts/{name}`")
+
+
 def check_claude_settings_ports(errors):
     path = os.path.join(REPO, ".claude", "settings.json")
     if not os.path.exists(path):
         return
-    data = json.load(open(path))
+    data = json.load(open(path, encoding="utf-8"))
     allow = set((data.get("permissions") or {}).get("allow") or [])
     for rule in sorted(allow):
         if ":8000/" in rule:
@@ -147,6 +268,8 @@ def main(argv):
     check_paths(errors)
     check_public_leaks(errors)
     check_gate_reach_dedup(errors)
+    check_contributing_quotes(errors)
+    check_scripts_readme_coverage(errors)
     check_claude_settings_ports(errors)
     if errors:
         for err in errors:

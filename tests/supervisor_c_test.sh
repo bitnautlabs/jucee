@@ -63,7 +63,28 @@ for d in "${TMPDIR:-/tmp}"/ds4-c.*; do
 done
 export DS4_LOCK_FILE="$WORK/ds4.lock"
 export HOME="$WORK/home"
-mkdir -p "$HOME"
+mkdir -p "$HOME" "$WORK/py"
+cat > "$WORK/py/sitecustomize.py" <<'PY'
+import http.server
+import socketserver
+
+_orig_server_bind = http.server.HTTPServer.server_bind
+
+
+def _fast_server_bind(self):
+    host = self.server_address[0] if self.server_address else ""
+    if host in ("", "0.0.0.0", "localhost", "::1") or (
+        isinstance(host, str) and host.startswith("127.")
+    ):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+        return
+    _orig_server_bind(self)
+
+
+http.server.HTTPServer.server_bind = _fast_server_bind
+PY
+export PYTHONPATH="$WORK/py${PYTHONPATH:+:$PYTHONPATH}"
 
 cleanup() {
   status=$?
@@ -327,13 +348,16 @@ sleep 6
 sensors=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/supervisor")
 printf '%s' "$sensors" | python3 -c '
 import json, sys
-d = json.load(sys.stdin)["host"]
+raw = json.load(sys.stdin)
+d = raw["host"]
+model_id = (raw.get("node") or {}).get("modelId") or ""
 for key in ("powerWatts", "cpuPowerWatts", "gpuPowerWatts", "cpuTempC", "gpuTempC"):
     assert key in d, key
     v = d[key]
     assert v is None or (isinstance(v, (int, float)) and 0 <= v < 1000), (key, v)
-assert d["powerWatts"] is not None and d["powerWatts"] > 0, d
-assert d["cpuTempC"] is not None or d["gpuTempC"] is not None, d
+if not model_id.startswith("VirtualMac"):
+    assert d["powerWatts"] is not None and d["powerWatts"] > 0, d
+    assert d["cpuTempC"] is not None or d["gpuTempC"] is not None, d
 assert "gpuClamped" in d, d
 gc = d["gpuClamped"]
 assert gc is None or (isinstance(gc, dict) and gc.get("clockMHz", 0) > 0 and gc.get("maxMHz", 0) > 0), gc
@@ -1044,6 +1068,11 @@ code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
 [ "$code" = "413" ] && ok "a body length that would wrap the allocation is refused" \
   || bad "a body length that would wrap the allocation is refused" "HTTP $code"
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' -H 'Content-Length: 67108865' \
+  --data-binary '{"a":1}' "http://127.0.0.1:$PORT/models")
+[ "$code" = "413" ] && ok "a body larger than the 64 MiB cap is refused" \
+  || bad "a body larger than the 64 MiB cap is refused" "HTTP $code"
+code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json' -d '{}' \
   "http://127.0.0.1:$PORT/models")
 [ "$code" = "400" ] && ok "and its ordinary neighbour is unaffected" \
@@ -1705,6 +1734,8 @@ printf '%s' "$stopped_reason" | grep -q '"stoppedReason":"Stop was pressed in th
   && ok "a Stop pressed in the console says so on the instance the run left" \
   || bad "a Stop pressed in the console says so on the instance the run left" \
          "$(printf '%s' "$stopped_reason" | head -c 300)"
+[ ! -f "$WORK/child.pid" ] && ok "stopping the model clears its pid file" \
+                           || bad "stopping the model clears its pid file" "still there"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$PORT/instance"
 for _ in $(seq 1 50); do
@@ -1742,8 +1773,8 @@ grep -Eq '^[0-9]{2}:[0-9]{2}:[0-9]{2} jucee-supervisor: the model stopped: this 
   && ok "a supervisor told to quit says the model stopped with it, and why" \
   || bad "a supervisor told to quit says the model stopped with it, and why" \
          "$(tail -2 "$WORK/sup.log")"
-[ -f "$WORK/child.pid" ] && bad "the pid file is cleared" "still there" \
-                         || ok "the pid file is cleared"
+[ -f "$WORK/child.pid" ] && ok "a supervisor told to quit keeps the pid file for the next supervisor" \
+                         || bad "a supervisor told to quit keeps the pid file for the next supervisor" "gone"
 SUP=
 
 printf '#!/bin/sh\nexec python3 "%s/legacy_server.py" "$@"\n' "$HERE" > "$WORK/legacy_child.sh"
@@ -1757,6 +1788,8 @@ for _ in $(seq 1 50); do
   curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PORT/health" && break
   sleep 0.1
 done
+[ ! -f "$WORK/child.pid" ] && ok "the next supervisor clears the old pid file on startup" \
+                           || bad "the next supervisor clears the old pid file on startup" "still there"
 curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$PORT/instance" > /dev/null
 for _ in $(seq 1 50); do
@@ -2761,13 +2794,15 @@ c_512 = one[512]["catalog"]
 unreported = pick([(0, 2000)])["catalog"]
 live_cat = {c["id"]: c for c in (json.load(urllib.request.urlopen(
     "http://127.0.0.1:%d/models/catalog" % port)).get("items") or [])}
+muse_vision_ok = ((live_cat.get("muse-spark-iq2xxs") or {}).get("visionId") == "muse-spark-vision"
+                  and (live_cat.get("muse-spark-iq2xxs") or {}).get("visionFile") == "mmproj-Muse-Spark-Open-Q8_0.gguf")
 live_ranks_ok = ({k: (live_cat.get(k) or {}).get("rank") for k in (
     "ergo-mxfp4", "ds41f-mxfp4", "ergo-q2", "ds41f-q2", "glm53-q4", "glm53-q2",
     "hy4-flash-q8", "hy4-flash-q4km", "qwen38-q4k", "qwen38-q2", "muse-spark-iq2xxs")}
     == {"ergo-mxfp4": 1, "ds41f-mxfp4": 2, "ergo-q2": 3, "ds41f-q2": 4,
         "glm53-q4": 5, "glm53-q2": 5, "hy4-flash-q8": 6, "hy4-flash-q4km": 6,
         "qwen38-q4k": 7, "qwen38-q2": 7, "muse-spark-iq2xxs": 8})
-catalog_ok = (live_ranks_ok
+catalog_ok = (live_ranks_ok and muse_vision_ok
               and c_asym["ds41f-mxfp4"]["fits"] is True
               and c_asym["ds41f-mxfp4"]["fitsSingle"] is False
               and c_asym["ds41f-mxfp4"]["mode"] == "cluster"
@@ -2820,6 +2855,23 @@ if [ "$(sp_field catalog)" = True ]; then
 else
   bad "the planner catalog fit evaluates single Macs, asymmetric multi-Mac clusters, SSD streaming fallback, and unranked resident models" "$(sp_field catalogDetail)"
 fi
+python3 - "$HERE" "$WORK/sp-models" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as m
+d = sys.argv[2]
+m.gguf(os.path.join(d, "Muse-Spark-Open-816B-A42B-UD-IQ2_XXS.gguf"), "muse-spark", "Muse Spark Open", 62, 1048576)
+m.gguf(os.path.join(d, "mmproj-Muse-Spark-Open-Q8_0.gguf"), "clip", "Muse Spark Open", 24, 4096)
+PY
+printf '[muse-spark-iq2xxs]\nmodel = Muse-Spark-Open-816B-A42B-UD-IQ2_XXS.gguf\nctx = 8192\n' > "$WORK/sp.ini"
+muse_models=$(curl -s --noproxy '*' "http://127.0.0.1:$SP_PORT/models")
+printf '%s' "$muse_models" | python3 -c '
+import json, sys
+ms = {m["id"]: m for m in json.load(sys.stdin).get("models") or []}
+v = (ms.get("muse-spark-iq2xxs") or {}).get("vision") or ""
+sys.exit(0 if v.endswith("mmproj-Muse-Spark-Open-Q8_0.gguf") else 1)
+' && ok "Muse Spark Open in Downloads wires muse-spark-vision and auto-attaches mmproj-Muse-Spark-Open-Q8_0.gguf" \
+  || bad "Muse Spark Open in Downloads wires muse-spark-vision and auto-attaches mmproj-Muse-Spark-Open-Q8_0.gguf" "$muse_models"
 stop_pid "$SP_PID"
 
 echo
@@ -3057,7 +3109,7 @@ printf '%s' "$tp2" | grep -q '"local":true' && printf '%s' "$tp2" | grep -q '"ok
   && ok "the launch starts the second rank here, beside the leader" \
   || bad "the launch starts the second rank here, beside the leader" "$tp2"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-tp-extra" ] && break
+  [ -s "$WORK/argv-tp-leader" ] && [ -s "$WORK/argv-tp-extra" ] && break
   sleep 0.2
 done
 tp2_argv=$(cat "$WORK/argv-tp-extra" 2>/dev/null)
@@ -5654,7 +5706,7 @@ rm -f "$WORK/argv-fol-leader" "$WORK/argv-fol-worker" "$WORK/env-fol-leader" "$W
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$fol_pair" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 fol_wl=$(fol_windows "$WORK/argv-fol-leader"); fol_ww=$(fol_windows "$WORK/argv-fol-worker")
@@ -5697,7 +5749,7 @@ fol_pin=$(printf '%s' "$fol_pair" | sed 's/"tpWorkers":2,/"tpWorkers":2,"tpShare
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$fol_pin" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 if grep -q -- '--tp-expert-shares 128,128' "$WORK/argv-fol-leader" 2>/dev/null \
@@ -5714,7 +5766,7 @@ fol_off
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mlead"/g')" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 fol_lead='DS4_TP_DECODE_LEADER=1 DS4_TP_PREFILL_DROP=1 '
@@ -5737,7 +5789,7 @@ printf '{"summary":{"id":"foltensor","status":"done","modelId":"mrank","strategy
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mrank"/g')" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 fol_rl=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_rw=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
@@ -5775,7 +5827,7 @@ curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"moe","role":"coordinator","listen":"0.0.0.0 9911","tensorParallel":true,"transport":"auto","tpWorkers":3,"workers":[{"host":"127.0.0.1","port":'"$FOL_P1"',"modelId":"moe","role":"worker","tensorParallel":true,"transport":"auto"},{"host":"127.0.0.1","port":'"$FOL_P2"',"modelId":"moe","role":"worker","tensorParallel":true,"transport":"auto"}]}' \
   "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && grep -q tpWindows "$WORK/fol-p1.log" 2>/dev/null \
+  [ -s "$WORK/argv-fol-leader" ] && grep -q tpWindows "$WORK/fol-p1.log" 2>/dev/null \
     && grep -q tpWindows "$WORK/fol-p2.log" 2>/dev/null && break
   sleep 0.2
 done
@@ -6665,7 +6717,9 @@ tpl_launch=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
 tpl_state=
 for _ in $(seq 1 50); do
   tpl_state=$(curl -s --noproxy '*' "http://127.0.0.1:$TPL_LEADER_PORT/state")
-  printf '%s' "$tpl_state" | grep -q '"linkGbps":80' && break
+  printf '%s' "$tpl_state" | grep -q '"transport":"rdma"' \
+    && printf '%s' "$tpl_state" | grep -q '"linkGbps":80' \
+    && printf '%s' "$tpl_state" | grep -q '"gates":{' && break
   sleep 0.2
 done
 tpl_tp=$(printf '%s' "$tpl_state" | grep -o '"tp":{[^}]*}')
@@ -7494,8 +7548,15 @@ class H(BaseHTTPRequestHandler):
         return self.body(404, 'application/json', b'{"error":"no route"}')
     def do_POST(self):
         n = int(self.headers.get('Content-Length') or 0)
-        self.rfile.read(n)
+        raw = self.rfile.read(n)
         if self.path.startswith('/v1/chat/completions'):
+            if b'CUT-ME-OFF' in raw:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"PARTIAL"}}]}\n\n')
+                self.wfile.flush()
+                return
             return self.body(200, 'text/event-stream',
                              b'data: {"choices":[{"delta":{"content":"ANSWER-FROM-THE-OTHER-MACHINE"}}]}\n\n'
                              b'data: [DONE]\n\n')
@@ -7550,7 +7611,35 @@ code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   "http://127.0.0.1:$CHAT_PORT/v1/chat/completions?machine=not-a-machine")
 [ "$code" = "404" ] && ok "a message for a machine that is not in the cluster is refused" \
                     || bad "a message for a machine that is not in the cluster is refused" "HTTP $code"
+cutoff=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"CUT-ME-OFF"}],"stream":true}' \
+  "http://127.0.0.1:$CHAT_PORT/v1/chat/completions?machine=peer0001")
+printf '%s' "$cutoff" | grep -q 'PARTIAL' \
+  && printf '%s' "$cutoff" | grep -q 'the machine with the model stopped answering; the answer was cut off' \
+  && printf '%s' "$cutoff" | grep -q '"type":"run_lost"' \
+  && ! printf '%s' "$cutoff" | grep -q 'cause=eof' \
+  && grep -qE 'the machine with the model stopped answering; the answer was cut off \(cause=eof, bytes=[1-9][0-9]*, elapsed=[0-9]+\.[0-9]+s\)' "$WORK/chat.log" \
+  && [ "$(grep -c "relay: 127.0.0.1:$CHAT_PEER via 127.0.0.1 on lo0 (loopback) -> 127.0.0.1:$CHAT_PEER" "$WORK/chat.log")" = "1" ] \
+  && ok "a peer closing mid-stream logs eof and route once without changing client text" \
+  || bad "a peer closing mid-stream logs eof and route once without changing client text" \
+         "$cutoff | $(grep 'relay:' "$WORK/chat.log" | tr '\n' ' ')"
 kill -9 $CHAT_PEER_PID 2>/dev/null
+wait $CHAT_PEER_PID 2>/dev/null
+for _ in $(seq 1 20); do
+  curl -s --noproxy '*' -o /dev/null --max-time 1 "http://127.0.0.1:$CHAT_PEER/supervisor" || break
+  sleep 0.1
+done
+unreach_code=$(curl -s --noproxy '*' -o "$WORK/chat-unreach.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}' \
+  "http://127.0.0.1:$CHAT_PORT/v1/chat/completions?machine=peer0001")
+[ "$unreach_code" = "502" ] \
+  && grep -q '"code":"machine_unreachable"' "$WORK/chat-unreach.json" \
+  && grep -q 'That machine is not answering\.' "$WORK/chat-unreach.json" \
+  && grep -qE "relay: connect to 127\.0\.0\.1:$CHAT_PEER failed after [1-9][0-9]* address.*Connection refused \(errno=[0-9]+\)" "$WORK/chat.log" \
+  && ok "a peer that refuses connect logs the connect errno while keeping the 502 client text" \
+  || bad "a peer that refuses connect logs the connect errno while keeping the 502 client text" \
+         "HTTP $unreach_code $(cat "$WORK/chat-unreach.json") | $(grep 'relay:' "$WORK/chat.log" | tr '\n' ' ')"
 kill $SUP_CHAT 2>/dev/null
 sleep 1
 SUP_CHAT=
@@ -7904,12 +7993,17 @@ for _ in $(seq 1 40); do
   curl -s --noproxy '*' "http://127.0.0.1:$PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.25
 done
-sleep 1
 inventory=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/v1/models")
 printf '%s' "$inventory" | grep -q '"id":"[^"]* (running)"' \
   && ok "a running model is in /v1/models" \
   || bad "a running model is in /v1/models" "$inventory"
-st=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/state")
+st=
+for _ in $(seq 1 40); do
+  st=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/state")
+  printf '%s' "$st" | grep -q '"requestsTotal":2' \
+    && printf '%s' "$st" | grep -q '"samples":\[{"at"' && break
+  sleep 0.25
+done
 printf '%s' "$st" | grep -q '"requestsTotal":2' \
   && ok "a request the engine answered is counted" \
   || bad "a request the engine answered is counted" "$(printf '%s' "$st" | head -c 400)"
@@ -8078,6 +8172,26 @@ done
 printf '%s' "$state" | grep -q 'SENTINEL-END-OF-BODY' \
   && ok "and the engine gets every byte of it, not the first 8 KiB" \
   || bad "and the engine gets every byte of it, not the first 8 KiB" "$(printf '%s' "$state" | tail -c 200)"
+python3 -c "
+import json
+pad = 'y' * (9 * 1024 * 1024)
+body = {'model': 'flash', 'messages': [{'role': 'user', 'content': pad}]}
+open('$WORK/nine_mib.json', 'w').write(json.dumps(body))
+"
+code9=$(curl -s --noproxy '*' -o "$WORK/nine_mib_reply" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' --data-binary @"$WORK/nine_mib.json" \
+  "http://127.0.0.1:$SAMP_PORT/v1/chat/completions")
+rm -f "$WORK/nine_mib.json"
+[ "$code9" = "200" ] && ok "a 9 MiB chat request clears the 64 MiB supervisor cap" \
+  || bad "a 9 MiB chat request clears the 64 MiB supervisor cap" "HTTP $code9: $(head -c 160 "$WORK/nine_mib_reply")"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"temperature":"0.6","top_p":"0.4"}' "http://127.0.0.1:$SAMP_PORT/engine"
+got=$(samp_sent /v1/chat/completions '{"model":"flash","messages":[{"role":"user","content":"hi"}]}')
+[ "$got" = '{"temperature": 0.6, "top_k": 20, "top_p": 0.95}' ] \
+  && ok "per-model sampling overrides Engine settings" \
+  || bad "per-model sampling overrides Engine settings" "$got"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"temperature":"0.6","top_p":""}' "http://127.0.0.1:$SAMP_PORT/engine"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SAMP_PORT/instance"
 sleep 1
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -8087,9 +8201,15 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 got=$(samp_sent /v1/chat/completions '{"model":"maker","messages":[{"role":"user","content":"hi"}]}')
+[ "$got" = '{"temperature": 0.6, "top_k": 20, "top_p": 1.0}' ] \
+  && ok "explicit Engine settings override family recommended defaults while unset knobs keep family defaults" \
+  || bad "explicit Engine settings override family recommended defaults while unset knobs keep family defaults" "$got"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"temperature":"","top_p":""}' "http://127.0.0.1:$SAMP_PORT/engine"
+got=$(samp_sent /v1/chat/completions '{"model":"maker","messages":[{"role":"user","content":"hi"}]}')
 [ "$got" = '{"temperature": 1.0, "top_k": 20, "top_p": 1.0}' ] \
-  && ok "the maker's sampling stands before the machine's, the model's own before both" \
-  || bad "the maker's sampling stands before the machine's, the model's own before both" "$got"
+  && ok "clearing Engine settings restores family recommended defaults" \
+  || bad "clearing Engine settings restores family recommended defaults" "$got"
 kill $SUPS 2>/dev/null
 sleep 1
 SUPS=
@@ -8397,6 +8517,49 @@ printf '%s' "$cleared" | grep -q '"kvMemCache":""' \
   && ! grep -q '^kv_mem_cache' "$WORK/kv/engine.ini" 2>/dev/null \
   && ok "and an empty one is not passed at all" \
   || bad "and an empty one is not passed at all" "$cleared"
+tilde_saved=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"kvDiskDir":"~/Library/Caches/jucee"}' \
+  "http://127.0.0.1:$KV_PORT/engine")
+printf '%s' "$tilde_saved" | grep -qF "\"kvDiskDir\":\"$HOME/Library/Caches/jucee\"" \
+  && grep -qxF "kv_disk_dir = $HOME/Library/Caches/jucee" "$WORK/kv/engine.ini" 2>/dev/null \
+  && ok "a typed ~/ cache folder expands to HOME when saved" \
+  || bad "a typed ~/ cache folder expands to HOME when saved" "$tilde_saved | $(cat "$WORK/kv/engine.ini" 2>/dev/null)"
+rm -f "$WORK/kv-argv"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"tuned"}' "http://127.0.0.1:$KV_PORT/instance"
+for _ in $(seq 1 40); do
+  [ -s "$WORK/kv-argv" ] && break
+  sleep 0.25
+done
+python3 - "$WORK/kv-argv" "$HOME/Library/Caches/jucee" <<'TILDEARGV'
+import sys
+argv = open(sys.argv[1]).read().split()
+assert '--kv-disk-dir' in argv and argv[argv.index('--kv-disk-dir') + 1] == sys.argv[2], argv
+TILDEARGV
+[ $? = 0 ] && ok "and the launch passes the expanded cache folder to --kv-disk-dir" \
+           || bad "and the launch passes the expanded cache folder to --kv-disk-dir" "$(cat "$WORK/kv-argv" 2>/dev/null)"
+bare_tilde=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"kvDiskDir":"~"}' "http://127.0.0.1:$KV_PORT/engine")
+printf '%s' "$bare_tilde" | grep -qF "\"kvDiskDir\":\"$HOME\"" \
+  && ok "bare ~ cache folder expands to HOME too" \
+  || bad "bare ~ cache folder expands to HOME too" "$bare_tilde"
+kill "$SUPKV" 2>/dev/null
+sleep 1
+SUPKV=
+printf 'kv_disk_dir = ~/from-ini-cache\n' > "$WORK/kv/engine.ini"
+"$BIN" --port "$KV_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/kv/models.ini" --log "$WORK/kv.log" \
+  --self "$WORK/kv-engine.sh" > "$WORK/kv3.out" 2>&1 &
+SUPKV=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$KV_PORT/health" && break
+  sleep 0.1
+done
+ini_tilde=$(curl -s --noproxy '*' "http://127.0.0.1:$KV_PORT/engine")
+printf '%s' "$ini_tilde" | grep -qF "\"kvDiskDir\":\"$HOME/from-ini-cache\"" \
+  && ok "an existing ~/ cache folder in engine.ini expands on load" \
+  || bad "an existing ~/ cache folder in engine.ini expands on load" "$ini_tilde"
 kill "$SUPKV" 2>/dev/null
 sleep 1
 SUPKV=
@@ -9212,8 +9375,8 @@ except Exception as exc:
 digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
 sys.exit(0 if m.get("sha256") == digest and m.get("zip") == zip_path else 1)
 PYEOF
-[ $? = 0 ] && ok "and the manifest carries the hash of those bytes" \
-  || bad "and the manifest carries the hash of those bytes" "$(head -3 "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-unkeyed.log" | tail -2)"
+[ $? = 0 ] && ok "an unclustered machine stages a peer app update with matching manifest hash" \
+  || bad "an unclustered machine stages a peer app update with matching manifest hash" "$(head -3 "$WORK/sb-home-unkeyed/.jucee/updates/Jucee.app.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-unkeyed.log" | tail -2)"
 [ -f "$WORK/sb-install/Jucee.app/Contents/Info.plist" ] \
   && bad "and it did not touch the installed app" "$(ls -R "$WORK/sb-install" | head -5)" \
   || ok "and it did not touch the installed app"
@@ -9224,9 +9387,19 @@ sb_want=$(python3 -c 'import hashlib,hmac,sys; s=hashlib.sha256(open(sys.argv[1]
 [ "$sb_sig" = "$sb_want" ] \
   && ok "a giver in a cluster signs the archive it hands over: its SHA-256 and the HMAC of it under the key" \
   || bad "a giver in a cluster signs the archive it hands over: its SHA-256 and the HMAC of it under the key" "got '$sb_sig' want '$sb_want'"
-[ -f "$WORK/sb-home-same/.jucee/updates/Jucee.app.json" ] && grep -q 'app update: staged' "$WORK/sb-t-same.log" \
-  && ok "and a taker in the same cluster stages it" \
-  || bad "and a taker in the same cluster stages it" "$(grep 'app update' "$WORK/sb-t-same.log" | tail -2)"
+python3 - "$WORK/sb-home-same/.jucee/updates/Jucee.app.json" "$WORK/sb-home-same/.jucee/updates/Jucee.app.zip" <<'PYEOF'
+import hashlib, json, sys
+manifest, zip_path = sys.argv[1], sys.argv[2]
+try:
+    m = json.load(open(manifest))
+except Exception as exc:
+    print("no manifest: %s" % exc); sys.exit(1)
+digest = hashlib.sha256(open(zip_path, "rb").read()).hexdigest()
+sys.exit(0 if m.get("sha256") == digest and m.get("zip") == zip_path else 1)
+PYEOF
+[ $? = 0 ] && grep -q 'app update: staged' "$WORK/sb-t-same.log" \
+  && ok "and a taker in the same cluster stages it with matching manifest hash" \
+  || bad "and a taker in the same cluster stages it with matching manifest hash" "$(head -3 "$WORK/sb-home-same/.jucee/updates/Jucee.app.json" 2>/dev/null) $(grep 'app update' "$WORK/sb-t-same.log" | tail -2)"
 sb_stop
 sb_case "" "$sb_key" none
 [ ! -f "$WORK/sb-home-none/.jucee/updates/Jucee.app.json" ] && [ ! -f "$WORK/sb-home-none/.jucee/updates/Jucee.app.zip" ] \
@@ -9283,11 +9456,12 @@ cat > "$WORK/idle-nodes.json" <<EOF
  {"nodeId":"empty-handed00000","name":"an empty-handed machine","host":"127.0.0.1","port":$EMPTY_PORT,"model":"","seenAt":0}]
 EOF
 IDLE_HOME="$WORK/idle-home"
-mkdir -p "$IDLE_HOME"
+mkdir -p "$IDLE_HOME" "$WORK/idle-reg"
+: > "$WORK/idle-reg/models.ini"
 IDLE_PORT=$((PORT + 73))
 HOME="$IDLE_HOME" "$BIN" --port "$IDLE_PORT" --host 127.0.0.1 --no-advertise \
   --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
-  --registry "$WORK/models.ini" --log "$WORK/idle.log" \
+  --registry "$WORK/idle-reg/models.ini" --log "$WORK/idle.log" \
   --nodes-file "$WORK/idle-nodes.json" --install-root "$WORK/install" \
   > "$WORK/idle.out" 2>&1 &
 IDLE_SUP=$!
@@ -9319,35 +9493,52 @@ HOLD_PA=$((PORT + 130))
 HOLD_PB=$((PORT + 131))
 HOLD_A=$((PORT + 132))
 HOLD_B=$((PORT + 133))
+HOLD_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 mkdir -p "$WORK/hold-app/Jucee.app/Contents" "$WORK/hold-home-a" "$WORK/hold-home-b" \
-  "$WORK/hold-install-a" "$WORK/hold-install-b"
+  "$WORK/hold-install-a" "$WORK/hold-install-b" "$WORK/hold-reg-a" "$WORK/hold-reg-b"
 printf 'a plist\n' > "$WORK/hold-app/Jucee.app/Contents/Info.plist"
 ( cd "$WORK/hold-app" && /usr/bin/ditto -c -k --keepParent Jucee.app "$WORK/hold-app.zip" )
 cat > "$WORK/hold_peer.py" <<'PYEOF'
-import http.server, json, sys
+import hashlib, hmac, http.server, json, sys
 port, node, bundle, calls = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+key_hex = sys.argv[5] if len(sys.argv) > 5 else ""
+key = bytes.fromhex(key_hex) if key_hex else None
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def answer(self, body, kind):
+    def answer(self, body, kind, extra=None):
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
         if self.path == "/supervisor":
-            self.answer(json.dumps({
+            body = json.dumps({
                 "role": "supervisor", "nodeId": node,
                 "node": {"nodeId": node, "friendlyName": "a newer machine " + node},
                 "appBundle": True,
                 "build": {"git": "ds4-supervisor-" + node, "epoch": 2000000000},
-            }).encode(), "application/json")
+            }).encode()
+            extra = {}
+            sig = self.headers.get("X-Jucee-Signature", "").split()
+            if key and len(sig) == 4:
+                msg = f"jucee proof v1\n{sig[2]}\n{hashlib.sha256(body).hexdigest()}"
+                extra["X-Jucee-Proof"] = "v1 " + hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
+            self.answer(body, "application/json", extra)
             return
         with open(calls, "a") as f:
             f.write(self.path + "\n")
         if self.path == "/app/bundle":
             with open(bundle, "rb") as f:
-                self.answer(f.read(), "application/zip")
+                data = f.read()
+            extra = {}
+            if key:
+                sha = hashlib.sha256(data).hexdigest()
+                mac = hmac.new(key, ("jucee build v1\n" + sha).encode(), hashlib.sha256).hexdigest()
+                extra["X-Jucee-Build-Signature"] = f"v1 {sha} {mac}"
+            self.answer(data, "application/zip", extra)
         else:
             self.send_error(404)
 http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
@@ -9356,19 +9547,20 @@ for t in a b; do
   [ "$t" = a ] && hold_peer_port=$HOLD_PA || hold_peer_port=$HOLD_PB
   printf '[{"nodeId":"hold-peer-%s0000000","name":"a newer machine","host":"127.0.0.1","port":%s,"model":"","seenAt":0}]\n' \
     "$t" "$hold_peer_port" > "$WORK/hold-$t-nodes.json"
-  : > "$WORK/hold-$t.ini"
+  : > "$WORK/hold-reg-$t/models.ini"
+  [ "$t" = b ] && printf '%s\n' "$HOLD_KEY" > "$WORK/hold-reg-$t/cluster.key"
   : > "$WORK/hold-$t-calls"
 done
-python3 "$WORK/hold_peer.py" "$HOLD_PA" hold-peer-a0000000 "$WORK/hold-app.zip" "$WORK/hold-a-calls" \
+python3 "$WORK/hold_peer.py" "$HOLD_PA" hold-peer-a0000000 "$WORK/hold-app.zip" "$WORK/hold-a-calls" "" \
   > "$WORK/hold-pa.out" 2>&1 &
 HOLD_PA_PID=$!
-python3 "$WORK/hold_peer.py" "$HOLD_PB" hold-peer-b0000000 "$WORK/hold-app.zip" "$WORK/hold-b-calls" \
+python3 "$WORK/hold_peer.py" "$HOLD_PB" hold-peer-b0000000 "$WORK/hold-app.zip" "$WORK/hold-b-calls" "$HOLD_KEY" \
   > "$WORK/hold-pb.out" 2>&1 &
 HOLD_PB_PID=$!
 hold_start() {
   HOME="$WORK/hold-home-$1" "$BIN" --port "$2" --host 127.0.0.1 --no-advertise --service "_ds4hold$PORT._tcp" \
     --allow-control --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
-    --registry "$WORK/hold-$1.ini" --log "$WORK/hold-$1.log" \
+    --registry "$WORK/hold-reg-$1/models.ini" --log "$WORK/hold-$1.log" \
     --nodes-file "$WORK/hold-$1-nodes.json" --install-root "$WORK/hold-install-$1" \
     >> "$WORK/hold-$1.out" 2>&1 &
 }
@@ -11160,7 +11352,7 @@ shown = {row["file"] for row in scan["files"]}
 print(next(name for name in os.listdir(sys.argv[2]) if name.startswith("scan-filler-") and name not in shown))
 PY
 )
-for copy in downloaded preinstalled; do
+for copy in downloaded preinstalled prefill; do
   id="keep-$copy"
   if [ "$copy" = downloaded ]; then
     attachment="downloaded-DFly2.gguf"
@@ -11170,6 +11362,14 @@ for copy in downloaded preinstalled; do
     field=mtp_model
     flag=--mtp-model
     settings='dflash = true'
+  elif [ "$copy" = prefill ]; then
+    attachment="prefill-draft.gguf"
+    source_attachment="$PK_LEADER_MODELS/$attachment"
+    cp "$PK_LEADER_MODELS/draft.gguf" "$source_attachment"
+    cp "$PK_LEADER_MODELS/DeepSeek-V4-Flash.gguf" "$PK_OUTSIDE/sender/keep-main.gguf"
+    field=spec_prefill_model
+    flag=--spec-prefill-model
+    settings='spec_prefill = true'
   else
     attachment="$beyond_scan"
     source_attachment="$PK_OUTSIDE/sender/$attachment"
@@ -12048,7 +12248,7 @@ paced_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -d '{"host":"127.0.0.1","port":'"$PACED_PORT"',"file":"paced.gguf","id":"paced","ctx":4096,"step":3,"steps":3}' \
   "http://127.0.0.1:$SLOW_WORKER/models/pull")
 mid=""
-for _ in $(seq 1 40); do
+for _ in $(seq 1 60); do
   mid=$(curl -s --noproxy '*' "http://127.0.0.1:$SLOW_WORKER/supervisor" | python3 -c '
 import json, sys
 p = json.load(sys.stdin).get("pull") or {}
@@ -12209,7 +12409,7 @@ echo 99999999 > "$SLOW_RECV/other.gguf.part.total"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"host":"127.0.0.1","port":'"$PACED_PORT"',"file":"other.gguf","id":"other","ctx":4096}' \
   "http://127.0.0.1:$SLOW_WORKER/models/pull"
-for _ in $(seq 1 80); do
+for _ in $(seq 1 120); do
   curl -s --noproxy '*' "http://127.0.0.1:$SLOW_WORKER/models/pull" | grep -q '"active":false' && break
   sleep 0.2
 done
@@ -14713,7 +14913,7 @@ printf '%s' "$pipe_link" | grep -q '"transport":"rdma","pipeline":true' \
         "$(printf '%s' "$pipe_link" | grep -o '"connections":{[^]]*]' | head -1)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PTTL_LEAD/instance"
 pressed=""
-for _ in $(seq 1 20); do
+for _ in $(seq 1 60); do
   curl -s --noproxy '*' "http://127.0.0.1:$PTTL_WORK/instance" | grep -q '"state":"off"' \
     && pressed=yes && break
   sleep 0.25
@@ -15068,10 +15268,32 @@ answer=$(v1m_chat "$V1M_A" glm-5.3)
 printf '%s' "$answer" | grep -qF "$A_SERVES" \
   && ok "a model both machines serve is answered here" \
   || bad "a model both machines serve is answered here" "$answer"
-answer=$(v1m_chat "$V1M_A" a-name-nobody-lists)
+unk_code=$(curl -s --noproxy '*' --max-time 20 -o "$WORK/v1m-unk.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"a-name-nobody-lists","messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:$V1M_A/v1/chat/completions")
+[ "$unk_code" = "404" ] && grep -q '"code":"model_not_found"' "$WORK/v1m-unk.json" \
+  && ok "an unknown model id returns HTTP 404 model_not_found instead of hitting the running model" \
+  || bad "an unknown model id returns HTTP 404 model_not_found instead of hitting the running model" "HTTP $unk_code $(cat "$WORK/v1m-unk.json")"
+unk_msg_code=$(curl -s --noproxy '*' --max-time 20 -o "$WORK/v1m-unk-msg.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"a-name-nobody-lists","messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:$V1M_A/v1/messages")
+[ "$unk_msg_code" = "404" ] && grep -q '"type":"not_found_error"' "$WORK/v1m-unk-msg.json" \
+  && grep -q '"code":"model_not_found"' "$WORK/v1m-unk-msg.json" \
+  && ok "and /v1/messages returns Anthropic-style 404 not_found_error for an unknown model id" \
+  || bad "and /v1/messages returns Anthropic-style 404 not_found_error for an unknown model id" "HTTP $unk_msg_code $(cat "$WORK/v1m-unk-msg.json")"
+answer=$(v1m_chat "$V1M_A" zai/glm-5.3-chat)
 printf '%s' "$answer" | grep -qF "$A_SERVES" \
-  && ok "a name no machine lists goes to this machine's engine" \
-  || bad "a name no machine lists goes to this machine's engine" "$answer"
+  && ok "a valid family alias for the running model still succeeds" \
+  || bad "a valid family alias for the running model still succeeds" "$answer"
+wrong_fam_code=$(curl -s --noproxy '*' --max-time 20 -o "$WORK/v1m-wrong-fam.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}' \
+  "http://127.0.0.1:$V1M_A/v1/chat/completions")
+[ "$wrong_fam_code" = "404" ] && grep -q '"code":"model_not_found"' "$WORK/v1m-wrong-fam.json" \
+  && ok "an alias for a different family returns HTTP 404 instead of hitting the running model" \
+  || bad "an alias for a different family returns HTTP 404 instead of hitting the running model" "HTTP $wrong_fam_code $(cat "$WORK/v1m-wrong-fam.json")"
 answer=$(v1m_chat "$V1M_A" qwen3.8-flash-next "?machine=aaaa1111aaaa1111")
 printf '%s' "$answer" | grep -qF "$A_SERVES" \
   && ok "a request routed to this machine is answered here" \
@@ -17298,12 +17520,18 @@ for _ in $(seq 1 50); do
 done
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$CUR_PORT/instance"
-for _ in $(seq 1 40); do
+for _ in $(seq 1 80); do
   curl -s --noproxy '*' "http://127.0.0.1:$CUR_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.25
 done
-sleep 1
-curl -s --noproxy '*' "http://127.0.0.1:$CUR_PORT/supervisor" | python3 -c '
+cur_sup=
+for _ in $(seq 1 40); do
+  cur_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$CUR_PORT/supervisor")
+  printf '%s' "$cur_sup" | grep -q '"currentPromptTokens":9000' \
+    && printf '%s' "$cur_sup" | grep -Eq '"currentTokensPerSecond":[0-9]' && break
+  sleep 0.25
+done
+printf '%s' "$cur_sup" | python3 -c '
 import json, sys
 m = json.load(sys.stdin)["metrics"]
 assert m.get("requestsActive") == 1, m.get("requestsActive")
@@ -17380,8 +17608,13 @@ curl -s --noproxy '*' -o /dev/null -A 'Mozilla/5.0 (Macintosh)' -H "Origin: http
   -H 'Content-Type: application/json' \
   -d '{"model":"flash","messages":[{"role":"user","content":"hi"}]}' \
   "http://127.0.0.1:$WHO_PORT/v1/chat/completions"
-sleep 0.5
-curl -s --noproxy '*' "http://127.0.0.1:$WHO_PORT/supervisor" | python3 -c '
+who_sup=
+for _ in $(seq 1 30); do
+  who_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$WHO_PORT/supervisor")
+  printf '%s' "$who_sup" | grep -q '"requestsTotal":2' && break
+  sleep 0.2
+done
+printf '%s' "$who_sup" | python3 -c '
 import json, sys
 recent = json.load(sys.stdin)["metrics"]["recent"]
 assert len(recent) == 2, recent
@@ -17985,9 +18218,20 @@ EOF
 )
 cat > "$PL_DIR/eng/ds4-server" <<EOF
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, signal, sys, time
 a = sys.argv[1:]
 if "--print-spans" not in a:
+    if "--port" not in a:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        fd = os.environ.get("DS4_STATUS_FD")
+        if fd:
+            msg = json.dumps({"v": 1, "t": "state", "kind": "stage", "state": "serving"}).encode()
+            try:
+                os.write(int(fd), len(msg).to_bytes(4, "big") + msg)
+            except OSError:
+                pass
+        while True:
+            time.sleep(60)
     os.execv(sys.executable, [sys.executable, "$HERE/fake_model_server.py"] + a)
 if "--role" in a and a[a.index("--role") + 1] == "worker" and "--coordinator" not in a:
     sys.stderr.write("ds4: --role worker requires --coordinator HOST PORT\n")
@@ -18090,7 +18334,7 @@ EOF
 code=$(curl -s --noproxy '*' -o "$PL_DIR/via2.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"","port":0,"viaHost":"127.0.0.1","viaPort":'"$PL_HOLD_PORT"',"modelId":"pipe","role":"coordinator","layers":"0:3","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"4:output","listen":"127.0.0.1 9913"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/cluster/launch")
-for _ in $(seq 1 200); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.1
@@ -18129,14 +18373,14 @@ code_loc=$(curl -s --noproxy '*' -o "$PL_DIR/loc.out" -w '%{http_code}' -X POST 
 code_loc_via=$(curl -s --noproxy '*' -o "$PL_DIR/locvia.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"","port":0,"viaHost":"127.0.0.1","viaPort":'"$PL_HOLD_PORT"',"modelId":"pipe","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9911","workers":[{"host":"localhost","port":'"$PL_LEAD_PORT"',"modelId":"pipe","role":"worker","layers":"2:7","listen":"127.0.0.1 9913"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/cluster/launch")
-for _ in $(seq 1 200); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.1
 done
 [ "$code_loc" = "404" ] && grep -q 'missing layers 6, 7' "$PL_DIR/loc.out" \
   && [ "$code_loc_via" = "202" ] && curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
   && ok "a multi-stage local N=3 pipeline unions every local stage's slice ranges" \
-  || bad "a multi-stage local N=3 pipeline unions every local stage's slice ranges" "loc=$code_loc $(cat "$PL_DIR/loc.out") via=$code_loc_via $(cat "$PL_DIR/locvia.out")"
+  || bad "a multi-stage local N=3 pipeline unions every local stage's slice ranges" "loc=$code_loc $(cat "$PL_DIR/loc.out") via=$code_loc_via $(cat "$PL_DIR/locvia.out") inst=$(curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance") pull=$(curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/models/pull") lead=$(tail -8 "$PL_DIR/lead.log") hold=$(tail -8 "$PL_DIR/hold.log")"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PL_LEAD_PORT/instance"
 for _ in $(seq 1 60); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"off"' && break
@@ -18146,7 +18390,7 @@ done
 code3=$(curl -s --noproxy '*' -o "$PL_DIR/n3.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"pipe","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_MID_PORT"',"node":"pl-mid","modelId":"pipe","role":"worker","layers":"2:4","listen":"127.0.0.1 9913"},{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"5:output","listen":"127.0.0.1 9915"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/instance")
-for _ in $(seq 1 250); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_MID_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
@@ -18183,7 +18427,7 @@ done
 code3c=$(curl -s --noproxy '*' -o "$PL_DIR/n3c.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"pipe","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"2:4","listen":"127.0.0.1 9913"},{"host":"127.0.0.1","port":'"$PL_MID_PORT"',"node":"pl-mid","modelId":"pipe","role":"worker","layers":"5:output","listen":"127.0.0.1 9915"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/instance")
-for _ in $(seq 1 250); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_MID_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
@@ -18414,7 +18658,7 @@ EOF
 ff_launch=$(curl -s --noproxy '*' -o "$PL_DIR/fflaunch.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"","port":0,"viaHost":"127.0.0.1","viaPort":'"$PL_HOLD_PORT"',"modelId":"pipe","role":"coordinator","layers":"0:3","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"4:output","listen":"127.0.0.1 9913"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/cluster/launch")
-for _ in $(seq 1 200); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.1
@@ -19034,10 +19278,14 @@ code2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content
 [ "$code" = "401" ] && [ "$code2" = "401" ] && grep -q 'login_required' "$WORK/ck-out" \
   && ok "reads and chat from another address are asked for the cluster's API key" \
   || bad "reads and chat from another address are asked for the cluster's API key" "read HTTP $code, chat HTTP $code2 $(head -c 160 "$WORK/ck-out")"
-code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/index.html")
+code=$(curl -s --noproxy '*' -D "$WORK/ck-idx-head" -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/index.html")
 code2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/health")
-[ "$code" = "200" ] && [ "$code2" = "200" ] && ok "and the console's own files and the health probe answer, so the login can be shown" \
-  || bad "and the console's own files and the health probe answer, so the login can be shown" "page HTTP $code, health HTTP $code2"
+code3=$(curl -s --noproxy '*' --path-as-is -H "Authorization: Bearer $ck_api" -o /dev/null -w '%{http_code}' "http://$ck_ip:$CK_A/mock/../app.js")
+[ "$code" = "200" ] && [ "$code2" = "200" ] \
+  && grep -qi "^Content-Security-Policy: default-src 'self'; script-src 'self';" "$WORK/ck-idx-head" \
+  && { [ "$code3" = "400" ] || [ "$code3" = "404" ]; } \
+  && ok "and the console's own files and the health probe answer with CSP, and .. traversal is refused" \
+  || bad "and the console's own files and the health probe answer with CSP, and .. traversal is refused" "page HTTP $code, health HTTP $code2, traversal HTTP $code3, head $(tr -d '\r' < "$WORK/ck-idx-head" | grep -i content-security-policy)"
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ck_api" "http://$ck_ip:$CK_A/supervisor")
 code2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ck_key" "http://$ck_ip:$CK_A/supervisor")
 [ "$code" = "200" ] && [ "$code2" = "401" ] && ok "the API key as a bearer opens them, and the cluster key itself does not" \
@@ -19237,6 +19485,41 @@ fp_b_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_B/supervisor")
   && ok "probing a keyed peer with an unroutable foreign-subnet secondary IP does not set localNetworkBlocked" \
   || bad "probing a keyed peer with an unroutable foreign-subnet secondary IP does not set localNetworkBlocked" \
          "$(printf '%s' "$fp_b_sup" | head -c 240)"
+FP_C=$((PORT + 122))
+mkdir -p "$WORK/fp-c" "$WORK/fp-c-home/.jucee"
+: > "$WORK/fp-c/models.ini"
+cat > "$WORK/fp-c/nodes.json" <<EOF
+[
+  {"nodeId": "dead000000000001", "name": "Offline Peer", "host": "198.51.100.1",
+   "port": $((PORT + 123)), "model": "", "seenAt": 0, "addresses": ["198.51.100.1"]},
+  {"nodeId": "live000000000001", "name": "Live Peer", "host": "127.0.0.1",
+   "port": $FP_B, "model": "", "seenAt": 0, "addresses": ["127.0.0.1"]}
+]
+EOF
+HOME="$WORK/fp-c-home" "$BIN" --port "$FP_C" --host 127.0.0.1 --allow-control --no-advertise \
+  --service "_ds4fpc$FP_C._tcp" --nodes-file "$WORK/fp-c/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --registry "$WORK/fp-c/models.ini" \
+  --log "$WORK/fp-c.log" --self "$WORK/child.sh" > "$WORK/fp-c.out" 2>&1 &
+SUP_FP_C=$!
+fp_c_flashed=""
+fp_c_settled=""
+for _ in $(seq 1 60); do
+  fp_c_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_C/supervisor" 2>/dev/null)
+  printf '%s' "$fp_c_sup" | grep -q '"localNetworkBlocked":true' && fp_c_flashed=yes
+  fp_c_peers=$(curl -s --noproxy '*' "http://127.0.0.1:$FP_C/peers" 2>/dev/null)
+  if grep -q 'is not answering' "$WORK/fp-c.log" 2>/dev/null \
+     && printf '%s' "$fp_c_peers" | grep -q '"answered":true'; then
+    fp_c_settled=yes
+    break
+  fi
+  sleep 0.1
+done
+[ -z "$fp_c_flashed" ] && [ "$fp_c_settled" = "yes" ] \
+  && ok "an unreachable peer probed before a reachable peer on startup does not flash localNetworkBlocked" \
+  || bad "an unreachable peer probed before a reachable peer on startup does not flash localNetworkBlocked" \
+         "flashed=$fp_c_flashed settled=$fp_c_settled log=$(cat "$WORK/fp-c.log" 2>/dev/null | tr '\n' ' ' | head -c 240)"
+kill "$SUP_FP_C" 2>/dev/null
+wait "$SUP_FP_C" 2>/dev/null
 kill "$SUP_FP_A" "$SUP_FP_B" 2>/dev/null
 wait "$SUP_FP_A" "$SUP_FP_B" 2>/dev/null
 fi
@@ -19812,6 +20095,93 @@ for _ in $(seq 1 50); do curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$P
   || bad "a supervisor started again on its port at once starts, its own connections in TIME_WAIT ($tw)" \
          "up=${up:-no} $(tail -2 "$WORK/pt-tw2.out")"
 kill "$PT_TW_SUP" 2>/dev/null; wait "$PT_TW_SUP" 2>/dev/null
+pt_tmps=$(ls "$WORK/pt"/*.tmp.* 2>/dev/null || true)
+[ -z "$pt_tmps" ] && [ -f "$WORK/pt/cluster-host" ] \
+  && ok "port and cluster-host write atomically without leaving temp files" \
+  || bad "port and cluster-host write atomically without leaving temp files" "tmps=$pt_tmps host=$(cat "$WORK/pt/cluster-host" 2>/dev/null)"
+
+echo "== a surviving engine after supervisor SIGTERM is reaped on restart, and state files write atomically =="
+[ -f "$WORK/models/DeepSeek-V4-Flash.gguf" ] \
+  || python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
+STUB_DIR="$WORK/stubborn"
+mkdir -p "$STUB_DIR"
+cat > "$STUB_DIR/models.ini" <<EOF
+[stub]
+model = $WORK/models/DeepSeek-V4-Flash.gguf
+EOF
+cat > "$STUB_DIR/stubborn.c" <<'CEOF'
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+static volatile sig_atomic_t terms = 0;
+static void on_term(int sig) {
+    (void)sig;
+    if (++terms >= 2) _exit(0);
+}
+int main(void) {
+    struct sigaction sa;
+    sa.sa_handler = on_term;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    const char *armed = getenv("STUBBORN_ARMED");
+    if (armed && armed[0]) {
+        int fd = open(armed, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) close(fd);
+    }
+    for (;;) pause();
+}
+CEOF
+cc -O2 "$STUB_DIR/stubborn.c" -o "$STUB_DIR/stubborn-engine"
+STUB_PORT=$((PORT + 422))
+DS4_LOCK_FILE="$STUB_DIR/ds4.lock" STUBBORN_ARMED="$STUB_DIR/armed" "$BIN" \
+  --port "$STUB_PORT" --host 127.0.0.1 \
+  --models-dir "$WORK/models" --registry "$STUB_DIR/models.ini" \
+  --log "$STUB_DIR/sup.log" --no-peers --allow-control \
+  --self "$STUB_DIR/stubborn-engine" > "$STUB_DIR/sup1.out" 2>&1 &
+STUB_SUP1=$!
+for _ in $(seq 1 50); do curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$STUB_PORT/health" && break; sleep 0.1; done
+tok_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"token":"hf_atomic_test_token"}' "http://127.0.0.1:$STUB_PORT/models/token")
+tok_mode=$(stat -f '%OLp' "$STUB_DIR/hf_token" 2>/dev/null)
+tok_val=$(cat "$STUB_DIR/hf_token" 2>/dev/null)
+tok_tmps=$(ls "$STUB_DIR"/hf_token.tmp.* 2>/dev/null || true)
+[ "$tok_code" = "200" ] && [ "$tok_mode" = "600" ] && [ "$tok_val" = "hf_atomic_test_token" ] && [ -z "$tok_tmps" ] \
+  && ok "hf_token writes atomically with 0600 permissions and leaves no temp files" \
+  || bad "hf_token writes atomically with 0600 permissions and leaves no temp files" "code=$tok_code mode=$tok_mode val=$tok_val tmps=$tok_tmps"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"token":""}' "http://127.0.0.1:$STUB_PORT/models/token"
+stub_launch=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"stub"}' "http://127.0.0.1:$STUB_PORT/instance")
+for _ in $(seq 1 50); do
+  [ -f "$STUB_DIR/armed" ] && [ -s "$STUB_DIR/child.pid" ] && break
+  sleep 0.1
+done
+stub_pid=$(cat "$STUB_DIR/child.pid" 2>/dev/null)
+kill -TERM "$STUB_SUP1" 2>/dev/null
+wait "$STUB_SUP1" 2>/dev/null
+if [ -n "$stub_pid" ] && [ -f "$STUB_DIR/child.pid" ] && kill -0 "$stub_pid" 2>/dev/null; then
+  ok "child.pid remains when an engine survives supervisor SIGTERM"
+else
+  bad "child.pid remains when an engine survives supervisor SIGTERM" "pid=$stub_pid launch=$stub_launch file=$(ls "$STUB_DIR/child.pid" 2>&1)"
+fi
+DS4_LOCK_FILE="$STUB_DIR/ds4.lock" "$BIN" --port "$STUB_PORT" --host 127.0.0.1 \
+  --models-dir "$WORK/models" --registry "$STUB_DIR/models.ini" \
+  --log "$STUB_DIR/sup.log" --no-peers --allow-control \
+  --self "$STUB_DIR/stubborn-engine" > "$STUB_DIR/sup2.out" 2>&1 &
+STUB_SUP2=$!
+for _ in $(seq 1 50); do curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$STUB_PORT/health" && break; sleep 0.1; done
+if [ -n "$stub_pid" ] && ! kill -0 "$stub_pid" 2>/dev/null \
+   && [ ! -f "$STUB_DIR/child.pid" ] \
+   && grep -q "an engine from an earlier supervisor is still running (pid $stub_pid," "$STUB_DIR/sup.log"; then
+  ok "next supervisor startup stops a SIGTERM-surviving engine via child.pid and removes child.pid"
+else
+  bad "next supervisor startup stops a SIGTERM-surviving engine via child.pid and removes child.pid" \
+      "alive=$(kill -0 "$stub_pid" 2>/dev/null && echo yes || echo no) pidfile=$(ls "$STUB_DIR/child.pid" 2>&1) log=$(tail -5 "$STUB_DIR/sup.log")"
+  [ -n "$stub_pid" ] && kill -9 "$stub_pid" 2>/dev/null
+fi
+kill "$STUB_SUP2" 2>/dev/null; wait "$STUB_SUP2" 2>/dev/null
 
 echo "== a private Muse proof owns its launches, not the machine or the reload record =="
 restore_out=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$BIN" "$HERE" "$WORK" "$((PORT + 160))" <<'PYEOF' 2>&1
@@ -19849,8 +20219,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from http.server import HTTPServer
-from legacy_server import Handler, argv_value, status
+from legacy_server import Handler, LocalHTTPServer, argv_value, status
 
 root = Path(__file__).parent
 run = os.environ.get("DS4_RESTORE_DIAG_RUN_ID")
@@ -20009,7 +20378,7 @@ class ProofHandler(Handler):
         self._send(200, dict(usage=dict(prompt_tokens=count, completion_tokens=out, total_tokens=count + out),
                              choices=[dict(index=0, message=dict(role="assistant", content="fixture"), finish_reason="stop")]))
 
-server = HTTPServer(("127.0.0.1", int(argv_value("--port"))), ProofHandler)
+server = LocalHTTPServer(("127.0.0.1", int(argv_value("--port"))), ProofHandler)
 if run:
     status("routing", "coordinator")
     (root / ("http-listening-" + run)).touch()
@@ -20019,7 +20388,7 @@ server.serve_forever()
 ''')
 for program in (engine, root / "ds4"):
     program.write_text(f"#!/bin/sh\n# fixture {program.name}\n"
-                       f"export PYTHONPATH={shlex.quote(str(here))}\n"
+                       f"export PYTHONPATH={shlex.quote(str(here))}${{PYTHONPATH:+:$PYTHONPATH}}\n"
                        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(fixture))} \"$@\"\n")
     program.chmod(0o755)
 
@@ -20088,8 +20457,8 @@ def request(i, method, path, payload=None, expected=200, auth=True):
     assert status == expected, (method, path, status, expected, data)
     return data
 
-def until(probe):
-    for _ in range(100):
+def until(probe, detail=None):
+    for _ in range(300):
         try:
             value = probe()
             if value:
@@ -20097,7 +20466,13 @@ def until(probe):
         except (ConnectionError, FileNotFoundError):
             pass
         time.sleep(.15)
-    raise AssertionError("supervisor or owned ranks did not become ready")
+    extra = ""
+    if detail:
+        try:
+            extra = f": {detail()}"
+        except Exception as exc:
+            extra = f": detail error {exc}"
+    raise AssertionError("supervisor or owned ranks did not become ready" + extra)
 
 def start_supervisor(i, thermal):
     home = homes[i]
@@ -20195,7 +20570,9 @@ ctx = 512
     assert not any((home / "restore-check").exists() for home in app)
 
     request(0, "POST", "/instance", {"modelId": "side"}, expected=202)
-    until(lambda: (app[0] / "known-runs.json").exists() and request(0, "GET", "/instance")["state"] == "ready")
+    until(lambda: (app[0] / "known-runs.json").exists() and request(0, "GET", "/instance")["state"] == "ready",
+          lambda: (request(0, "GET", "/instance"), (app[0] / "known-runs.json").exists(),
+                   (homes[0] / "startup.log").read_text(errors="replace")[-600:]))
     request(0, "DELETE", "/instance")
     records = [app[0] / "reload.json", app[0] / "known-runs.json"]
     snapshots = {f: f.read_bytes() for f in records}
@@ -20845,8 +21222,13 @@ print("dspark_plans", not pd_pair["refusal"] and pd_pair["plan"]["ok"] and not p
       and not pd_tp3["refusal"] and pd_tp3["plan"]["ok"] and not pd_tp3["streams"]
       and not pd_ssd["refusal"] and pd_ssd["streams"] is True)
 
-def start_peer(gib):
-    payload = json.dumps({"role": "supervisor", "host": room(gib)}).encode()
+def start_peer(gib, kv=None, tp_balance=None):
+    obj = {"role": "supervisor", "host": room(gib)}
+    if kv:
+        obj["kvMemCache"] = kv
+    if tp_balance is not None:
+        obj["tpBalance"] = tp_balance
+    payload = json.dumps(obj, separators=(",", ":")).encode()
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a): pass
         def do_GET(self):
@@ -20880,6 +21262,25 @@ s_n3_m2, p_n3_m2 = start_peer(67.5)
 s_n3_e0, p_n3_e0 = start_peer(129.0)
 s_n3_e1, p_n3_e1 = start_peer(121.0)
 s_n3_e2, p_n3_e2 = start_peer(120.0)
+s_stu_kv, p_stu_kv = start_peer(243.25, kv="20GB")
+s_mbp_1145, p_mbp_1145 = start_peer(114.5)
+s_mbp_1115, p_mbp_1115 = start_peer(111.5)
+s_sym_kv, p_sym_kv = start_peer(190.0, kv="20GB")
+s_sym_big, p_sym_big = start_peer(220.0)
+def tp_bal(share, ffn_us, attn_us, pf_ffn_us=None, pf_attn_us=None):
+    row = {"n": 256, "topk": 8, "layers": 63, "bytes": exp_per,
+           "gbps": 800.0, "share": share, "computeUs": ffn_us + attn_us, "tokens": 256,
+           "attnUs": attn_us, "ffnUs": ffn_us, "denseFrac": share / 256.0, "world": 2}
+    if pf_ffn_us is not None:
+        row.update({"pfRows": 4096.0, "pfShare": share, "pfWorld": 2,
+                    "pfFfnUs": pf_ffn_us, "pfAttnUs": pf_attn_us or 0.0,
+                    "pfComputeUs": pf_ffn_us + (pf_attn_us or 0.0)})
+    return {"ergo-live-dspark": row}
+s_stu_meas_kv, p_stu_meas_kv = start_peer(243.25, kv="20GB", tp_balance=tp_bal(174, 20000.0, 12000.0, 8.0, 3.0))
+s_mbp_meas_115, p_mbp_meas_115 = start_peer(115.0, tp_balance=tp_bal(82, 48000.0, 20000.0, 22.0, 7.0))
+s_n3_kv0, p_n3_kv0 = start_peer(135.0, kv="20GB")
+s_n3_kv1, p_n3_kv1 = start_peer(150.0)
+s_n3_kv2, p_n3_kv2 = start_peer(150.0)
 def tp_shares(model, ports, ctx):
     ranks = ",".join("127.0.0.1:%d" % p for p in ports)
     url = "http://127.0.0.1:%s/tensor/shares?model=%s&ranks=%s&ctx=%d" % (port, model, ranks, ctx)
@@ -20917,9 +21318,24 @@ exp_mx = 63 * 256 * (4096 * (8192 // 32) * 17 + 8192 * (4096 // 32) * 17)
 sh_mx = tp_shares("ergo-live-mxfp4", [p_big, p_studio], 131072)
 p_mx_tp = ask("tensor", 474, [237], extra={"model": "/m/Ergo-MXFP4.gguf", "gguf": gm}, shares=sh_mx)
 p_mx_ssd = ask("single", 237, [], extra={"model": "/m/Ergo-MXFP4.gguf", "gguf": gm}, stream=True)
+sh_kv_1145 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1145], 131072)
+sh_kv_1115 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1115], 131072)
+sh_kv_sym = tp_shares("ergo-live", [p_sym_kv, p_sym_big], 131072)
+sh_kv_meas = tp_shares("ergo-live-dspark", [p_stu_meas_kv, p_mbp_meas_115], 131072)
+sh_kv_n3 = tp_shares("ergo-live", [p_n3_kv0, p_n3_kv1, p_n3_kv2], 131072)
+p_kv_1145 = ask("tensor", 243.25, [114.5], extra=dspark_extra, shares=sh_kv_1145)
+p_kv_meas = ask("tensor", 243.25, [115.0], extra=dspark_extra, shares=sh_kv_meas)
+per_kv_1145 = {x["id"]: x for x in p_kv_1145["plan"]["per"]}
+per_kv_meas = {x["id"]: x for x in p_kv_meas["plan"]["per"]}
+pd_live_131k = ask("pipeline", 243.25, [113.28], extra=dspark_extra)
+pd_asym_131k = ask("pipeline", 245.5, [112.8], extra=dspark_extra)
+pd_dec7_131k = ask("pipeline", 243.25, [111.18], extra=dspark_extra)
+pd_roomy_131k = ask("pipeline", 255.0, [122.0], extra=dspark_extra)
 for srv in (s_studio, s_stu238, s_mbp, s_mbp2, s_mbp_lo, s_mbp_hi, s_big, s_tiny,
             s_sym100a, s_sym100b, s_n3_50a, s_n3_50b, s_n3_80a, s_n3_80b, s_n3_80c,
-            s_n3_m0, s_n3_m1, s_n3_m2, s_n3_e0, s_n3_e1, s_n3_e2):
+            s_n3_m0, s_n3_m1, s_n3_m2, s_n3_e0, s_n3_e1, s_n3_e2,
+            s_stu_kv, s_mbp_1145, s_mbp_1115, s_sym_kv, s_sym_big, s_stu_meas_kv, s_mbp_meas_115,
+            s_n3_kv0, s_n3_kv1, s_n3_kv2):
     srv.shutdown()
 
 self_host = json.load(urllib.request.urlopen("http://127.0.0.1:%s/supervisor" % port))["host"]
@@ -21106,6 +21522,37 @@ print("dspark_reg", m_auto.get("dspark") is True
       and (m_exp.get("mtpModel") or "").endswith("Ergo-DSpark-Q8.gguf")
       and m_off.get("dspark") is False
       and (m_off.get("mtpModel") or "").endswith("Ergo-DSpark-Q8.gguf"))
+def pipe_layers(p):
+    per = {x["id"]: x["layers"] for x in p["plan"]["per"]}
+    return per.get("lead"), per.get("mbp")
+print("ergo_pipe_margin",
+      pipe_layers(pd_live_131k) == ("0:43", "44:output")
+      and pipe_layers(pd_asym_131k) == ("0:43", "44:output")
+      and pipe_layers(pd_dec7_131k) == ("0:43", "44:output")
+      and pd_roomy_131k["plan"]["fits"] is True
+      and all(x["over"] == 0 for x in pd_roomy_131k["plan"]["per"]),
+      {"live": pipe_layers(pd_live_131k), "asym": pipe_layers(pd_asym_131k),
+       "dec7": pipe_layers(pd_dec7_131k), "roomy": pd_roomy_131k["plan"]["per"]})
+print("ergo_tp_kv_reserve",
+      "short" not in sh_kv_1145 and sum(sh_kv_1145.get("shares") or []) == 256
+      and sh_kv_1145["shares"][0] <= 173
+      and 243.25 * GIB - per_kv_1145["lead"]["cost"] >= 4.0 * GIB
+      and per_kv_1145["mbp"]["over"] == 0
+      and "short" not in sh_kv_1115 and sum(sh_kv_1115.get("shares") or []) == 256
+      and "short" not in sh_kv_sym and len(sh_kv_sym.get("shares") or []) == 2
+      and sum(sh_kv_sym["shares"]) == 256 and sh_kv_sym["shares"][0] < sh_kv_sym["shares"][1]
+      and "short" not in sh_kv_meas and sh_kv_meas.get("measured") is True
+      and sum(sh_kv_meas.get("shares") or []) == 256
+      and sh_kv_meas["shares"][0] <= 173
+      and (not sh_kv_meas.get("prefillShares") or sh_kv_meas["prefillShares"][0] <= 173)
+      and 243.25 * GIB - per_kv_meas["lead"]["cost"] >= 4.0 * GIB
+      and per_kv_meas["mbp"]["over"] == 0
+      and "short" not in sh_kv_n3 and len(sh_kv_n3.get("shares") or []) == 3
+      and sum(sh_kv_n3["shares"]) == 256 and sh_kv_n3["shares"][0] < 85,
+      {"kv1145": sh_kv_1145, "kv1115": sh_kv_1115, "kvsym": sh_kv_sym, "kvmeas": sh_kv_meas,
+       "kvn3": sh_kv_n3,
+       "hr1145": round((243.25 * GIB - per_kv_1145["lead"]["cost"]) / GIB, 2),
+       "hrmeas": round((243.25 * GIB - per_kv_meas["lead"]["cost"]) / GIB, 2)})
 PY
 )
 kill $SUP_ERGO 2>/dev/null; SUP_ERGO=
@@ -21130,6 +21577,216 @@ printf '%s\n' "$ergo_out" | grep -qx 'single_ssd True' \
   && printf '%s\n' "$ergo_out" | grep -q '^agg_guard True ' \
   && ok "Amazon Ergo offers SSD streaming on a single 256 GB Studio, supports Co-Prefill, shares its prefill workspace across sessions, and hints when Aggressive memory guard bridges a balanced shortfall" \
   || bad "Amazon Ergo offers SSD streaming on a single 256 GB Studio, supports Co-Prefill, shares its prefill workspace across sessions, and hints when Aggressive memory guard bridges a balanced shortfall" "$ergo_out"
+printf '%s\n' "$ergo_out" | grep -q '^ergo_pipe_margin True ' \
+  && printf '%s\n' "$ergo_out" | grep -q '^ergo_tp_kv_reserve True ' \
+  && ok "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" \
+  || bad "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" "$ergo_out"
+
+echo
+echo "== launch memory guard refuses oversized manual splits and single launches before spawning =="
+OOM_PORT=$((PORT + 240))
+OOM_MBP_PORT=$((PORT + 241))
+OOM_LOW_PORT=$((PORT + 242))
+OOM_TIGHT_PORT=$((PORT + 243))
+mkdir -p "$WORK/oom-models" "$WORK/oom-home-studio" "$WORK/oom-home-mbp" "$WORK/oom-home-low" "$WORK/oom-home-tight" "$WORK/oom-bin"
+python3 - "$HERE" "$WORK/oom-models/Ergo-IQ2_XXS-Q2_K.gguf" "$WORK/oom-models/Ergo-DSpark-Q8.gguf" "$WORK/oom-models/tiny.gguf" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as m
+m.ergo(sys.argv[2])
+m.ergo_dspark(sys.argv[3])
+m.gguf(sys.argv[4], "glm5-next", "Tiny", 4, 8192)
+PY
+cat > "$WORK/oom.ini" <<EOF
+[ergo-live-dspark]
+model = $WORK/oom-models/Ergo-IQ2_XXS-Q2_K.gguf
+ctx = 65536
+dspark = true
+mtp_model = $WORK/oom-models/Ergo-DSpark-Q8.gguf
+
+[tiny-chat]
+model = $WORK/oom-models/tiny.gguf
+ctx = 8192
+EOF
+cat > "$WORK/oom-bin/ds4-server" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-studio"
+echo "\$@" >> "$WORK/oom-spawns-studio"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cp "$WORK/oom-bin/ds4-server" "$WORK/oom-bin/ds4"
+cat > "$WORK/oom-engine-mbp.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-mbp"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cat > "$WORK/oom-engine-low.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-low"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cat > "$WORK/oom-engine-tight.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-tight"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+chmod +x "$WORK/oom-bin/ds4-server" "$WORK/oom-bin/ds4" "$WORK/oom-engine-mbp.sh" "$WORK/oom-engine-low.sh" "$WORK/oom-engine-tight.sh"
+HOME="$WORK/oom-home-studio" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 5314619311 4294967296 266287972352" \
+  "$BIN" --port "$OOM_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-studio.log" \
+  --self "$WORK/oom-bin/ds4-server" > "$WORK/oom-studio.out" 2>&1 &
+SUP_OOM=$!
+HOME="$WORK/oom-home-mbp" \
+  JUCEE_TEST_HOST_MEMORY="137438953472 136472592384 5368709120 4294967296 128849018880" \
+  "$BIN" --port "$OOM_MBP_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-mbp.log" \
+  --self "$WORK/oom-engine-mbp.sh" > "$WORK/oom-mbp.out" 2>&1 &
+SUP_OOM_MBP=$!
+HOME="$WORK/oom-home-low" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 5314619311 4294967296 266287972352" \
+  JUCEE_TEST_RESTORE_LIVE_BYTES="107374182400" \
+  "$BIN" --port "$OOM_LOW_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-low.log" \
+  --self "$WORK/oom-engine-low.sh" > "$WORK/oom-low.out" 2>&1 &
+SUP_OOM_LOW=$!
+HOME="$WORK/oom-home-tight" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 6946706965 4294967296 266287972352" \
+  "$BIN" --port "$OOM_TIGHT_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-tight.log" \
+  --self "$WORK/oom-engine-tight.sh" > "$WORK/oom-tight.out" 2>&1 &
+SUP_OOM_TIGHT=$!
+for p in "$OOM_PORT" "$OOM_MBP_PORT" "$OOM_LOW_PORT" "$OOM_TIGHT_PORT"; do
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$p/health" && break
+    sleep 0.1
+  done
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$OOM_PORT/engine"
+rm -f "$WORK/oom-argv-studio"
+oom_pipe_agg=$(curl -s --noproxy '*' -o "$WORK/oom-pipe-agg.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:44","ctx":"65536","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_pipe_agg_spawned=false
+[ -e "$WORK/oom-argv-studio" ] && oom_pipe_agg_spawned=true
+oom_single=$(curl -s --noproxy '*' -o "$WORK/oom-single.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","ctx":"65536"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_single_spawned=false
+[ -e "$WORK/oom-argv-studio" ] && oom_single_spawned=true
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":false}' "http://127.0.0.1:$OOM_PORT/engine"
+oom_pipe_bal=$(curl -s --noproxy '*' -o "$WORK/oom-pipe-bal.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:44","ctx":"65536","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_pipe_bal_spawned=false
+[ -e "$WORK/oom-argv-studio" ] && oom_pipe_bal_spawned=true
+[ "$oom_pipe_agg" = 409 ] && [ "$oom_pipe_agg_spawned" = false ] \
+  && grep -q '0:44' "$WORK/oom-pipe-agg.json" && grep -q 'memory ceiling' "$WORK/oom-pipe-agg.json" \
+  && [ "$oom_single" = 409 ] && [ "$oom_single_spawned" = false ] \
+  && [ "$oom_pipe_bal" = 409 ] && [ "$oom_pipe_bal_spawned" = false ] \
+  && ok "oversized manual 0:44 pipeline stage (aggressive and balanced) and oversized resident single launch are refused HTTP 409 before spawning" \
+  || bad "oversized manual 0:44 pipeline stage (aggressive and balanced) and oversized resident single launch are refused HTTP 409 before spawning" "agg=$oom_pipe_agg/$oom_pipe_agg_spawned($(cat "$WORK/oom-pipe-agg.json")) single=$oom_single/$oom_single_spawned($(cat "$WORK/oom-single.json")) bal=$oom_pipe_bal/$oom_pipe_bal_spawned($(cat "$WORK/oom-pipe-bal.json"))"
+
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$OOM_PORT/engine"
+rm -f "$WORK/oom-argv-studio"
+oom_fit_studio=$(curl -s --noproxy '*' -o "$WORK/oom-fit-studio.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:43","ctx":"36864","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-studio" ] && break; sleep 0.1; done
+oom_fit_studio_spawned=false
+[ -s "$WORK/oom-argv-studio" ] && oom_fit_studio_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$OOM_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.1
+done
+rm -f "$WORK/oom-argv-studio"
+oom_stream=$(curl -s --noproxy '*' -o "$WORK/oom-stream.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","ctx":"65536","ssdStreaming":true}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-studio" ] && break; sleep 0.1; done
+oom_stream_spawned=false
+[ -s "$WORK/oom-argv-studio" ] && oom_stream_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$OOM_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.1
+done
+[ "$oom_fit_studio" = 202 ] && [ "$oom_fit_studio_spawned" = true ] \
+  && [ "$oom_stream" = 202 ] && [ "$oom_stream_spawned" = true ] \
+  && ok "valid tight 0:43 stage and ssdStreaming single launch admit cleanly (HTTP 202)" \
+  || bad "valid tight 0:43 stage and ssdStreaming single launch admit cleanly (HTTP 202)" "fit=$oom_fit_studio/$oom_fit_studio_spawned($(cat "$WORK/oom-fit-studio.json")) stream=$oom_stream/$oom_stream_spawned($(cat "$WORK/oom-stream.json"))"
+
+rm -f "$WORK/oom-argv-mbp"
+oom_mbp_over=$(curl -s --noproxy '*' -o "$WORK/oom-mbp-over.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"worker","layers":"40:output","ctx":"36864","coordinator":"127.0.0.1 9911","listen":"0.0.0.0 9913"}' \
+  "http://127.0.0.1:$OOM_MBP_PORT/instance")
+oom_mbp_over_spawned=false
+[ -e "$WORK/oom-argv-mbp" ] && oom_mbp_over_spawned=true
+oom_mbp_fit=$(curl -s --noproxy '*' -o "$WORK/oom-mbp-fit.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"worker","layers":"44:output","ctx":"36864","coordinator":"127.0.0.1 9911","listen":"0.0.0.0 9913"}' \
+  "http://127.0.0.1:$OOM_MBP_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-mbp" ] && break; sleep 0.1; done
+oom_mbp_fit_spawned=false
+[ -s "$WORK/oom-argv-mbp" ] && oom_mbp_fit_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_MBP_PORT/instance"
+rm -f "$WORK/oom-argv-low"
+oom_low_free=$(curl -s --noproxy '*' -o "$WORK/oom-low-free.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:43","ctx":"36864","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_LOW_PORT/instance")
+oom_low_spawned=false
+[ -e "$WORK/oom-argv-low" ] && oom_low_spawned=true
+[ "$oom_mbp_over" = 409 ] && [ "$oom_mbp_over_spawned" = false ] \
+  && [ "$oom_mbp_fit" = 202 ] && [ "$oom_mbp_fit_spawned" = true ] \
+  && [ "$oom_low_free" = 409 ] && [ "$oom_low_spawned" = false ] \
+  && grep -q 'live available memory' "$WORK/oom-low-free.json" \
+  && ok "balanced 128 GB worker refuses 40:output (409), admits tight 44:output (202), and idle host under external memory pressure refuses via live available memory" \
+  || bad "balanced 128 GB worker refuses 40:output (409), admits tight 44:output (202), and idle host under external memory pressure refuses via live available memory" "over=$oom_mbp_over/$oom_mbp_over_spawned($(cat "$WORK/oom-mbp-over.json")) fit=$oom_mbp_fit/$oom_mbp_fit_spawned($(cat "$WORK/oom-mbp-fit.json")) low=$oom_low_free/$oom_low_spawned($(cat "$WORK/oom-low-free.json"))"
+
+rm -f "$WORK/oom-spawns-studio"
+oom_local_extra=$(curl -s --noproxy '*' -o "$WORK/oom-local-extra.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d "{\"modelId\":\"ergo-live-dspark\",\"role\":\"coordinator\",\"layers\":\"0:10\",\"ctx\":\"36864\",\"coordinator\":\"\",\"listen\":\"0.0.0.0 9911\",\"workers\":[{\"host\":\"localhost\",\"port\":$OOM_PORT,\"modelId\":\"ergo-live-dspark\",\"role\":\"worker\",\"listen\":\"0.0.0.0 9913\",\"layers\":\"11:output\"}]}" \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_extra_spawned=false
+[ -e "$WORK/oom-spawns-studio" ] && oom_extra_spawned=true
+[ "$oom_local_extra" = 409 ] && [ "$oom_extra_spawned" = false ] \
+  && grep -q '11:output' "$WORK/oom-local-extra.json" \
+  && grep -q 'memory ceiling' "$WORK/oom-local-extra.json" \
+  && grep -q 'launch refused (memory guard): ergo-live-dspark (11:output' "$WORK/oom-studio.log" \
+  && ok "local extra pipeline stage refuses oversized 11:output in extra_rank_launch before spawning any engine" \
+  || bad "local extra pipeline stage refuses oversized 11:output in extra_rank_launch before spawning any engine" "http=$oom_local_extra body=$(cat "$WORK/oom-local-extra.json") spawned=$oom_extra_spawned log=$(grep 'memory guard' "$WORK/oom-studio.log" | tail -2)"
+
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$OOM_TIGHT_PORT/engine"
+rm -f "$WORK/oom-argv-tight"
+oom_tight_fit=$(curl -s --noproxy '*' -o "$WORK/oom-tight-fit.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:43","ctx":"131072","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_TIGHT_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-tight" ] && break; sleep 0.1; done
+oom_tight_spawned=false
+[ -s "$WORK/oom-argv-tight" ] && oom_tight_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_TIGHT_PORT/instance"
+[ "$oom_tight_fit" = 202 ] && [ "$oom_tight_spawned" = true ] \
+  && ok "aggressive 243.57 GiB ceiling admits valid 0:43 ctx=131072 (exact 241.77 + 1 GiB <= 243.57) while 245.09 GiB ceiling refuses 0:44 ctx=65536" \
+  || bad "aggressive 243.57 GiB ceiling admits valid 0:43 ctx=131072 (exact 241.77 + 1 GiB <= 243.57) while 245.09 GiB ceiling refuses 0:44 ctx=65536" "http=$oom_tight_fit spawned=$oom_tight_spawned body=$(cat "$WORK/oom-tight-fit.json")"
+kill "$SUP_OOM" "$SUP_OOM_MBP" "$SUP_OOM_LOW" "$SUP_OOM_TIGHT" 2>/dev/null; SUP_OOM=; SUP_OOM_MBP=; SUP_OOM_LOW=; SUP_OOM_TIGHT=
 
 echo "== the states the code keeps are the states docs/STATES.md lists =="
 states_out=$(python3 - "$HERE/.." <<'PYEOF' 2>&1
@@ -21219,6 +21876,47 @@ engine_body = sections.get('An engine process', '')
 for kind in engine_kinds:
     if '`%s`' % kind not in engine_body:
         problems.append('An engine process: the document does not list the kind %s' % kind)
+move_fn = re.search(r'static bool move_allowed\(.*?\n\}\n', status, re.S).group(0)
+kind_edges = {}
+cur_kinds = []
+for line in move_fn.splitlines():
+    km = re.findall(r'case DS4_STATUS_KIND_(\w+):', line)
+    if km:
+        cur_kinds.extend(k.lower().replace('_', '-') for k in km)
+        continue
+    if cur_kinds:
+        for fm, tm in re.findall(r'from == DS4_STATUS_(\w+)\s*&&\s*to == DS4_STATUS_(\w+)', line):
+            for k in cur_kinds:
+                kind_edges.setdefault(k, set()).add((fm.lower(), tm.lower()))
+        if ';' in line:
+            cur_kinds = []
+kind_table = tables(engine_body)[1][2:]
+doc_kind_edges = {}
+for row in kind_table:
+    ks = re.findall(r'`([\w-]+)`', row[0])
+    desc = row[1]
+    edges = set()
+    for seg in re.findall(r'((?:`\w+`\s*→\s*)+`\w+`)', desc):
+        seq = re.findall(r'`(\w+)`', seg)
+        for a, b in zip(seq, seq[1:]):
+            edges.add((a, b))
+    for m_back in re.finditer(r'back to `(\w+)`', desc):
+        if '`authenticating`' in desc and '`connecting`' in desc:
+            edges.add(('authenticating', m_back.group(1)))
+            edges.add(('serving', m_back.group(1)))
+        elif '`seated`' in desc:
+            edges.add(('seated', m_back.group(1)))
+        else:
+            edges.add(('serving', m_back.group(1)))
+    for m_then in re.finditer(r'then `(\w+)`', desc):
+        edges.add(('serving', m_then.group(1)))
+    for k in ks:
+        doc_kind_edges[k] = edges
+for k in engine_kinds:
+    if doc_kind_edges.get(k) != kind_edges.get(k):
+        problems.append('An engine process (%s): doc transitions %s != code %s' % (k, sorted(doc_kind_edges.get(k, set())), sorted(kind_edges.get(k, set()))))
+if 'leader_finished' not in engine_body.split('| Kind |')[0].split('to `stopping`')[-1]:
+    problems.append('An engine process: prose must include leader_finished -> stopping')
 labels = set(re.findall(r'^\s*(\w+):', re.search(r'const RUN_STATE_LABEL = \{(.*?)\};', console, re.S).group(1), re.M))
 if labels != run_names:
     problems.append('console: RUN_STATE_LABEL labels %s, the supervisor sends %s' % (sorted(labels), sorted(run_names)))

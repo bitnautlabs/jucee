@@ -1,0 +1,5 @@
+### Memory-Lifetime PR Review Checklist
+
+- [ ] **Ownership is clear:** Every allocation has a defined owner responsible for freeing it.
+- [ ] **Acquire/release are paired:** Allocations, locks, and resources are released on all paths, including errors.
+- [ ] **Failure paths are safe:**

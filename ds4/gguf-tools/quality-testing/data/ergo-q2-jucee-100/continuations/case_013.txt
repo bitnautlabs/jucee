@@ -1,0 +1,4 @@
+RMSNorm normalizza un vettore \(x\in\mathbb{R}^d\) usando la media dei quadrati:
+
+\[
+y_i=\frac{x_i}{\sqrt{\frac1d\sum_{j=1}^d x_j^2+\varepsilon}}\,\gamma_i .

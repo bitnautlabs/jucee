@@ -1,0 +1,4 @@
+1. **Latenza per token** — tempo medio di decode per token a diverse lunghezze di contesto.
+2. **Throughput** — token generati al secondo durante il decode.
+3. **Utilizzo memoria** — consumo RAM/VRAM, inclusa la KV cache.
+4. **

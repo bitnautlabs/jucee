@@ -1,0 +1,5 @@
+**Plan for Testing Long-Context Prompt Chunking**
+
+1. **Define objectives:** Identify target context lengths, chunking strategies (fixed-size, semantic, sliding window), and success metrics (accuracy, latency, coherence).
+
+2. **Prepare test data:** Use representative prompts spanning the full context window, including edge

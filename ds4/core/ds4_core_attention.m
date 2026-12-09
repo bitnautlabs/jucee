@@ -5547,7 +5547,19 @@ int ds4_gpu_core_attn_prep_tensor(
 }
 
 #define CORE_GQA_ATTN_NSG 4
+#define CORE_GQA_ATTN_NSG_6X2 6
 #define CORE_GQA_ATTN_MAX_SPLITS 64
+
+static bool core_gqa_attn_use_6x2(void) {
+    const int disable = ds4_gpu_env_bool("DS4_METAL_DISABLE_GQA_TILE_6X2");
+    if (disable > 0) return false;
+    if (disable == 0) return true;
+    return ds4_gpu_device_is_m5_apple_silicon();
+}
+
+static bool core_gqa_attn_use_merge_max16(void) {
+    return ds4_gpu_env_bool("DS4_METAL_DISABLE_GQA_MERGE_MAX16") <= 0;
+}
 
 static uint32_t core_gqa_attn_split_keys(void) {
     const char *env = getenv("DS4_QWEN4_ATTN_SPLIT_KEYS");
@@ -5621,6 +5633,7 @@ int ds4_gpu_core_gqa_attn_tensor(
     int kd = head_dim == 256u ? CORE_ATTN_P_GQA_DECODE_NPT8 :
              head_dim == 128u ? CORE_ATTN_P_GQA_DECODE_NPT4 : CORE_ATTN_P_GQA_DECODE_NPT1;
     uint32_t query_groups = 1u;
+    uint32_t decode_nsg = CORE_GQA_ATTN_NSG;
     if (n_tokens == 1u && head_dim == 256u && n_head == 24u && n_head_kv == 2u && !kv_stride) {
         const uint32_t default_heads = core_moe_m5_ultra_tuning() ? 4u : 12u;
         const uint32_t heads = (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_ATTN_QUERY_GROUP", default_heads, 0u, 12u);
@@ -5629,11 +5642,16 @@ int ds4_gpu_core_gqa_attn_tensor(
             kd = heads == 6u ? CORE_ATTN_P_GQA_DECODE_NPT8_QH6 : CORE_ATTN_P_GQA_DECODE_NPT8_QH4;
         }
     }
+    if (query_groups == 1u && core_gqa_attn_use_6x2()) {
+        kd = head_dim == 256u ? CORE_ATTN_P_GQA_DECODE_6X2_NPT8 :
+             head_dim == 128u ? CORE_ATTN_P_GQA_DECODE_6X2_NPT4 : CORE_ATTN_P_GQA_DECODE_6X2_NPT1;
+        decode_nsg = CORE_GQA_ATTN_NSG_6X2;
+    }
     const int km = head_dim == 256u ? CORE_ATTN_P_GQA_MERGE_NPT8 :
                    head_dim == 128u ? CORE_ATTN_P_GQA_MERGE_NPT4 : CORE_ATTN_P_GQA_MERGE_NPT1;
     if (!ds4_core_attention_dispatch(kd, &args, sizeof(args), b, 8,
                                      MTLSizeMake(n_splits, n_head_kv * query_groups, n_tokens),
-                                     MTLSizeMake(32 * CORE_GQA_ATTN_NSG, 1, 1))) {
+                                     MTLSizeMake(32 * decode_nsg, 1, 1))) {
         return 0;
     }
     if (n_splits == 1) return 1;
@@ -5642,7 +5660,10 @@ int ds4_gpu_core_gqa_attn_tensor(
     const bool wide = head_dim >= 128u &&
         (wide_override >= 0 ? wide_override != 0 : ds4_gpu_device_is_m5_apple_silicon());
     if (wide) {
-        const int kw = head_dim == 256u ? CORE_ATTN_P_GQA_MERGE_WIDE_NPT8 : CORE_ATTN_P_GQA_MERGE_WIDE_NPT4;
+        const bool max16 = core_gqa_attn_use_merge_max16();
+        const int kw = max16
+            ? (head_dim == 256u ? CORE_ATTN_P_GQA_MERGE_WIDE_MAX16_NPT8 : CORE_ATTN_P_GQA_MERGE_WIDE_MAX16_NPT4)
+            : (head_dim == 256u ? CORE_ATTN_P_GQA_MERGE_WIDE_NPT8 : CORE_ATTN_P_GQA_MERGE_WIDE_NPT4);
         return ds4_core_attention_dispatch(kw, &args, sizeof(args), mb, 3, MTLSizeMake(n_head, n_tokens, 1),
                                            MTLSizeMake(head_dim, 1, 1));
     }

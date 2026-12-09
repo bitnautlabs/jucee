@@ -83,8 +83,8 @@ engine's own state is logged.
 
 The kinds: `single`, `coordinator`, `worker`, `stage`, `tp-leader`,
 `tp-worker`, `tp-rank`, `helper-leader`, `helper`. Every kind may move to
-`failed` from anywhere, and to `stopping` from any state it serves or is
-placing itself in; `stopping` goes to `exited` and nowhere else. A process
+`failed` from anywhere, and to `stopping` from any state it serves, is placing
+itself in, or `leader_finished`; `stopping` goes to `exited` and nowhere else. A process
 reports `stopping` and then `exited` on the way out, so a supervisor that
 waits for it can tell a slow cache write from a hang.
 
@@ -94,8 +94,8 @@ waits for it can tell a slow cache write from a hang.
 | `coordinator` | `loading` → `routing` → `serving`, and back to `routing` when a worker goes |
 | `worker`, `stage` | `loading` → `connecting` → `authenticating` → `serving`, and back to `connecting` on a lost link |
 | `tp-leader` | `loading` → `awaiting_ranks` → `binding` → `serving`, then `serving_alone` if a rank goes |
-| `tp-worker`, `tp-rank` | `loading` → `dialing` → `linked` → `bound` → `serving`, then `leader_finished` |
-| `helper-leader` | `loading` → `connecting` → `serving`, then `serving_alone` if the helper goes |
+| `tp-worker`, `tp-rank` | `loading` → `dialing` → `linked` → `bound` → `serving`, then `leader_finished` → `exited` |
+| `helper-leader` | `loading` → `connecting` → `serving` (or `connecting` → `serving_alone`), then `serving_alone` if the helper goes |
 | `helper` | `loading` → `listening` → `seated`, and back to `listening` when the fingerprint no longer matches |
 
 ## The launcher's server

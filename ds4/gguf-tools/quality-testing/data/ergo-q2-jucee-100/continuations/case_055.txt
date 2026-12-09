@@ -1,0 +1,1 @@
+Un grande buffer Metal può essere peggiore di viste sovrapposte perché, sebbene possa gestire grandi quantità di dati, la sua efficienza dipende dalla gestione della memoria e dalla sincronizzazione. Le viste sovrapposte, invece, possono ottimizzare l'accesso ai dati e ridurre la latenza, special

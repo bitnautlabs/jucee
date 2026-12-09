@@ -11,8 +11,8 @@ QUOTE must appear in it verbatim; a quote of more than 15 words is refused
 docs/SOURCES.md under KEY with the page's title, the URL, the date read and
 a hash of the text read; a commit cites it as "Source: KEY"
 (scripts/citation-guard.sh). Nothing is written when the quote is not on
-the page: an unread page has no entry (CONTRIBUTING.md, "Platform behaviour is
-read, then measured, then coded")."""
+the page: an unread page has no entry (CONTRIBUTING.md, "Read primary docs,
+measure, then code platform behavior.")."""
 import datetime, hashlib, html, json, os, re, subprocess, sys, tempfile, urllib.request
 
 def norm(t):
@@ -96,11 +96,20 @@ def main():
             "page someone fetched and read: `scripts/source-quote.py` fetches it, finds\n"
             "the quote on it, and writes the entry; a commit cites it as `Source: key`,\n"
             "and `scripts/citation-guard.sh` refuses a citation that is not here\n"
-            "(CONTRIBUTING.md, \"Platform behaviour is read, then measured, then coded\").\n")
+            "(CONTRIBUTING.md, \"Read primary docs, measure, then code platform behavior.\").\n")
     digest = hashlib.sha256(body.encode()).hexdigest()[:16]
     day = datetime.date.today().isoformat()
     existing = open(ledger).read()
     entry = f'- "{quote}" -- read {day}, text {digest}\n'
+    quote_prefix = f'- "{quote}" -- '
+    for sec in existing.split("\n## ")[1:]:
+        hdr, _, rest = sec.partition("\n")
+        cur_key = hdr.strip()
+        if cur_key == key:
+            continue
+        first_line = rest.splitlines()[0] if rest.splitlines() else ""
+        if f" -- {src}" in first_line and quote_prefix in rest:
+            sys.exit(f"source-quote: identical URL and quote already recorded under `## {cur_key}` -- cite `Source: {cur_key}`")
     if f"\n## {key}\n" in existing:
         parts = existing.split(f"\n## {key}\n", 1)
         head, rest = parts[0], parts[1]

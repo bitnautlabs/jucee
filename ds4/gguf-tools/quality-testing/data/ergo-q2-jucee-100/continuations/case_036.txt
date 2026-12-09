@@ -1,0 +1,4 @@
+Ecco un piano breve per testare il chunking di prompt lunghi:
+
+1. **Definire i casi di test**: prompt brevi, lunghi e molto lunghi, con contenuti ripetuti, codice e testo multilingua.
+2. **Impostare il chunking**: dividere il prompt in

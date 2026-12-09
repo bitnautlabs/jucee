@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-2fcb7778fb406b9aa234a914",
+  "object": "chat.completion",
+  "created": 1796716528,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Binary search finds the insertion point by repeatedly comparing the target with the middle element and narrowing the search interval.\n\n- If `target < arr[mid]`, the insertion point lies in the left half, so move the right boundary to `mid`.\n- If `target > arr[mid]`, it lies in the right"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

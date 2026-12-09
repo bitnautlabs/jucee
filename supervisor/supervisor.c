@@ -134,7 +134,7 @@ typedef struct {
     int fd;
 } client_arg;
 
-#define MAX_REQUEST_BODY (8u * 1024u * 1024u)
+#define MAX_REQUEST_BODY (64u * 1024u * 1024u)
 
 #define REQUEST_SECONDS 30.0
 
@@ -415,6 +415,7 @@ static void *client_thread(void *arg) {
         ((strcmp(method, "POST") == 0 && strcmp(path, "/instance") == 0) ||
          (strcmp(method, "GET") == 0 &&
           (strcmp(path, "/models") == 0 || strcmp(path, "/instance") == 0 ||
+           strcmp(path, "/supervisor") == 0 || strcmp(path, "/registry/here") == 0 ||
            strncmp(path, "/models/file/meta?", sizeof("/models/file/meta?") - 1) == 0 ||
            strncmp(path, "/models/pull?ticket=", sizeof("/models/pull?ticket=") - 1) == 0)));
     if ((!peer_is_loopback(fd) || peer_proof) && !c2_open(method, path) && cluster_key(c2_key)) {
@@ -839,14 +840,14 @@ static void *client_thread(void *arg) {
         } else if (strcmp(path, "/cluster/port/apply") == 0) {
             char pf[MAX_PATH_LEN];
             port_file(pf, sizeof(pf));
-            FILE *f = g_child_pid > 0 ? NULL : fopen(pf, "w");
+            char port_line[32];
+            const int port_len = snprintf(port_line, sizeof(port_line), "%d\n", want);
             if (g_child_pid > 0) {
                 respond_error(fd, 409, "model_running", "This machine is running a model. Stop it, then move the port.");
-            } else if (!f) {
+            } else if (port_len <= 0 || (size_t)port_len >= sizeof(port_line) ||
+                       !write_file_atomic(pf, port_line, (size_t)port_len)) {
                 respond_error(fd, 500, "cannot_write", "This machine could not write its port.");
             } else {
-                fprintf(f, "%d\n", want);
-                fclose(f);
                 log_line("port: %d from now on (was %d)", want, g_cfg.port);
                 buf ok = {0};
                 buf_puts(&ok, "{\"ok\":true}");
@@ -896,13 +897,14 @@ static void *client_thread(void *arg) {
             }
             char pf[MAX_PATH_LEN];
             port_file(pf, sizeof(pf));
-            FILE *f = why[0] ? NULL : fopen(pf, "w");
-            if (!why[0] && !f) snprintf(why, sizeof(why), "This machine could not write its port.");
+            char port_line[32];
+            const int port_len = snprintf(port_line, sizeof(port_line), "%d\n", want);
+            if (!why[0] && (port_len <= 0 || (size_t)port_len >= sizeof(port_line) ||
+                            !write_file_atomic(pf, port_line, (size_t)port_len)))
+                snprintf(why, sizeof(why), "This machine could not write its port.");
             if (why[0]) {
                 respond_error(fd, 409, "port_not_moved", why);
             } else {
-                fprintf(f, "%d\n", want);
-                fclose(f);
                 log_line("port: %d from now on, with %d other machine(s) (was %d)", want, n, g_cfg.port);
                 buf b = {0};
                 buf_printf(&b, "{\"ok\":true,\"port\":%d,\"machines\":%d}", want, n + 1);
@@ -1429,7 +1431,7 @@ static void *client_thread(void *arg) {
             query_value(query, "machine", machine, sizeof(machine));
             char asked_model[128] = "";
             if (strcmp(method, "POST") == 0)
-                json_field(body, "model", asked_model, sizeof(asked_model));
+                json_top_field(body, "model", asked_model, sizeof(asked_model));
             if (!asked_bench[0] && running_bench[0] && strcmp(method, "POST") == 0
                 && !(machine[0] && strcmp(machine, g_node.node_id) != 0)
                 && (!asked_model[0]
@@ -2049,6 +2051,11 @@ static void *client_thread(void *arg) {
                         sampling_canonical(value, g_engine_settings[i].shape == 2,
                                            num, sizeof(num));
                         snprintf(value, sizeof(value), "%s", num);
+                    } else if (strcmp(g_engine_settings[i].key, "kv_disk_dir") == 0 &&
+                               value[0] == '~' && (value[1] == '/' || value[1] == '\0')) {
+                        char expanded[MAX_PATH_LEN];
+                        snprintf(expanded, sizeof(expanded), "%s%s", home_dir(), value + 1);
+                        snprintf(value, sizeof(value), "%s", expanded);
                     }
                     snprintf(g_engine_values[i], sizeof(g_engine_values[i]), "%s", value);
                 }

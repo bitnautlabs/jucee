@@ -1703,6 +1703,68 @@ kernel void kernel_core_indexer_scores_rows_heads(
     if (lane == 0) dst[row] = acc;
 }
 
+kernel void kernel_core_indexer_scores_rows_heads_tok(
+        constant ds4_metal_args_core_indexer_scores_batch & args,
+        device const char *q,
+        device const char *weights,
+        device const char *indexer_key_cache,
+        device char *scores,
+        uint tg [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint rows_per_group = 4u;
+    constexpr uint heads_per_simdgroup = 8u;
+    threadgroup float weighted[rows_per_group * 32u];
+    const uint row0 = tg * rows_per_group;
+    if (row0 >= args.n_rows || args.n_tokens == 0u) return;
+    const uint max_visible = core_indexer_batch_visible_rows(args, args.n_tokens - 1u);
+    if (row0 >= max_visible) {
+        if (sg == 0 && lane < rows_per_group && row0 + lane < args.n_rows) {
+            for (uint token = 0u; token < args.n_tokens; token++) {
+                device float *dst = (device float *)(scores + (uint64_t)token * args.score_token_stride);
+                dst[row0 + lane] = -INFINITY;
+            }
+        }
+        return;
+    }
+    float4 k[rows_per_group];
+    for (uint i = 0; i < rows_per_group; i++) {
+        const uint64_t kbase = (uint64_t)min(row0 + i, args.n_rows - 1u) * 128u + (uint64_t)lane * 4u;
+        k[i] = core_index_key_load4(indexer_key_cache, kbase, args.key_format);
+    }
+    const uint row = row0 + (uint)sg;
+    for (uint token = 0u; token < args.n_tokens; token++) {
+        const uint visible = core_indexer_batch_visible_rows(args, token);
+        device float *dst = (device float *)(scores + (uint64_t)token * args.score_token_stride);
+        if (row0 >= visible) {
+            if (sg == 0 && lane < rows_per_group && row0 + lane < args.n_rows) dst[row0 + lane] = -INFINITY;
+            continue;
+        }
+        device const float *w = (device const float *)(weights + (uint64_t)token * args.weights_token_stride);
+        device const char *qt = q + (uint64_t)token * args.q_token_stride;
+        for (uint j = 0; j < heads_per_simdgroup; j++) {
+            const uint head = (uint)sg * heads_per_simdgroup + j;
+            const float4 qh = ((device const float4 *)(qt + (uint64_t)head * args.q_head_stride))[lane];
+            for (uint i = 0; i < rows_per_group; i++) {
+                const float s = simd_sum(dot(qh, k[i]));
+                if ((uint)lane == head) weighted[i * 32u + head] = max(s * args.scale, 0.0f) * w[head];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (row < args.n_rows) {
+            if (row >= visible) {
+                if (lane == 0) dst[row] = -INFINITY;
+            } else {
+                const float mine = weighted[(uint)sg * 32u + lane];
+                float acc = 0.0f;
+                for (ushort head = 0; head < 32; head++) acc += simd_shuffle(mine, head);
+                if (lane == 0) dst[row] = acc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 template <bool MASKED>
 kernel void kernel_core_indexer_score_one_rows4_t(
         constant ds4_metal_args_core_indexer_scores_batch & args,

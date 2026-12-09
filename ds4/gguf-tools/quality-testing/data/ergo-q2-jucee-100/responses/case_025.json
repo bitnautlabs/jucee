@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ef5ae68789aa9650c268c131",
+  "object": "chat.completion",
+  "created": 1796716541,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A **ring buffer** (circular buffer) is a fixed-size array used as a FIFO queue. It maintains two indices:\n\n- **Head (read index):** points to the oldest unread element.\n- **Tail (write index):** points to the next free slot.\n\n### How wrapping works\n\nAfter each"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

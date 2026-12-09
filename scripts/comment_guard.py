@@ -26,7 +26,7 @@ PYTHON_CODE_ARGUMENT = re.compile(r"\bpython3?\s+(?:-\S+\s+)*-c\s*$")
 PYTHON_COMMAND = re.compile(r"(^|[\s;|&(])(\S*/)?python3?\s")
 SHELL_COMMAND = re.compile(r"(^|[\s;|&(])(\S*/)?(ba|z)?sh(\s+-s)?\s*$")
 HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|\\?([A-Za-z0-9_]+))")
-RULE = 'CONTRIBUTING.md, "Code comments": say it in names, types and functions; why goes in the commit message.'
+RULE = 'CONTRIBUTING.md, "No code comments.": say it in names, types and functions; why goes in the commit message.'
 
 
 @dataclass
@@ -420,14 +420,25 @@ def main(argv):
         changed, rev = added_lines(["--cached"]), ""
     elif mode == "range" and len(argv) == 4:
         changed, rev = added_lines([argv[2], argv[3]]), argv[3]
-    elif mode == "tree" and len(argv) <= 2:
+    elif mode in ("tree", "worktree") and len(argv) <= 2:
         changed, rev = None, ""
     else:
-        print("usage: comment-guard.sh check | range BASE HEAD | tree", file=sys.stderr)
+        print("usage: comment-guard.sh check | range BASE HEAD | tree | worktree", file=sys.stderr)
         return 2
-    paths = [p for p in (changed if changed is not None else git("ls-files").decode().split("\n")[:-1]) if may_be_code(p)]
+    if mode == "worktree":
+        raw_paths = git("ls-files", "-co", "--exclude-standard").decode().split("\n")[:-1]
+        paths = [p for p in raw_paths if may_be_code(p)]
+        sources = []
+        for p in paths:
+            try:
+                sources.append(open(p, encoding="utf-8", errors="replace").read())
+            except OSError:
+                sources.append(None)
+    else:
+        paths = [p for p in (changed if changed is not None else git("ls-files").decode().split("\n")[:-1]) if may_be_code(p)]
+        sources = blobs([f"{rev}:{p}" for p in paths])
     found = []
-    for path, src in zip(paths, blobs([f"{rev}:{p}" for p in paths])):
+    for path, src in zip(paths, sources):
         if src is None:
             continue
         for block in refused_blocks(path, src):
@@ -435,8 +446,8 @@ def main(argv):
                 found.append(describe(path, block))
     if not found:
         return 0
-    if mode == "tree":
-        print(f"comment-guard: {len(found)} comments in the tree are none of the kinds CONTRIBUTING.md keeps")
+    if mode in ("tree", "worktree"):
+        print(f"comment-guard: {len(found)} comments in the {mode} are none of the kinds CONTRIBUTING.md keeps")
         print("\n".join(found))
         return 1
     print("comment-guard: refusing commit: it adds comments" if mode == "check"

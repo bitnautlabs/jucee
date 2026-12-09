@@ -2574,6 +2574,21 @@ static int ds4_gpu_core_moe_pair_batch_tensor_impl(
 
         const bool tail_here = tail && tail->want && partial_i64 && !use_stream_expert_addr_table && !q4_pair_major &&
                                g_tp_split_world < 2;
+        const uint64_t q4_grouped_on = ds4_gpu_env_u64("DS4_CORE_MOE_Q4_GROUPED", 1u, 0u, 1u);
+        const uint64_t q4_grouped_min = ds4_gpu_env_u64("DS4_CORE_MOE_Q4_GROUPED_MIN_TOKENS", 2u, 2u, 8u);
+        const bool q4_grouped_base =
+            !use_stream_expert_addr_table && !direct_sparse &&
+            !g_batch_encoder_concurrent && !g_tape_rec &&
+            n_tokens >= q4_grouped_min && n_tokens <= 8u &&
+            (uint64_t)n_tokens * n_expert <= 256u && n_total_expert <= 1024u &&
+            g_core_moe_few_group_pipeline != nil && q4_grouped_on != 0;
+        const bool q4_pair_grouped =
+            q4_grouped_base &&
+            gate_type == DS4_METAL_TENSOR_Q4_K && up_type == DS4_METAL_TENSOR_Q4_K &&
+            !q4_scalar_pair &&
+            (((expert_in_dim / 256u) & 3u) != 2u) &&
+            g_core_moe_q4_k_pair_swiglu1_grouped_f32_pipeline != nil;
+        const NSUInteger pair_grp_x_groups = (NSUInteger)((expert_mid_dim + 1u) / 2u);
         const bool q6_down_grouped =
             partial_i64 && !use_stream_expert_addr_table && !direct_sparse && !q4_pair_major &&
             !g_batch_encoder_concurrent && !g_tape_rec &&
@@ -2582,15 +2597,16 @@ static int ds4_gpu_core_moe_pair_batch_tensor_impl(
             g_core_moe_few_group_pipeline != nil &&
             g_core_moe_q6_k_down_grouped_part_pipeline != nil &&
             ds4_gpu_env_u64("DS4_CORE_MOE_Q6_DOWN_GROUPED", 1u, 0u, 1u) != 0;
+        const bool need_few_group = q4_pair_grouped || q6_down_grouped;
         id<MTLComputePipelineState> tail_down = nil, tail_pair = nil;
-        if (tail_here && tail->want->out_f32 &&
+        if (!q6_down_grouped && tail_here && tail->want->out_f32 &&
             ds4_gpu_tensor_bytes(tail->want->out_f32) >= (uint64_t)n_tokens * out_dim * sizeof(float))
             tail_down = ds4_gpu_get_pipeline(down_type == DS4_METAL_TENSOR_Q4_K ? "kernel_core_moe_q4_K_down_simd_i64_f32" :
                                              down_type == DS4_METAL_TENSOR_Q8_0 ? "kernel_core_moe_q8_0_down_i64_f32" :
                                              down_slots ? "kernel_core_moe_q6_K_down_i64_slots_f32" :
                                                           "kernel_core_moe_q6_K_down_i64_f32");
         const ds4_gpu_moe_tail *tw = tail_here ? tail->want : NULL;
-        if (tw && tw->shared_mid && tw->shared_gate && tw->shared_up && tw->shared_n &&
+        if (!q4_pair_grouped && tw && tw->shared_mid && tw->shared_gate && tw->shared_up && tw->shared_n &&
             !gate_pair_q2 && !gate_pair_q5 && !gate_pair_q8 && !q4_scalar_pair && pair_threads == 64u &&
             !ds4_gpu_store_bf16_wanted() &&
             ds4_gpu_tensor_bytes(tw->shared_mid) >= (uint64_t)tw->shared_n * sizeof(float) &&
@@ -2609,85 +2625,107 @@ static int ds4_gpu_core_moe_pair_batch_tensor_impl(
             return 0;
         }
 
-        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:tail_pair ? tail_pair : pair_pipeline];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:use_stream_expert_addr_table ? stream_gate_addr_buf : gatebuf
-                offset:use_stream_expert_addr_table ? 0u : (NSUInteger)gate_inner
-               atIndex:1];
-        [enc setBuffer:use_stream_expert_addr_table ? stream_up_addr_buf : upbuf
-                offset:use_stream_expert_addr_table ? 0u : (NSUInteger)up_inner
-               atIndex:2];
-        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
-        [enc setBuffer:selectedbuf offset:ds4_gpu_tensor_offset(selected) atIndex:4];
-        [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:5];
-        [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) atIndex:6];
-        if (tail_pair) {
-            [enc setBuffer:ds4_gpu_tensor_buffer(tw->shared_gate) offset:ds4_gpu_tensor_offset(tw->shared_gate)
-                   atIndex:7];
-            [enc setBuffer:ds4_gpu_tensor_buffer(tw->shared_up) offset:ds4_gpu_tensor_offset(tw->shared_up) atIndex:8];
-            [enc setBuffer:ds4_gpu_tensor_buffer(tw->shared_mid) offset:ds4_gpu_tensor_offset(tw->shared_mid)
-                   atIndex:9];
-            [enc setBytes:&tail_args length:sizeof(tail_args) atIndex:10];
-        }
-        if (use_stream_expert_addr_table) {
-            for (uint32_t i = 0; i < stream_resource_count; i++) {
-                [enc useResource:stream_resources[i]->gate_buffer usage:MTLResourceUsageRead];
-                [enc useResource:stream_resources[i]->up_buffer usage:MTLResourceUsageRead];
+        id<MTLComputePipelineState> sum_pipe = nil;
+        bool sum_f32 = false;
+        if (need_few_group) {
+            const NSUInteger grp_bytes = 32u + 256u * 24u;
+            if (!ds4_gpu_ensure_scratch_buffer(&g_moe_few_group_buf, &g_moe_few_group_bytes, grp_bytes,
+                                               "ds4_core_moe_few_group"))
+                return 0;
+            if (q6_down_grouped) {
+                const uint64_t part_bytes = (uint64_t)n_tokens * n_expert * out_dim * sizeof(float);
+                sum_pipe =
+                    tail_here && tail->want->out_f32 &&
+                    ds4_gpu_tensor_bytes(tail->want->out_f32) >= (uint64_t)n_tokens * out_dim * sizeof(float) &&
+                    g_core_moe_exact_slot_sum_f32_pipeline != nil
+                        ? g_core_moe_exact_slot_sum_f32_pipeline
+                        : ds4_gpu_get_pipeline("kernel_core_moe_exact_slot_sum");
+                sum_f32 = sum_pipe == g_core_moe_exact_slot_sum_f32_pipeline;
+                if (!sum_pipe ||
+                    !ds4_gpu_ensure_scratch_buffer(&g_moe_down_scratch_buffer, &g_moe_down_scratch_bytes,
+                                                   (NSUInteger)part_bytes, "ds4_core_moe_few_part"))
+                    return 0;
             }
-            if (stream_overflow_gate) [enc useResource:stream_overflow_gate usage:MTLResourceUsageRead];
-            if (stream_overflow_up) [enc useResource:stream_overflow_up usage:MTLResourceUsageRead];
+            const struct {
+                uint32_t n_tokens, n_expert_used, n_total_expert, pair_x_groups, down_x_groups;
+                int32_t tp_rank, tp_world, tp_expert_base, tp_own_first, tp_own_count;
+            } gargs = {
+                n_tokens, n_expert, n_total_expert, (uint32_t)(q4_pair_grouped ? pair_grp_x_groups : pair_x_groups), (uint32_t)down_x_groups,
+                args.tp_rank, args.tp_world, args.tp_expert_base, args.tp_own_first, args.tp_own_count,
+            };
+            id<MTLComputeCommandEncoder> genc = ds4_gpu_compute_encoder(cb);
+            if (!genc) return 0;
+            [genc setComputePipelineState:g_core_moe_few_group_pipeline];
+            [genc setBytes:&gargs length:sizeof(gargs) atIndex:0];
+            [genc setBuffer:selectedbuf offset:ds4_gpu_tensor_offset(selected) atIndex:1];
+            [genc setBuffer:g_moe_few_group_buf offset:0 atIndex:2];
+            [genc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, genc);
         }
-        if (pair_threadgroup_bytes != 0u) {
-            [enc setThreadgroupMemoryLength:pair_threadgroup_bytes atIndex:0];
-        }
-        if (q4_pair_major) {
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens * (NSUInteger)n_expert,
-                                                  pair_x_groups,
-                                                  1)
-                 threadsPerThreadgroup:MTLSizeMake(pair_threads, 1, 1)];
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        if (!enc) return 0;
+        if (q4_pair_grouped) {
+            [enc setComputePipelineState:g_core_moe_q4_k_pair_swiglu1_grouped_f32_pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:gatebuf offset:(NSUInteger)gate_inner atIndex:1];
+            [enc setBuffer:upbuf offset:(NSUInteger)up_inner atIndex:2];
+            [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
+            [enc setBuffer:g_moe_few_group_buf offset:0 atIndex:4];
+            [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:5];
+            [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) atIndex:6];
+            [enc dispatchThreadgroupsWithIndirectBuffer:g_moe_few_group_buf
+                                   indirectBufferOffset:0
+                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
-            [enc dispatchThreadgroups:MTLSizeMake(pair_x_groups + tail_groups,
-                                                  (NSUInteger)n_expert,
-                                                  (NSUInteger)n_tokens)
-                 threadsPerThreadgroup:MTLSizeMake(pair_threads, 1, 1)];
+            [enc setComputePipelineState:tail_pair ? tail_pair : pair_pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:use_stream_expert_addr_table ? stream_gate_addr_buf : gatebuf
+                    offset:use_stream_expert_addr_table ? 0u : (NSUInteger)gate_inner
+                   atIndex:1];
+            [enc setBuffer:use_stream_expert_addr_table ? stream_up_addr_buf : upbuf
+                    offset:use_stream_expert_addr_table ? 0u : (NSUInteger)up_inner
+                   atIndex:2];
+            [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
+            [enc setBuffer:selectedbuf offset:ds4_gpu_tensor_offset(selected) atIndex:4];
+            [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:5];
+            [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) atIndex:6];
+            if (tail_pair) {
+                [enc setBuffer:ds4_gpu_tensor_buffer(tw->shared_gate) offset:ds4_gpu_tensor_offset(tw->shared_gate)
+                       atIndex:7];
+                [enc setBuffer:ds4_gpu_tensor_buffer(tw->shared_up) offset:ds4_gpu_tensor_offset(tw->shared_up) atIndex:8];
+                [enc setBuffer:ds4_gpu_tensor_buffer(tw->shared_mid) offset:ds4_gpu_tensor_offset(tw->shared_mid)
+                       atIndex:9];
+                [enc setBytes:&tail_args length:sizeof(tail_args) atIndex:10];
+            }
+            if (use_stream_expert_addr_table) {
+                for (uint32_t i = 0; i < stream_resource_count; i++) {
+                    [enc useResource:stream_resources[i]->gate_buffer usage:MTLResourceUsageRead];
+                    [enc useResource:stream_resources[i]->up_buffer usage:MTLResourceUsageRead];
+                }
+                if (stream_overflow_gate) [enc useResource:stream_overflow_gate usage:MTLResourceUsageRead];
+                if (stream_overflow_up) [enc useResource:stream_overflow_up usage:MTLResourceUsageRead];
+            }
+            if (pair_threadgroup_bytes != 0u) {
+                [enc setThreadgroupMemoryLength:pair_threadgroup_bytes atIndex:0];
+            }
+            if (q4_pair_major) {
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens * (NSUInteger)n_expert,
+                                                      pair_x_groups,
+                                                      1)
+                     threadsPerThreadgroup:MTLSizeMake(pair_threads, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(pair_x_groups + tail_groups,
+                                                      (NSUInteger)n_expert,
+                                                      (NSUInteger)n_tokens)
+                     threadsPerThreadgroup:MTLSizeMake(pair_threads, 1, 1)];
+            }
         }
         ds4_gpu_end_compute_encoder(cb, enc);
         DS4_METAL_PROFILE_GLM_MOE_BATCH_STAGE("pair");
 
         bool f32_done = false;
         if (q6_down_grouped) {
-            const NSUInteger grp_bytes = 32u + 256u * 24u;
-            const uint64_t part_bytes = (uint64_t)n_tokens * n_expert * out_dim * sizeof(float);
-            id<MTLComputePipelineState> sum_pipe =
-                tail_here && tail->want->out_f32 &&
-                ds4_gpu_tensor_bytes(tail->want->out_f32) >= (uint64_t)n_tokens * out_dim * sizeof(float) &&
-                g_core_moe_exact_slot_sum_f32_pipeline != nil
-                    ? g_core_moe_exact_slot_sum_f32_pipeline
-                    : ds4_gpu_get_pipeline("kernel_core_moe_exact_slot_sum");
-            const bool sum_f32 = sum_pipe == g_core_moe_exact_slot_sum_f32_pipeline;
-            if (!sum_pipe ||
-                !ds4_gpu_ensure_scratch_buffer(&g_moe_few_group_buf, &g_moe_few_group_bytes, grp_bytes,
-                                               "ds4_core_moe_few_group") ||
-                !ds4_gpu_ensure_scratch_buffer(&g_moe_down_scratch_buffer, &g_moe_down_scratch_bytes,
-                                               (NSUInteger)part_bytes, "ds4_core_moe_few_part"))
-                return 0;
-            const struct {
-                uint32_t n_tokens, n_expert_used, n_total_expert, pair_x_groups, down_x_groups;
-                int32_t tp_rank, tp_world, tp_expert_base, tp_own_first, tp_own_count;
-            } gargs = {
-                n_tokens, n_expert, n_total_expert, (uint32_t)pair_x_groups, (uint32_t)down_x_groups,
-                args.tp_rank, args.tp_world, args.tp_expert_base, args.tp_own_first, args.tp_own_count,
-            };
-            enc = ds4_gpu_compute_encoder(cb);
-            if (!enc) return 0;
-            [enc setComputePipelineState:g_core_moe_few_group_pipeline];
-            [enc setBytes:&gargs length:sizeof(gargs) atIndex:0];
-            [enc setBuffer:selectedbuf offset:ds4_gpu_tensor_offset(selected) atIndex:1];
-            [enc setBuffer:g_moe_few_group_buf offset:0 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            ds4_gpu_end_compute_encoder(cb, enc);
-
             enc = ds4_gpu_compute_encoder(cb);
             if (!enc) return 0;
             [enc setComputePipelineState:g_core_moe_q6_k_down_grouped_part_pipeline];

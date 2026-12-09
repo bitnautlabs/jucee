@@ -1,0 +1,6 @@
+On macOS, `mmap` and private copies differ mainly in paging behavior, memory pressure, and startup cost.
+
+### `mmap` of model weights
+
+- **Fast startup:** Pages are loaded lazily as inference touches them.
+- **Shared file cache:** The OS can reuse cached pages across processes and runs.

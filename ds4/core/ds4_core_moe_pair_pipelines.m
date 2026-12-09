@@ -28,6 +28,7 @@ static id<MTLComputePipelineState> g_core_moe_q8_0_addr_down_i64_pipeline;
 static id<MTLComputePipelineState> g_core_moe_q6_k_down_i64_slots_pipeline;
 static id<MTLComputePipelineState> g_core_moe_q6_k_addr_down_i64_slots_pipeline;
 static id<MTLComputePipelineState> g_core_moe_few_group_pipeline;
+static id<MTLComputePipelineState> g_core_moe_q4_k_pair_swiglu1_grouped_f32_pipeline;
 static id<MTLComputePipelineState> g_core_moe_q6_k_down_grouped_part_pipeline;
 static id<MTLComputePipelineState> g_core_moe_exact_slot_sum_f32_pipeline;
 static id<MTLBuffer> g_moe_few_group_buf;
@@ -124,6 +125,9 @@ static int ds4_core_moe_pair_pipelines_init(id<MTLLibrary> library) {
     g_core_moe_few_group_pipeline =
         ds4_gpu_get_pipeline("kernel_core_moe_few_group");
 
+    g_core_moe_q4_k_pair_swiglu1_grouped_f32_pipeline =
+        ds4_gpu_get_pipeline("kernel_core_moe_q4_K_pair_swiglu1_grouped_f32");
+
     g_core_moe_q6_k_down_grouped_part_pipeline =
         ds4_gpu_get_pipeline("kernel_core_moe_q6_K_down_grouped_part");
 
@@ -195,6 +199,7 @@ static void ds4_core_moe_pair_pipelines_cleanup(void) {
     g_core_moe_q6_k_down_i64_slots_pipeline = nil;
     g_core_moe_q6_k_addr_down_i64_slots_pipeline = nil;
     g_core_moe_few_group_pipeline = nil;
+    g_core_moe_q4_k_pair_swiglu1_grouped_f32_pipeline = nil;
     g_core_moe_q6_k_down_grouped_part_pipeline = nil;
     g_core_moe_exact_slot_sum_f32_pipeline = nil;
     g_moe_few_group_buf = nil;

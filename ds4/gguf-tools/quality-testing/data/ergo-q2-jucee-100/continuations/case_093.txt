@@ -1,0 +1,1 @@
+A page cache can make a second file read faster because the operating system keeps recently read file data in memory. On the first read, data usually comes from storage; on the second read, the same data may be served directly from RAM, avoiding another storage access. This assumes the file has not changed and the relevant pages

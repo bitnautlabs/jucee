@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-6209b997f047739c9a95287f",
+  "object": "chat.completion",
+  "created": 1796716719,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "La capitale del Giappone è Tokyo."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 9,
+    "total_tokens": 72,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-a0eb32da248db3b4921359f1",
+  "object": "chat.completion",
+  "created": 1796716625,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Un grande buffer Metal può essere peggiore di viste sovrapposte perché, sebbene possa gestire grandi quantità di dati, la sua efficienza dipende dalla gestione della memoria e dalla sincronizzazione. Le viste sovrapposte, invece, possono ottimizzare l'accesso ai dati e ridurre la latenza, special"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 69,
+    "completion_tokens": 64,
+    "total_tokens": 133,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 26
+    }
+  }
+}

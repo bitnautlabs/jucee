@@ -1,0 +1,4 @@
+Per testare un parser da riga di comando con casi limite, puoi seguire questi passaggi:
+
+1. **Identifica i casi limite**: Considera input vuoti, argomenti mancanti, opzioni sconosciute, valori non validi e combinazioni di opzioni.
+2. **Crea test

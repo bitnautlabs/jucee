@@ -365,9 +365,13 @@ int ds4_gpu_core_indexer_scores_batch_grouped_tensor(
         const bool use_rows = !use_tiled && !use_tiled_f32 && n_head == 32u && head_dim == 128u;
         const bool use_nax_skip = use_nax && !getenv("DS4_METAL_DISABLE_INDEXER_SCORES_SKIP");
         const bool use_rows_heads = use_rows && n_tokens < 8u && !getenv("DS4_METAL_DISABLE_INDEXER_ROWS_HEADS");
+        const bool use_rows_heads_tok =
+            use_rows_heads && n_tokens >= 2u && n_rows >= 1024u &&
+            ds4_gpu_env_u64("DS4_METAL_INDEXER_ROWS_HEADS_SHARED_K", 1u, 0u, 1u) != 0;
         id<MTLComputePipelineState> pipeline =
             use_nax ? ds4_gpu_get_pipeline(use_nax_skip ? "kernel_core_indexer_scores_nax_skip"
                                                         : "kernel_core_indexer_scores_nax") :
+            use_rows_heads_tok ? ds4_gpu_get_pipeline("kernel_core_indexer_scores_rows_heads_tok") :
             use_rows_heads ? ds4_gpu_get_pipeline("kernel_core_indexer_scores_rows_heads") :
             use_rows ? ds4_gpu_get_pipeline("kernel_core_indexer_scores_rows_direct") :
             use_tiled
@@ -423,7 +427,10 @@ int ds4_gpu_core_indexer_scores_batch_grouped_tensor(
         [enc setBuffer:weightsbuf offset:ds4_gpu_tensor_offset(weights) atIndex:2];
         [enc setBuffer:cachebuf offset:ds4_gpu_tensor_offset(indexer_key_cache) atIndex:3];
         [enc setBuffer:scoresbuf offset:ds4_gpu_tensor_offset(scores) atIndex:4];
-        if (use_rows_heads) {
+        if (use_rows_heads_tok) {
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n_rows + 3u) / 4u, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (use_rows_heads) {
             [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n_rows + 3u) / 4u, (NSUInteger)n_tokens, 1)
                  threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         } else if (use_rows) {

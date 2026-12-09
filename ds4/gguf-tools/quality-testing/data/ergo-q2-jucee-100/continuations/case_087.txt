@@ -1,0 +1,5 @@
+1. **CPU utilization** — percentage of processor capacity in use; sustained high values can indicate overload or inefficient workloads.
+
+2. **Memory utilization** — fraction of RAM currently used; helps detect memory pressure, leaks, or swapping that degrades performance.
+
+3. **Request latency** — time taken to process requests

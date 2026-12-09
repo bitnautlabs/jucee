@@ -1,0 +1,6 @@
+Un **mutex** e un **contatore atomico** risolvono problemi diversi, anche se entrambi servono a gestire la concorrenza.
+
+### Mutex
+Un mutex (*mutual exclusion*) è un meccanismo di sincronizzazione che garantisce che **una sola thread alla volta** possa eseguire una sezione critica.
+
+-

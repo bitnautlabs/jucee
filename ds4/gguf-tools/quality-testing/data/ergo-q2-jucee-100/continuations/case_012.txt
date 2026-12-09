@@ -1,0 +1,3 @@
+Su macOS, `mmap` dei pesi e una copia completa dei pesi non sono equivalenti:
+
+- **`mmap`**: mappa il file in memoria virtuale; le pagine vengono caricate dal kernel su richiesta. Evita una copia iniziale esplicita, ma non garantisce che tutti i pesi siano

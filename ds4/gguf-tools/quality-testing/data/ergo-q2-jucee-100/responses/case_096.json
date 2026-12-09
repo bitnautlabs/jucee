@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-7e5b4f0c0cc199a385e857f9",
+  "object": "chat.completion",
+  "created": 1796716718,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Dante Alighieri wrote *The Divine Comedy*."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 11,
+    "total_tokens": 71,
+    "prompt_tokens_details": {
+      "cached_tokens": 48,
+      "cache_write_tokens": 12
+    }
+  }
+}

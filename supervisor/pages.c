@@ -289,10 +289,11 @@ long long read_part_total(const char *sidecar) {
 }
 
 static void write_part_total(const char *sidecar, long long total) {
-    FILE *f = sidecar ? fopen(sidecar, "w") : NULL;
-    if (!f) return;
-    fprintf(f, "%lld\n", total);
-    fclose(f);
+    if (!sidecar) return;
+    char line[32];
+    const int n = snprintf(line, sizeof(line), "%lld\n", total);
+    if (n > 0 && (size_t)n < sizeof(line))
+        (void)write_file_atomic(sidecar, line, (size_t)n);
 }
 
 long long disk_free_bytes(const char *path) {

@@ -63,7 +63,15 @@ kernel void kernel_qwen4_hc_norm(
     device half *oh = xn_h + ((uint64_t)tok * args.n_hc + s) * E;
     const W w(w_inject);
     float ss = 0.0f;
+#ifndef DS4_METAL_DISABLE_HC_PRELOAD
+    for (uint i0 = tid; i0 < E; i0 += 8u * nth) {
+        float v[8];
+        for (uint k = 0; k < 8u; k++) v[k] = (float)r[min(i0 + k * nth, E - 1u)];
+        for (uint k = 0; k < 8u; k++) if (i0 + k * nth < E) ss += v[k] * v[k];
+    }
+#else
     for (uint i = tid; i < E; i += nth) ss += (float)r[i] * (float)r[i];
+#endif
     ss = simd_sum(ss);
     if (tiisg == 0) red[0][sgitg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -132,7 +140,15 @@ kernel void kernel_qwen4_hc_norm_reuse(
     device half *oh = xn_h + ((uint64_t)tok * args.n_hc + s) * E;
     const W w(w_inject);
     float ss = 0.0f;
+#ifndef DS4_METAL_DISABLE_HC_PRELOAD
+    for (uint i0 = tid; i0 < E; i0 += 8u * nth) {
+        float v[8];
+        for (uint k = 0; k < 8u; k++) v[k] = (float)r[min(i0 + k * nth, E - 1u)];
+        for (uint k = 0; k < 8u; k++) if (i0 + k * nth < E) ss += v[k] * v[k];
+    }
+#else
     for (uint i = tid; i < E; i += nth) ss += (float)r[i] * (float)r[i];
+#endif
     ss = simd_sum(ss);
     if (tiisg == 0) red[sgitg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -178,7 +194,16 @@ QWEN4_HC_NORM_REUSE_INSTANCE(q8_sbf16, qwen4_w_q8, bfloat)
 
 static inline float qwen4_hc_inject_weight(device const float *inj_part, uint hc, uint s) {
     float a = 0.0f;
+#ifndef DS4_METAL_DISABLE_HC_PRELOAD
+    const uint n = hc * QWEN4_HC_CHUNKS;
+    for (uint src0 = 0; src0 < n; src0 += 16u) {
+        float v[16];
+        for (uint k = 0; k < 16u; k++) v[k] = inj_part[min(src0 + k, n - 1u) * hc + s];
+        for (uint k = 0; k < 16u && src0 + k < n; k++) a += v[k];
+    }
+#else
     for (uint src = 0; src < hc * QWEN4_HC_CHUNKS; src++) a += inj_part[src * hc + s];
+#endif
     return 2.0f * core_moe_sigmoid(a / (float)hc);
 }
 
@@ -1772,7 +1797,7 @@ kernel void kernel_qwen4_idx_expand_rows(
                                     sel_tokens + (uint64_t)r * args.sel_stride, n_sel + r, tid, ntg);
 }
 
-template <uint NPT>
+template <uint NPT, uint NSG = CORE_GQA_ATTN_NSG, uint HPS = CORE_GQA_ATTN_HPS>
 kernel void kernel_qwen4_attn_decode_rows(
         constant ds4_metal_args_core_gqa_attn & args,
         device const float   *q,
@@ -1794,13 +1819,13 @@ kernel void kernel_qwen4_attn_decode_rows(
     const uint2 sp = core_gqa_attn_row_splits(n_keys, args.keys_per_split, args.n_splits);
     if (split >= sp.x) return;
     const uint n = e.use_sel ? n_sel[r] : e.pos + 1u;
-    core_gqa_attn_decode_tile<NPT>(args, split, kvh, r, n, sp.x, sp.y, args.n_splits, e.use_sel != 0, q, gate,
-                                   reinterpret_cast<device const half *>(e.k_cache),
-                                   reinterpret_cast<device const half *>(e.v_cache),
-                                   sel_tokens + (uint64_t)r * args.sel_stride, out, part, sgitg, tiisg);
+    core_gqa_attn_decode_tile<NPT, NSG, HPS>(args, split, kvh, r, n, sp.x, sp.y, args.n_splits, e.use_sel != 0, q, gate,
+                                             reinterpret_cast<device const half *>(e.k_cache),
+                                             reinterpret_cast<device const half *>(e.v_cache),
+                                             sel_tokens + (uint64_t)r * args.sel_stride, out, part, sgitg, tiisg);
 }
 
-template <uint NPT>
+template <uint NPT, bool MAX16 = false>
 kernel void kernel_qwen4_attn_merge_rows(
         constant ds4_metal_args_core_gqa_attn & args,
         device const float *part,
@@ -1816,16 +1841,23 @@ kernel void kernel_qwen4_attn_merge_rows(
     const uint n_keys = e.use_sel ? args.sel_stride : e.pos + 1u;
     const uint2 sp = core_gqa_attn_row_splits(n_keys, args.keys_per_split, args.n_splits);
     if (sp.x == 1u) return;
-    core_gqa_attn_merge_wide_head<NPT>(args, h, r, sp.x, args.n_splits, part, gate, out, tid);
+    core_gqa_attn_merge_wide_head<NPT, MAX16>(args, h, r, sp.x, args.n_splits, part, gate, out, tid);
 }
 
 #define QWEN4_ATTN_ROWS_INSTANCE(NPT_) \
 template [[host_name("kernel_qwen4_attn_decode_rows_npt" #NPT_)]] \
-kernel void kernel_qwen4_attn_decode_rows<NPT_>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+kernel void kernel_qwen4_attn_decode_rows<NPT_, 4, 3>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+        device const float *, device const int32_t *, device const uint32_t *, device float *, device float *, \
+        device const ds4_metal_qwen4_attn_row *, uint3, ushort, ushort); \
+template [[host_name("kernel_qwen4_attn_decode_rows_6x2_npt" #NPT_)]] \
+kernel void kernel_qwen4_attn_decode_rows<NPT_, 6, 2>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
         device const float *, device const int32_t *, device const uint32_t *, device float *, device float *, \
         device const ds4_metal_qwen4_attn_row *, uint3, ushort, ushort); \
 template [[host_name("kernel_qwen4_attn_merge_rows_npt" #NPT_)]] \
-kernel void kernel_qwen4_attn_merge_rows<NPT_>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+kernel void kernel_qwen4_attn_merge_rows<NPT_, false>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+        device const float *, device float *, device const ds4_metal_qwen4_attn_row *, uint3, ushort); \
+template [[host_name("kernel_qwen4_attn_merge_rows_max16_npt" #NPT_)]] \
+kernel void kernel_qwen4_attn_merge_rows<NPT_, true>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
         device const float *, device float *, device const ds4_metal_qwen4_attn_row *, uint3, ushort);
 QWEN4_ATTN_ROWS_INSTANCE(8)
 QWEN4_ATTN_ROWS_INSTANCE(4)
@@ -2666,7 +2698,24 @@ kernel void kernel_qwen4_hc_combine_norm(
     const W w(w_inject);
     const float weight = qwen4_hc_inject_weight(oi, args.n_hc, s);
     float ss = 0.0f;
+#ifndef DS4_METAL_DISABLE_HC_PRELOAD
+    for (uint i0 = tid; i0 < E; i0 += 8u * nth) {
+        float vr[8], vb[8];
+        for (uint k = 0; k < 8u; k++) {
+            const uint idx = min(i0 + k * nth, E - 1u);
+            vr[k] = r[idx];
+            vb[k] = b[idx];
+        }
+        for (uint k = 0; k < 8u; k++) {
+            if (i0 + k * nth < E) {
+                const float v = vr[k] + weight * vb[k];
+                ss += v * v;
+            }
+        }
+    }
+#else
     for (uint i = tid; i < E; i += nth) { float v = r[i] + weight * b[i]; ss += v * v; }
+#endif
     ss = simd_sum(ss);
     if (tiisg == 0) red[0][sgitg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);

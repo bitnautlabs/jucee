@@ -748,6 +748,56 @@ static __weak id<MTLBuffer> g_core_hc_producer_last_mix_buffer;
 static NSUInteger g_core_hc_producer_last_mix_offset;
 static id<MTLBuffer> g_core_hc_producer_last_completion;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *g_pipeline_cache;
+static pthread_mutex_t g_pipeline_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+
+enum {
+    DS4_METAL_PIPELINE_FAST_CACHE_SLOTS = 1024,
+    DS4_METAL_PIPELINE_FAST_CACHE_MAX_LOAD = 768,
+    DS4_METAL_PIPELINE_FAST_NAME_BYTES = 128,
+    DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS = 256,
+    DS4_METAL_MUL_PIPELINE_FAST_CACHE_MAX_LOAD = 192,
+};
+_Static_assert(
+    (DS4_METAL_PIPELINE_FAST_CACHE_SLOTS &
+     (DS4_METAL_PIPELINE_FAST_CACHE_SLOTS - 1u)) == 0,
+    "pipeline fast cache slot count must be a power of two");
+_Static_assert(
+    (DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS &
+     (DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS - 1u)) == 0,
+    "mul pipeline fast cache slot count must be a power of two");
+
+typedef struct {
+    id<MTLComputePipelineState> __strong pipeline;
+    uint64_t hash;
+    uint16_t name_len;
+    uint8_t state;
+    char name[DS4_METAL_PIPELINE_FAST_NAME_BYTES];
+} ds4_gpu_pipeline_fast_cache_entry;
+
+typedef struct {
+    id<MTLComputePipelineState> __strong pipeline;
+    uint64_t hash;
+    int16_t nsg;
+    uint16_t flags;
+    uint16_t name_len;
+    uint8_t used;
+    char name[DS4_METAL_PIPELINE_FAST_NAME_BYTES];
+} ds4_gpu_mul_pipeline_fast_cache_entry;
+
+static ds4_gpu_pipeline_fast_cache_entry
+    g_pipeline_fast_cache[DS4_METAL_PIPELINE_FAST_CACHE_SLOTS];
+static uint32_t g_pipeline_fast_cache_entries;
+
+static ds4_gpu_mul_pipeline_fast_cache_entry
+    g_mul_pipeline_fast_cache[DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS];
+static uint32_t g_mul_pipeline_fast_cache_entries;
+
+static struct {
+    const char *fn;
+    bool m, s, b, c, k, bc, causal, rbf16;
+    int32_t n10, n20, sg, wg;
+    id<MTLComputePipelineState> __strong pipeline;
+} g_flash_attn_pipeline_memo;
 
 enum {
     DS4_METAL_DECODE_PIPELINE_FAST_CACHE_SLOTS = 64,
@@ -904,6 +954,10 @@ static id<MTLBuffer> g_router_selection_buffer;
 static id<MTLBuffer> g_router_weight_sum_buffer;
 static id<MTLBuffer> g_indexer_head_scores_buffer;
 static id<MTLBuffer> g_indexer_topk_buffer;
+static id<MTLBuffer> g_topk_select_buffer;
+static NSUInteger g_topk_select_bytes;
+static uint32_t g_topk_select_parity;
+static uint32_t g_topk_select_rows;
 static id<MTLBuffer> g_indexed_topk_buffer;
 static id<MTLBuffer> g_f16_round_scratch_buffer;
 static id<MTLBuffer> g_q8_prefill_scratch_buffer;
@@ -1162,8 +1216,22 @@ typedef struct {
     uint64_t bytes;
 } ds4_gpu_model_view;
 
+typedef struct {
+    const void *model_map;
+    uint64_t model_size;
+    uint64_t model_offset;
+    uint64_t view_end;
+    uint64_t prefix_max_end;
+    uint32_t view_idx;
+    uint32_t prefix_max_view_idx;
+} ds4_gpu_model_view_index_entry;
+
 static ds4_gpu_model_view g_model_views[DS4_METAL_MAX_MODEL_VIEWS];
 static uint32_t g_model_view_count;
+static ds4_gpu_model_view_index_entry g_model_view_index[DS4_METAL_MAX_MODEL_VIEWS];
+static uint32_t g_model_view_index_count;
+static bool g_model_view_index_dirty;
+static uint32_t g_model_view_last_hit[2] = { UINT32_MAX, UINT32_MAX };
 
 enum {
     DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER = 80,
@@ -1270,7 +1338,14 @@ static id<MTLBuffer> g_stream_compact_selected_buffers[DS4_METAL_STREAM_EXPERT_C
 static id<MTLBuffer> g_stream_selected_id_buffers[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static id<MTLBuffer> g_stream_expert_validate_status_buffer;
 
-@interface DS4MetalTensor : NSObject
+@interface DS4MetalTensor : NSObject {
+@public
+    id<MTLBuffer> _buffer;
+    uint64_t _offset;
+    uint64_t _bytes;
+    uint8_t _owner;
+    uint8_t _stream_bf16;
+}
 @property(nonatomic, strong) id<MTLBuffer> buffer;
 @property(nonatomic, assign) uint64_t offset;
 @property(nonatomic, assign) uint64_t bytes;
@@ -1280,6 +1355,12 @@ static id<MTLBuffer> g_stream_expert_validate_status_buffer;
 
 @implementation DS4MetalTensor
 @end
+
+enum {
+    DS4_METAL_TENSOR_VIEW_POOL_CAP = 128,
+};
+static DS4MetalTensor *g_tensor_view_freelist[DS4_METAL_TENSOR_VIEW_POOL_CAP];
+static uint32_t g_tensor_view_freelist_count;
 
 @interface DS4MetalQ4ExpertTable : NSObject
 @property(nonatomic, strong) id<MTLBuffer> argumentBuffer;
@@ -1376,7 +1457,12 @@ static int ds4_gpu_tensor_live_insert_locked(const void *ptr) {
     if ((g_tensor_live_count + g_tensor_live_tombs + 1) * 10 >=
         g_tensor_live_cap * 7)
     {
-        const size_t min_cap = g_tensor_live_cap ? g_tensor_live_cap * 2 : 1024;
+        size_t min_cap = 1024;
+        if (g_tensor_live_cap != 0) {
+            min_cap = (g_tensor_live_count + 1) * 2 >= g_tensor_live_cap
+                ? g_tensor_live_cap * 2
+                : g_tensor_live_cap;
+        }
         if (!ds4_gpu_tensor_live_resize_locked(min_cap)) return 0;
     }
 
@@ -1440,40 +1526,6 @@ static int ds4_gpu_tensor_track_view_locked(const void *ptr) {
     return ds4_gpu_tensor_live_insert_locked(ptr);
 }
 
-static int ds4_gpu_tensor_prepare_free(
-        ds4_gpu_tensor *tensor,
-        uint8_t *owner,
-        uint64_t *bytes,
-        uint64_t *live_snap,
-        uint64_t *peak_snap)
-{
-    pthread_mutex_lock(&g_tensor_mu);
-    if (!ds4_gpu_tensor_live_remove_locked(tensor)) {
-        pthread_mutex_unlock(&g_tensor_mu);
-        fprintf(stderr,
-                "ds4: Metal tensor free ignored for unknown handle %p\n",
-                (void *)tensor);
-        return 0;
-    }
-
-    DS4MetalTensor *obj = ds4_gpu_tensor_obj(tensor);
-    const uint8_t obj_owner = obj.owner;
-    const uint64_t obj_bytes = obj.bytes;
-    if (obj_owner) {
-        if (obj_bytes <= g_tensor_alloc_live_bytes) {
-            g_tensor_alloc_live_bytes -= obj_bytes;
-        } else {
-            g_tensor_alloc_live_bytes = 0;
-        }
-    }
-    if (owner) *owner = obj_owner;
-    if (bytes) *bytes = obj_bytes;
-    if (live_snap) *live_snap = g_tensor_alloc_live_bytes;
-    if (peak_snap) *peak_snap = g_tensor_alloc_peak_bytes;
-    pthread_mutex_unlock(&g_tensor_mu);
-    return 1;
-}
-
 static void ds4_gpu_tensor_tracking_reset(void) {
     pthread_mutex_lock(&g_tensor_mu);
     if (g_tensor_live_count != 0) {
@@ -1481,6 +1533,10 @@ static void ds4_gpu_tensor_tracking_reset(void) {
                 "ds4: Metal cleanup discarded %zu live tensor handles\n",
                 g_tensor_live_count);
     }
+    for (uint32_t i = 0; i < g_tensor_view_freelist_count; i++) {
+        g_tensor_view_freelist[i] = nil;
+    }
+    g_tensor_view_freelist_count = 0;
     free(g_tensor_live_slots);
     g_tensor_live_slots = NULL;
     g_tensor_live_cap = 0;
@@ -1494,13 +1550,13 @@ static void ds4_gpu_tensor_tracking_reset(void) {
 static id<MTLBuffer> ds4_gpu_tensor_buffer(const ds4_gpu_tensor *tensor) {
     if (!tensor) return nil;
     const DS4MetalTensor *obj = ds4_gpu_tensor_const_obj(tensor);
-    return obj.buffer;
+    return obj->_buffer;
 }
 
 static NSUInteger ds4_gpu_tensor_offset(const ds4_gpu_tensor *tensor) {
     if (!tensor) return 0;
     const DS4MetalTensor *obj = ds4_gpu_tensor_const_obj(tensor);
-    return (NSUInteger)obj.offset;
+    return (NSUInteger)obj->_offset;
 }
 
 static id<MTLCommandBuffer> ds4_gpu_new_command_buffer(void);
@@ -2296,6 +2352,129 @@ static void ds4_gpu_progress_failed(void) {
     fflush(stderr);
 }
 
+static void ds4_gpu_model_views_invalidate_index(void) {
+    g_model_view_index_count = 0;
+    g_model_view_index_dirty = true;
+    g_model_view_last_hit[0] = UINT32_MAX;
+    g_model_view_last_hit[1] = UINT32_MAX;
+}
+
+static int ds4_gpu_model_view_index_cmp(const void *a, const void *b) {
+    const ds4_gpu_model_view_index_entry *x = (const ds4_gpu_model_view_index_entry *)a;
+    const ds4_gpu_model_view_index_entry *y = (const ds4_gpu_model_view_index_entry *)b;
+    const uintptr_t xm = (uintptr_t)x->model_map;
+    const uintptr_t ym = (uintptr_t)y->model_map;
+    if (xm != ym) return xm < ym ? -1 : 1;
+    if (x->model_size != y->model_size) return x->model_size < y->model_size ? -1 : 1;
+    if (x->model_offset != y->model_offset) return x->model_offset < y->model_offset ? -1 : 1;
+    if (x->view_end != y->view_end) return x->view_end > y->view_end ? -1 : 1;
+    if (x->view_idx != y->view_idx) return x->view_idx < y->view_idx ? -1 : 1;
+    return 0;
+}
+
+static void ds4_gpu_model_views_rebuild_index(void) {
+    const uint32_t count = g_model_view_count <= DS4_METAL_MAX_MODEL_VIEWS
+        ? g_model_view_count : DS4_METAL_MAX_MODEL_VIEWS;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint64_t start = g_model_views[i].model_offset;
+        const uint64_t bytes = g_model_views[i].bytes;
+        const uint64_t end = start <= UINT64_MAX - bytes ? start + bytes : UINT64_MAX;
+        g_model_view_index[i].model_map = g_model_views[i].model_map;
+        g_model_view_index[i].model_size = g_model_views[i].model_size;
+        g_model_view_index[i].model_offset = start;
+        g_model_view_index[i].view_end = end;
+        g_model_view_index[i].prefix_max_end = end;
+        g_model_view_index[i].view_idx = i;
+        g_model_view_index[i].prefix_max_view_idx = i;
+    }
+    if (count > 1u) {
+        qsort(g_model_view_index, count, sizeof(g_model_view_index[0]), ds4_gpu_model_view_index_cmp);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (i > 0u &&
+            g_model_view_index[i].model_map == g_model_view_index[i - 1u].model_map &&
+            g_model_view_index[i].model_size == g_model_view_index[i - 1u].model_size) {
+            if (g_model_view_index[i - 1u].prefix_max_end >= g_model_view_index[i].view_end) {
+                g_model_view_index[i].prefix_max_end = g_model_view_index[i - 1u].prefix_max_end;
+                g_model_view_index[i].prefix_max_view_idx = g_model_view_index[i - 1u].prefix_max_view_idx;
+            }
+        }
+    }
+    g_model_view_index_count = count;
+    g_model_view_index_dirty = false;
+    g_model_view_last_hit[0] = UINT32_MAX;
+    g_model_view_last_hit[1] = UINT32_MAX;
+}
+
+static uint32_t ds4_gpu_model_view_find(
+        const void *model_map,
+        uint64_t    model_size,
+        uint64_t    offset,
+        uint64_t    end) {
+    if (!g_model_view_index_dirty) {
+        const uint32_t h0 = g_model_view_last_hit[0];
+        if (h0 < g_model_view_count) {
+            const ds4_gpu_model_view *v = &g_model_views[h0];
+            if (v->model_map == model_map &&
+                v->model_size == model_size &&
+                offset >= v->model_offset &&
+                end <= v->model_offset + v->bytes) {
+                return h0;
+            }
+        }
+        const uint32_t h1 = g_model_view_last_hit[1];
+        if (h1 < g_model_view_count) {
+            const ds4_gpu_model_view *v = &g_model_views[h1];
+            if (v->model_map == model_map &&
+                v->model_size == model_size &&
+                offset >= v->model_offset &&
+                end <= v->model_offset + v->bytes) {
+                g_model_view_last_hit[1] = h0;
+                g_model_view_last_hit[0] = h1;
+                return h1;
+            }
+        }
+    } else {
+        ds4_gpu_model_views_rebuild_index();
+    }
+
+    const uint32_t count = g_model_view_index_count;
+    if (count == 0u) return UINT32_MAX;
+
+    const uintptr_t target_map = (uintptr_t)model_map;
+    uint32_t lo = 0u;
+    uint32_t hi = count;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        const ds4_gpu_model_view_index_entry *e = &g_model_view_index[mid];
+        const uintptr_t em = (uintptr_t)e->model_map;
+        const bool le = em < target_map ||
+            (em == target_map &&
+             (e->model_size < model_size ||
+              (e->model_size == model_size && e->model_offset <= offset)));
+        if (le) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0u) return UINT32_MAX;
+
+    const ds4_gpu_model_view_index_entry *e = &g_model_view_index[lo - 1u];
+    if (e->model_map != model_map ||
+        e->model_size != model_size ||
+        e->prefix_max_end < end) {
+        return UINT32_MAX;
+    }
+
+    const uint32_t hit = e->prefix_max_view_idx;
+    if (hit != g_model_view_last_hit[0]) {
+        g_model_view_last_hit[1] = g_model_view_last_hit[0];
+        g_model_view_last_hit[0] = hit;
+    }
+    return hit;
+}
+
 static void ds4_gpu_model_views_clear(void) {
     for (uint32_t i = 0; i < g_model_view_count; i++) {
         g_model_views[i].buffer = nil;
@@ -2305,6 +2484,7 @@ static void ds4_gpu_model_views_clear(void) {
         g_model_views[i].bytes = 0;
     }
     g_model_view_count = 0;
+    ds4_gpu_model_views_invalidate_index();
 }
 
 static void ds4_gpu_model_views_remove_map(const void *model_map) {
@@ -2316,6 +2496,7 @@ static void ds4_gpu_model_views_remove_map(const void *model_map) {
     for (uint32_t i = kept; i < g_model_view_count; i++)
         g_model_views[i] = (ds4_gpu_model_view){0};
     g_model_view_count = kept;
+    ds4_gpu_model_views_invalidate_index();
 }
 
 typedef struct {
@@ -2754,6 +2935,7 @@ static int ds4_gpu_add_model_view_range(
         g_model_views[g_model_view_count].model_offset = page_model_offset + off;
         g_model_views[g_model_view_count].bytes = view_bytes;
         g_model_view_count++;
+        ds4_gpu_model_views_invalidate_index();
 
         g_model_wrap_count++;
         g_model_wrap_bytes += view_bytes;
@@ -2894,108 +3076,453 @@ static void ds4_gpu_note_pipeline_build(const char *name, double t0) {
                 name, ms, g_pipeline_build_ms);
 }
 
+static void ds4_gpu_pipeline_fast_caches_reset(void) {
+    pthread_mutex_lock(&g_pipeline_cache_mu);
+    for (uint32_t i = 0; i < DS4_METAL_PIPELINE_FAST_CACHE_SLOTS; i++) {
+        ds4_gpu_pipeline_fast_cache_entry *entry = &g_pipeline_fast_cache[i];
+        __atomic_store_n(&entry->state, 0u, __ATOMIC_RELAXED);
+        entry->pipeline = nil;
+        entry->hash = 0;
+        entry->name_len = 0;
+        entry->name[0] = '\0';
+    }
+    g_pipeline_fast_cache_entries = 0;
+    for (uint32_t i = 0; i < DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS; i++) {
+        ds4_gpu_mul_pipeline_fast_cache_entry *entry = &g_mul_pipeline_fast_cache[i];
+        __atomic_store_n(&entry->used, 0u, __ATOMIC_RELAXED);
+        entry->pipeline = nil;
+        entry->hash = 0;
+        entry->nsg = 0;
+        entry->flags = 0;
+        entry->name_len = 0;
+        entry->name[0] = '\0';
+    }
+    g_mul_pipeline_fast_cache_entries = 0;
+    g_flash_attn_pipeline_memo.fn = NULL;
+    g_flash_attn_pipeline_memo.pipeline = nil;
+    pthread_mutex_unlock(&g_pipeline_cache_mu);
+}
+
+static bool ds4_gpu_pipeline_fast_name_hash(
+        const char *function_name,
+        uint16_t   *name_len_out,
+        uint64_t   *hash_out) {
+    if (!function_name || !name_len_out || !hash_out) return false;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    size_t name_len = 0;
+    while (function_name[name_len] != '\0') {
+        if (name_len + 1u >= DS4_METAL_PIPELINE_FAST_NAME_BYTES) {
+            return false;
+        }
+        hash ^= (uint8_t)function_name[name_len++];
+        hash *= UINT64_C(1099511628211);
+    }
+    *name_len_out = (uint16_t)name_len;
+    *hash_out = hash;
+    return true;
+}
+
+static uint64_t ds4_gpu_mul_pipeline_fast_hash_mix(
+        uint64_t name_hash,
+        int16_t  nsg,
+        uint16_t flags) {
+    uint64_t hash = name_hash;
+    const uint16_t nsg_bits = (uint16_t)nsg;
+    hash ^= (uint8_t)nsg_bits;
+    hash *= UINT64_C(1099511628211);
+    hash ^= (uint8_t)(nsg_bits >> 8u);
+    hash *= UINT64_C(1099511628211);
+    hash ^= (uint8_t)flags;
+    hash *= UINT64_C(1099511628211);
+    hash ^= (uint8_t)(flags >> 8u);
+    hash *= UINT64_C(1099511628211);
+    return hash;
+}
+
+static id<MTLComputePipelineState> ds4_gpu_mul_pipeline_fast_cache_lookup(
+        const char *function_name,
+        int16_t     nsg,
+        uint16_t    flags,
+        uint16_t    name_len,
+        uint64_t    hash) {
+    const uint32_t mask = DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS - 1u;
+    uint32_t slot = (uint32_t)hash & mask;
+    for (uint32_t probe = 0;
+         probe < DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS;
+         probe++, slot = (slot + 1u) & mask) {
+        ds4_gpu_mul_pipeline_fast_cache_entry *entry =
+            &g_mul_pipeline_fast_cache[slot];
+        if (__atomic_load_n(&entry->used, __ATOMIC_ACQUIRE) == 0u) break;
+        if (entry->hash == hash &&
+            entry->nsg == nsg &&
+            entry->flags == flags &&
+            entry->name_len == name_len &&
+            memcmp(entry->name, function_name, name_len) == 0) {
+            return entry->pipeline;
+        }
+    }
+    return nil;
+}
+
+static void ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+        const char                  *function_name,
+        int16_t                      nsg,
+        uint16_t                     flags,
+        uint16_t                     name_len,
+        uint64_t                     hash,
+        id<MTLComputePipelineState>  pipeline) {
+    if (!pipeline ||
+        g_mul_pipeline_fast_cache_entries >=
+            DS4_METAL_MUL_PIPELINE_FAST_CACHE_MAX_LOAD) {
+        return;
+    }
+    const uint32_t mask = DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS - 1u;
+    uint32_t slot = (uint32_t)hash & mask;
+    for (uint32_t probe = 0;
+         probe < DS4_METAL_MUL_PIPELINE_FAST_CACHE_SLOTS;
+         probe++, slot = (slot + 1u) & mask) {
+        ds4_gpu_mul_pipeline_fast_cache_entry *entry =
+            &g_mul_pipeline_fast_cache[slot];
+        if (entry->used != 0u) {
+            if (entry->hash == hash &&
+                entry->nsg == nsg &&
+                entry->flags == flags &&
+                entry->name_len == name_len &&
+                memcmp(entry->name, function_name, name_len) == 0) {
+                return;
+            }
+            continue;
+        }
+        memcpy(entry->name, function_name, name_len);
+        entry->name[name_len] = '\0';
+        entry->hash = hash;
+        entry->nsg = nsg;
+        entry->flags = flags;
+        entry->name_len = name_len;
+        entry->pipeline = pipeline;
+        g_mul_pipeline_fast_cache_entries++;
+        __atomic_store_n(&entry->used, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+static void ds4_gpu_pipeline_fast_cache_insert_locked(
+        const char                  *function_name,
+        uint16_t                     name_len,
+        uint64_t                     hash,
+        id<MTLComputePipelineState>  pipeline,
+        uint8_t                      state) {
+    if (g_pipeline_fast_cache_entries >=
+            DS4_METAL_PIPELINE_FAST_CACHE_MAX_LOAD) {
+        return;
+    }
+    const uint32_t mask = DS4_METAL_PIPELINE_FAST_CACHE_SLOTS - 1u;
+    uint32_t slot = (uint32_t)hash & mask;
+    for (uint32_t probe = 0;
+         probe < DS4_METAL_PIPELINE_FAST_CACHE_SLOTS;
+         probe++, slot = (slot + 1u) & mask) {
+        ds4_gpu_pipeline_fast_cache_entry *entry =
+            &g_pipeline_fast_cache[slot];
+        if (entry->state != 0u) {
+            if (entry->hash == hash &&
+                entry->name_len == name_len &&
+                memcmp(entry->name, function_name, name_len) == 0) {
+                return;
+            }
+            continue;
+        }
+        memcpy(entry->name, function_name, name_len);
+        entry->name[name_len] = '\0';
+        entry->hash = hash;
+        entry->name_len = name_len;
+        entry->pipeline = pipeline;
+        g_pipeline_fast_cache_entries++;
+        __atomic_store_n(&entry->state, state, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+static __attribute__((noinline)) id<MTLComputePipelineState> ds4_gpu_get_mul_mm_pipeline_slow(
+        const char *function_name,
+        bool        bc_inp,
+        bool        bc_out,
+        uint16_t    flags,
+        uint16_t    name_len,
+        uint64_t    hash,
+        bool        fast_key_valid) {
+    pthread_mutex_lock(&g_pipeline_cache_mu);
+    id<MTLComputePipelineState> result = nil;
+    do {
+        if (!g_pipeline_cache || !g_library || !g_device) break;
+        if (fast_key_valid) {
+            id<MTLComputePipelineState> fast_cached =
+                ds4_gpu_mul_pipeline_fast_cache_lookup(
+                    function_name, 0, flags, name_len, hash);
+            if (fast_cached) {
+                result = fast_cached;
+                break;
+            }
+        }
+        NSString *key = [NSString stringWithFormat:@"%s_bci=%d_bco=%d",
+                         function_name, bc_inp ? 1 : 0, bc_out ? 1 : 0];
+        id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
+        if (cached) {
+            if (fast_key_valid) {
+                ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+                    function_name, 0, flags, name_len, hash, cached);
+            }
+            result = cached;
+            break;
+        }
+
+        MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues alloc] init];
+        [constants setConstantValue:&bc_inp type:MTLDataTypeBool atIndex:700];
+        [constants setConstantValue:&bc_out type:MTLDataTypeBool atIndex:701];
+
+        const double t_build = ds4_gpu_now_ms();
+        NSError *error = nil;
+        NSString *name = [NSString stringWithUTF8String:function_name];
+        id<MTLFunction> fn = [g_library newFunctionWithName:name
+                                             constantValues:constants
+                                                      error:&error];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal %s function not found: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            break;
+        }
+
+        error = nil;
+        id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!pipeline) {
+            fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            break;
+        }
+
+        ds4_gpu_note_pipeline_build(function_name, t_build);
+        [g_pipeline_cache setObject:pipeline forKey:key];
+        if (fast_key_valid) {
+            ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+                function_name, 0, flags, name_len, hash, pipeline);
+        }
+        result = pipeline;
+    } while (0);
+    pthread_mutex_unlock(&g_pipeline_cache_mu);
+    return result;
+}
+
 static id<MTLComputePipelineState> ds4_gpu_get_mul_mm_pipeline(
         const char *function_name,
         bool        bc_inp,
         bool        bc_out) {
-    NSString *key = [NSString stringWithFormat:@"%s_bci=%d_bco=%d",
-                     function_name, bc_inp ? 1 : 0, bc_out ? 1 : 0];
-    id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
-    if (cached) return cached;
-
-    MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues alloc] init];
-    [constants setConstantValue:&bc_inp type:MTLDataTypeBool atIndex:700];
-    [constants setConstantValue:&bc_out type:MTLDataTypeBool atIndex:701];
-
-    const double t_build = ds4_gpu_now_ms();
-    NSError *error = nil;
-    NSString *name = [NSString stringWithUTF8String:function_name];
-    id<MTLFunction> fn = [g_library newFunctionWithName:name
-                                         constantValues:constants
-                                                  error:&error];
-    if (!fn) {
-        fprintf(stderr, "ds4: Metal %s function not found: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        return nil;
+    if (!function_name) return nil;
+    const uint16_t flags = (uint16_t)(0x100u | (bc_inp ? 1u : 0u) | (bc_out ? 2u : 0u));
+    uint16_t name_len = 0;
+    uint64_t name_hash = 0;
+    const bool fast_key_valid =
+        ds4_gpu_pipeline_fast_name_hash(function_name, &name_len, &name_hash);
+    const uint64_t hash = fast_key_valid
+        ? ds4_gpu_mul_pipeline_fast_hash_mix(name_hash, 0, flags) : 0;
+    if (fast_key_valid) {
+        id<MTLComputePipelineState> fast_cached =
+            ds4_gpu_mul_pipeline_fast_cache_lookup(
+                function_name, 0, flags, name_len, hash);
+        if (fast_cached) return fast_cached;
     }
+    return ds4_gpu_get_mul_mm_pipeline_slow(
+        function_name, bc_inp, bc_out, flags, name_len, hash, fast_key_valid);
+}
 
-    error = nil;
-    id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
-    if (!pipeline) {
-        fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        return nil;
-    }
+static __attribute__((noinline)) id<MTLComputePipelineState> ds4_gpu_get_mul_mm_id_pipeline_slow(
+        const char *function_name,
+        bool        bc_inp,
+        uint16_t    flags,
+        uint16_t    name_len,
+        uint64_t    hash,
+        bool        fast_key_valid) {
+    pthread_mutex_lock(&g_pipeline_cache_mu);
+    id<MTLComputePipelineState> result = nil;
+    do {
+        if (!g_pipeline_cache || !g_library || !g_device) break;
+        if (fast_key_valid) {
+            id<MTLComputePipelineState> fast_cached =
+                ds4_gpu_mul_pipeline_fast_cache_lookup(
+                    function_name, 0, flags, name_len, hash);
+            if (fast_cached) {
+                result = fast_cached;
+                break;
+            }
+        }
+        NSString *key = [NSString stringWithFormat:@"%s_bci=%d",
+                         function_name, bc_inp ? 1 : 0];
+        id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
+        if (cached) {
+            if (fast_key_valid) {
+                ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+                    function_name, 0, flags, name_len, hash, cached);
+            }
+            result = cached;
+            break;
+        }
 
-    ds4_gpu_note_pipeline_build(function_name, t_build);
-    [g_pipeline_cache setObject:pipeline forKey:key];
-    return pipeline;
+        MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues alloc] init];
+        [constants setConstantValue:&bc_inp type:MTLDataTypeBool atIndex:700];
+
+        NSError *error = nil;
+        NSString *name = [NSString stringWithUTF8String:function_name];
+        id<MTLFunction> fn = [g_library newFunctionWithName:name
+                                             constantValues:constants
+                                                      error:&error];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal %s function not found: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            break;
+        }
+
+        error = nil;
+        id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!pipeline) {
+            fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            break;
+        }
+
+        [g_pipeline_cache setObject:pipeline forKey:key];
+        if (fast_key_valid) {
+            ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+                function_name, 0, flags, name_len, hash, pipeline);
+        }
+        result = pipeline;
+    } while (0);
+    pthread_mutex_unlock(&g_pipeline_cache_mu);
+    return result;
 }
 
 static id<MTLComputePipelineState> ds4_gpu_get_mul_mm_id_pipeline(
         const char *function_name,
         bool        bc_inp) {
-    NSString *key = [NSString stringWithFormat:@"%s_bci=%d",
-                     function_name, bc_inp ? 1 : 0];
-    id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
-    if (cached) return cached;
-
-    MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues alloc] init];
-    [constants setConstantValue:&bc_inp type:MTLDataTypeBool atIndex:700];
-
-    NSError *error = nil;
-    NSString *name = [NSString stringWithUTF8String:function_name];
-    id<MTLFunction> fn = [g_library newFunctionWithName:name
-                                         constantValues:constants
-                                                  error:&error];
-    if (!fn) {
-        fprintf(stderr, "ds4: Metal %s function not found: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        return nil;
+    if (!function_name) return nil;
+    const uint16_t flags = (uint16_t)(0x200u | (bc_inp ? 1u : 0u));
+    uint16_t name_len = 0;
+    uint64_t name_hash = 0;
+    const bool fast_key_valid =
+        ds4_gpu_pipeline_fast_name_hash(function_name, &name_len, &name_hash);
+    const uint64_t hash = fast_key_valid
+        ? ds4_gpu_mul_pipeline_fast_hash_mix(name_hash, 0, flags) : 0;
+    if (fast_key_valid) {
+        id<MTLComputePipelineState> fast_cached =
+            ds4_gpu_mul_pipeline_fast_cache_lookup(
+                function_name, 0, flags, name_len, hash);
+        if (fast_cached) return fast_cached;
     }
+    return ds4_gpu_get_mul_mm_id_pipeline_slow(
+        function_name, bc_inp, flags, name_len, hash, fast_key_valid);
+}
 
-    error = nil;
-    id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
-    if (!pipeline) {
-        fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        return nil;
-    }
+static __attribute__((noinline)) id<MTLComputePipelineState> ds4_gpu_get_pipeline_slow(
+        const char *function_name,
+        uint16_t    name_len,
+        uint64_t    hash,
+        bool        fast_key_valid) {
+    pthread_mutex_lock(&g_pipeline_cache_mu);
+    id<MTLComputePipelineState> result = nil;
+    do {
+        if (!g_pipeline_cache || !g_library || !g_device) break;
+        if (fast_key_valid) {
+            const uint32_t mask = DS4_METAL_PIPELINE_FAST_CACHE_SLOTS - 1u;
+            uint32_t slot = (uint32_t)hash & mask;
+            bool hit = false;
+            for (uint32_t probe = 0;
+                 probe < DS4_METAL_PIPELINE_FAST_CACHE_SLOTS;
+                 probe++, slot = (slot + 1u) & mask) {
+                ds4_gpu_pipeline_fast_cache_entry *entry = &g_pipeline_fast_cache[slot];
+                const uint8_t state = entry->state;
+                if (state == 0u) break;
+                if (entry->hash == hash &&
+                    entry->name_len == name_len &&
+                    memcmp(entry->name, function_name, name_len) == 0) {
+                    result = state == 1u ? entry->pipeline : nil;
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) break;
+        }
+        NSString *key = [NSString stringWithFormat:@"%s", function_name];
+        id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
+        if (cached) {
+            if (cached == (id<MTLComputePipelineState>)[NSNull null]) {
+                if (fast_key_valid) {
+                    ds4_gpu_pipeline_fast_cache_insert_locked(function_name, name_len, hash, nil, 2u);
+                }
+                break;
+            }
+            if (fast_key_valid) {
+                ds4_gpu_pipeline_fast_cache_insert_locked(function_name, name_len, hash, cached, 1u);
+            }
+            result = cached;
+            break;
+        }
 
-    [g_pipeline_cache setObject:pipeline forKey:key];
-    return pipeline;
+        const double t_build = ds4_gpu_now_ms();
+        NSError *error = nil;
+        NSString *name = [NSString stringWithUTF8String:function_name];
+        id<MTLFunction> fn = [g_library newFunctionWithName:name];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal %s function not found\n", function_name);
+            [g_pipeline_cache setObject:(id<MTLComputePipelineState>)[NSNull null] forKey:key];
+            if (fast_key_valid) {
+                ds4_gpu_pipeline_fast_cache_insert_locked(function_name, name_len, hash, nil, 2u);
+            }
+            break;
+        }
+
+        id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!pipeline) {
+            fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            [g_pipeline_cache setObject:(id<MTLComputePipelineState>)[NSNull null] forKey:key];
+            if (fast_key_valid) {
+                ds4_gpu_pipeline_fast_cache_insert_locked(function_name, name_len, hash, nil, 2u);
+            }
+            break;
+        }
+
+        ds4_gpu_note_pipeline_build(function_name, t_build);
+        [g_pipeline_cache setObject:pipeline forKey:key];
+        if (fast_key_valid) {
+            ds4_gpu_pipeline_fast_cache_insert_locked(function_name, name_len, hash, pipeline, 1u);
+        }
+        result = pipeline;
+    } while (0);
+    pthread_mutex_unlock(&g_pipeline_cache_mu);
+    return result;
 }
 
 static id<MTLComputePipelineState> ds4_gpu_get_pipeline(
         const char *function_name) {
-    NSString *key = [NSString stringWithFormat:@"%s", function_name];
-    id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
-    if (cached) {
-        if (cached == (id<MTLComputePipelineState>)[NSNull null]) return nil;
-        return cached;
+    if (!function_name) return nil;
+    uint16_t name_len = 0;
+    uint64_t hash = 0;
+    const bool fast_key_valid =
+        ds4_gpu_pipeline_fast_name_hash(function_name, &name_len, &hash);
+    if (fast_key_valid) {
+        const uint32_t mask = DS4_METAL_PIPELINE_FAST_CACHE_SLOTS - 1u;
+        uint32_t slot = (uint32_t)hash & mask;
+        for (uint32_t probe = 0;
+             probe < DS4_METAL_PIPELINE_FAST_CACHE_SLOTS;
+             probe++, slot = (slot + 1u) & mask) {
+            ds4_gpu_pipeline_fast_cache_entry *entry = &g_pipeline_fast_cache[slot];
+            const uint8_t state = __atomic_load_n(&entry->state, __ATOMIC_ACQUIRE);
+            if (state == 0u) break;
+            if (entry->hash == hash &&
+                entry->name_len == name_len &&
+                memcmp(entry->name, function_name, name_len) == 0) {
+                return state == 1u ? entry->pipeline : nil;
+            }
+        }
     }
-
-    const double t_build = ds4_gpu_now_ms();
-    NSError *error = nil;
-    NSString *name = [NSString stringWithUTF8String:function_name];
-    id<MTLFunction> fn = [g_library newFunctionWithName:name];
-    if (!fn) {
-        fprintf(stderr, "ds4: Metal %s function not found\n", function_name);
-        [g_pipeline_cache setObject:(id<MTLComputePipelineState>)[NSNull null] forKey:key];
-        return nil;
-    }
-
-    id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
-    if (!pipeline) {
-        fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        [g_pipeline_cache setObject:(id<MTLComputePipelineState>)[NSNull null] forKey:key];
-        return nil;
-    }
-
-    ds4_gpu_note_pipeline_build(function_name, t_build);
-    [g_pipeline_cache setObject:pipeline forKey:key];
-    return pipeline;
+    return ds4_gpu_get_pipeline_slow(function_name, name_len, hash, fast_key_valid);
 }
 
 void ds4_gpu_core_store_bf16_begin(void) {
@@ -3266,10 +3793,9 @@ static void ds4_gpu_detect_metal4_features(void) {
         snprintf(g_metal_device_name, sizeof(g_metal_device_name), "%s", name);
     }
 
-    const int metal4_disabled = ds4_gpu_env_bool("DS4_METAL_DISABLE_METAL4") > 0;
-
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
     if (@available(macOS 26.0, *)) {
+        const int metal4_disabled = ds4_gpu_env_bool("DS4_METAL_DISABLE_METAL4") > 0;
         g_metal4_runtime_available = 1;
         g_metal4_family_supported =
             !metal4_disabled && [g_device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
@@ -3499,9 +4025,97 @@ int ds4_gpu_set_decode_pipeline_fast_lookup(int enabled) {
     return previous;
 }
 
+static __attribute__((noinline)) id<MTLComputePipelineState> ds4_gpu_get_mul_mv_pipeline_slow(
+        const char *function_name,
+        int16_t     nsg,
+        bool        q6k_opt,
+        uint16_t    mul_flags,
+        uint16_t    mul_name_len,
+        uint64_t    mul_hash,
+        bool        mul_key_valid,
+        uint16_t    fast_name_len,
+        uint64_t    fast_hash,
+        bool        fast_key_valid) {
+    pthread_mutex_lock(&g_pipeline_cache_mu);
+    id<MTLComputePipelineState> result = nil;
+    do {
+        if (!g_pipeline_cache || !g_library || !g_device) break;
+        if (mul_key_valid) {
+            id<MTLComputePipelineState> mul_cached =
+                ds4_gpu_mul_pipeline_fast_cache_lookup(
+                    function_name, nsg, mul_flags, mul_name_len, mul_hash);
+            if (mul_cached) {
+                if (fast_key_valid) {
+                    ds4_gpu_decode_pipeline_fast_cache_insert(
+                        function_name, nsg,
+                        DS4_METAL_DECODE_PIPELINE_FAST_NXPSG_NONE,
+                        fast_name_len, fast_hash, mul_cached);
+                }
+                result = mul_cached;
+                break;
+            }
+        }
+        NSString *key = [NSString stringWithFormat:@"%s_nsg=%d_q6=%d", function_name, (int)nsg, (int)q6k_opt];
+        id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
+        if (cached) {
+            if (mul_key_valid) {
+                ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+                    function_name, nsg, mul_flags, mul_name_len, mul_hash, cached);
+            }
+            if (fast_key_valid) {
+                ds4_gpu_decode_pipeline_fast_cache_insert(
+                    function_name, nsg,
+                    DS4_METAL_DECODE_PIPELINE_FAST_NXPSG_NONE,
+                    fast_name_len, fast_hash, cached);
+            }
+            result = cached;
+            break;
+        }
+
+        MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues alloc] init];
+        [constants setConstantValue:&nsg type:MTLDataTypeShort atIndex:600];
+        [constants setConstantValue:&q6k_opt type:MTLDataTypeBool atIndex:603];
+
+        NSError *error = nil;
+        NSString *name = [NSString stringWithUTF8String:function_name];
+        id<MTLFunction> fn = [g_library newFunctionWithName:name
+                                             constantValues:constants
+                                                      error:&error];
+        if (!fn) {
+            fprintf(stderr, "ds4: Metal %s function not found: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            break;
+        }
+
+        error = nil;
+        id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
+        if (!pipeline) {
+            fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
+                    function_name, [[error localizedDescription] UTF8String]);
+            break;
+        }
+
+        [g_pipeline_cache setObject:pipeline forKey:key];
+        if (mul_key_valid) {
+            ds4_gpu_mul_pipeline_fast_cache_insert_locked(
+                function_name, nsg, mul_flags, mul_name_len, mul_hash, pipeline);
+        }
+        if (fast_key_valid) {
+            ds4_gpu_decode_pipeline_fast_cache_insert(
+                function_name, nsg,
+                DS4_METAL_DECODE_PIPELINE_FAST_NXPSG_NONE,
+                fast_name_len, fast_hash, pipeline);
+        }
+        result = pipeline;
+    } while (0);
+    pthread_mutex_unlock(&g_pipeline_cache_mu);
+    return result;
+}
+
 static id<MTLComputePipelineState> ds4_gpu_get_mul_mv_pipeline(
         const char *function_name,
         int16_t     nsg) {
+    if (!function_name) return nil;
     const bool q6k_opt = ds4_gpu_env_bool("DS4_CORE_Q6K_OPT") != 0;
     uint16_t fast_name_len = 0;
     uint64_t fast_hash = 0;
@@ -3521,49 +4135,32 @@ static id<MTLComputePipelineState> ds4_gpu_get_mul_mv_pipeline(
         if (fast_cached) return fast_cached;
     }
 
-    NSString *key = [NSString stringWithFormat:@"%s_nsg=%d_q6=%d", function_name, (int)nsg, (int)q6k_opt];
-    id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
-    if (cached) {
-        if (fast_key_valid) {
-            ds4_gpu_decode_pipeline_fast_cache_insert(
-                function_name, nsg,
-                DS4_METAL_DECODE_PIPELINE_FAST_NXPSG_NONE,
-                fast_name_len, fast_hash, cached);
+    const uint16_t mul_flags = q6k_opt ? 1u : 0u;
+    uint16_t mul_name_len = 0;
+    uint64_t mul_name_hash = 0;
+    const bool mul_key_valid =
+        ds4_gpu_pipeline_fast_name_hash(function_name, &mul_name_len, &mul_name_hash);
+    const uint64_t mul_hash = mul_key_valid
+        ? ds4_gpu_mul_pipeline_fast_hash_mix(mul_name_hash, nsg, mul_flags) : 0;
+    if (mul_key_valid) {
+        id<MTLComputePipelineState> mul_cached =
+            ds4_gpu_mul_pipeline_fast_cache_lookup(
+                function_name, nsg, mul_flags, mul_name_len, mul_hash);
+        if (mul_cached) {
+            if (fast_key_valid) {
+                ds4_gpu_decode_pipeline_fast_cache_insert(
+                    function_name, nsg,
+                    DS4_METAL_DECODE_PIPELINE_FAST_NXPSG_NONE,
+                    fast_name_len, fast_hash, mul_cached);
+            }
+            return mul_cached;
         }
-        return cached;
     }
 
-    MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues alloc] init];
-    [constants setConstantValue:&nsg type:MTLDataTypeShort atIndex:600];
-    [constants setConstantValue:&q6k_opt type:MTLDataTypeBool atIndex:603];
-
-    NSError *error = nil;
-    NSString *name = [NSString stringWithUTF8String:function_name];
-    id<MTLFunction> fn = [g_library newFunctionWithName:name
-                                         constantValues:constants
-                                                  error:&error];
-    if (!fn) {
-        fprintf(stderr, "ds4: Metal %s function not found: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        return nil;
-    }
-
-    error = nil;
-    id<MTLComputePipelineState> pipeline = [g_device newComputePipelineStateWithFunction:fn error:&error];
-    if (!pipeline) {
-        fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
-                function_name, [[error localizedDescription] UTF8String]);
-        return nil;
-    }
-
-    [g_pipeline_cache setObject:pipeline forKey:key];
-    if (fast_key_valid) {
-        ds4_gpu_decode_pipeline_fast_cache_insert(
-            function_name, nsg,
-            DS4_METAL_DECODE_PIPELINE_FAST_NXPSG_NONE,
-            fast_name_len, fast_hash, pipeline);
-    }
-    return pipeline;
+    return ds4_gpu_get_mul_mv_pipeline_slow(
+        function_name, nsg, q6k_opt,
+        mul_flags, mul_name_len, mul_hash, mul_key_valid,
+        fast_name_len, fast_hash, fast_key_valid);
 }
 
 static id<MTLComputePipelineState> ds4_gpu_new_mul_mv_tg_multiple_pipeline(
@@ -3588,22 +4185,24 @@ static id<MTLComputePipelineState> ds4_gpu_get_flash_attn_pipeline(
         int32_t     ns20,
         int32_t     nsg,
         int32_t     nwg) {
-    static struct {
-        const char *fn;
-        bool m, s, b, c, k, bc, causal, rbf16;
-        int32_t n10, n20, sg, wg;
-        id<MTLComputePipelineState> pipeline;
-    } memo;
     const bool memo_disabled =
         getenv("DS4_METAL_DISABLE_PRE_M5_FLASH_ATTN_BATCHED_MEMO") != NULL;
-    if (!memo_disabled && memo.pipeline && memo.fn != NULL &&
-        strcmp(memo.fn, function_name) == 0 &&
-        memo.m == has_mask && memo.s == has_sinks && memo.b == has_bias &&
-        memo.c == has_scap && memo.k == has_kvpad && memo.bc == bc_mask &&
-        memo.causal == causal && memo.rbf16 == rbf16 &&
-        memo.n10 == ns10 && memo.n20 == ns20 && memo.sg == nsg &&
-        memo.wg == nwg) {
-        return memo.pipeline;
+    if (!memo_disabled && g_flash_attn_pipeline_memo.pipeline &&
+        g_flash_attn_pipeline_memo.fn != NULL &&
+        strcmp(g_flash_attn_pipeline_memo.fn, function_name) == 0 &&
+        g_flash_attn_pipeline_memo.m == has_mask &&
+        g_flash_attn_pipeline_memo.s == has_sinks &&
+        g_flash_attn_pipeline_memo.b == has_bias &&
+        g_flash_attn_pipeline_memo.c == has_scap &&
+        g_flash_attn_pipeline_memo.k == has_kvpad &&
+        g_flash_attn_pipeline_memo.bc == bc_mask &&
+        g_flash_attn_pipeline_memo.causal == causal &&
+        g_flash_attn_pipeline_memo.rbf16 == rbf16 &&
+        g_flash_attn_pipeline_memo.n10 == ns10 &&
+        g_flash_attn_pipeline_memo.n20 == ns20 &&
+        g_flash_attn_pipeline_memo.sg == nsg &&
+        g_flash_attn_pipeline_memo.wg == nwg) {
+        return g_flash_attn_pipeline_memo.pipeline;
     }
 
     NSString *key = [NSString stringWithFormat:@"%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_causal=%d_rbf16=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
@@ -3620,13 +4219,17 @@ static id<MTLComputePipelineState> ds4_gpu_get_flash_attn_pipeline(
                      (int)ns20,
                      (int)nsg,
                      (int)nwg];
+    pthread_mutex_lock(&g_pipeline_cache_mu);
     id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
     if (cached) {
         if (!memo_disabled) {
-            memo = (typeof(memo)){ function_name, has_mask, has_sinks, has_bias,
-                                   has_scap, has_kvpad, bc_mask, causal, rbf16, ns10, ns20,
-                                   nsg, nwg, cached };
+            g_flash_attn_pipeline_memo = (typeof(g_flash_attn_pipeline_memo)){
+                function_name, has_mask, has_sinks, has_bias,
+                has_scap, has_kvpad, bc_mask, causal, rbf16, ns10, ns20,
+                nsg, nwg, cached
+            };
         }
+        pthread_mutex_unlock(&g_pipeline_cache_mu);
         return cached;
     }
 
@@ -3652,6 +4255,7 @@ static id<MTLComputePipelineState> ds4_gpu_get_flash_attn_pipeline(
     if (!fn) {
         fprintf(stderr, "ds4: Metal %s function not found: %s\n",
                 function_name, [[error localizedDescription] UTF8String]);
+        pthread_mutex_unlock(&g_pipeline_cache_mu);
         return nil;
     }
 
@@ -3660,15 +4264,19 @@ static id<MTLComputePipelineState> ds4_gpu_get_flash_attn_pipeline(
     if (!pipeline) {
         fprintf(stderr, "ds4: Metal %s pipeline failed: %s\n",
                 function_name, [[error localizedDescription] UTF8String]);
+        pthread_mutex_unlock(&g_pipeline_cache_mu);
         return nil;
     }
 
     [g_pipeline_cache setObject:pipeline forKey:key];
     if (!memo_disabled) {
-        memo = (typeof(memo)){ function_name, has_mask, has_sinks, has_bias,
-                               has_scap, has_kvpad, bc_mask, causal, rbf16, ns10, ns20,
-                               nsg, nwg, pipeline };
+        g_flash_attn_pipeline_memo = (typeof(g_flash_attn_pipeline_memo)){
+            function_name, has_mask, has_sinks, has_bias,
+            has_scap, has_kvpad, bc_mask, causal, rbf16, ns10, ns20,
+            nsg, nwg, pipeline
+        };
     }
+    pthread_mutex_unlock(&g_pipeline_cache_mu);
     return pipeline;
 }
 
@@ -5630,6 +6238,7 @@ int ds4_gpu_init(void) {
     if (g_initialized) return 1;
 
     @autoreleasepool {
+        ds4_gpu_pipeline_fast_caches_reset();
         ds4_gpu_decode_pipeline_fast_cache_reset();
         g_device = MTLCreateSystemDefaultDevice();
         if (!g_device) {
@@ -5693,6 +6302,8 @@ int ds4_gpu_init(void) {
         const int drift_kv_raw_f32       = ds4_gpu_env_bool("DS4_METAL_KV_RAW_F32")         >  0;
         const int drift_rope_exp2_log2   = ds4_gpu_env_bool("DS4_METAL_ROPE_EXP2_LOG2")     >  0;
         const int drift_math_safe        = ds4_gpu_env_bool("DS4_METAL_MATH_SAFE")          >  0;
+        const int disable_f32_unroll     = ds4_gpu_env_bool("DS4_METAL_DISABLE_F32_ROW_DOT_UNROLL") > 0;
+        const int disable_hc_preload     = ds4_gpu_env_bool("DS4_METAL_DISABLE_HC_PRELOAD") > 0;
 
         if (drift_math_safe) {
             if (@available(macOS 15.0, *)) {
@@ -5711,6 +6322,8 @@ int ds4_gpu_init(void) {
         if (drift_norm_unify)     macros[@"DS4_METAL_NORM_RSQRT_DISABLE"] = @"1";
         if (drift_kv_raw_f32)     macros[@"DS4_METAL_KV_RAW_F32"]         = @"1";
         if (drift_rope_exp2_log2) macros[@"DS4_METAL_ROPE_EXP2_LOG2"]     = @"1";
+        if (disable_f32_unroll)   macros[@"DS4_METAL_DISABLE_F32_ROW_DOT_UNROLL"] = @"1";
+        if (disable_hc_preload)   macros[@"DS4_METAL_DISABLE_HC_PRELOAD"] = @"1";
         fprintf(stderr,
                 "ds4: drift-patch flags hc_stable=%s norm_unify=%s kv_raw_f32=%s rope_exp2_log2=%s math_safe=%s tensor_matmul=%s\n",
                 drift_hc_stable      ? "on"  : "off",
@@ -5819,74 +6432,134 @@ int ds4_gpu_should_use_managed_kv_cache(uint64_t kv_cache_bytes, uint64_t contex
 ds4_gpu_tensor *ds4_gpu_tensor_view(const ds4_gpu_tensor *base, uint64_t offset, uint64_t bytes) {
     if (!base) return NULL;
     const DS4MetalTensor *base_obj = ds4_gpu_tensor_const_obj(base);
-    if (offset > base_obj.bytes || bytes > base_obj.bytes - offset) return NULL;
-    if (base_obj.offset > UINT64_MAX - offset) return NULL;
-    const uint64_t absolute_offset = base_obj.offset + offset;
+    if (offset > base_obj->_bytes || bytes > base_obj->_bytes - offset) return NULL;
+    if (base_obj->_offset > UINT64_MAX - offset) return NULL;
+    const uint64_t absolute_offset = base_obj->_offset + offset;
     if (absolute_offset > (uint64_t)NSUIntegerMax) return NULL;
 
-    @autoreleasepool {
-        DS4MetalTensor *view = [DS4MetalTensor new];
-        view.buffer = base_obj.buffer;
-        view.offset = absolute_offset;
-        view.bytes = bytes;
-        view.owner = 0;
-        view.stream_bf16 = base_obj.stream_bf16;
-        pthread_mutex_lock(&g_tensor_mu);
-        const int tracked = ds4_gpu_tensor_track_view_locked((__bridge const void *)view);
-        pthread_mutex_unlock(&g_tensor_mu);
-        if (!tracked) {
-            fprintf(stderr, "ds4: failed to track Metal tensor view\n");
-            view.buffer = nil;
-            return NULL;
-        }
-        return (__bridge_retained ds4_gpu_tensor *)view;
+    DS4MetalTensor *view = nil;
+    int tracked = 0;
+    pthread_mutex_lock(&g_tensor_mu);
+    if (g_tensor_view_freelist_count > 0) {
+        view = g_tensor_view_freelist[--g_tensor_view_freelist_count];
+        g_tensor_view_freelist[g_tensor_view_freelist_count] = nil;
+        tracked = ds4_gpu_tensor_track_view_locked((__bridge const void *)view);
     }
+    pthread_mutex_unlock(&g_tensor_mu);
+
+    if (!view) {
+        view = [DS4MetalTensor new];
+        if (!view) return NULL;
+        pthread_mutex_lock(&g_tensor_mu);
+        tracked = ds4_gpu_tensor_track_view_locked((__bridge const void *)view);
+        pthread_mutex_unlock(&g_tensor_mu);
+    }
+    if (!tracked) {
+        fprintf(stderr, "ds4: failed to track Metal tensor view\n");
+        return NULL;
+    }
+    view->_buffer = base_obj->_buffer;
+    view->_offset = absolute_offset;
+    view->_bytes = bytes;
+    view->_owner = 0;
+    view->_stream_bf16 = base_obj->_stream_bf16;
+    return (__bridge_retained ds4_gpu_tensor *)view;
 }
 
 void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor) {
     if (!tensor) return;
-    @autoreleasepool {
-        uint8_t owner = 0;
-        uint64_t bytes = 0;
-        uint64_t live_snap = 0;
-        uint64_t peak_snap = 0;
-        if (!ds4_gpu_tensor_prepare_free(tensor,
-                                         &owner,
-                                         &bytes,
-                                         &live_snap,
-                                         &peak_snap)) {
-            return;
+    uint8_t owner = 0;
+    uint64_t bytes = 0;
+    uint64_t live_snap = 0;
+    uint64_t peak_snap = 0;
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> released_buf = nil;
+    __attribute__((objc_precise_lifetime)) DS4MetalTensor *released_obj = nil;
+
+    pthread_mutex_lock(&g_tensor_mu);
+    if (!ds4_gpu_tensor_live_remove_locked(tensor)) {
+        pthread_mutex_unlock(&g_tensor_mu);
+        fprintf(stderr,
+                "ds4: Metal tensor free ignored for unknown handle %p\n",
+                (void *)tensor);
+        return;
+    }
+    DS4MetalTensor *obj = (__bridge_transfer DS4MetalTensor *)tensor;
+    owner = obj->_owner;
+    bytes = obj->_bytes;
+    if (owner) {
+        if (bytes <= g_tensor_alloc_live_bytes) {
+            g_tensor_alloc_live_bytes -= bytes;
+        } else {
+            g_tensor_alloc_live_bytes = 0;
         }
-        DS4MetalTensor *obj = (__bridge_transfer DS4MetalTensor *)tensor;
-        if (owner) ds4_gpu_session_residency_remove(obj.buffer, bytes);
+        released_obj = obj;
+        obj = nil;
+    } else {
+        released_buf = obj->_buffer;
+        obj->_buffer = nil;
+        obj->_offset = 0;
+        obj->_bytes = 0;
+        obj->_owner = 0;
+        obj->_stream_bf16 = 0;
+        if (g_tensor_view_freelist_count < DS4_METAL_TENSOR_VIEW_POOL_CAP) {
+            g_tensor_view_freelist[g_tensor_view_freelist_count++] = obj;
+        } else {
+            released_obj = obj;
+        }
+        obj = nil;
+    }
+    live_snap = g_tensor_alloc_live_bytes;
+    peak_snap = g_tensor_alloc_peak_bytes;
+    pthread_mutex_unlock(&g_tensor_mu);
+
+    if (owner) {
+        @autoreleasepool {
+            ds4_gpu_session_residency_remove(released_obj->_buffer, bytes);
+            if (ds4_gpu_trace_allocs()) {
+                fprintf(stderr,
+                        "ds4: Metal tensor free %p owner %.3f MiB live %.3f MiB peak %.3f MiB from %s\n",
+                        (void *)tensor,
+                        (double)bytes / (1024.0 * 1024.0),
+                        (double)live_snap / (1024.0 * 1024.0),
+                        (double)peak_snap / (1024.0 * 1024.0),
+                        ds4_gpu_trace_symbol(__builtin_return_address(0)));
+            }
+            released_obj->_buffer = nil;
+            released_obj->_offset = 0;
+            released_obj->_bytes = 0;
+            released_obj->_owner = 0;
+            released_obj->_stream_bf16 = 0;
+            released_obj = nil;
+        }
+    } else {
         if (ds4_gpu_trace_allocs()) {
             fprintf(stderr,
-                    "ds4: Metal tensor free %p %s %.3f MiB live %.3f MiB peak %.3f MiB from %s\n",
-                    (void *)tensor, owner ? "owner" : "view",
+                    "ds4: Metal tensor free %p view %.3f MiB live %.3f MiB peak %.3f MiB from %s\n",
+                    (void *)tensor,
                     (double)bytes / (1024.0 * 1024.0),
                     (double)live_snap / (1024.0 * 1024.0),
                     (double)peak_snap / (1024.0 * 1024.0),
                     ds4_gpu_trace_symbol(__builtin_return_address(0)));
         }
-        obj.buffer = nil;
-        obj.offset = 0;
-        obj.bytes = 0;
-        obj.owner = 0;
+        (void)released_buf;
+        (void)released_obj;
+        released_buf = nil;
+        released_obj = nil;
     }
 }
 
 void ds4_gpu_tensor_set_stream_bf16(ds4_gpu_tensor *tensor, int on) {
-    if (tensor) ds4_gpu_tensor_obj(tensor).stream_bf16 = on ? 1 : 0;
+    if (tensor) ds4_gpu_tensor_obj(tensor)->_stream_bf16 = on ? 1 : 0;
 }
 
 int ds4_gpu_tensor_is_stream_bf16(const ds4_gpu_tensor *tensor) {
-    return tensor && ds4_gpu_tensor_const_obj(tensor).stream_bf16 ? 1 : 0;
+    return tensor && ds4_gpu_tensor_const_obj(tensor)->_stream_bf16 ? 1 : 0;
 }
 
 uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *tensor) {
     if (!tensor) return 0;
     const DS4MetalTensor *obj = ds4_gpu_tensor_const_obj(tensor);
-    return obj.bytes;
+    return obj->_bytes;
 }
 
 static uint8_t *ds4_gpu_buffer_host_bytes(id<MTLBuffer> buffer) {
@@ -5897,7 +6570,7 @@ static uint8_t *ds4_gpu_buffer_host_bytes(id<MTLBuffer> buffer) {
 
 static uint8_t *ds4_gpu_tensor_host_bytes(const DS4MetalTensor *obj) {
     @autoreleasepool {
-        return (uint8_t *)[obj.buffer contents] + obj.offset;
+        return (uint8_t *)[obj->_buffer contents] + obj->_offset;
     }
 }
 
@@ -5919,7 +6592,7 @@ int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *da
     if (!ds4_gpu_tp_pending_block()) return 0;
     if (g_batch_nowait_outstanding && !ds4_gpu_wait_pending_command_buffers("nowait write")) return 0;
     DS4MetalTensor *obj = ds4_gpu_tensor_obj(tensor);
-    if (offset > obj.bytes || bytes > obj.bytes - offset) return 0;
+    if (offset > obj->_bytes || bytes > obj->_bytes - offset) return 0;
     if (bytes != 0) {
         memcpy(ds4_gpu_tensor_host_bytes(obj) + offset, data, (size_t)bytes);
     }
@@ -5929,7 +6602,7 @@ int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *da
 int ds4_gpu_tensor_write_unwaited(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || (!data && bytes != 0) || ds4_gpu_held_refuses("a host write")) return 0;
     DS4MetalTensor *obj = ds4_gpu_tensor_obj(tensor);
-    if (offset > obj.bytes || bytes > obj.bytes - offset) return 0;
+    if (offset > obj->_bytes || bytes > obj->_bytes - offset) return 0;
     if (bytes != 0) {
         memcpy(ds4_gpu_tensor_host_bytes(obj) + offset, data, (size_t)bytes);
     }
@@ -5941,7 +6614,7 @@ int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *dat
     if (!ds4_gpu_tp_pending_block()) return 0;
     if (g_batch_nowait_outstanding && !ds4_gpu_wait_pending_command_buffers("nowait read")) return 0;
     const DS4MetalTensor *obj = ds4_gpu_tensor_const_obj(tensor);
-    if (offset > obj.bytes || bytes > obj.bytes - offset) return 0;
+    if (offset > obj->_bytes || bytes > obj->_bytes - offset) return 0;
     if (bytes != 0) {
         memcpy(data, ds4_gpu_tensor_host_bytes(obj) + offset, (size_t)bytes);
     }
@@ -5975,8 +6648,8 @@ int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
     if (!g_initialized && !ds4_gpu_init()) return 0;
     DS4MetalTensor *d = ds4_gpu_tensor_obj(dst);
     const DS4MetalTensor *s = ds4_gpu_tensor_const_obj(src);
-    if (dst_offset > d.bytes || bytes > d.bytes - dst_offset) return 0;
-    if (src_offset > s.bytes || bytes > s.bytes - src_offset) return 0;
+    if (dst_offset > d->_bytes || bytes > d->_bytes - dst_offset) return 0;
+    if (src_offset > s->_bytes || bytes > s->_bytes - src_offset) return 0;
     if (bytes == 0) return 1;
     if (!g_batch_cb) return 0;
 
@@ -5985,10 +6658,10 @@ int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
         g_batch_has_work = YES;
         id<MTLBlitCommandEncoder> blit = ds4_gpu_blit_encoder(g_batch_cb, "tensor_copy", 1u);
         if (!blit) return 0;
-        [blit copyFromBuffer:s.buffer
-                sourceOffset:(NSUInteger)(s.offset + src_offset)
-                    toBuffer:d.buffer
-           destinationOffset:(NSUInteger)(d.offset + dst_offset)
+        [blit copyFromBuffer:s->_buffer
+                sourceOffset:(NSUInteger)(s->_offset + src_offset)
+                    toBuffer:d->_buffer
+           destinationOffset:(NSUInteger)(d->_offset + dst_offset)
                         size:(NSUInteger)bytes];
         [blit endEncoding];
     }
@@ -7468,6 +8141,7 @@ void ds4_gpu_cleanup(void) {
     ds4_gpu_queue_keepalive_stop_thread();
 
     @autoreleasepool {
+        ds4_gpu_pipeline_fast_caches_reset();
         ds4_gpu_decode_pipeline_fast_cache_reset();
         ds4_gpu_parallel_ffn_reset_state(YES);
         if (g_batch_cb) {
@@ -7540,6 +8214,10 @@ void ds4_gpu_cleanup(void) {
         g_router_weight_sum_buffer = nil;
         g_indexer_head_scores_buffer = nil;
         g_indexer_topk_buffer = nil;
+        g_topk_select_buffer = nil;
+        g_topk_select_bytes = 0;
+        g_topk_select_parity = 0;
+        g_topk_select_rows = 0;
         g_indexed_topk_buffer = nil;
         g_stream_expert_validate_status_buffer = nil;
         g_f16_round_scratch_buffer = nil;
@@ -7613,8 +8291,10 @@ void ds4_gpu_cleanup(void) {
         ds4_gpu_model_residency_clear();
         ds4_gpu_session_residency_clear();
         ds4_gpu_model_views_clear();
+        pthread_mutex_lock(&g_pipeline_cache_mu);
         [g_pipeline_cache removeAllObjects];
         g_pipeline_cache = nil;
+        pthread_mutex_unlock(&g_pipeline_cache_mu);
         [g_q4_expert_layer_residency_cache removeAllObjects];
         g_q4_expert_layer_residency_cache = nil;
         [g_q4_expert_table_cache removeAllObjects];
@@ -7901,16 +8581,7 @@ static int ds4_gpu_model_views_cover_range(
         return 0;
     }
     const uint64_t end = offset + size;
-    for (uint32_t i = 0; i < g_model_view_count; i++) {
-        if (g_model_views[i].model_map != model_map ||
-            g_model_views[i].model_size != model_size) {
-            continue;
-        }
-        const uint64_t view_start = g_model_views[i].model_offset;
-        const uint64_t view_end = view_start + g_model_views[i].bytes;
-        if (offset >= view_start && end <= view_end) return 1;
-    }
-    return 0;
+    return ds4_gpu_model_view_find(model_map, model_size, offset, end) != UINT32_MAX ? 1 : 0;
 }
 
 static int ds4_gpu_model_views_cover_spans(
@@ -7963,17 +8634,10 @@ static id<MTLBuffer> ds4_gpu_wrap_model_range(
     }
 
     const uint64_t end = offset + len;
-    for (uint32_t i = 0; i < g_model_view_count; i++) {
-        if (g_model_views[i].model_map != model_map ||
-            g_model_views[i].model_size != model_size) {
-            continue;
-        }
-        const uint64_t view_start = g_model_views[i].model_offset;
-        const uint64_t view_end = view_start + g_model_views[i].bytes;
-        if (offset >= view_start && end <= view_end) {
-            *inner_offset = offset - view_start;
-            return g_model_views[i].buffer;
-        }
+    const uint32_t hit = ds4_gpu_model_view_find(model_map, model_size, offset, end);
+    if (hit != UINT32_MAX) {
+        *inner_offset = offset - g_model_views[hit].model_offset;
+        return g_model_views[hit].buffer;
     }
 
     fprintf(stderr,
@@ -7982,6 +8646,207 @@ static id<MTLBuffer> ds4_gpu_wrap_model_range(
             ds4_gpu_gib(end));
     ds4_gpu_model_range_caller();
     return nil;
+}
+
+typedef struct {
+    int ok;
+} ds4_gpu_test_pipeline_worker_ctx;
+
+static void *ds4_gpu_test_pipeline_worker(void *arg) {
+    ds4_gpu_test_pipeline_worker_ctx *ctx = (ds4_gpu_test_pipeline_worker_ctx *)arg;
+    ctx->ok = 1;
+    @autoreleasepool {
+        static const char *const names[3] = {
+            "kernel_touch_u8_stride",
+            "kernel_copy4_f4",
+            "kernel_core_tp_keepalive",
+        };
+        id<MTLComputePipelineState> first[3] = { nil, nil, nil };
+        for (int iter = 0; iter < 128; iter++) {
+            for (int k = 0; k < 3; k++) {
+                id<MTLComputePipelineState> p = ds4_gpu_get_pipeline(names[k]);
+                if (!p) {
+                    ctx->ok = 0;
+                    return NULL;
+                }
+                if (!first[k]) first[k] = p;
+                else if (first[k] != p) {
+                    ctx->ok = 0;
+                    return NULL;
+                }
+            }
+            if (ds4_gpu_get_pipeline("kernel_ds4_nonexistent_encode_test_xyz") != nil) {
+                ctx->ok = 0;
+                return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+int ds4_gpu_test_metal_encode_caches(void) {
+    int ok = 0;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t map1_size = page * 64u;
+    const uint64_t map2_size = page * 16u;
+    void *map1 = MAP_FAILED;
+    void *map2 = MAP_FAILED;
+    ds4_gpu_tensor *base = NULL;
+
+    @autoreleasepool {
+        do {
+            ds4_gpu_cleanup();
+            if (g_pipeline_fast_cache_entries != 0u ||
+                g_mul_pipeline_fast_cache_entries != 0u ||
+                g_tensor_view_freelist_count != 0u) {
+                break;
+            }
+            if (!ds4_gpu_init()) break;
+            if (g_pipeline_fast_cache_entries == 0u ||
+                g_mul_pipeline_fast_cache_entries == 0u) {
+                break;
+            }
+            ds4_gpu_pipeline_fast_caches_reset();
+
+            char name_buf[96];
+            snprintf(name_buf, sizeof(name_buf), "%s", "kernel_touch_u8_stride");
+            id<MTLComputePipelineState> p1 = ds4_gpu_get_pipeline("kernel_touch_u8_stride");
+            const uint32_t e1 = g_pipeline_fast_cache_entries;
+            id<MTLComputePipelineState> p1_copy = ds4_gpu_get_pipeline(name_buf);
+            if (!p1 || p1_copy != p1 || e1 != 1u || g_pipeline_fast_cache_entries != 1u) {
+                break;
+            }
+
+            snprintf(name_buf, sizeof(name_buf), "%s", "kernel_copy4_f4");
+            id<MTLComputePipelineState> p2 = ds4_gpu_get_pipeline(name_buf);
+            if (!p2 || p2 == p1 || g_pipeline_fast_cache_entries != 2u) {
+                break;
+            }
+
+            id<MTLComputePipelineState> missing1 = ds4_gpu_get_pipeline("kernel_ds4_nonexistent_encode_test_xyz");
+            const uint32_t e_miss = g_pipeline_fast_cache_entries;
+            id<MTLComputePipelineState> missing2 = ds4_gpu_get_pipeline("kernel_ds4_nonexistent_encode_test_xyz");
+            if (missing1 != nil || missing2 != nil || e_miss != 3u || g_pipeline_fast_cache_entries != 3u) {
+                break;
+            }
+
+            ds4_gpu_pipeline_fast_caches_reset();
+            pthread_t threads[4];
+            ds4_gpu_test_pipeline_worker_ctx wctx[4];
+            int spawned = 0;
+            for (int t = 0; t < 4; t++) {
+                wctx[t].ok = 0;
+                if (pthread_create(&threads[t], NULL, ds4_gpu_test_pipeline_worker, &wctx[t]) != 0) {
+                    break;
+                }
+                spawned++;
+            }
+            int workers_ok = spawned == 4;
+            for (int t = 0; t < spawned; t++) {
+                pthread_join(threads[t], NULL);
+                if (!wctx[t].ok) workers_ok = 0;
+            }
+            if (!workers_ok || g_pipeline_fast_cache_entries != 4u) {
+                break;
+            }
+
+            (void)ds4_gpu_set_decode_pipeline_fast_lookup(0);
+            setenv("DS4_CORE_Q6K_OPT", "1", 1);
+            id<MTLComputePipelineState> mv1 = ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_id_mxfp4_f32", 2);
+            const uint32_t me1 = g_mul_pipeline_fast_cache_entries;
+            snprintf(name_buf, sizeof(name_buf), "%s", "kernel_mul_mv_id_mxfp4_f32");
+            id<MTLComputePipelineState> mv1_hit = ds4_gpu_get_mul_mv_pipeline(name_buf, 2);
+            if (!mv1 || mv1_hit != mv1 || me1 != 1u || g_mul_pipeline_fast_cache_entries != 1u ||
+                g_decode_pipeline_fast_cache_entries != 0u) {
+                unsetenv("DS4_CORE_Q6K_OPT");
+                break;
+            }
+            setenv("DS4_CORE_Q6K_OPT", "0", 1);
+            id<MTLComputePipelineState> mv0 = ds4_gpu_get_mul_mv_pipeline(name_buf, 2);
+            unsetenv("DS4_CORE_Q6K_OPT");
+            if (!mv0 || g_mul_pipeline_fast_cache_entries != 2u ||
+                g_decode_pipeline_fast_cache_entries != 0u) {
+                break;
+            }
+
+            map1 = mmap(NULL, (size_t)map1_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            map2 = mmap(NULL, (size_t)map2_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (map1 == MAP_FAILED || map2 == MAP_FAILED) break;
+
+            ds4_gpu_model_views_clear();
+            uint64_t mapped = 0;
+            if (!ds4_gpu_add_model_view_range(map1, map1_size, 0, page * 32u, page * 32u, false, &mapped)) break;
+            if (!ds4_gpu_add_model_view_range(map1, map1_size, page * 8u, page * 8u, page * 8u, false, &mapped)) break;
+            if (!ds4_gpu_add_model_view_range(map1, map1_size, page * 24u, page * 24u, page * 24u, false, &mapped)) break;
+            if (!ds4_gpu_add_model_view_range(map1, map1_size, page * 56u, page * 8u, page * 8u, false, &mapped)) break;
+            if (!ds4_gpu_add_model_view_range(map2, map2_size, 0, map2_size, map2_size, false, &mapped)) break;
+
+            uint64_t inner = UINT64_MAX;
+            id<MTLBuffer> b_nested = ds4_gpu_wrap_model_range(map1, map1_size, page * 10u, page * 14u, &inner);
+            if (!b_nested || inner != page * 10u) break;
+            id<MTLBuffer> b_nested2 = ds4_gpu_wrap_model_range(map1, map1_size, page * 10u, page * 14u, &inner);
+            if (b_nested2 != b_nested || inner != page * 10u) break;
+
+            id<MTLBuffer> b_overlap = ds4_gpu_wrap_model_range(map1, map1_size, page * 28u, page * 16u, &inner);
+            if (!b_overlap || inner != page * 4u) break;
+
+            id<MTLBuffer> b_m2 = ds4_gpu_wrap_model_range(map2, map2_size, page * 4u, page * 4u, &inner);
+            if (!b_m2 || inner != page * 4u) break;
+            id<MTLBuffer> b_tail = ds4_gpu_wrap_model_range(map1, map1_size, page * 56u, page * 8u, &inner);
+            if (!b_tail || inner != 0u) break;
+            if (ds4_gpu_model_views_cover_range(map1, map1_size, page * 48u, page * 8u) != 0) break;
+            if (ds4_gpu_model_views_cover_range(map1, map1_size, page * 56u, page * 8u) != 1) break;
+
+            ds4_gpu_model_views_remove_map(map1);
+            if (ds4_gpu_model_views_cover_range(map1, map1_size, page * 10u, page * 4u) != 0) break;
+            if (ds4_gpu_model_views_cover_range(map2, map2_size, page * 4u, page * 4u) != 1) break;
+            id<MTLBuffer> b_m2_after = ds4_gpu_wrap_model_range(map2, map2_size, page * 4u, page * 4u, &inner);
+            if (!b_m2_after || inner != page * 4u) break;
+
+            base = ds4_gpu_tensor_alloc(4096u);
+            if (!base) break;
+            int view_ok = 1;
+            for (uint32_t i = 0; i < 4096u; i++) {
+                ds4_gpu_tensor *v1 = ds4_gpu_tensor_view(base, 64u, 256u);
+                ds4_gpu_tensor *v2 = ds4_gpu_tensor_view(v1, 32u, 128u);
+                if (!v1 || !v2 || ds4_gpu_tensor_bytes(v2) != 128u || ds4_gpu_tensor_offset(v2) != 96u) {
+                    ds4_gpu_tensor_free(v2);
+                    ds4_gpu_tensor_free(v1);
+                    view_ok = 0;
+                    break;
+                }
+                ds4_gpu_tensor_free(v2);
+                ds4_gpu_tensor_free(v1);
+            }
+            if (!view_ok) break;
+            if (g_tensor_view_freelist_count < 2u || g_tensor_live_cap > 1024u) break;
+            ds4_gpu_tensor_free(base);
+            base = NULL;
+
+            ds4_gpu_cleanup();
+            if (g_pipeline_fast_cache_entries != 0u ||
+                g_mul_pipeline_fast_cache_entries != 0u ||
+                g_tensor_view_freelist_count != 0u ||
+                g_model_view_count != 0u ||
+                g_model_view_index_count != 0u ||
+                g_flash_attn_pipeline_memo.pipeline != nil) {
+                break;
+            }
+
+            if (!ds4_gpu_init()) break;
+            const uint32_t reinit_e0 = g_pipeline_fast_cache_entries;
+            id<MTLComputePipelineState> p1_reinit = ds4_gpu_get_pipeline("kernel_touch_u8_stride");
+            if (!p1_reinit || g_pipeline_fast_cache_entries != reinit_e0 + 1u) break;
+
+            ok = 1;
+        } while (0);
+    }
+
+    if (base) ds4_gpu_tensor_free(base);
+    ds4_gpu_cleanup();
+    if (map2 != MAP_FAILED) munmap(map2, (size_t)map2_size);
+    if (map1 != MAP_FAILED) munmap(map1, (size_t)map1_size);
+    return ok;
 }
 
 typedef enum {

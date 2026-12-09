@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-9fb81636e71e6a97b1f1c72f",
+  "object": "chat.completion",
+  "created": 1796716523,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Il **prefill GPU** elabora molti token del prompt in parallelo, mentre il **decode** genera un token alla volta in modo sequenziale.\n\n### Prefill\n- Tutti i token del prompt sono disponibili insieme.\n- Le operazioni su matrici grandi sfruttano bene il parallelismo della GPU.\n"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 69,
+    "completion_tokens": 64,
+    "total_tokens": 133,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 26
+    }
+  }
+}

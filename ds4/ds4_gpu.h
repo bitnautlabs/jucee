@@ -826,6 +826,13 @@ int ds4_gpu_indexer_topk_tensor(
         uint32_t                n_tokens,
         uint32_t                top_k);
 
+int ds4_gpu_core_indexer_topk_select_tensor(
+        ds4_gpu_tensor       *selected,
+        const ds4_gpu_tensor *scores,
+        uint32_t              n_comp,
+        uint32_t              n_tokens,
+        uint32_t              top_k);
+
 int ds4_gpu_indexer_topk_chunked_tensor(ds4_gpu_tensor *selected, const ds4_gpu_tensor *scores,
                                        uint32_t n_comp, uint32_t rows, uint32_t top_k, uint32_t chunk_rows);
 

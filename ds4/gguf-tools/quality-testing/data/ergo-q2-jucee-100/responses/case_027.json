@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-cef59630c06c748c323bbbfd",
+  "object": "chat.completion",
+  "created": 1796716546,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "An **importance matrix** (imatrix) in low-bit quantization is a calibration-derived record of which weights or activations matter most for a model’s outputs. It is used to guide quantization so that important values are preserved more accurately while less important values can tolerate larger low-bit rounding errors.\n\nIn practice"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 64,
+    "total_tokens": 124,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

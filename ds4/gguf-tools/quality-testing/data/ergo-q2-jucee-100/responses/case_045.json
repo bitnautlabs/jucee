@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-2d0b26d69d063658aacc33ed",
+  "object": "chat.completion",
+  "created": 1796716596,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "In Metal, a single large buffer with multiple views can be worse than multiple overlapping views due to several factors:\n\n1. **Memory Management**: A large buffer requires contiguous memory allocation, which can lead to fragmentation and inefficient use of memory. Multiple smaller views can be allocated in a more flexible manner, reducing fragmentation.\n\n"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 63,
+    "completion_tokens": 64,
+    "total_tokens": 127,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 20
+    }
+  }
+}

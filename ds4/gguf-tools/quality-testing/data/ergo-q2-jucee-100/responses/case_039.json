@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-8425ae17eb06dbaa934cf584",
+  "object": "chat.completion",
+  "created": 1796716580,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Per confrontare due quantizzazioni senza affidarsi a una sola risposta, usa una valutazione multilivello:\n\n1. **Definizione del compito**: fissa prompt, contesto, temperatura e criteri di successo prima del confronto.\n2. **Test ripetuti**: esegui più volte lo stesso input e registra variabilità"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

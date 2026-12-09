@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-eb16b07f10e739fb08dc89bc",
+  "object": "chat.completion",
+  "created": 1796716604,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "# Checklist for Validating Instruction-Following in a Quantized Model\n\n## 1. Baseline Comparison\n- [ ] Run the same instruction-following test suite on both the original and quantized models\n- [ ] Compare outputs side-by-side for semantic equivalence, not just exact match\n- [ ] Record any"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 62,
+    "completion_tokens": 64,
+    "total_tokens": 126,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 19
+    }
+  }
+}

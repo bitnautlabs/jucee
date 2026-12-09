@@ -1,0 +1,5 @@
+Sorted arrays make membership tests faster because their order lets binary search eliminate large portions of the data at each step.
+
+In an unsorted array, checking whether a value exists generally requires scanning elements one by one, which takes **O(n)** time in the worst case.
+
+In a sorted array, binary search compares

@@ -1,0 +1,5 @@
+Ecco una checklist pratica per verificare che un modello quantizzato segua ancora le istruzioni:
+
+## 1. Preparazione del test
+- [ ] Usa un set di prompt con istruzioni esplicite e verificabili.
+- [ ] Includi casi semplici, complessi e ambigui.

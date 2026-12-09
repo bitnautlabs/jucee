@@ -1,0 +1,3 @@
+1. **Time to first token (TTFT)** — measure prefill latency separately from decode latency.
+2. **Per-token decode latency** — track tokens/second as context length grows to identify the slowdown curve.
+3. **KV cache memory usage** — check GPU memory consumption and whether cache eviction

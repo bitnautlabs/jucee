@@ -45,13 +45,18 @@ def serve_file(conn, directory, hold, rate):
                      b"Content-Length: %d\r\nConnection: close\r\n\r\n" % size)
     with open(full, "rb") as f:
         f.seek(start)
+        t0 = time.monotonic()
+        sent = 0
         while True:
             piece = f.read(64 * 1024)
             if not piece:
                 break
             conn.sendall(piece)
+            sent += len(piece)
             if rate:
-                time.sleep(len(piece) / rate)
+                wait = t0 + sent / rate - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
     conn.close()
 
 

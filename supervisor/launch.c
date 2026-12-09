@@ -61,6 +61,7 @@
 #include "registry.h"
 #include "json.h"
 #include "planner.h"
+#include "plan.h"
 
 #include "launch.h"
 
@@ -703,7 +704,6 @@ void on_signal(int sig) {
         const pid_t extra = g_extra[i].pid;
         if (extra > 0) kill(extra, SIGTERM);
     }
-    if (g_child_pid_path[0]) unlink(g_child_pid_path);
     _exit(0);
 }
 
@@ -787,13 +787,16 @@ static uint64_t memory_ceiling_now(void) {
     return memory_ceiling_bytes(&m);
 }
 
-uint64_t rank_memory_ceiling(int ranks_here, int ceiling_permille) {
-    const uint64_t ceiling = memory_ceiling_now();
+static uint64_t rank_budget_share(uint64_t total, int ranks_here, int ceiling_permille) {
     if (ceiling_permille >= 1 && ceiling_permille <= 1000) {
         const uint64_t pin = (uint64_t)ceiling_permille;
-        return ceiling / 1000u * pin + (ceiling % 1000u) * pin / 1000u;
+        return total / 1000u * pin + (total % 1000u) * pin / 1000u;
     }
-    return ceiling / (uint64_t)(ranks_here > 1 ? ranks_here : 1);
+    return total / (uint64_t)(ranks_here > 1 ? ranks_here : 1);
+}
+
+uint64_t rank_memory_ceiling(int ranks_here, int ceiling_permille) {
+    return rank_budget_share(memory_ceiling_now(), ranks_here, ceiling_permille);
 }
 
 const char *partial_suffix(const char *name, char *base, size_t cap) {
@@ -1115,6 +1118,7 @@ static void *watch_child(void *arg) {
         g_instance.last_uptime = g_instance.started_at > 0
             ? now_sec() - g_instance.started_at : 0.0;
         g_instance.started_at = 0;
+        if (g_child_pid_path[0]) unlink(g_child_pid_path);
         pthread_mutex_unlock(&g_instance_mu);
         usleep(200000);
         if (run_id[0] && code == 0 && engine_status_leader_finished(0)) {
@@ -1727,17 +1731,13 @@ static void extra_pids_write(void) {
     for (int i = 0; i < g_extra_count && i < EXTRA_RANK_MAX; i++)
         if (g_extra[i].pid > 0) pids[n++] = g_extra[i].pid;
     pthread_mutex_unlock(&g_instance_mu);
-    char tmp[MAX_PATH_LEN + 8];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", g_extra_pids_path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
     char text[EXTRA_RANK_MAX * 12];
     size_t at = 0;
-    for (int i = 0; i < n; i++)
-        at += (size_t)snprintf(text + at, sizeof(text) - at, "%d\n", (int)pids[i]);
-    (void)!write(fd, text, at);
-    if (close(fd) == 0) rename(tmp, g_extra_pids_path);
-    else unlink(tmp);
+    for (int i = 0; i < n; i++) {
+        const int wrote = snprintf(text + at, sizeof(text) - at, "%d\n", (int)pids[i]);
+        if (wrote > 0 && (size_t)wrote < sizeof(text) - at) at += (size_t)wrote;
+    }
+    (void)write_file_atomic_mode(g_extra_pids_path, text, at, 0600);
 }
 
 static long long context_tokens(const char *ctx) {
@@ -1750,6 +1750,38 @@ static const char *launch_context(const char *saved, const char *asked) {
 
 static bool hy4_context_refused(const char *arch, const char *ctx) {
     return gguf_arch_is_hy4(arch) && context_tokens(ctx) > HY4_MAX_CONTEXT;
+}
+
+static bool stage_memory_guard_refusal(const char *id, const char *layers, const char *role,
+                                       const char *ctx, int ranks_here, int ceiling_permille,
+                                       char *why, size_t why_cap) {
+    planner_launch_budget budget;
+    const double launch_ctx = (double)context_tokens(ctx);
+    if (!plan_launch_stage_budget(id, layers, role, launch_ctx, false, &budget) || !budget.known)
+        return false;
+    const uint64_t ceiling = rank_memory_ceiling(ranks_here, ceiling_permille);
+    const uint64_t live_free = !engines_running()
+        ? rank_budget_share(memory_guard_available_now(), ranks_here, ceiling_permille) : 0;
+    const bool aggressive = memory_guard_aggressive();
+    const double need = aggressive ? budget.exact + (budget.cost - budget.exact) * 0.5 : budget.exact;
+    const double room_ceil = (double)ceiling;
+    const double room_live = (double)live_free;
+    const bool over_ceil = ceiling > 0 && need > room_ceil;
+    const bool over_live = live_free > 0 && need > room_live;
+    if (!over_ceil && !over_live) return false;
+    const bool by_ceil = over_ceil && (!over_live || room_ceil <= room_live);
+    const double room = by_ceil ? room_ceil : room_live;
+    const char *scope = layers && layers[0] ? layers : "the full model";
+    const char *limit_kind = by_ceil ? "memory ceiling" : "live available memory";
+    snprintf(why, why_cap,
+             "%s (%s, ctx %.0f) needs %.2f GiB on this machine, above its %.2f GiB %s.",
+             id, scope, launch_ctx, need / 1073741824.0, room / 1073741824.0, limit_kind);
+    log_line("launch refused (memory guard): %s (cost %.2f GiB, exact %.2f GiB, ceiling %.2f GiB, "
+             "liveFree %.2f GiB, guard %s)",
+             why, budget.cost / 1073741824.0, budget.exact / 1073741824.0,
+             room_ceil / 1073741824.0, room_live / 1073741824.0,
+             aggressive ? "aggressive" : "balanced");
+    return true;
 }
 
 static bool load_held_locked(char *why, size_t cap) {
@@ -1810,6 +1842,21 @@ static int extra_rank_launch(const char *model_id, const char *model_path, int s
         snprintf(why, why_cap, "%s", HY4_PER_ROW_TENSOR_REFUSAL);
         return 409;
     }
+    char ctx_default[32];
+    if (!ctx || !ctx[0] || atoi(ctx) <= 0) {
+        snprintf(ctx_default, sizeof(ctx_default), "%d", SUP_DEFAULT_CONTEXT);
+        ctx = ctx_default;
+    }
+    const bool extra_stream_asked = stream_set ? stream : engine_setting_on(registry_value(e, "ssd_streaming"));
+    const engine_launch pre_el = {
+        .arch = gh.arch, .role = "worker", .layers = stage ? layers : "", .tensor = !stage,
+        .stream = extra_stream_asked, .stream_set = true, .model_value = model_setting, .model_ctx = (void *)e,
+    };
+    if (stage && !engine_streams(&pre_el) &&
+        stage_memory_guard_refusal(model_id, layers, "worker", ctx, ranks_here, ceiling_permille, why, why_cap)) {
+        registry_free(&reg);
+        return 409;
+    }
     int slot = -1;
     pthread_mutex_lock(&g_instance_mu);
     if (expected && (atomic_load(cancelled) || strcmp(g_instance.run_id, run_id) != 0 ||
@@ -1835,11 +1882,6 @@ static int extra_rank_launch(const char *model_id, const char *model_path, int s
         registry_free(&reg);
         snprintf(why, why_cap, "This machine is already running %d other parts of the model.", EXTRA_RANK_MAX);
         return 409;
-    }
-    char ctx_default[32];
-    if (!ctx || !ctx[0] || atoi(ctx) <= 0) {
-        snprintf(ctx_default, sizeof(ctx_default), "%d", SUP_DEFAULT_CONTEXT);
-        ctx = ctx_default;
     }
     char world_text[8], seat_text[8];
     snprintf(world_text, sizeof(world_text), "%d", world);
@@ -2712,11 +2754,10 @@ static int launch_with_cancel(const char *model_id, const char *model_path, cons
     if (port_held >= 0) close(port_held);
 
     if (g_child_pid_path[0]) {
-        FILE *pf = fopen(g_child_pid_path, "w");
-        if (pf) {
-            fprintf(pf, "%d\n", (int)pid);
-            fclose(pf);
-        }
+        char pid_line[32];
+        const int pid_len = snprintf(pid_line, sizeof(pid_line), "%d\n", (int)pid);
+        if (pid_len > 0 && (size_t)pid_len < sizeof(pid_line))
+            (void)write_file_atomic(g_child_pid_path, pid_line, (size_t)pid_len);
     }
     const unsigned session = metrics_begin_session();
     log_line("starting %s on port %d", model_id ? model_id : model_path, port);
@@ -2901,9 +2942,9 @@ bool stop_model_run(const char *only_run, const char *reason) {
     g_expected.count = 0;
     g_tp_workers.count = 0;
     run_move(RUN_OFF);
+    if (g_child_pid_path[0]) unlink(g_child_pid_path);
     pthread_mutex_unlock(&g_instance_mu);
     engine_status_mark_stopped(0);
-    if (g_child_pid_path[0]) unlink(g_child_pid_path);
     if (pid > 0) log_line("the model stopped: %s", reason);
     stop_launched_workers((const char (*)[128])w_host, w_port, w_count);
     return true;
@@ -2983,18 +3024,127 @@ void *ttl_loop(void *arg) {
     return NULL;
 }
 
+static bool serving_ids_has(const char ids[][RELOAD_SERVED_ID], int count, const char *want) {
+    for (int i = 0; i < count; i++)
+        if (strcmp(ids[i], want) == 0) return true;
+    return false;
+}
+
+static bool serving_family_alias_matches(const char *asked, const char *arch,
+                                         const char ids[][RELOAD_SERVED_ID], int count) {
+    if (!asked || !asked[0]) return false;
+    const char *fam = arch && arch[0] ? gguf_arch_family(arch) : "";
+    const bool any_ds = serving_ids_has(ids, count, "deepseek-v4-flash") ||
+                        serving_ids_has(ids, count, "deepseek-v4-pro") ||
+                        serving_ids_has(ids, count, "deepseek-v4.1-flash") ||
+                        (count == 0 && (strcmp(fam, "deepseek4") == 0 || strcmp(fam, "deepseek41") == 0));
+    if (any_ds) {
+        if (strcmp(asked, "deepseek-chat") == 0 || strcmp(asked, "deepseek-reasoner") == 0)
+            return true;
+        if (count == 0 && strcmp(fam, "deepseek4") == 0 &&
+            (strcmp(asked, "deepseek-v4-flash") == 0 || strcmp(asked, "deepseek-v4-pro") == 0))
+            return true;
+        if (count == 0 && strcmp(fam, "deepseek41") == 0 &&
+            strcmp(asked, "deepseek-v4.1-flash") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "qwen3.8-flash-next") ||
+        (count == 0 && strcmp(fam, "qwen4exp") == 0)) {
+        if (strcmp(asked, "qwen3.8-flash-next") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-chat") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-reasoner") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-no-think") == 0 ||
+            strcmp(asked, "qwen3.8-flash-next-nothink") == 0 ||
+            strcmp(asked, "qwen/qwen3.8-flash-next") == 0 ||
+            strcmp(asked, "qwen/qwen3.8-flash-next-chat") == 0 ||
+            strcmp(asked, "qwen/qwen3.8-flash-next-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "glm-5.2") ||
+        (count == 0 && strcmp(fam, "glm-dsa") == 0)) {
+        if (strcmp(asked, "glm-5.2") == 0 ||
+            strcmp(asked, "glm-5.2-chat") == 0 ||
+            strcmp(asked, "glm-5.2-reasoner") == 0 ||
+            strcmp(asked, "glm-5.2-no-think") == 0 ||
+            strcmp(asked, "glm-5.2-nothink") == 0 ||
+            strcmp(asked, "zai/glm-5.2") == 0 ||
+            strcmp(asked, "zai/glm-5.2-chat") == 0 ||
+            strcmp(asked, "zai/glm-5.2-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "glm-5.3") ||
+        (count == 0 && strcmp(fam, "glm-dsa") == 0)) {
+        if (strcmp(asked, "glm-5.3") == 0 ||
+            strcmp(asked, "glm-5.3-chat") == 0 ||
+            strcmp(asked, "glm-5.3-reasoner") == 0 ||
+            strcmp(asked, "glm-5.3-no-think") == 0 ||
+            strcmp(asked, "glm-5.3-nothink") == 0 ||
+            strcmp(asked, "zai/glm-5.3") == 0 ||
+            strcmp(asked, "zai/glm-5.3-chat") == 0 ||
+            strcmp(asked, "zai/glm-5.3-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "glm-5.3-flash") ||
+        (count == 0 && strcmp(fam, "glm5-next") == 0)) {
+        if (strcmp(asked, "glm-5.3-flash") == 0 ||
+            strcmp(asked, "glm-5.3-flash-chat") == 0 ||
+            strcmp(asked, "glm-5.3-flash-reasoner") == 0 ||
+            strcmp(asked, "glm-5.3-flash-no-think") == 0 ||
+            strcmp(asked, "glm-5.3-flash-nothink") == 0 ||
+            strcmp(asked, "zai/glm-5.3-flash") == 0 ||
+            strcmp(asked, "zai/glm-5.3-flash-chat") == 0 ||
+            strcmp(asked, "zai/glm-5.3-flash-reasoner") == 0)
+            return true;
+    }
+    if (serving_ids_has(ids, count, "muse-spark") ||
+        (count == 0 && strcmp(fam, "muse-spark") == 0)) {
+        if (strcmp(asked, "muse-spark") == 0 || strcmp(asked, "muse-spark-open") == 0)
+            return true;
+    }
+    if (count == 0 && gguf_arch_is_hy4(fam) && strcmp(asked, "hy4-flash") == 0)
+        return true;
+    if (count == 0 && strcmp(fam, "ergo") == 0 && strcmp(asked, "amazon-ergo") == 0)
+        return true;
+    return false;
+}
+
 bool serving_name_matches(const char *asked, const char *loaded) {
     if (loaded[0] && strcmp(asked, loaded) == 0) return true;
+    char arch[sizeof(g_instance.arch)] = "";
+    run_state state = RUN_OFF;
     pthread_mutex_lock(&g_instance_mu);
     const pid_t child = g_child_pid;
+    state = g_instance.state;
+    snprintf(arch, sizeof(arch), "%s", g_instance.arch);
     pthread_mutex_unlock(&g_instance_mu);
-    bool named = false;
+    char ids[RELOAD_SERVED_MAX][RELOAD_SERVED_ID];
+    int count = 0;
+    bool have = false;
     pthread_mutex_lock(&g_serving_mu);
-    if (child > 0 && g_serving_pid == child)
-        for (int i = 0; i < g_serving_count && !named; i++)
-            if (strcmp(asked, g_serving_ids[i]) == 0) named = true;
+    if (child > 0 && g_serving_pid == child) {
+        have = true;
+        count = g_serving_count;
+        memcpy(ids, g_serving_ids, sizeof(ids));
+    }
     pthread_mutex_unlock(&g_serving_mu);
-    return named;
+    if (!have && child > 0 && state == RUN_READY) {
+        char *body = malloc(V1_MODELS_BODY);
+        if (body && models_own_fetch(body, V1_MODELS_BODY))
+            count = models_ids(body, ids, RELOAD_SERVED_MAX);
+        free(body);
+        pthread_mutex_lock(&g_instance_mu);
+        const bool same = g_child_pid == child;
+        pthread_mutex_unlock(&g_instance_mu);
+        if (same && count > 0) {
+            pthread_mutex_lock(&g_serving_mu);
+            memcpy(g_serving_ids, ids, sizeof(ids));
+            g_serving_count = count;
+            g_serving_pid = child;
+            pthread_mutex_unlock(&g_serving_mu);
+        }
+    }
+    if (serving_ids_has(ids, count, asked)) return true;
+    return serving_family_alias_matches(asked, arch, ids, count);
 }
 
 bool machine_instance(const char *node, machine_inst *mi) {
@@ -3921,7 +4071,7 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
         if (tp_lead && pl.tp_shares[0]) {
             tp_split sized;
             (void)tp_balance_plan(id, model_path, &pl, (uint64_t)here.st_size, tp_ctx, &sized, false);
-            if (tp_pinned_short(&sized, pl.tp_shares)) {
+            if (tp_pinned_short(&sized, pl.tp_shares) || sized.short_seen) {
                 sp = sized;
                 char said[256];
                 tp_split_refusal(&sp, said, sizeof(said));
@@ -3961,8 +4111,15 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
         bool extra = false;
         char run_id[sizeof(g_instance.run_id)] = "";
         const bool extra_wanted = extra_rank_wanted(pl.run_id, pl.role, pl.tensor, pl.layers);
+        char stage_mem_why[256] = "";
+        const bool stage_mem_short = !streamed && !pl.tensor &&
+            stage_memory_guard_refusal(id, pl.layers, pl.role, ctx, atoi(pl.ranks_here), atoi(pl.ceiling_permille),
+                                       stage_mem_why, sizeof(stage_mem_why));
         if (sp.short_seen && !streamed) {
             tp_split_refusal(&sp, why, why_cap);
+            status = 409;
+        } else if (stage_mem_short) {
+            snprintf(why, why_cap, "%s", stage_mem_why);
             status = 409;
         } else if (expected && expected->extra && !extra_wanted) {
             snprintf(why, why_cap, "This run stopped before the next part could start.");

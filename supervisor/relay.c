@@ -157,7 +157,8 @@ const char *models_root(void);
 void payload_no_model(buf *b);
 static relay_proto relay_proto_of(const char *path);
 static void relay_cut_off(int cfd, int pid, const char *peer_name, bool answered,
-                          relay_proto proto);
+                          relay_proto proto, const char *cause, size_t relayed_bytes,
+                          double elapsed_s);
 static bool relay_stream_terminal(const char *chunk, size_t n, const char *seam);
 static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
                                bool head_sent, relay_proto proto);
@@ -300,8 +301,123 @@ static relay_proto relay_proto_of(const char *path) {
     return RELAY_PROTO_OPENAI;
 }
 
+static void relay_cause_from_errno(int err, char *out, size_t cap) {
+    if (err == ECONNRESET) snprintf(out, cap, "reset");
+    else if (err == ETIMEDOUT) snprintf(out, cap, "timeout");
+    else if (err == EHOSTUNREACH || err == ENETUNREACH || err == ENETDOWN) snprintf(out, cap, "route");
+    else snprintf(out, cap, "errno=%d", err);
+}
+
+static bool sockaddr_ip_text(const struct sockaddr *sa, char *out, size_t cap) {
+    if (!sa || !cap) return false;
+    out[0] = '\0';
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
+        return inet_ntop(AF_INET, &in->sin_addr, out, (socklen_t)cap) != NULL;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+        return inet_ntop(AF_INET6, &in6->sin6_addr, out, (socklen_t)cap) != NULL;
+    }
+    return false;
+}
+
+static bool sockaddr_same_ip(const struct sockaddr *a, const struct sockaddr *b) {
+    if (!a || !b || a->sa_family != b->sa_family) return false;
+    if (a->sa_family == AF_INET) {
+        const struct sockaddr_in *ia = (const struct sockaddr_in *)a;
+        const struct sockaddr_in *ib = (const struct sockaddr_in *)b;
+        return ia->sin_addr.s_addr == ib->sin_addr.s_addr;
+    }
+    if (a->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *ia = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *ib = (const struct sockaddr_in6 *)b;
+        return memcmp(&ia->sin6_addr, &ib->sin6_addr, sizeof(ia->sin6_addr)) == 0;
+    }
+    return false;
+}
+
+typedef struct {
+    char target[160];
+    char route[256];
+} relay_route_seen;
+
+static pthread_mutex_t g_relay_route_mu = PTHREAD_MUTEX_INITIALIZER;
+static relay_route_seen g_relay_routes[PEER_MAX];
+static int g_relay_route_count = 0;
+static int g_relay_route_next = 0;
+
+static void relay_log_peer_route(int fd, const char *host, int port) {
+    struct sockaddr_storage local_ss, peer_ss;
+    socklen_t local_len = sizeof(local_ss), peer_len = sizeof(peer_ss);
+    char local_ip[INET6_ADDRSTRLEN] = "";
+    char peer_ip[INET6_ADDRSTRLEN] = "";
+    const bool have_local = getsockname(fd, (struct sockaddr *)&local_ss, &local_len) == 0 &&
+        sockaddr_ip_text((const struct sockaddr *)&local_ss, local_ip, sizeof(local_ip));
+    if (getpeername(fd, (struct sockaddr *)&peer_ss, &peer_len) != 0 ||
+        !sockaddr_ip_text((const struct sockaddr *)&peer_ss, peer_ip, sizeof(peer_ip))) {
+        snprintf(peer_ip, sizeof(peer_ip), "%s", host && host[0] ? host : "?");
+    }
+    char ifname[IF_NAMESIZE] = "";
+    const char *kind = NULL;
+    if (have_local) {
+        struct ifaddrs *ifs = NULL;
+        if (getifaddrs(&ifs) == 0) {
+            for (struct ifaddrs *ifa = ifs; ifa; ifa = ifa->ifa_next) {
+                if (!sockaddr_same_ip((const struct sockaddr *)&local_ss, ifa->ifa_addr)) continue;
+                snprintf(ifname, sizeof(ifname), "%s", ifa->ifa_name);
+                if (ifa->ifa_flags & IFF_LOOPBACK) {
+                    kind = "loopback";
+                } else {
+                    const int media_fd = socket(AF_INET, SOCK_DGRAM, 0);
+                    kind = iface_media_kind(media_fd, ifa->ifa_name);
+                    if (media_fd >= 0) close(media_fd);
+                    if (kind) {
+                        unsigned long long driver_rate = 0;
+                        bool thunderbolt = false;
+                        iface_driver_facts(ifa->ifa_name, &driver_rate, &thunderbolt);
+                        if (thunderbolt) kind = "thunderbolt";
+                    }
+                }
+                break;
+            }
+            freeifaddrs(ifs);
+        }
+    }
+    char target[160], route[256];
+    snprintf(target, sizeof(target), "%s:%d", host && host[0] ? host : peer_ip, port);
+    snprintf(route, sizeof(route), "%s on %s (%s) -> %s:%d",
+             local_ip[0] ? local_ip : "?",
+             ifname[0] ? ifname : "?",
+             kind && kind[0] ? kind : "unknown",
+             peer_ip, port);
+    bool changed = false;
+    pthread_mutex_lock(&g_relay_route_mu);
+    int slot = -1;
+    for (int i = 0; i < g_relay_route_count; i++) {
+        if (strcmp(g_relay_routes[i].target, target) == 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        if (g_relay_route_count < PEER_MAX) {
+            slot = g_relay_route_count++;
+        } else {
+            slot = g_relay_route_next;
+            g_relay_route_next = (g_relay_route_next + 1) % PEER_MAX;
+        }
+        snprintf(g_relay_routes[slot].target, sizeof(g_relay_routes[slot].target), "%s", target);
+        snprintf(g_relay_routes[slot].route, sizeof(g_relay_routes[slot].route), "%s", route);
+        changed = true;
+    } else if (strcmp(g_relay_routes[slot].route, route) != 0) {
+        snprintf(g_relay_routes[slot].route, sizeof(g_relay_routes[slot].route), "%s", route);
+        changed = true;
+    }
+    pthread_mutex_unlock(&g_relay_route_mu);
+    if (changed) log_line("relay: %s via %s", target, route);
+}
+
 static void relay_cut_off(int cfd, int pid, const char *peer_name, bool answered,
-                          relay_proto proto) {
+                          relay_proto proto, const char *cause, size_t relayed_bytes,
+                          double elapsed_s) {
     char reason[sizeof(g_instance.last_error)] = "";
     if (pid > 0) {
         for (int i = 0; i < 10 && !reason[0]; i++) {
@@ -322,7 +438,8 @@ static void relay_cut_off(int cfd, int pid, const char *peer_name, bool answered
     snprintf(message, sizeof(message), "%s; the answer was cut off", reason);
     if (!answered) {
         respond_error(cfd, 502, "run_lost", message);
-        log_line("relay: %s", message);
+        log_line("relay: %s (cause=%s, bytes=%zu, elapsed=%.2fs)",
+                 message, cause && cause[0] ? cause : "unknown", relayed_bytes, elapsed_s);
         return;
     }
     buf ev = {0};
@@ -341,7 +458,8 @@ static void relay_cut_off(int cfd, int pid, const char *peer_name, bool answered
     }
     send_all(cfd, ev.ptr, ev.len);
     buf_free(&ev);
-    log_line("relay: %s", message);
+    log_line("relay: %s (cause=%s, bytes=%zu, elapsed=%.2fs)",
+             message, cause && cause[0] ? cause : "unknown", relayed_bytes, elapsed_s);
 }
 
 static bool relay_stream_terminal(const char *chunk, size_t n, const char *seam) {
@@ -364,10 +482,13 @@ static bool relay_stream_terminal(const char *chunk, size_t n, const char *seam)
 static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
                                bool head_sent, relay_proto proto) {
     double cap = g_cfg.stream_idle_seconds > 0 ? g_cfg.stream_idle_seconds : 1800;
-    double last_moved = now_sec();
+    const double started = now_sec();
+    double last_moved = started;
     char chunk[16384];
     char head[1024] = "";
     size_t head_len = head_sent ? 1 : 0;
+    size_t relayed_bytes = 0;
+    char cause[32] = "eof";
     bool head_done = head_sent, events = false, finished = false;
     char tail[40] = "";
     bool client_gone = false;
@@ -380,6 +501,7 @@ static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
         int ready = select((fd > cfd ? fd : cfd) + 1, &readable, NULL, NULL, &wait);
         if (ready < 0) {
             if (errno == EINTR) continue;
+            snprintf(cause, sizeof(cause), "select");
             break;
         }
         if (ready > 0 && FD_ISSET(cfd, &readable)) {
@@ -392,17 +514,29 @@ static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
             if (!FD_ISSET(fd, &readable)) continue;
         }
         if (ready == 0) {
-            if (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH) break;
+            if (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH) {
+                snprintf(cause, sizeof(cause), "exited");
+                break;
+            }
             const double spoken = pid < 0 ? 0 : engine_last_heard();
             double moved = last_moved > spoken ? last_moved : spoken;
             if (now_sec() - moved > cap) {
+                snprintf(cause, sizeof(cause), "idle");
                 log_line("the engine has said nothing for %.0f s; ending the relayed answer", cap);
                 break;
             }
             continue;
         }
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
-        if (n <= 0) break;
+        if (n == 0) {
+            snprintf(cause, sizeof(cause), "eof");
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            relay_cause_from_errno(errno, cause, sizeof(cause));
+            break;
+        }
         last_moved = now_sec();
         if (!head_done) {
             const size_t room = sizeof(head) - 1 - head_len;
@@ -434,6 +568,7 @@ static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
             }
         }
         if (send_all(cfd, chunk, (size_t)n) < (size_t)n) { client_gone = true; break; }
+        relayed_bytes += (size_t)n;
     }
     if (client_gone) {
         log_line("relay: the client closed the request; the engine's answer is stopped");
@@ -452,7 +587,10 @@ static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
             gone = true;
         }
     }
-    if ((events && !finished) || gone) relay_cut_off(cfd, pid, peer_name, head_len > 0, proto);
+    if ((events && !finished) || gone) {
+        relay_cut_off(cfd, pid, peer_name, head_len > 0, proto, cause,
+                      relayed_bytes, now_sec() - started);
+    }
     close(fd);
     close(cfd);
 }
@@ -1054,6 +1192,25 @@ static bool reload_unclaimed(uint64_t observed) {
     return current;
 }
 
+static void respond_model_not_found(int cfd, const char *path, const char *asked) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Model '%s' was not found.", asked);
+    buf b = {0};
+    if (relay_proto_of(path) == RELAY_PROTO_ANTHROPIC) {
+        buf_puts(&b, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\","
+                     "\"code\":\"model_not_found\",\"message\":");
+        json_escape(&b, msg);
+        buf_puts(&b, "}}");
+    } else {
+        buf_puts(&b, "{\"error\":{\"type\":\"invalid_request_error\","
+                     "\"code\":\"model_not_found\",\"param\":\"model\",\"message\":");
+        json_escape(&b, msg);
+        buf_puts(&b, "}}");
+    }
+    respond_json(cfd, 404, &b);
+    buf_free(&b);
+}
+
 void relay_or_reload(int cfd, const char *method, const char *path,
                             const char *ctype, const char *body, size_t blen,
                             bool routed) {
@@ -1071,7 +1228,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
     const bool idle = !run_state_up(state);
 
     char asked[sizeof(g_reload_model)] = "";
-    if (strcmp(method, "POST") == 0) json_field(body, "model", asked, sizeof(asked));
+    if (strcmp(method, "POST") == 0) json_top_field(body, "model", asked, sizeof(asked));
     if (strcmp(asked, "null") == 0) asked[0] = '\0';
     if (!asked[0] && strcmp(method, "POST") == 0 && body) {
         const char *at = strstr(body, "\"model\":null");
@@ -1219,6 +1376,14 @@ void relay_or_reload(int cfd, const char *method, const char *path,
     }
 
     if (!wait) {
+        if (!idle && !routed && strcmp(method, "POST") == 0 && asked[0] &&
+            !serving_name_matches(asked, loaded)) {
+            log_line("relay: refused a request naming %s: not served here (running %s)",
+                     asked, loaded[0] ? loaded : "another model");
+            respond_model_not_found(cfd, path, asked);
+            close(cfd);
+            return;
+        }
         if (idle && strcmp(method, "POST") == 0) {
             char lead[256] = "";
             int lead_port = 0;
@@ -1578,10 +1743,18 @@ void relay_peer(int cfd, const char *method, const char *path, const char *ctype
                        const char *body, size_t blen, const char *host, int port) {
     const int fd = connect_peer_lan(host, port, 4000);
     if (fd < 0) {
+        const int err = connect_last_error();
+        const int tried = connect_last_tried();
+        log_line("relay: connect to %s:%d failed after %d address%s in %.2fs: %s (errno=%d)",
+                 host && host[0] ? host : "(none)", port,
+                 tried, tried == 1 ? "" : "es",
+                 connect_last_elapsed(),
+                 err ? strerror(err) : "no address answered", err);
         respond_error(cfd, 502, "machine_unreachable", "That machine is not answering.");
         close(cfd);
         return;
     }
+    relay_log_peer_route(fd, host, port);
     buf req = {0};
     buf_printf(&req, "%s %s HTTP/1.0\r\nHost: %s:%d\r\n", method, path, host, port);
     if (ctype && ctype[0]) buf_printf(&req, "Content-Type: %s\r\n", ctype);
@@ -1596,8 +1769,20 @@ void relay_peer(int cfd, const char *method, const char *path, const char *ctype
         req.len += blen;
         req.ptr[req.len] = '\0';
     }
-    send_all(fd, req.ptr, req.len);
+    errno = 0;
+    const size_t want = req.len;
+    const size_t sent = send_all(fd, req.ptr, want);
+    const int send_err = errno;
     buf_free(&req);
+    if (sent < want) {
+        log_line("relay: send to %s:%d failed after %zu of %zu bytes: %s (errno=%d)",
+                 host && host[0] ? host : "(none)", port, sent, want,
+                 send_err ? strerror(send_err) : "short write", send_err);
+        respond_error(cfd, 502, "machine_unreachable", "That machine is not answering.");
+        close(fd);
+        close(cfd);
+        return;
+    }
     const bool asks_peer_model = strcmp(method, "POST") == 0 &&
         strncmp(path, "/v1/", 4) == 0;
     if (asks_peer_model) answer_begins();

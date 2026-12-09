@@ -1,0 +1,8 @@
+```text
+push(heap, value):
+    heap.append(value)                 # add at the end
+    i = length(heap) - 1
+
+    while i > 0:
+        parent = (i - 1) / 2            # integer division
+        if heap[

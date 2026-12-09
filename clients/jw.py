@@ -659,6 +659,324 @@ def cmd_launch_alone(host, mid, seen=None):
     return st not in ("off", "failed")
 
 
+LAUNCH_GIB = 1073741824.0
+LAUNCH_OVERHEAD_ARCHS = {"deepseek41", "muse-spark", "hy_v4_flash", "hy4", "ergo"}
+
+
+def parse_layer_slice(text, blocks):
+    if not isinstance(text, str) or ":" not in text:
+        return None
+    left, right = text.split(":", 1)
+    if not left.isdigit():
+        return None
+    start = int(left)
+    is_output = right == "output"
+    if is_output:
+        if blocks < 1:
+            return None
+        end = blocks - 1
+    elif right.isdigit():
+        end = int(right)
+    else:
+        return None
+    if start < 0 or end < start or (blocks > 0 and end >= blocks):
+        return None
+    return start, end, is_output
+
+
+def slice_weight_bytes(start, end, is_output, is_coord, gguf):
+    blocks = int(gguf.get("blockCount") or 0)
+    lb = gguf.get("layerBytes")
+    if isinstance(lb, list) and blocks > 0 and len(lb) == blocks:
+        total = float(sum(lb[start:end + 1]))
+        embed = float(gguf.get("embedBytes") or 0)
+        head = float(gguf.get("headBytes") or 0)
+        arch = gguf.get("arch") or ""
+        has_head = is_output or (is_coord and arch not in ("hy_v4_flash", "hy4"))
+        if start == 0:
+            total += embed
+        if has_head:
+            total += head
+        return total
+    resident = float(gguf.get("residentBytes") or gguf.get("fileBytes") or 0)
+    if blocks > 0 and resident > 0:
+        return resident * (end - start + 1) / blocks
+    return 0.0
+
+
+def estimate_stage_cost(stage_layers, is_coord, p_row, gguf, n_here):
+    blocks = int(gguf.get("blockCount") or 0)
+    if p_row and n_here == 1 and stage_layers == p_row.get("layers") and float(p_row.get("cost") or 0) > 0:
+        return float(p_row["cost"])
+    parsed = parse_layer_slice(stage_layers, blocks)
+    if not parsed:
+        return float(p_row.get("cost") or 0) if p_row else 0.0
+    sf, st, s_out = parsed
+    stage_w = slice_weight_bytes(sf, st, s_out, is_coord, gguf)
+    if p_row and float(p_row.get("cost") or 0) > 0:
+        p_cost = float(p_row["cost"])
+        p_parsed = parse_layer_slice(p_row.get("layers") or "", blocks)
+        if n_here == 1 and p_parsed:
+            pf, pt, p_out = p_parsed
+            p_w = slice_weight_bytes(pf, pt, p_out, is_coord, gguf)
+            return max(0.0, p_cost + (stage_w - p_w))
+        p_weights = float(p_row.get("weights") or 0)
+        fixed = max(0.0, p_cost - p_weights)
+        return stage_w + fixed
+    return stage_w
+
+
+def check_launch_fit(lead, launch, strategy=None, machines=None, label=None, sup_cache=None, force_check=True, say=print):
+    if not isinstance(launch, dict) or not launch.get("modelId"):
+        return True
+    prefix = f"FAIL {label}" if label else "FAIL launch guard"
+    mid = launch["modelId"]
+    sup_map = dict(sup_cache or {})
+    part_hosts = [lead]
+    for m in machines or []:
+        if isinstance(m, dict) and m.get("host") and m["host"] not in part_hosts:
+            part_hosts.append(m["host"])
+    for ph in part_hosts:
+        if ph not in sup_map:
+            s, d = call(ph, "/supervisor", timeout=10)
+            if s == 200 and isinstance(d, dict):
+                sup_map[ph] = d
+    if not force_check and not any(
+        isinstance((sup.get("host") or {}).get("memoryCeilingBytes"), (int, float))
+        for sup in sup_map.values() if isinstance(sup, dict)
+    ):
+        return True
+    e = entry(lead, mid) or {}
+    streamed = bool(launch["ssdStreaming"]) if "ssdStreaming" in launch else bool(e.get("ssdStreaming"))
+    if strategy in ("single", "pipeline", "tensor", "helper"):
+        mode = strategy
+    elif launch.get("tensorParallel"):
+        mode = "tensor"
+    elif launch.get("helper") or launch.get("role") == "helper":
+        mode = "helper"
+    elif launch.get("layers") or launch.get("workers"):
+        mode = "pipeline"
+    else:
+        mode = "single"
+    raw_ctx = launch.get("ctx") if launch.get("ctx") not in (None, "") else e.get("ctx")
+    try:
+        ctx_val = int(raw_ctx) if raw_ctx not in (None, "") else 0
+    except (TypeError, ValueError):
+        ctx_val = 0
+    lead_sup = sup_map.get(lead) or {}
+    lead_id = lead_sup.get("nodeId")
+    if not lead_id:
+        for m in machines or []:
+            if isinstance(m, dict) and m.get("host") == lead and m.get("nodeId"):
+                lead_id = m["nodeId"]
+                break
+    if not lead_id:
+        lead_id = this_node(lead)
+    ceil_by_node = {}
+    guard_by_node = {}
+    name_by_node = {}
+    for ph, sup in sup_map.items():
+        nid = sup.get("nodeId")
+        if not nid:
+            continue
+        name_by_node[nid] = ph
+        hinfo = sup.get("host")
+        if isinstance(hinfo, dict):
+            if isinstance(hinfo.get("memoryCeilingBytes"), (int, float)) and hinfo["memoryCeilingBytes"] > 0:
+                ceil_by_node[nid] = float(hinfo["memoryCeilingBytes"])
+            if hinfo.get("memoryGuard") in ("aggressive", "balanced"):
+                guard_by_node[nid] = hinfo["memoryGuard"]
+    workers = [w for w in (launch.get("workers") or []) if isinstance(w, dict)]
+    need_worker_resolve = any(
+        not w.get("node") and w.get("host") not in (None, "", "localhost", "127.0.0.1") and w.get("host") not in sup_map
+        for w in workers
+    )
+    peer_list = None
+    addr_to_node = {}
+
+    def load_peers():
+        nonlocal peer_list
+        if peer_list is not None:
+            return
+        peer_list = peers(lead)
+        for p in peer_list:
+            if not isinstance(p, dict):
+                continue
+            nid = p.get("nodeId")
+            if not nid:
+                continue
+            for key in ("host", "ip", "name"):
+                val = p.get(key)
+                if isinstance(val, str) and val:
+                    addr_to_node.setdefault(val, nid)
+            route = p.get("route")
+            if isinstance(route, dict) and isinstance(route.get("addr"), str) and route["addr"]:
+                addr_to_node.setdefault(route["addr"], nid)
+            for addr in p.get("addresses") or []:
+                if isinstance(addr, str) and addr:
+                    addr_to_node.setdefault(addr, nid)
+            for cable in p.get("cables") or []:
+                if isinstance(cable, dict) and isinstance(cable.get("addr"), str) and cable["addr"]:
+                    addr_to_node.setdefault(cable["addr"], nid)
+            probe = p.get("probe")
+            sup_p = probe.get("supervisor") if isinstance(probe, dict) else None
+            hinfo = sup_p.get("host") if isinstance(sup_p, dict) else None
+            if not isinstance(hinfo, dict):
+                hinfo = p.get("host") if isinstance(p.get("host"), dict) else None
+            if isinstance(hinfo, dict):
+                if nid not in ceil_by_node and isinstance(hinfo.get("memoryCeilingBytes"), (int, float)) and hinfo["memoryCeilingBytes"] > 0:
+                    ceil_by_node[nid] = float(hinfo["memoryCeilingBytes"])
+                if nid not in guard_by_node and hinfo.get("memoryGuard") in ("aggressive", "balanced"):
+                    guard_by_node[nid] = hinfo["memoryGuard"]
+            if nid not in name_by_node:
+                pname = p.get("name") or (p.get("host") if isinstance(p.get("host"), str) else None)
+                if pname:
+                    name_by_node[nid] = pname
+
+    if need_worker_resolve:
+        load_peers()
+
+    def worker_node_id(w):
+        wnode = w.get("node")
+        if wnode:
+            return wnode
+        whost = w.get("host")
+        if whost in ("localhost", "127.0.0.1"):
+            return lead_id
+        if whost in sup_map:
+            return sup_map[whost].get("nodeId")
+        if whost in addr_to_node:
+            return addr_to_node[whost]
+        return None
+
+    members = []
+    for nid in ([lead_id]
+                + [m.get("nodeId") for m in (machines or []) if isinstance(m, dict)]
+                + [worker_node_id(w) for w in workers]
+                + [sup.get("nodeId") for sup in sup_map.values() if isinstance(sup, dict)]):
+        if nid and nid not in members:
+            members.append(nid)
+    for m in machines or []:
+        if isinstance(m, dict) and m.get("nodeId") and m.get("host") and m["nodeId"] not in name_by_node:
+            name_by_node[m["nodeId"]] = m["host"]
+    if any(nid not in guard_by_node or nid not in ceil_by_node for nid in members):
+        load_peers()
+    req = {"model": mid, "placement": mode, "leaderPicked": True, "streamRun": streamed, "displace": True}
+    if lead_id:
+        req["node"] = lead_id
+    if members:
+        req["members"] = members
+    if ctx_val > 0:
+        req["ctx"] = ctx_val
+    s, planned = call(lead, "/plan", req, timeout=30)
+    if s != 200 or not isinstance(planned, dict):
+        say(f"{prefix}: could not verify live /plan on {lead} (HTTP {s}); refusing launch")
+        return False
+    refusal = planned.get("refusalSized") or planned.get("refusal") or ""
+    if refusal:
+        say(f"{prefix}: live /plan refuses {mid} ({mode}, ctx {ctx_val or '?'}): {refusal}")
+        return False
+    plan_obj = planned.get("plan") or {}
+    issues = plan_obj.get("issues") or []
+    for issue in issues:
+        if isinstance(issue, dict) and issue.get("level") == "error" and issue.get("text"):
+            say(f"{prefix}: live /plan refuses {mid} ({mode}, ctx {ctx_val or '?'}): {issue['text']}")
+            return False
+    if streamed:
+        return True
+    for c in planned.get("ceilings") or []:
+        if isinstance(c, dict) and c.get("id") and float(c.get("ceiling") or 0) > 0:
+            ceil_by_node.setdefault(c["id"], float(c["ceiling"]))
+    per_list = [p for p in (plan_obj.get("per") or []) if isinstance(p, dict)]
+    per_by_node = {p["id"]: p for p in per_list if p.get("id")}
+    gguf = e.get("gguf") or {}
+    arch = gguf.get("arch") or ""
+    has_overhead = arch in LAUNCH_OVERHEAD_ARCHS
+    if mode == "single":
+        p0 = per_by_node.get(lead_id) or (per_list[0] if per_list else None)
+        if p0:
+            cost = float(p0.get("cost") or 0)
+            ceil = ceil_by_node.get(p0.get("id") or lead_id, 0.0)
+            if float(p0.get("over") or 0) > 0 or (ceil > 0 and cost > ceil):
+                say(f"{prefix}: {mid} (single, ctx {ctx_val or '?'}) needs {cost / LAUNCH_GIB:.2f} GiB on "
+                    f"{name_by_node.get(lead_id, lead)}, above its {ceil / LAUNCH_GIB:.2f} GiB live ceiling")
+                return False
+        for issue in issues:
+            if isinstance(issue, dict) and issue.get("size") and issue.get("text"):
+                say(f"{prefix}: {mid} (single, ctx {ctx_val or '?'}): {issue['text']}")
+                return False
+        return True
+    if mode == "pipeline":
+        stages_by_node = {}
+        if launch.get("layers"):
+            stages_by_node.setdefault(lead_id, []).append(
+                (launch["layers"], int(launch.get("ceilingPermille") or 0), True))
+        for w in workers:
+            if not w.get("layers"):
+                continue
+            wnode = worker_node_id(w)
+            stages_by_node.setdefault(wnode, []).append(
+                (w["layers"], int(w.get("ceilingPermille") or 0), False))
+        plan_split = " | ".join(p["layers"] for p in per_list if p.get("layers"))
+        for nid, node_stages in stages_by_node.items():
+            ceil = ceil_by_node.get(nid, 0.0)
+            if ceil <= 0:
+                continue
+            guard = guard_by_node.get(nid, "aggressive")
+            cushion = (2.0 if guard == "balanced" else 1.0) * LAUNCH_GIB if has_overhead else 0.0
+            p_row = per_by_node.get(nid)
+            n_here = len(node_stages)
+            total_need = 0.0
+            for stage_layers, permille, is_coord in node_stages:
+                est_cost = estimate_stage_cost(stage_layers, is_coord, p_row, gguf, n_here)
+                need = max(0.0, est_cost - cushion)
+                total_need += need
+                limit = ceil * permille / 1000.0 if 1 <= permille <= 1000 else ceil / max(1, n_here)
+                if need > limit:
+                    hint = f" (live /plan recommends {plan_split})" if plan_split else ""
+                    say(f"{prefix}: {mid} ({stage_layers}, ctx {ctx_val or '?'}) needs {need / LAUNCH_GIB:.2f} GiB on "
+                        f"{name_by_node.get(nid, nid or lead)} ({guard} guard), above its {limit / LAUNCH_GIB:.2f} GiB "
+                        f"live ceiling{hint}")
+                    return False
+            if n_here > 1 and total_need > ceil:
+                hint = f" (live /plan recommends {plan_split})" if plan_split else ""
+                say(f"{prefix}: {mid} ({n_here} stages, ctx {ctx_val or '?'}) needs {total_need / LAUNCH_GIB:.2f} GiB on "
+                    f"{name_by_node.get(nid, nid or lead)} ({guard} guard), above its {ceil / LAUNCH_GIB:.2f} GiB "
+                    f"live ceiling{hint}")
+                return False
+        return True
+    if mode == "tensor":
+        if plan_obj.get("ok") is False or plan_obj.get("fits") is False:
+            say(f"{prefix}: live /plan says {mid} (tensor, ctx {ctx_val or '?'}) does not fit on these machines")
+            return False
+        for p in per_list:
+            if float(p.get("over") or 0) > 0:
+                nid = p.get("id")
+                say(f"{prefix}: {mid} (tensor, ctx {ctx_val or '?'}) exceeds live ceiling on "
+                    f"{name_by_node.get(nid, nid or lead)} by {float(p['over']) / LAUNCH_GIB:.2f} GiB")
+                return False
+        if launch.get("tpShares"):
+            try:
+                asked = [int(x.strip()) for x in str(launch["tpShares"]).split(",") if x.strip()]
+            except ValueError:
+                asked = []
+            exp_bytes = float(gguf.get("expertBytes") or 0)
+            if len(asked) == len(per_list) and exp_bytes > 0:
+                for count, p in zip(asked, per_list):
+                    p_exp = p.get("experts")
+                    p_tot = p.get("expertTotal")
+                    if p_exp and p_tot and count > p_exp:
+                        est = float(p.get("cost") or 0) + (count - p_exp) * (exp_bytes / p_tot)
+                        nid = p.get("id")
+                        ceil = ceil_by_node.get(nid, 0.0)
+                        if ceil > 0 and est > ceil:
+                            say(f"{prefix}: {mid} pinned tpShares {launch['tpShares']} needs {est / LAUNCH_GIB:.2f} GiB "
+                                f"on {name_by_node.get(nid, nid or lead)}, above its {ceil / LAUNCH_GIB:.2f} GiB live ceiling")
+                            return False
+        return True
+    return True
+
+
 def cmd_launch_body(host, path):
     if not phase_guard(): return False
     host = host_of(host)
@@ -666,6 +984,8 @@ def cmd_launch_body(host, path):
     body = d.get("launch") if isinstance(d.get("launch"), dict) else d
     if not body.get("modelId"):
         print(f"FAIL {path}: no modelId in the launch body")
+        return False
+    if not check_launch_fit(host, body, strategy=d.get("strategy"), machines=d.get("machines"), label=path):
         return False
     s, r = call(host, "/instance", body)
     print(f"launch body on {host}: HTTP {s} {json.dumps(r)[:200]}")
@@ -758,6 +1078,9 @@ def cmd_launch_pipe(mid, leader_layers, worker_layers, leader="studio"):
     body = {"modelId": mid, "role": "coordinator", "layers": leader_layers, "coordinator": "", "listen": "0.0.0.0 9911",
             "workers": [{"host": addr, "port": w.get("port", PORT), "node": w.get("nodeId"), "modelId": mid,
                          "role": "worker", "listen": "0.0.0.0 9913", "layers": worker_layers}]}
+    machines = [{"host": lead, "nodeId": this_node(lead)}, {"host": worker, "nodeId": w.get("nodeId")}]
+    if not check_launch_fit(lead, body, strategy="pipeline", machines=machines, label=f"pipeline {mid}"):
+        return False
     s, d = call(lead, "/instance", body)
     print(f"launch pipeline {leader_layers} | {worker_layers}, leader {lead}, worker {addr}: HTTP {s} {json.dumps(d)[:200]}")
     if s >= 400 or s == 0: return False
@@ -791,6 +1114,11 @@ def cmd_launch_stages(mid, leader, leader_layers, *stages):
             workers[-1]["ceilingPermille"] = int(pin)
     body = {"modelId": mid, "role": "coordinator", "layers": leader_layers, "coordinator": "", "listen": "0.0.0.0 9911",
             "workers": workers}
+    machines = [{"host": lead, "nodeId": this_node(lead)}]
+    if addr:
+        machines.append({"host": other, "nodeId": onode})
+    if not check_launch_fit(lead, body, strategy="pipeline", machines=machines, label=f"stages {mid}"):
+        return False
     s, d = call(lead, "/instance", body)
     print(f"launch pipeline {leader_layers} on {leader} | " + " | ".join(stages) + f": HTTP {s} {json.dumps(d)[:300]}")
     if s >= 400 or s == 0: return False
@@ -1132,12 +1460,18 @@ def run_arm(arm, running, finished):
     participants = list(dict.fromkeys([lead] + [m["host"] for m in body.get("machines") or [] if m.get("host")]))
     expect_build = arm.get("expectBuild") or os.environ.get("JW_EXPECT_BUILD") or ""
     part_builds = []
+    sup_cache = {}
     for ph in participants:
+        s_sup, d_sup = call(ph, "/supervisor", timeout=10)
+        if s_sup == 200 and isinstance(d_sup, dict):
+            sup_cache[ph] = d_sup
         clamped = gate_reach.gpu_clamped_error(call, ph)
         if clamped:
             print(f"FAIL {label}: {clamped}")
             return False
-        b = build_of(ph)
+        b = (sup_cache.get(ph) or {}).get("build")
+        if not (isinstance(b, dict) and b.get("git")):
+            b = build_of(ph)
         b_app = (b or {}).get("app") or (short_build(b) if b else None)
         if expect_build and not gate_reach.build_matches_expected(REPO, b_app, expect_build):
             print(f"FAIL {label}: {ph} runs build {b_app or '?'}, expected {expect_build}")
@@ -1150,6 +1484,12 @@ def run_arm(arm, running, finished):
               f"start it"))
         return False
     if not write_arm_settings(label, arm.get("settings") or {}): return False
+    launch = body.get("launch") or {}
+    if not check_launch_fit(lead, launch, strategy=body.get("strategy"), machines=body.get("machines"),
+                            label=label, sup_cache=sup_cache,
+                            force_check=bool(arm.get("body") or arm.get("settings")
+                                             or launch.get("layers") or launch.get("workers"))):
+        return False
     offsets_line(f"{label}-start", hosts)
     start_mark = log_mark(lead)
     page_line(f"{label}-start", hosts)
@@ -1232,25 +1572,61 @@ def arm_settings_now(lead, mid, arm):
     return {k: setting_norm(k, e.get(k)) for k in SETTING_KEYS}
 
 
-def arm_score_capture(arm, body, configured, installed, build):
-    if (body.get("performance") is not None or body.get("strategy") != "single" or
+SINGLE_SCORE_LAUNCH_KEYS = {"modelId", "ctx", "batchedSessions", "sessionsFit", "ssdStreaming"}
+TENSOR_SCORE_LAUNCH_KEYS = SINGLE_SCORE_LAUNCH_KEYS | {
+    "role", "coordinator", "listen", "tensorParallel", "transport", "tpWorkers", "workers",
+    "tpShares", "tpDenseShares", "tpPrefillShares", "tpPrefillDenseShares",
+    "tpPrefillRowsShares", "tpWindows", "tpRowsHome",
+}
+
+
+def build_matches_installed(build, installed):
+    if not isinstance(build, dict) or not isinstance(build.get("app"), str) or "-" in build["app"]:
+        return False
+    sup = build.get("git")
+    sup = sup.removeprefix("jucee-supervisor-") if isinstance(sup, str) else ""
+    return bool(re.fullmatch(r"[0-9a-f]{9,64}", sup)) and installed.startswith(sup)
+
+
+def arm_score_capture(arm, body, configured, installed, build, *, allow_pair=False, all_builds=None):
+    strategy = body.get("strategy")
+    is_tensor = allow_pair and strategy == "tensor"
+    if (body.get("performance") is not None or (strategy != "single" and not is_tensor) or
             body.get("blend") is not None or arm.get("textsEqual") or arm.get("textsCompare") or arm.get("settings") or
             body["modelId"] in configured):
         return False
     launch = body["launch"]
     sessions = launch.get("batchedSessions")
     context = str(launch.get("ctx", ""))
-    if (set(launch) - {"modelId", "ctx", "batchedSessions", "sessionsFit", "ssdStreaming"} or
+    allowed = TENSOR_SCORE_LAUNCH_KEYS if is_tensor else SINGLE_SCORE_LAUNCH_KEYS
+    if (set(launch) - allowed or
             launch.get("modelId") != body["modelId"] or type(sessions) is not int or sessions != 1 or
             not re.fullmatch(r"[1-9][0-9]{0,8}", context) or
             ("sessionsFit" in launch and not re.fullmatch(r"[1-9][0-9]{0,8}", str(launch["sessionsFit"])))):
         return False
     lead = body["leader"]
-    only = body["machines"][0]
-    if (len(body["machines"]) != 1 or only.get("host") != lead["host"] or
-            only.get("nodeId") != lead.get("nodeId") or not lead.get("nodeId") or
-            "-" in build["app"]):
+    machines = body["machines"]
+    if not lead.get("nodeId"):
         return False
+    if is_tensor:
+        workers = launch.get("workers")
+        node_ids = [m.get("nodeId") for m in machines]
+        if (len(machines) < 2 or any(not nid for nid in node_ids) or len(set(node_ids)) != len(node_ids) or
+                not any(m.get("host") == lead["host"] and m.get("nodeId") == lead["nodeId"] for m in machines) or
+                launch.get("tensorParallel") is not True or launch.get("role") != "coordinator" or
+                launch.get("tpWorkers") != len(machines) or not isinstance(workers, list) or
+                len(workers) != len(machines) - 1 or
+                any(not isinstance(w, dict) or w.get("modelId") != body["modelId"] or
+                    w.get("role") != "worker" or w.get("tensorParallel") is not True for w in workers)):
+            return False
+        check_builds = all_builds if all_builds is not None else [build]
+        if not check_builds or any(not build_matches_installed(b, installed) for b in check_builds):
+            return False
+    else:
+        only = machines[0]
+        if (len(machines) != 1 or only.get("host") != lead["host"] or
+                only.get("nodeId") != lead["nodeId"] or not build_matches_installed(build, installed)):
+            return False
     intel = body.get("intelligence")
     if not isinstance(intel, dict) or set(intel) != {"sets", "thinking"} or intel["thinking"] is not False:
         return False
@@ -1258,13 +1634,13 @@ def arm_score_capture(arm, body, configured, installed, build):
     if not isinstance(sets, dict) or len(sets) != 1:
         return False
     ident, count = next(iter(sets.items()))
-    sup = build.get("git")
-    sup = sup.removeprefix("jucee-supervisor-") if isinstance(sup, str) else ""
-    return (isinstance(ident, str) and ident.endswith("-official") and type(count) is int
-            and bool(re.fullmatch(r"[0-9a-f]{9,64}", sup)) and installed.startswith(sup))
+    return isinstance(ident, str) and ident.endswith("-official") and type(count) is int
 
 
-def arm_quality_capture(body, gate, studio, model, installed):
+def arm_quality_capture(body, gate, studio, model, installed, *, allow_pair=False):
+    strategy = body.get("strategy")
+    if strategy != "single" and not (allow_pair and strategy == "tensor"):
+        return False
     lead, launch = body["leader"], body["launch"]
     if lead["host"] != studio.host or lead["nodeId"] != studio.node:
         return False
@@ -1341,15 +1717,19 @@ def arms_quality_baselines(arms):
                     except ValueError as e:
                         raise ValueError(f"{host}: {e}") from e
             installed = experiments[lead][0]
-            capture = arm_score_capture(arm, body, configured, installed, builds[lead])
+            if pair_only is None:
+                pair_only = pair_only_models(gate)
+            capture = arm_score_capture(
+                arm, body, configured, installed, builds[lead],
+                allow_pair=body.get("modelId") in pair_only,
+                all_builds=[builds[h] for h in participants],
+            )
             if capture:
                 arm["_quality_build"] = installed
             if not overrides and not any(experiments[host][2] for host in participants):
                 continue
             if source is None:
                 source = gate.Studio({"studio": studio()}, call)
-            if pair_only is None:
-                pair_only = pair_only_models(gate)
             perf_only = arm_perf_only(body)
             nonrelease = getattr(gate, "NONRELEASE_DIRS", ())
             for mid in dict.fromkeys(models):
@@ -1376,8 +1756,10 @@ def arms_quality_baselines(arms):
                         if key not in controls:
                             controls[key] = gate.control_build(REPO, check_mid, check_arch, installed, main, base)
                         control, target = controls[key]
-                        if (capture and control and mid not in overrides and check_mid == body["modelId"] and host == lead
-                                and arm_quality_capture(body, gate, source, check_model, installed)):
+                        if (capture and control and mid not in overrides and check_mid == body["modelId"]
+                                and (host == lead or (body.get("strategy") == "tensor" and check_mid in pair_only))
+                                and arm_quality_capture(body, gate, source, check_model, installed,
+                                                        allow_pair=check_mid in pair_only)):
                             continue
                         required.add((check_mid, target))
         except (OSError, ValueError, SystemExit) as e:
@@ -1395,13 +1777,15 @@ def arms_quality_baselines(arms):
             body = arm["_body"]
             intel = body.get("intelligence")
             sets = intel.get("sets") if isinstance(intel, dict) else None
-            if (body.get("strategy") != "single" or body.get("performance") is not None or
+            if (body.get("strategy") not in ("single", "tensor") or body.get("performance") is not None or
                     body.get("blend") is not None or not isinstance(sets, dict) or len(sets) != 1):
                 continue
             suite_name = next(iter(sets))
             if not isinstance(suite_name, str) or not suite_name.endswith("-official"):
                 continue
             mid = body.get("modelId")
+            if mid not in state.get("models", {}):
+                continue
             lead = body["leader"]["host"]
             installed = experiments[lead][0]
             try:
@@ -1472,8 +1856,12 @@ def measured_before(lead, arm, body, records):
         if arm.get("_quality_build"):
             version = arm["_quality_build"]
             builds = [b.removeprefix("jucee-supervisor-") for b in row.get("builds") or [] if isinstance(b, str)]
-            if not any(re.fullmatch(r"[0-9a-f]{9,64}", b) and (b.startswith(version) or version.startswith(b))
-                       for b in builds):
+            matched = [re.fullmatch(r"[0-9a-f]{9,64}", b) and (b.startswith(version) or version.startswith(b))
+                       for b in builds]
+            if body.get("strategy") == "tensor":
+                if not matched or not all(matched):
+                    continue
+            elif not any(matched):
                 continue
         rec = bench_record(lead, row.get("id"), records)
         if rec is None:
@@ -2491,6 +2879,8 @@ def cmd_reach(*files):
     model = [f"{t} ({graph['model'][t]})" for t in sorted(reached) if t in graph["model"]]
     print(f"kernel tests ({len(kernel)}): {', '.join(kernel) or 'none'}")
     print(f"model tests on the Studio ({len(model)}): {', '.join(model) or 'none'}")
+    console_hits = gate_reach.console_ui_reached(files)
+    print(f"console UI fixtures: {'reached by ' + ', '.join(console_hits) if console_hits else 'not reached'}")
     return True
 
 

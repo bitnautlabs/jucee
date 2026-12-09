@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-1a51c4ada93ed9410045c42a",
+  "object": "chat.completion",
+  "created": 1796716650,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "A trie represents a set of strings as a tree in which each edge is labeled with a character, and each root-to-node path spells out a prefix. A node is marked as terminal when the path from the root to that node is a complete string in the set.\n\nFor example, inserting `\"cat\"`"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

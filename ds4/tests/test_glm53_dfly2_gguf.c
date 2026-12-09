@@ -131,6 +131,187 @@ static int check_acorr_kernel(void) {
     return failures ? 1 : 0;
 }
 
+static int check_pipe_cost_pick(void) {
+    struct glm_dfly_state df;
+    memset(&df, 0, sizeof(df));
+    if (glm_dfly_pipe_cost_pick(&df, 5u) != 2u) {
+        fprintf(stderr, "FAIL pipe_cost_pick: cold probe with most=5 should start at d=2\n");
+        return 1;
+    }
+    memset(&df, 0, sizeof(df));
+    if (glm_dfly_pipe_cost_pick(&df, 1u) != 1u) {
+        fprintf(stderr, "FAIL pipe_cost_pick: cold probe with most=1 should start at d=1\n");
+        return 1;
+    }
+    memset(&df, 0, sizeof(df));
+    glm_dfly_pipe_cost_init(&df);
+    for (uint32_t j = 0; j < GLM_DFLY_MAX_BLOCK; j++) df.pipe_p[j] = 0.5;
+    df.pipe_ms[2] = 10.0;
+    df.pipe_ms[3] = 20.0;
+    for (uint32_t c = 1u; c <= 16u; c++) {
+        const uint32_t got = glm_dfly_pipe_cost_pick(&df, 5u);
+        const uint32_t want = (c % 8u == 0u) ? 3u : 2u;
+        if (got != want) {
+            fprintf(stderr, "FAIL pipe_cost_pick: cycle %u best_d=2 got=%u want=%u\n", c, got, want);
+            return 1;
+        }
+    }
+    memset(&df, 0, sizeof(df));
+    glm_dfly_pipe_cost_init(&df);
+    for (uint32_t j = 0; j < GLM_DFLY_MAX_BLOCK; j++) df.pipe_p[j] = 0.8;
+    df.pipe_ms[2] = 10.0;
+    df.pipe_ms[3] = 11.0;
+    df.pipe_ms[4] = 30.0;
+    for (uint32_t c = 1u; c <= 16u; c++) {
+        const uint32_t got = glm_dfly_pipe_cost_pick(&df, 5u);
+        const uint32_t want = (c % 8u == 0u) ? 4u : (c % 8u == 4u) ? 2u : 3u;
+        if (got != want) {
+            fprintf(stderr, "FAIL pipe_cost_pick: cycle %u best_d=3 got=%u want=%u\n", c, got, want);
+            return 1;
+        }
+    }
+    printf("{\"pipe_cost_pick\":\"ok\"}\n");
+    return 0;
+}
+
+static int check_dfly_switches(void) {
+    const char *vars[] = {
+        "DS4_GLM_DFLY_CONF", "DS4_GLM_DFLY_CONF_KEEP", "DS4_GLM_DFLY_GPU_STOP",
+        "DS4_GLM_DFLY_ADAPT_ROWS", "DS4_GLM_DFLY_FULL_DEPTH",
+        "DS4_GLM_DFLY2_HELD", "DS4_GLM_DFLY2_DRAFT_HEAD_Q4",
+    };
+    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) unsetenv(vars[i]);
+
+    int fail = 0;
+    if (fabsf(glm_dfly_conf_tau() - 0.55f) > 1e-6f) { fprintf(stderr, "FAIL default conf_tau\n"); fail++; }
+    if (fabsf(glm_dfly_conf_keep_tau(0.55f) - 0.30f) > 1e-6f) { fprintf(stderr, "FAIL default keep_tau\n"); fail++; }
+    if (fabsf(glm_dfly_conf_keep_tau(0.20f) - 0.20f) > 1e-6f) { fprintf(stderr, "FAIL clamped keep_tau\n"); fail++; }
+    if (!glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL default full_depth\n"); fail++; }
+    if (glm_dfly_held_on()) { fprintf(stderr, "FAIL default conf auto-disables held\n"); fail++; }
+    if (glm_dfly_draft_head_mode() != 1u) { fprintf(stderr, "FAIL default draft_head_mode\n"); fail++; }
+    if (!glm_dfly_gpu_stop_on() || !glm_dfly_adapt_rows_on()) { fprintf(stderr, "FAIL default gpu_stop/adapt\n"); fail++; }
+
+    setenv("DS4_GLM_DFLY_CONF", "0", 1);
+    if (glm_dfly_conf_tau() != 0.0f) { fprintf(stderr, "FAIL conf_tau=0\n"); fail++; }
+    if (!glm_dfly_held_on()) { fprintf(stderr, "FAIL conf=0 restores held\n"); fail++; }
+    if (glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL conf=0 restores full_depth=0\n"); fail++; }
+    setenv("DS4_GLM_DFLY_FULL_DEPTH", "1", 1);
+    if (!glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL explicit full_depth=1 with conf=0\n"); fail++; }
+    unsetenv("DS4_GLM_DFLY_FULL_DEPTH");
+    unsetenv("DS4_GLM_DFLY_CONF");
+
+    setenv("DS4_GLM_DFLY_CONF_KEEP", "0.15", 1);
+    setenv("DS4_GLM_DFLY2_HELD", "1", 1);
+    setenv("DS4_GLM_DFLY_GPU_STOP", "0", 1);
+    setenv("DS4_GLM_DFLY_ADAPT_ROWS", "0", 1);
+    setenv("DS4_GLM_DFLY_FULL_DEPTH", "0", 1);
+    setenv("DS4_GLM_DFLY2_DRAFT_HEAD_Q4", "2", 1);
+    if (fabsf(glm_dfly_conf_keep_tau(0.55f) - 0.15f) > 1e-6f) { fprintf(stderr, "FAIL keep_tau=0.15\n"); fail++; }
+    if (!glm_dfly_held_on()) { fprintf(stderr, "FAIL explicit held=1\n"); fail++; }
+    if (glm_dfly_gpu_stop_on() || glm_dfly_adapt_rows_on()) { fprintf(stderr, "FAIL gpu_stop=0/adapt=0\n"); fail++; }
+    if (glm_dfly_full_depth_on()) { fprintf(stderr, "FAIL explicit full_depth=0\n"); fail++; }
+    if (glm_dfly_draft_head_mode() != 2u) { fprintf(stderr, "FAIL draft_head_mode=2\n"); fail++; }
+
+    setenv("DS4_GLM_DFLY2_DRAFT_HEAD_Q4", "0", 1);
+    if (glm_dfly_draft_head_mode() != 0u) { fprintf(stderr, "FAIL draft_head_mode=0\n"); fail++; }
+
+    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) unsetenv(vars[i]);
+    printf("{\"dfly_switches\":\"%s\"}\n", fail ? "fail" : "ok");
+    return fail ? 1 : 0;
+}
+
+static int check_sh_join_q4k(void) {
+    const uint32_t E = 512u, FE = 256u, MAX_N = 6u;
+    const uint64_t row_b = (E / 256u) * 144u;
+    const uint64_t mat_b = (uint64_t)FE * row_b;
+    const uint64_t w_total = ((2u * mat_b) + 16383u) / 16384u * 16384u;
+    uint8_t *w_buf = mmap(NULL, w_total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    float *x_host = calloc((size_t)MAX_N * E, sizeof(float));
+    float *g_ref = calloc((size_t)MAX_N * FE, sizeof(float));
+    float *u_ref = calloc((size_t)MAX_N * FE, sizeof(float));
+    float *g_got = calloc((size_t)MAX_N * FE, sizeof(float));
+    float *u_got = calloc((size_t)MAX_N * FE, sizeof(float));
+    if (w_buf == MAP_FAILED || !x_host || !g_ref || !u_ref || !g_got || !u_got) return 1;
+    uint32_t rng = 0x53c50001u;
+    for (uint64_t i = 0; i < 2u * mat_b; i++) w_buf[i] = (uint8_t)(xorshift32(&rng) & 0xffu);
+    const uint16_t fp16_quarter = 0x3400u;
+    const uint16_t fp16_eighth = 0x3000u;
+    for (uint64_t b = 0; b < (2u * mat_b) / 144u; b++) {
+        uint16_t *h = (uint16_t *)(w_buf + b * 144u);
+        h[0] = fp16_quarter;
+        h[1] = fp16_eighth;
+    }
+    for (size_t i = 0; i < (size_t)MAX_N * E; i++) x_host[i] = rand_sym(&rng, 0.5f);
+    if (!ds4_gpu_set_model_map(w_buf, w_total)) {
+        fprintf(stderr, "FAIL sh_join_q4k: ds4_gpu_set_model_map failed\n");
+        munmap(w_buf, w_total);
+        return 1;
+    }
+
+    ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)MAX_N * E * sizeof(float));
+    ds4_gpu_tensor *tg = ds4_gpu_tensor_alloc((uint64_t)MAX_N * FE * sizeof(float));
+    ds4_gpu_tensor *tu = ds4_gpu_tensor_alloc((uint64_t)MAX_N * FE * sizeof(float));
+    if (!tx || !tg || !tu || !ds4_gpu_tensor_write(tx, 0, x_host, (uint64_t)MAX_N * E * sizeof(float))) return 1;
+
+    const uint32_t ns[] = { 1u, 2u, 3u, 5u, 6u };
+    int failures = 0;
+    float max_err = 0.0f;
+    for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ni++) {
+        const uint32_t n = ns[ni];
+        const ds4_gpu_matvec_join_item sh_in[2] = {
+            { tg, 0u, DS4_TENSOR_Q4_K, FE, NULL },
+            { tu, mat_b, DS4_TENSOR_Q4_K, FE, NULL },
+        };
+        const bool ok_ref =
+            ds4_gpu_matmul_q4_K_decode_rows_exact_tensor(tg, w_buf, w_total, 0u, E, FE, tx, n) != 0 &&
+            ds4_gpu_matmul_q4_K_decode_rows_exact_tensor(tu, w_buf, w_total, mat_b, E, FE, tx, n) != 0;
+        if (!ok_ref ||
+            !ds4_gpu_tensor_read(tg, 0, g_ref, (uint64_t)n * FE * sizeof(float)) ||
+            !ds4_gpu_tensor_read(tu, 0, u_ref, (uint64_t)n * FE * sizeof(float))) {
+            fprintf(stderr, "FAIL sh_join_q4k n=%u: ref failed\n", n);
+            failures++;
+            break;
+        }
+        const bool takes = n == 1u
+            ? ds4_gpu_matmul_join_decode_takes(sh_in, 2, E)
+            : ds4_gpu_matmul_join_rows_takes(sh_in, 2, E, n);
+        const bool ok_join = takes && (n == 1u
+            ? ds4_gpu_matmul_join_decode_tensor(sh_in, 2, w_buf, w_total, E, tx) != 0
+            : ds4_gpu_matmul_join_rows_tensor(sh_in, 2, w_buf, w_total, E, tx, n) != 0);
+        if (!ok_join ||
+            !ds4_gpu_tensor_read(tg, 0, g_got, (uint64_t)n * FE * sizeof(float)) ||
+            !ds4_gpu_tensor_read(tu, 0, u_got, (uint64_t)n * FE * sizeof(float))) {
+            fprintf(stderr, "FAIL sh_join_q4k n=%u: join failed (takes=%d)\n", n, (int)takes);
+            failures++;
+            break;
+        }
+        for (size_t i = 0; i < (size_t)n * FE; i++) {
+            const float eg = fabsf(g_got[i] - g_ref[i]);
+            const float eu = fabsf(u_got[i] - u_ref[i]);
+            if (eg > max_err) max_err = eg;
+            if (eu > max_err) max_err = eu;
+            if (eg != 0.0f || eu != 0.0f) {
+                fprintf(stderr, "FAIL sh_join_q4k n=%u idx=%zu: g=(%g,%g) u=(%g,%g)\n",
+                        n, i, g_got[i], g_ref[i], u_got[i], u_ref[i]);
+                failures++;
+                break;
+            }
+        }
+    }
+    ds4_gpu_tensor_free(tu);
+    ds4_gpu_tensor_free(tg);
+    ds4_gpu_tensor_free(tx);
+    ds4_gpu_set_model_map(NULL, 0);
+    free(u_got);
+    free(g_got);
+    free(u_ref);
+    free(g_ref);
+    free(x_host);
+    munmap(w_buf, w_total);
+    printf("{\"sh_join_q4k_max_err\":%.3e,\"failures\":%d}\n", (double)max_err, failures);
+    return failures ? 1 : 0;
+}
+
 static int same_dims(const ds4_tensor *a, const ds4_tensor *b) {
     if (a->ndim != b->ndim) return 0;
     for (uint32_t i = 0; i < a->ndim; i++)
@@ -150,6 +331,9 @@ static int check_like_target(const ds4_model *target, uint32_t il, const char *s
 
 int main(int argc, char **argv) {
     if (check_acorr_kernel()) return 1;
+    if (check_pipe_cost_pick()) return 1;
+    if (check_dfly_switches()) return 1;
+    if (check_sh_join_q4k()) return 1;
     if (argc == 1) return 0;
     if (argc != 3 && argc != 4) {
         fprintf(stderr, "usage: %s [GLM53_MODEL DFLY2_GGUF [ORIGINAL_MODEL_BYTES]]\n", argv[0]);

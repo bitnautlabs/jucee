@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-a261d9cd3145a92bf5e70ce7",
+  "object": "chat.completion",
+  "created": 1796716497,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "1. **Uniqueness:** Every special token maps to exactly one ID, and every ID maps back to exactly one token.\n\n2. **Immutability:** Once published, a token–ID pair never changes; new special tokens are only appended.\n\n3. **Round-trip integrity:** Encoding any special"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 64,
+    "total_tokens": 124,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

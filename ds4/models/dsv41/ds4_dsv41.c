@@ -2134,9 +2134,15 @@ static bool ds41_attention_pick(ds41_gpu_graph *g, uint32_t il, bool masked) {
     const uint32_t ratio = ds4_layer_compress_ratio(il);
     const uint32_t n_comp = ratio ? (g->pos + 1u) / ratio : 0;
     const uint32_t top = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
-    return ds41_attention_candidates(g, il, masked) && (!n_comp || !ds41_index_source(il) ||
-        (ds4_gpu_indexer_topk_tensor(g->selected_comp, g->index_scores, n_comp, 1, top) &&
-         ds41_dfly_capture_sel(g, il, g->selected_comp, g->pos, top)));
+    if (!ds41_attention_candidates(g, il, masked)) return false;
+    if (!n_comp || !ds41_index_source(il)) return true;
+    bool picked = false;
+#ifdef __APPLE__
+    if (n_comp >= 16384u && top == DS4_N_INDEXER_TOP_K)
+        picked = ds4_gpu_core_indexer_topk_select_tensor(g->selected_comp, g->index_scores, n_comp, 1, top) != 0;
+#endif
+    return (picked || ds4_gpu_indexer_topk_tensor(g->selected_comp, g->index_scores, n_comp, 1, top)) &&
+        ds41_dfly_capture_sel(g, il, g->selected_comp, g->pos, top);
 }
 
 static bool ds41_attention_select_published(ds41_gpu_graph *g, const ds4_model *m,

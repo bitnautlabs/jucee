@@ -57,6 +57,11 @@ static bool spec_cost_cold_fix_on(void) {
     return !v || !v[0] || strcmp(v, "0") != 0;
 }
 
+static bool spec_cost_ramp_fix_on(void) {
+    const char *v = getenv("DS4_SPEC_COST_RAMP_FIX");
+    return !v || !v[0] || strcmp(v, "0") != 0;
+}
+
 static void spec_cost_init(ds4_spec_window *win) {
     if (win->cost_ready) return;
     for (uint32_t j = 0; j < SPEC_COST_TOP; j++) win->p[j] = SPEC_KEPT_FIRST;
@@ -308,17 +313,35 @@ static uint32_t spec_cost_best(const ds4_spec_window *win, uint32_t most, double
     return pick;
 }
 
+static uint32_t spec_cost_measured(const ds4_spec_window *win, uint32_t most) {
+    uint32_t n = 0;
+    for (uint32_t d = 1; d <= most; d++) {
+        if (win->ms[d] > 0.0) n++;
+    }
+    return n;
+}
+
+static bool spec_cost_can_extrapolate(const ds4_spec_window *win, uint32_t most, double base) {
+    const uint32_t n = spec_cost_measured(win, most);
+    return (base > 0.0 && n >= 1u) || (spec_cost_slope_on() && n >= 2u);
+}
+
 static uint32_t spec_cost_pick(ds4_spec_window *win, uint32_t most, double base) {
     spec_cost_init(win);
     win->cost_cycles++;
     const bool cold_fix = spec_cost_cold_fix_on();
-    double expected = 1.0, run = 1.0, below = 0.0;
-    for (uint32_t d = 1; d <= most; d++) {
-        if (!(win->ms[d] > 0.0)) return d;
-        run *= win->p[d - 1u];
-        expected += run;
-        if (expected / win->ms[d] < below) break;
-        below = expected / win->ms[d];
+    const bool ramp_fix = spec_cost_ramp_fix_on();
+    const uint32_t measured = spec_cost_measured(win, most);
+    if (ramp_fix && measured == 0u) return most >= 2u ? 2u : most;
+    if (!ramp_fix || !spec_cost_can_extrapolate(win, most, base)) {
+        double expected = 1.0, run = 1.0, below = 0.0;
+        for (uint32_t d = 1; d <= most; d++) {
+            if (!(win->ms[d] > 0.0)) return d;
+            run *= win->p[d - 1u];
+            expected += run;
+            if (expected / win->ms[d] < below) break;
+            below = expected / win->ms[d];
+        }
     }
     const uint32_t b = spec_cost_best(win, most, -1.0, base);
     if (b < most && win->cost_cycles % 8u == 0u) return b + 1u;
@@ -356,8 +379,8 @@ static bool spec_window_by_cost(const ds4_spec_window_ops *ops) {
     return fixed == SPEC_DEPTH_COST || (fixed == 0u && ops->by_cost);
 }
 
-static uint32_t spec_window_pays(ds4_spec_window *win, uint32_t want, uint32_t most, bool routed, bool guarded,
-                                 bool piped, double shadow_price, bool *forced, bool *shadow) {
+static uint32_t spec_window_pays(ds4_spec_window *win, uint32_t want, uint32_t most, bool by_cost, bool routed,
+                                 bool guarded, bool piped, double shadow_price, bool *forced, bool *shadow) {
     win->probing = false;
     if (win->pause_left) {
         win->pause_left--;
@@ -372,7 +395,8 @@ static uint32_t spec_window_pays(ds4_spec_window *win, uint32_t want, uint32_t m
     const double plain = routed && win->plain_avg > 0.0 ? win->plain_avg : win->plain_ms;
     const double step_ms = plain + win->out_ms, plain_rate = 1.0 / step_ms;
     const double base = routed || spec_cost_slope_on() ? spec_cost_base(win) : 0.0;
-    const uint32_t top = routed && most > want ? most : want;
+    const bool extrap = by_cost && spec_cost_ramp_fix_on() && spec_cost_can_extrapolate(win, most, base);
+    const uint32_t top = (routed || extrap) && most > want ? most : want;
     double expected = 1.0, run = 1.0, best = 0.0, least_loss = 0.0, asked = 0.0;
     uint32_t best_d = want;
     for (uint32_t d = 1; d <= top; d++) {
@@ -381,7 +405,7 @@ static uint32_t spec_window_pays(ds4_spec_window *win, uint32_t want, uint32_t m
         run *= win->p[d - 1u];
         expected += run;
         const double rate = expected / (c + win->out_ms);
-        if (d <= want && rate > best) {
+        if ((extrap || d <= want) && rate > best) {
             best = rate;
             best_d = d;
         }
@@ -398,7 +422,7 @@ static uint32_t spec_window_pays(ds4_spec_window *win, uint32_t want, uint32_t m
             spec_cost_pass(win, 1u);
             return 0;
         }
-        return routed && !(asked > plain_rate) ? best_d : want;
+        return (routed || (extrap && best_d > want)) && !(asked > plain_rate) ? best_d : want;
     }
     const bool shadows = routed && shadow_price >= 0.0;
     const bool local_fast = cold_fix && !routed && win->cycles > 0u;
@@ -719,14 +743,14 @@ static void spec_window_draft(const ds4_session *s, ds4_spec_window *win, const 
     int gate = ops->guard && spec_window_may_step_alone(ops) ? spec_guard_gate(win, routed, at) : SPEC_GUARD_RULE;
     bool forced = false, shadow = false;
     if (gate != SPEC_GUARD_TRIAL && spec_window_may_step_alone(ops)) {
-        const uint32_t pays = spec_window_pays(win, want, max, routed, ops->guard, ops->pipeline,
+        const uint32_t pays = spec_window_pays(win, want, max, by_cost, routed, ops->guard, ops->pipeline,
                                                spec_shadow_price(win, ops, routed), &forced, &shadow);
         if (gate == SPEC_GUARD_ALONE && pays != 0u && !forced) {
             if (win->guard_wait < win->guard_backoff) return;
             spec_guard_trial(win, at);
         }
         if (pays == 0u) return;
-        if (routed) {
+        if (routed || (by_cost && !forced && pays > want)) {
             want = pays;
         } else if (forced && by_cost && win->ms[want] > 0.0) {
             const uint32_t best = spec_cost_best(win, max, -1.0, base);

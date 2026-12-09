@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-7a186988b0743a0e5d330589",
+  "object": "chat.completion",
+  "created": 1796716656,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "`mmap` can reserve a large virtual address range without making all of it resident in physical memory. Pages are typically populated on demand: the kernel creates mappings and page-table entries, while physical pages are allocated or fetched only when accessed, subject to the mapping type and system policy.\n\nA mapping may also be file"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

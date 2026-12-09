@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-ddabdccd061bf3e703e4d07f",
+  "object": "chat.completion",
+  "created": 1796716601,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I'll infer the context. The user asks \"Describe the difference between raw KV rows and compressed KV rows.\" Could this be about a key-value store, a transformer KV cache, or database rows? I should determine the likely meaning. The user might be referring to \"raw KV rows\" and \"compressed KV"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 61,
+    "completion_tokens": 64,
+    "total_tokens": 125,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 18
+    }
+  }
+}

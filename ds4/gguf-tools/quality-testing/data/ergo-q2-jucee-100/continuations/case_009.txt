@@ -1,0 +1,5 @@
+1. **Uniqueness:** Every special token maps to exactly one ID, and every ID maps back to exactly one token.
+
+2. **Immutability:** Once published, a token–ID pair never changes; new special tokens are only appended.
+
+3. **Round-trip integrity:** Encoding any special

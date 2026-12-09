@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-6d2450f6a11b58d45e35854d",
+  "object": "chat.completion",
+  "created": 1796716501,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Un **B-tree** è una struttura dati ad albero bilanciato in cui ogni nodo può contenere molte chiavi e figli. È usato soprattutto nei database e nei filesystem perché riduce il numero di accessi al disco.\n\n## Inserimento\n\nPer inserire una chiave:\n\n1. Si cerca"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 70,
+    "completion_tokens": 64,
+    "total_tokens": 134,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 27
+    }
+  }
+}

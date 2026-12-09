@@ -1,0 +1,6 @@
+A router in a mixture-of-experts (MoE) layer determines which experts should process each input token.
+
+For each token, the router typically:
+
+1. Computes scores for all available experts.
+2. Selects the top-k experts, often k = 1 or k = 2.

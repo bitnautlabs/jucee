@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-bc5a5a0fcb6245bf452006f5",
+  "object": "chat.completion",
+  "created": 1796716568,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Un **ring buffer** (buffer circolare) è una struttura dati che usa un array come se fosse un cerchio: quando si arriva alla fine, si ricomincia dall’inizio. È molto usato per code, streaming di dati e comunicazione tra produttori e consumatori.\n\n### Come funziona\n\nSi usano"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 65,
+    "completion_tokens": 64,
+    "total_tokens": 129,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 22
+    }
+  }
+}

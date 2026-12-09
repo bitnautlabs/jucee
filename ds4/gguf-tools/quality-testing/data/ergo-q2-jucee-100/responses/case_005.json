@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-3950e992068a8f2e90d4451f",
+  "object": "chat.completion",
+  "created": 1796716487,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "```text\npush(heap, value):\n    heap.append(value)                 # add at the end\n    i = length(heap) - 1\n\n    while i > 0:\n        parent = (i - 1) / 2            # integer division\n        if heap["
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 59,
+    "completion_tokens": 64,
+    "total_tokens": 123,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 16
+    }
+  }
+}

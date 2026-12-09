@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-c1620a404521446e2eb5370a",
+  "object": "chat.completion",
+  "created": 1796716672,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Ecco un esempio classico con due thread che incrementano un contatore condiviso:\n\n```c\n#include <pthread.h>\n#include <stdio.h>\n\nint counter = 0;\n\nvoid *increment(void *arg) {\n    for (int i = 0;"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 60,
+    "completion_tokens": 64,
+    "total_tokens": 124,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 17
+    }
+  }
+}

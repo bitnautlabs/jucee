@@ -1,0 +1,25 @@
+{
+  "id": "chatcmpl-bcf9f7ec0ab87a88d9b07113",
+  "object": "chat.completion",
+  "created": 1796716628,
+  "model": "ergo-q2",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Il **router** in un layer **Mixture-of-Experts (MoE)** è il componente che decide **quali esperti** devono elaborare ciascun token.\n\nIn pratica:\n\n1. **Calcola i punteggi di instradamento**: per ogni token, il router produce un punteggio"
+      },
+      "finish_reason": "length"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 64,
+    "completion_tokens": 64,
+    "total_tokens": 128,
+    "prompt_tokens_details": {
+      "cached_tokens": 43,
+      "cache_write_tokens": 21
+    }
+  }
+}

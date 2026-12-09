@@ -1,0 +1,8 @@
+Testing a command-line parser with edge cases involves several strategies:
+
+**1. Boundary Value Analysis**
+Test inputs at the boundaries of valid ranges:
+- Empty input: `""` or no arguments
+- Single character: `"a"`
+- Maximum length strings
+- Just below/above limits: if

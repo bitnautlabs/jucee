@@ -194,8 +194,7 @@ its own.
 - **A Mac crashes, loses power, goes to sleep or leaves the network.** Jucee
   notices within about 20 seconds (sooner if the link has already broken) and
   relaunches the model on the remaining Macs. The console tells you what
-  happened, for example: *Mac Studio stopped answering. Running on MacBook Pro
-  alone.*
+  happened, for example: *The model moved off Mac Studio. Running on MacBook Pro.*
 - **Any Mac can fail, including the one in charge.** If the leading Mac goes
   down, the others take over by themselves.
 - **It keeps going after more than one loss.** After a failover, Jucee makes a
@@ -388,7 +387,7 @@ built in, so there is nothing extra to download.
 | **GLM-5.3 Flash** | 313B (17.4B active) | **Fresh** (`Q4_K`, 173 GiB RAM · 173.2 GiB dl)<br>**Squeezed** (`Q2`, 90 GiB RAM · 90 GiB dl) | 256 GB, or 128 GB + SSD streaming<br>128 GB | DFly2 (5.5 GiB) + built-in MTP | Yes (1.1 GiB) |
 | **HY4-Flash** | 219B (11.6B active) | **Pure** (`Q8_0`, 154 GiB RAM · 213.1 GiB dl)<br>**Fresh** (`Q4_K_M`, 98 GiB RAM · 157 GiB dl) | 256 GB<br>128 GB | DFly2 (0.8 GiB) | Yes (1.0 GiB) |
 | **Qwen3.8 Flash Next** | 177B (7.3B active) | **Fresh** (`Q4`, 70 GiB RAM · 165.1 GiB dl)<br>**Squeezed** (`Q2`, 42 GiB RAM · 137.1 GiB dl) | 128 GB<br>64 GB (8K context) | Built-in MTP | Yes (0.6 GiB) |
-| **Muse Spark Open** | 816B (42B active) | **Squeezed** (`UD-IQ2_XXS`, 210 GiB RAM · 210 GiB dl) | 256 GB, or 128 GB + SSD streaming | DFlash 2 (4.4 GiB) | Not in Downloads yet |
+| **Muse Spark Open** | 816B (42B active) | **Squeezed** (`UD-IQ2_XXS`, 210 GiB RAM · 210 GiB dl) | 256 GB, or 128 GB + SSD streaming | DFlash 2 (4.4 GiB) | Yes (2.0 GiB) |
 | **Amazon Ergo** | 1.1T (55B active) | **Pure** (`MXFP4`, 575 GiB RAM · 583 GiB dl)<br>**Squeezed** (`Q2`, 335 GiB RAM · 343 GiB dl) | 768 GB+ across Macs, or 128 GB+ with SSD streaming<br>512 GB, 384 GB+ across Macs, or 64 GB+ with SSD streaming | DSpark (3.3 GiB) | No |
 
 DeepSeek V4.1 Flash, HY4-Flash, Qwen3.8 Flash Next and Amazon Ergo download more

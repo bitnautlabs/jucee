@@ -272,6 +272,7 @@ IORegistryEntryFromPath(_:_:) -- https://developer.apple.com/documentation/iokit
 ## ioreg-cf-property
 IORegistryEntryCreateCFProperty(_:_:_:_:) -- https://developer.apple.com/documentation/iokit/1514293-ioregistryentrycreatecfproperty
 - "OSString, OSData, OSNumber, OSBoolean are created as their CF counterparts" -- read 2026-10-18, text 043ae01057893df3
+
 ## msl-matmul2d-left-input-cooperative
 Metal-Shading-Language-Specification.pdf -- https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
 - "can be used as the left input to a matrix multiply" -- read 2026-10-18, text 670c65164dff1a45
@@ -336,6 +337,7 @@ MTLHazardTrackingMode.tracked -- https://developer.apple.com/documentation/metal
 ## munmap-addr-page-aligned
 munmap(2) -- man:munmap(2)
 - "The addr parameter was not page aligned" -- read 2026-10-19, text 76bca194844b6441
+
 ## mtl-gpu-address
 https://developer.apple.com/tutorials/data/documentation/metal/mtlbuffer/gpuaddress.json -- https://developer.apple.com/tutorials/data/documentation/metal/mtlbuffer/gpuaddress.json
 - "A 64-bit unsigned integer type appropriate for storing GPU addresses" -- read 2026-10-19, text 5a0d36c8046b5b44
@@ -573,9 +575,11 @@ Metal-Shading-Language-Specification.pdf -- https://developer.apple.com/metal/Me
 ## msl-fast-math-nan-inf-undefined
 Metal-Shading-Language-Specification.pdf -- https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
 - "If fast math is enabled the behavior of handling NaN or INF" -- read 2026-11-01, text 670c65164dff1a45
+
 ## mtl-make-function-constant-values
 makeFunction(name:constantValues:) -- https://developer.apple.com/documentation/metal/mtllibrary/makefunction(name:constantvalues:)
 - "Function constant values are first looked up by their index, then by their name" -- read 2026-10-31, text b73a3976988bf8d1
+
 ## mtl-max-threadgroup-memory-length
 maxThreadgroupMemoryLength -- https://developer.apple.com/documentation/metal/mtldevice/maxthreadgroupmemorylength
 - "The maximum threadgroup memory available to a compute kernel, in bytes" -- read 2026-10-31, text fb7025779e1fe0cc
@@ -583,6 +587,7 @@ maxThreadgroupMemoryLength -- https://developer.apple.com/documentation/metal/mt
 ## mtl-threadgroup-memory-length-multiple
 setThreadgroupMemoryLength(_:index:) -- https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setthreadgroupmemorylength(_:index:)
 - "threadgroup memory, in bytes, which needs to be a multiple of 16" -- read 2026-10-31, text d53f1624f7d87011
+
 ## mtl-cb-strong-references
 makeCommandBuffer() -- https://developer.apple.com/documentation/metal/mtlcommandqueue/makecommandbuffer()
 - "maintain strong references to the resources you encode into it" -- read 2026-11-01, text f1929688afe962de
@@ -590,6 +595,7 @@ makeCommandBuffer() -- https://developer.apple.com/documentation/metal/mtlcomman
 ## mtl-cb-unretained-app-keeps
 retainedReferences -- https://developer.apple.com/documentation/metal/mtlcommandbuffer/retainedreferences
 - "your app is responsible for maintaining strong references to all the resources" -- read 2026-11-01, text 36438af455872a55
+
 ## msl-simd-shuffle-xor
 Metal-Shading-Language-Specification.pdf -- https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
 - "The value of mask needs to be the same for all threads in a SIMD-group" -- read 2026-11-01, text 670c65164dff1a45
