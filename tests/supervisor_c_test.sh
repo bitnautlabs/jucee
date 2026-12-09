@@ -3109,7 +3109,7 @@ printf '%s' "$tp2" | grep -q '"local":true' && printf '%s' "$tp2" | grep -q '"ok
   && ok "the launch starts the second rank here, beside the leader" \
   || bad "the launch starts the second rank here, beside the leader" "$tp2"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-tp-extra" ] && break
+  [ -s "$WORK/argv-tp-leader" ] && [ -s "$WORK/argv-tp-extra" ] && break
   sleep 0.2
 done
 tp2_argv=$(cat "$WORK/argv-tp-extra" 2>/dev/null)
@@ -5706,7 +5706,7 @@ rm -f "$WORK/argv-fol-leader" "$WORK/argv-fol-worker" "$WORK/env-fol-leader" "$W
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$fol_pair" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 fol_wl=$(fol_windows "$WORK/argv-fol-leader"); fol_ww=$(fol_windows "$WORK/argv-fol-worker")
@@ -5749,7 +5749,7 @@ fol_pin=$(printf '%s' "$fol_pair" | sed 's/"tpWorkers":2,/"tpWorkers":2,"tpShare
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$fol_pin" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 if grep -q -- '--tp-expert-shares 128,128' "$WORK/argv-fol-leader" 2>/dev/null \
@@ -5766,7 +5766,7 @@ fol_off
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mlead"/g')" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 fol_lead='DS4_TP_DECODE_LEADER=1 DS4_TP_PREFILL_DROP=1 '
@@ -5789,7 +5789,7 @@ printf '{"summary":{"id":"foltensor","status":"done","modelId":"mrank","strategy
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mrank"/g')" "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && [ -f "$WORK/argv-fol-worker" ] && break
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
   sleep 0.2
 done
 fol_rl=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_rw=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
@@ -5827,7 +5827,7 @@ curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"moe","role":"coordinator","listen":"0.0.0.0 9911","tensorParallel":true,"transport":"auto","tpWorkers":3,"workers":[{"host":"127.0.0.1","port":'"$FOL_P1"',"modelId":"moe","role":"worker","tensorParallel":true,"transport":"auto"},{"host":"127.0.0.1","port":'"$FOL_P2"',"modelId":"moe","role":"worker","tensorParallel":true,"transport":"auto"}]}' \
   "http://127.0.0.1:$FOL_L_PORT/instance"
 for _ in $(seq 1 50); do
-  [ -f "$WORK/argv-fol-leader" ] && grep -q tpWindows "$WORK/fol-p1.log" 2>/dev/null \
+  [ -s "$WORK/argv-fol-leader" ] && grep -q tpWindows "$WORK/fol-p1.log" 2>/dev/null \
     && grep -q tpWindows "$WORK/fol-p2.log" 2>/dev/null && break
   sleep 0.2
 done
@@ -6717,7 +6717,9 @@ tpl_launch=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
 tpl_state=
 for _ in $(seq 1 50); do
   tpl_state=$(curl -s --noproxy '*' "http://127.0.0.1:$TPL_LEADER_PORT/state")
-  printf '%s' "$tpl_state" | grep -q '"linkGbps":80' && break
+  printf '%s' "$tpl_state" | grep -q '"transport":"rdma"' \
+    && printf '%s' "$tpl_state" | grep -q '"linkGbps":80' \
+    && printf '%s' "$tpl_state" | grep -q '"gates":{' && break
   sleep 0.2
 done
 tpl_tp=$(printf '%s' "$tpl_state" | grep -o '"tp":{[^}]*}')
@@ -7991,12 +7993,17 @@ for _ in $(seq 1 40); do
   curl -s --noproxy '*' "http://127.0.0.1:$PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.25
 done
-sleep 1
 inventory=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/v1/models")
 printf '%s' "$inventory" | grep -q '"id":"[^"]* (running)"' \
   && ok "a running model is in /v1/models" \
   || bad "a running model is in /v1/models" "$inventory"
-st=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/state")
+st=
+for _ in $(seq 1 40); do
+  st=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/state")
+  printf '%s' "$st" | grep -q '"requestsTotal":2' \
+    && printf '%s' "$st" | grep -q '"samples":\[{"at"' && break
+  sleep 0.25
+done
 printf '%s' "$st" | grep -q '"requestsTotal":2' \
   && ok "a request the engine answered is counted" \
   || bad "a request the engine answered is counted" "$(printf '%s' "$st" | head -c 400)"
@@ -14906,7 +14913,7 @@ printf '%s' "$pipe_link" | grep -q '"transport":"rdma","pipeline":true' \
         "$(printf '%s' "$pipe_link" | grep -o '"connections":{[^]]*]' | head -1)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PTTL_LEAD/instance"
 pressed=""
-for _ in $(seq 1 20); do
+for _ in $(seq 1 60); do
   curl -s --noproxy '*' "http://127.0.0.1:$PTTL_WORK/instance" | grep -q '"state":"off"' \
     && pressed=yes && break
   sleep 0.25
@@ -17513,12 +17520,18 @@ for _ in $(seq 1 50); do
 done
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$CUR_PORT/instance"
-for _ in $(seq 1 40); do
+for _ in $(seq 1 80); do
   curl -s --noproxy '*' "http://127.0.0.1:$CUR_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.25
 done
-sleep 1
-curl -s --noproxy '*' "http://127.0.0.1:$CUR_PORT/supervisor" | python3 -c '
+cur_sup=
+for _ in $(seq 1 40); do
+  cur_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$CUR_PORT/supervisor")
+  printf '%s' "$cur_sup" | grep -q '"currentPromptTokens":9000' \
+    && printf '%s' "$cur_sup" | grep -Eq '"currentTokensPerSecond":[0-9]' && break
+  sleep 0.25
+done
+printf '%s' "$cur_sup" | python3 -c '
 import json, sys
 m = json.load(sys.stdin)["metrics"]
 assert m.get("requestsActive") == 1, m.get("requestsActive")
@@ -17595,8 +17608,13 @@ curl -s --noproxy '*' -o /dev/null -A 'Mozilla/5.0 (Macintosh)' -H "Origin: http
   -H 'Content-Type: application/json' \
   -d '{"model":"flash","messages":[{"role":"user","content":"hi"}]}' \
   "http://127.0.0.1:$WHO_PORT/v1/chat/completions"
-sleep 0.5
-curl -s --noproxy '*' "http://127.0.0.1:$WHO_PORT/supervisor" | python3 -c '
+who_sup=
+for _ in $(seq 1 30); do
+  who_sup=$(curl -s --noproxy '*' "http://127.0.0.1:$WHO_PORT/supervisor")
+  printf '%s' "$who_sup" | grep -q '"requestsTotal":2' && break
+  sleep 0.2
+done
+printf '%s' "$who_sup" | python3 -c '
 import json, sys
 recent = json.load(sys.stdin)["metrics"]["recent"]
 assert len(recent) == 2, recent
