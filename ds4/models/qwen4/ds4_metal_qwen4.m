@@ -191,8 +191,12 @@ enum {
     QWEN4_K_IDX_EXPAND_ROWS,
     QWEN4_K_ATTN_DECODE_ROWS_NPT8,
     QWEN4_K_ATTN_DECODE_ROWS_NPT4,
+    QWEN4_K_ATTN_DECODE_ROWS_6X2_NPT8,
+    QWEN4_K_ATTN_DECODE_ROWS_6X2_NPT4,
     QWEN4_K_ATTN_MERGE_ROWS_NPT8,
     QWEN4_K_ATTN_MERGE_ROWS_NPT4,
+    QWEN4_K_ATTN_MERGE_ROWS_MAX16_NPT8,
+    QWEN4_K_ATTN_MERGE_ROWS_MAX16_NPT4,
     QWEN4_K_HC_LO_ACT,
     QWEN4_K_HC_MIX_ROWS,
     QWEN4_K_HC_MIX_ROWS_HX,
@@ -273,8 +277,12 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_idx_expand_rows",
     "kernel_qwen4_attn_decode_rows_npt8",
     "kernel_qwen4_attn_decode_rows_npt4",
+    "kernel_qwen4_attn_decode_rows_6x2_npt8",
+    "kernel_qwen4_attn_decode_rows_6x2_npt4",
     "kernel_qwen4_attn_merge_rows_npt8",
     "kernel_qwen4_attn_merge_rows_npt4",
+    "kernel_qwen4_attn_merge_rows_max16_npt8",
+    "kernel_qwen4_attn_merge_rows_max16_npt4",
     "kernel_qwen4_hc_lo_act",
     "kernel_qwen4_hc_mix_rows",
     "kernel_qwen4_hc_mix_rows_hx",
@@ -1343,15 +1351,24 @@ int ds4_gpu_qwen4_attn_decode_rows_tensor(
         return 0;
     }
     const bool npt8 = head_dim == 256u;
-    if (!qwen4_dispatch_resident(npt8 ? QWEN4_K_ATTN_DECODE_ROWS_NPT8 : QWEN4_K_ATTN_DECODE_ROWS_NPT4,
+    const bool use_6x2 = core_gqa_attn_use_6x2();
+    const int kdec = use_6x2
+        ? (npt8 ? QWEN4_K_ATTN_DECODE_ROWS_6X2_NPT8 : QWEN4_K_ATTN_DECODE_ROWS_6X2_NPT4)
+        : (npt8 ? QWEN4_K_ATTN_DECODE_ROWS_NPT8 : QWEN4_K_ATTN_DECODE_ROWS_NPT4);
+    const uint32_t decode_nsg = use_6x2 ? CORE_GQA_ATTN_NSG_6X2 : CORE_GQA_ATTN_NSG;
+    if (!qwen4_dispatch_resident(kdec,
                                  &args, sizeof(args), b, 7,
                                  MTLSizeMake(CORE_GQA_ATTN_MAX_SPLITS, n_head_kv, n_rows),
-                                 MTLSizeMake(32 * CORE_GQA_ATTN_NSG, 1, 1), 0,
+                                 MTLSizeMake(32 * decode_nsg, 1, 1), 0,
                                  res, qwen4_rows_resident(res, rows, n_rows))) {
         return 0;
     }
     ds4_core_bind mb[4] = { b[5], b[1], b[4], b[6] };
-    return qwen4_dispatch(npt8 ? QWEN4_K_ATTN_MERGE_ROWS_NPT8 : QWEN4_K_ATTN_MERGE_ROWS_NPT4,
+    const bool max16 = core_gqa_attn_use_merge_max16();
+    const int km = max16
+        ? (npt8 ? QWEN4_K_ATTN_MERGE_ROWS_MAX16_NPT8 : QWEN4_K_ATTN_MERGE_ROWS_MAX16_NPT4)
+        : (npt8 ? QWEN4_K_ATTN_MERGE_ROWS_NPT8 : QWEN4_K_ATTN_MERGE_ROWS_NPT4);
+    return qwen4_dispatch(km,
                           &args, sizeof(args), mb, 4,
                           MTLSizeMake(n_head, n_rows, 1), MTLSizeMake(head_dim, 1, 1), 0);
 }

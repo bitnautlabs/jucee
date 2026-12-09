@@ -27,7 +27,7 @@ static inline uint2 core_gqa_attn_tok_splits(constant ds4_metal_args_core_gqa_at
     return core_gqa_attn_row_splits(n_keys, args.keys_per_split, args.n_splits);
 }
 
-template <uint NPT>
+template <uint NPT, uint NSG = CORE_GQA_ATTN_NSG, uint HPS = CORE_GQA_ATTN_HPS>
 static inline void core_gqa_attn_decode_tile(
         constant ds4_metal_args_core_gqa_attn &args, uint split, uint kvh, uint tok,
         uint n, uint n_splits, uint keys_per_split, uint part_splits, bool use_sel,
@@ -37,17 +37,17 @@ static inline void core_gqa_attn_decode_tile(
     const uint H = args.n_head, Hkv = args.n_head_kv;
     constexpr uint D = NPT * 32;
     const uint group = H / Hkv;
-    const uint hps = (group + CORE_GQA_ATTN_NSG - 1) / CORE_GQA_ATTN_NSG;
+    const uint hps = (group + NSG - 1) / NSG;
     const uint g0 = (uint)sgitg * hps;
     if (g0 >= group) return;
     const uint ng = min(hps, group - g0);
     const uint k0 = split * keys_per_split;
     const uint k1 = min(n, k0 + keys_per_split);
 
-    float qv[CORE_GQA_ATTN_HPS][NPT];
-    float m[CORE_GQA_ATTN_HPS], l[CORE_GQA_ATTN_HPS], acc[CORE_GQA_ATTN_HPS][NPT];
+    float qv[HPS][NPT];
+    float m[HPS], l[HPS], acc[HPS][NPT];
 #pragma unroll
-    for (uint g = 0; g < CORE_GQA_ATTN_HPS; g++) {
+    for (uint g = 0; g < HPS; g++) {
         const uint h = kvh * group + g0 + min(g, ng - 1u);
         device const float *qh = q + ((uint64_t)tok * H + h) * D + tiisg * NPT;
 #pragma unroll
@@ -66,7 +66,7 @@ static inline void core_gqa_attn_decode_tile(
 #pragma unroll
         for (uint i = 0; i < NPT; i++) { kv[i] = (float)kr[i]; vv[i] = (float)vr[i]; }
 #pragma unroll
-        for (uint g = 0; g < CORE_GQA_ATTN_HPS; g++) {
+        for (uint g = 0; g < HPS; g++) {
             if (g < ng) {
                 float s = 0.0f;
 #pragma unroll
@@ -83,7 +83,7 @@ static inline void core_gqa_attn_decode_tile(
         }
     }
 #pragma unroll
-    for (uint g = 0; g < CORE_GQA_ATTN_HPS; g++) {
+    for (uint g = 0; g < HPS; g++) {
         if (g >= ng) break;
         const uint h = kvh * group + g0 + g;
         if (n_splits == 1) {
@@ -101,7 +101,7 @@ static inline void core_gqa_attn_decode_tile(
     }
 }
 
-template <uint NPT>
+template <uint NPT, uint NSG = CORE_GQA_ATTN_NSG, uint HPS = CORE_GQA_ATTN_HPS>
 kernel void kernel_core_gqa_attn_decode(
         constant ds4_metal_args_core_gqa_attn & args,
         device const float   *q,
@@ -122,9 +122,9 @@ kernel void kernel_core_gqa_attn_decode(
     const uint2 sp = core_gqa_attn_tok_splits(args, tok);
     if (split >= sp.x) return;
     const uint n = args.use_sel ? n_sel[tok] : args.pos0 + tok + 1;
-    core_gqa_attn_decode_tile<NPT>(args, split, kvh, tok, n, sp.x, sp.y, args.n_splits,
-                                   args.use_sel != 0, q, gate, k_cache, v_cache,
-                                   sel_tokens + (uint64_t)tok * args.sel_stride, out, part, sgitg, tiisg);
+    core_gqa_attn_decode_tile<NPT, NSG, HPS>(args, split, kvh, tok, n, sp.x, sp.y, args.n_splits,
+                                             args.use_sel != 0, q, gate, k_cache, v_cache,
+                                             sel_tokens + (uint64_t)tok * args.sel_stride, out, part, sgitg, tiisg);
 }
 
 template <uint NPT, uint QH>
@@ -272,7 +272,7 @@ kernel void kernel_core_gqa_attn_merge(
     for (uint i = 0; i < NPT; i++) dst[i] = o[i] * inv * core_moe_sigmoid(gt[i]);
 }
 
-template <uint NPT>
+template <uint NPT, bool MAX16 = false>
 static inline void core_gqa_attn_merge_wide_head(
         constant ds4_metal_args_core_gqa_attn &args, uint h, uint tok, uint n_splits, uint part_splits,
         device const float *part, device const float *gate, device float *out, ushort tid) {
@@ -283,7 +283,16 @@ static inline void core_gqa_attn_merge_wide_head(
     const uint64_t stride = (uint64_t)group * (2u + D);
     device const float *base = part + (((uint64_t)tok * Hkv + kvh) * part_splits * group + g) * (2u + D);
     float mm = -3.0e38f;
-    for (uint s = 0; s < n_splits; s++) mm = max(mm, base[s * stride]);
+    if (MAX16) {
+        for (uint s0 = 0; s0 < n_splits; s0 += 16u) {
+            float pm[16];
+            const uint n_round = min(16u, n_splits - s0);
+            for (uint i = 0; i < 16u; i++) pm[i] = base[(s0 + min(i, n_round - 1u)) * stride];
+            for (uint i = 0; i < n_round; i++) mm = max(mm, pm[i]);
+        }
+    } else {
+        for (uint s = 0; s < n_splits; s++) mm = max(mm, base[s * stride]);
+    }
     float ll = 0.0f;
     float o = 0.0f;
     for (uint s0 = 0; s0 < n_splits; s0 += 16u) {
@@ -306,7 +315,7 @@ static inline void core_gqa_attn_merge_wide_head(
     out[at] = o * inv * core_moe_sigmoid(gate[at]);
 }
 
-template <uint NPT>
+template <uint NPT, bool MAX16 = false>
 kernel void kernel_core_gqa_attn_merge_wide(
         constant ds4_metal_args_core_gqa_attn & args,
         device const float *part,
@@ -319,19 +328,26 @@ kernel void kernel_core_gqa_attn_merge_wide(
     if (h >= args.n_head || tok >= args.n_tokens || tid >= NPT * 32) return;
     const uint2 sp = core_gqa_attn_tok_splits(args, tok);
     if (sp.x == 1u) return;
-    core_gqa_attn_merge_wide_head<NPT>(args, h, tok, sp.x, args.n_splits, part, gate, out, tid);
+    core_gqa_attn_merge_wide_head<NPT, MAX16>(args, h, tok, sp.x, args.n_splits, part, gate, out, tid);
 }
 
 #define CORE_GQA_ATTN_MERGE_WIDE_INSTANCE(NPT_) \
 template [[host_name("kernel_core_gqa_attn_merge_wide_npt" #NPT_)]] \
-kernel void kernel_core_gqa_attn_merge_wide<NPT_>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+kernel void kernel_core_gqa_attn_merge_wide<NPT_, false>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+        device const float *, device float *, uint3, ushort); \
+template [[host_name("kernel_core_gqa_attn_merge_wide_max16_npt" #NPT_)]] \
+kernel void kernel_core_gqa_attn_merge_wide<NPT_, true>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
         device const float *, device float *, uint3, ushort);
 CORE_GQA_ATTN_MERGE_WIDE_INSTANCE(8)
 CORE_GQA_ATTN_MERGE_WIDE_INSTANCE(4)
 
 #define CORE_GQA_ATTN_INSTANCE(NPT_) \
 template [[host_name("kernel_core_gqa_attn_decode_npt" #NPT_)]] \
-kernel void kernel_core_gqa_attn_decode<NPT_>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+kernel void kernel_core_gqa_attn_decode<NPT_, 4, 3>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
+        device const float *, device const half *, device const half *, device const int32_t *, device const uint32_t *, \
+        device float *, device float *, uint3, ushort, ushort); \
+template [[host_name("kernel_core_gqa_attn_decode_6x2_npt" #NPT_)]] \
+kernel void kernel_core_gqa_attn_decode<NPT_, 6, 2>(constant ds4_metal_args_core_gqa_attn &, device const float *, \
         device const float *, device const half *, device const half *, device const int32_t *, device const uint32_t *, \
         device float *, device float *, uint3, ushort, ushort); \
 template [[host_name("kernel_core_gqa_attn_merge_npt" #NPT_)]] \

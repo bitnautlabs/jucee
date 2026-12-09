@@ -134,6 +134,9 @@ static inline float core_row_dot(device const char *row, device const float *x,
         }
     } else {
         device const float *w = (device const float *)row;
+#ifndef DS4_METAL_DISABLE_F32_ROW_DOT_UNROLL
+#pragma unroll 4
+#endif
         for (uint i = tiisg * 4; i < in_dim; i += 128) {
             acc += w[i] * x[i] + w[i + 1] * x[i + 1] + w[i + 2] * x[i + 2] + w[i + 3] * x[i + 3];
         }

@@ -2710,6 +2710,60 @@ static void test_attention_verify_rows(uint32_t H, uint32_t Hkv, uint32_t D) {
     free(poison); free(gh); free(qh); free(vh); free(kh);
 }
 
+static void test_gqa_6x2_and_max16(void) {
+    static const struct { uint32_t H, Hkv, D, pos0, T; } cases[] = {
+        { 24u, 2u, 256u, 700u, 1u },
+        { 24u, 2u, 256u, 1500u, 3u },
+        { 8u, 2u, 128u, 700u, 2u },
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint32_t H = cases[ci].H, Hkv = cases[ci].Hkv, D = cases[ci].D;
+        const uint32_t pos0 = cases[ci].pos0, T = cases[ci].T, cap = pos0 + T + 4u;
+        const uint64_t q_dim = (uint64_t)H * D, kv_dim = (uint64_t)Hkv * D;
+        const float scale = 1.0f / sqrtf((float)D);
+        uint16_t *kh = malloc((size_t)cap * kv_dim * 2), *vh = malloc((size_t)cap * kv_dim * 2);
+        require_ok(kh && vh, "gqa 6x2/max16: kv alloc");
+        for (uint64_t i = 0; i < (uint64_t)cap * kv_dim; i++) {
+            kh[i] = f32_to_f16(frand() * 0.5f);
+            vh[i] = f32_to_f16(frand() * 0.5f);
+        }
+        ds4_gpu_tensor *kc = ds4_gpu_tensor_alloc((uint64_t)cap * kv_dim * 2);
+        ds4_gpu_tensor *vc = ds4_gpu_tensor_alloc((uint64_t)cap * kv_dim * 2);
+        float *qh = rand_vec((uint64_t)T * q_dim, 0.5f), *gh = rand_vec((uint64_t)T * q_dim, 0.5f);
+        ds4_gpu_tensor *q = upload(qh, (uint64_t)T * q_dim), *gate = upload(gh, (uint64_t)T * q_dim);
+        ds4_gpu_tensor *out_base = upload(NULL, (uint64_t)T * q_dim);
+        ds4_gpu_tensor *out_max16 = upload(NULL, (uint64_t)T * q_dim);
+        ds4_gpu_tensor *out_6x2 = upload(NULL, (uint64_t)T * q_dim);
+        ds4_gpu_tensor *part = upload(NULL, ds4_gpu_core_gqa_attn_part_floats(T, H, D));
+        require_ok(kc && vc && q && gate && out_base && out_max16 && out_6x2 && part &&
+                   ds4_gpu_tensor_write(kc, 0, kh, (uint64_t)cap * kv_dim * 2) &&
+                   ds4_gpu_tensor_write(vc, 0, vh, (uint64_t)cap * kv_dim * 2), "gqa 6x2/max16: setup");
+        setenv("DS4_QWEN4_ATTN_QUERY_GROUP", "12", 1);
+        setenv("DS4_QWEN4_ATTN_MERGE_WIDE", "1", 1);
+        setenv("DS4_METAL_DISABLE_GQA_TILE_6X2", "1", 1);
+        setenv("DS4_METAL_DISABLE_GQA_MERGE_MAX16", "1", 1);
+        require_ok(ds4_gpu_qwen4_attn_decode_tensor(out_base, q, gate, kc, vc, NULL, NULL, part,
+                                                    T, H, Hkv, D, pos0, false, 0, scale), "gqa base");
+        setenv("DS4_METAL_DISABLE_GQA_MERGE_MAX16", "0", 1);
+        require_ok(ds4_gpu_qwen4_attn_decode_tensor(out_max16, q, gate, kc, vc, NULL, NULL, part,
+                                                    T, H, Hkv, D, pos0, false, 0, scale), "gqa max16");
+        setenv("DS4_METAL_DISABLE_GQA_TILE_6X2", "0", 1);
+        require_ok(ds4_gpu_qwen4_attn_decode_tensor(out_6x2, q, gate, kc, vc, NULL, NULL, part,
+                                                    T, H, Hkv, D, pos0, false, 0, scale), "gqa 6x2");
+        unsetenv("DS4_QWEN4_ATTN_QUERY_GROUP");
+        unsetenv("DS4_QWEN4_ATTN_MERGE_WIDE");
+        unsetenv("DS4_METAL_DISABLE_GQA_TILE_6X2");
+        unsetenv("DS4_METAL_DISABLE_GQA_MERGE_MAX16");
+        same_bytes("gqa merge max16", (uint32_t)ci, out_max16, 0, out_base, 0, (uint64_t)T * q_dim * 4);
+        same_bytes("gqa tile 6x2", (uint32_t)ci, out_6x2, 0, out_max16, 0, (uint64_t)T * q_dim * 4);
+        ds4_gpu_tensor_free(part); ds4_gpu_tensor_free(out_6x2); ds4_gpu_tensor_free(out_max16);
+        ds4_gpu_tensor_free(out_base); ds4_gpu_tensor_free(gate); ds4_gpu_tensor_free(q);
+        ds4_gpu_tensor_free(vc); ds4_gpu_tensor_free(kc);
+        free(gh); free(qh); free(vh); free(kh);
+    }
+    printf("gqa tile 6x2 and merge max16: bit for bit: PASS\n");
+}
+
 #endif
 
 static uint64_t arena_tier(arena_t *a, uint32_t wtype, uint64_t rows, uint64_t cols, double **shadow) {
@@ -7223,6 +7277,7 @@ int main(void) {
     test_attention_rows(&arena);
     test_attention_verify_rows(24, 2, 256);
     test_attention_verify_rows(8, 2, 128);
+    test_gqa_6x2_and_max16();
 #endif
     printf("routed experts\n");
     test_moe(&arena, 16, 10, 2560, 640, 2, 8u);

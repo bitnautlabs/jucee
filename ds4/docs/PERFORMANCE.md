@@ -20,3 +20,18 @@ Profiling discipline and measurement pitfalls for `ds4/`. Official regression ga
 7. **Optimizing the fast TP rank:** Speeding up a rank that already waits at the collective gate yields zero end-to-end gain — profile the late rank.
 8. **Missing residency sets or lazy paging:** Unpinned memory/residency causes unpredictable stalls unrelated to ALU throughput.
 9. **Truncated `top_k` sampling bias:** `top_k=0` must stay on the full-row path because pre-truncating candidates distorts nucleus/min-p sampling.
+
+## Measured Metal Decode Levers
+
+Single-row and speculative Metal decode levers evaluated via ABBA arms on M5 Ultra at 4K/16K/32K context (256 tokens, 2 reps; all 12/12 prompts bit-exact `textsEqual`):
+
+- **Kept (Qwen3.8 Q4_K, combined +4.4% plain `77.2/76.7/76.5 -> 80.7/80.1/79.8 t/s`, +4.7% drafted MTP `123.7/124.4/117.8 -> 129.5/130.3/123.1 t/s`):**
+  - F32 `core_row_dot` 4x unroll (`ds4/core/core_moe_mv.metal`, default on; rollback `DS4_METAL_DISABLE_F32_ROW_DOT_UNROLL=1`): +1.05% to +1.08% plain (-0.14 ms/tok).
+  - GQA wide-head merge 16-at-a-time (`ds4/core/core_gqa_attention.metal`, `ds4/models/qwen4/qwen4.metal`, default on; rollback `DS4_METAL_DISABLE_GQA_MERGE_MAX16=1`): +0.78% to +1.04% plain (-0.11 to -0.13 ms/tok).
+  - GQA 6x2 decode tile (`ds4/core/core_gqa_attention.metal`, `ds4/models/qwen4/qwen4.metal`, default on M5 / opt-in elsewhere; rollback `DS4_METAL_DISABLE_GQA_TILE_6X2=1`): +1.95% to +2.26% drafted MTP verify (-0.35 ms/step).
+  - HC norm 8-ahead + inject 16-ahead preload (`ds4/models/qwen4/qwen4.metal`, `ds4/core/core_moe.metal`, default on; rollback `DS4_METAL_DISABLE_HC_PRELOAD=1`): +2.41% to +2.62% plain (-0.31 to -0.33 ms/tok).
+- **Kept (DeepSeek V4.1 Q2, plain 16K/32K `56.4/55.4 -> 58.0/57.7 t/s`, drafted flat `-0.06% to -0.30%`):**
+  - Radix top-512 indexer select at `n_comp >= 16384` (`ds4/core/core_argsort.metal`, `ds4/core/ds4_core_elementwise.m`, default on M5 / opt-in elsewhere; rollback `DS4_METAL_DISABLE_V41_TOPK_SELECT=1`): +2.80% @16K and +4.15% @32K vs warm off (+3.46% / +4.53% vs A1+A2 mean; -0.72 to -0.79 ms/tok @32K).
+- **Rejected (dropped after ABBA showed no gain or regression):**
+  - Qwen3.8 second deferred n-gram flush (`-0.04% to 0.00%`, 0.00 ms).
+  - DeepSeek V4.1 wide FP4 index scorer (`-1.01% @16K / -0.36% @32K` vs existing `rows4`), compact candidate list on top of wide scorer (`-0.14% to -0.26%`), skip layer-20 candidate selection at `blocks <= 2048` (`-0.48% to -0.71%`), and fused index-q RoPE + FP4 quantize (`+0.05% to +0.18%`, 0.01-0.03 ms noise).

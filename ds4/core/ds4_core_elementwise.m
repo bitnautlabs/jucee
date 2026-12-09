@@ -1667,6 +1667,133 @@ int ds4_gpu_indexer_topk_tensor(ds4_gpu_tensor *selected, const ds4_gpu_tensor *
     return ds4_gpu_indexer_topk_tensor_impl(selected, scores, n_comp, n_tokens, top_k, 0, 0);
 }
 
+typedef struct {
+    uint32_t n;
+    uint32_t rows;
+    uint32_t top_k;
+    uint32_t pass;
+    uint32_t parity;
+    uint32_t n_tg;
+} ds4_gpu_kargs_core_topk_select;
+
+static bool ds4_gpu_core_topk_select_enabled(void) {
+    const int disable = ds4_gpu_env_bool("DS4_METAL_DISABLE_V41_TOPK_SELECT");
+    if (disable > 0) return false;
+    if (disable == 0) return true;
+    return ds4_gpu_device_is_m5_apple_silicon();
+}
+
+int ds4_gpu_core_indexer_topk_select_tensor(
+        ds4_gpu_tensor       *selected,
+        const ds4_gpu_tensor *scores,
+        uint32_t              n_comp,
+        uint32_t              n_tokens,
+        uint32_t              top_k) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!ds4_gpu_core_topk_select_enabled()) return 0;
+    if (!selected || !scores || n_comp < 16384u || n_comp > (1u << 23) ||
+        n_tokens == 0 || top_k == 0 || top_k > 2048u || top_k > n_comp) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> hist = ds4_gpu_get_pipeline("kernel_core_topk_select_hist");
+        id<MTLComputePipelineState> count = ds4_gpu_get_pipeline("kernel_core_topk_select_count");
+        id<MTLComputePipelineState> write = ds4_gpu_get_pipeline("kernel_core_topk_select_write");
+        id<MTLComputePipelineState> sort = ds4_gpu_get_pipeline("kernel_core_topk_select_sort");
+        id<MTLComputePipelineState> zero = ds4_gpu_get_pipeline("kernel_core_topk_select_zero");
+        if (!hist || !count || !write || !sort || !zero ||
+            hist.maxTotalThreadsPerThreadgroup < 1024u || count.maxTotalThreadsPerThreadgroup < 1024u ||
+            write.maxTotalThreadsPerThreadgroup < 1024u || sort.maxTotalThreadsPerThreadgroup < 1024u) return 0;
+        const uint64_t score_bytes = (uint64_t)n_comp * n_tokens * sizeof(float);
+        const uint64_t selected_bytes = (uint64_t)top_k * n_tokens * sizeof(uint32_t);
+        id<MTLBuffer> scorebuf = ds4_gpu_tensor_buffer(scores);
+        id<MTLBuffer> selbuf = ds4_gpu_tensor_buffer(selected);
+        if (!scorebuf || !selbuf ||
+            ds4_gpu_tensor_bytes(scores) < score_bytes ||
+            ds4_gpu_tensor_bytes(selected) < selected_bytes) return 0;
+        const NSUInteger score_off = ds4_gpu_tensor_offset(scores);
+        const NSUInteger sel_off = ds4_gpu_tensor_offset(selected);
+        const uint32_t n_tg = (n_comp + 2047u) / 2048u;
+        const NSUInteger state_off = (NSUInteger)n_tokens * 4u * 2048u * sizeof(uint32_t);
+        const NSUInteger counts_off = state_off + (NSUInteger)n_tokens * 4u * sizeof(uint32_t);
+        const NSUInteger bytes = counts_off + (NSUInteger)n_tokens * 4096u * 2u * sizeof(uint32_t);
+        id<MTLBuffer> before = g_topk_select_buffer;
+        if (!ds4_gpu_ensure_scratch_buffer(&g_topk_select_buffer, &g_topk_select_bytes, bytes,
+                                           "ds4_topk_select")) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        const bool taped = g_tape_rec != nil;
+        const bool need_zero = taped || g_topk_select_buffer != before || n_tokens != g_topk_select_rows;
+        ds4_gpu_kargs_core_topk_select args = {n_comp, n_tokens, top_k, 0,
+                                               taped ? 0u : g_topk_select_parity, n_tg};
+        if (taped) {
+            if (g_tape_slot == 0u) g_topk_select_rows = 0u;
+        } else {
+            g_topk_select_parity ^= 1u;
+            g_topk_select_rows = n_tokens;
+        }
+        id<MTLComputeCommandEncoder> enc;
+        if (need_zero) {
+            const uint32_t words = taped ? (uint32_t)(state_off / sizeof(uint32_t)) :
+                (uint32_t)(g_topk_select_bytes / sizeof(uint32_t));
+            enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:zero];
+            [enc setBuffer:g_topk_select_buffer offset:0 atIndex:0];
+            [enc setBytes:&words length:sizeof(words) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((words + 255u) / 256u, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+        for (args.pass = 0; args.pass < 3u; args.pass++) {
+            enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:hist];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:scorebuf offset:score_off atIndex:1];
+            [enc setBuffer:g_topk_select_buffer offset:0 atIndex:2];
+            [enc setThreadgroupMemoryLength:2048u * sizeof(uint32_t) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tg, n_tokens, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+        }
+        enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:count];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:scorebuf offset:score_off atIndex:1];
+        [enc setBuffer:g_topk_select_buffer offset:0 atIndex:2];
+        [enc setBuffer:g_topk_select_buffer offset:state_off atIndex:3];
+        [enc setBuffer:g_topk_select_buffer offset:counts_off atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tg, n_tokens, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:write];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:scorebuf offset:score_off atIndex:1];
+        [enc setBuffer:g_topk_select_buffer offset:state_off atIndex:2];
+        [enc setBuffer:g_topk_select_buffer offset:counts_off atIndex:3];
+        [enc setBuffer:selbuf offset:sel_off atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tg, n_tokens, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        id<MTLComputePipelineState> sort512 = top_k <= 512u ?
+            ds4_gpu_get_pipeline("kernel_core_topk_select_sort512") : nil;
+        if (sort512 && sort512.maxTotalThreadsPerThreadgroup < 512u) sort512 = nil;
+        enc = ds4_gpu_compute_encoder(cb);
+        if (sort512) {
+            [enc setComputePipelineState:sort512];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:scorebuf offset:score_off atIndex:1];
+            [enc setBuffer:selbuf offset:sel_off atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        } else {
+            [enc setComputePipelineState:sort];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:scorebuf offset:score_off atIndex:1];
+            [enc setBuffer:selbuf offset:sel_off atIndex:2];
+            [enc setThreadgroupMemoryLength:2u * 2048u * sizeof(uint32_t) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        }
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "indexer top-k radix select") ? 1 : 0;
+    }
+}
+
 int ds4_gpu_indexer_topk_chunked_tensor(ds4_gpu_tensor *picked, const ds4_gpu_tensor *scores,
                                        uint32_t n_comp, uint32_t rows, uint32_t top_k, uint32_t chunk_rows) {
     if (!chunk_rows || !rows) return 0;

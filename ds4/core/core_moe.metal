@@ -16,7 +16,16 @@ static inline float core_moe_silu(float x) {
 
 static inline float core_moe_hc_inject_weight(device const float *inj_part, uint hc, uint s) {
     float a = 0.0f;
+#ifndef DS4_METAL_DISABLE_HC_PRELOAD
+    const uint n = hc * CORE_MOE_HC_CHUNKS;
+    for (uint src0 = 0; src0 < n; src0 += 16u) {
+        float v[16];
+        for (uint k = 0; k < 16u; k++) v[k] = inj_part[min(src0 + k, n - 1u) * hc + s];
+        for (uint k = 0; k < 16u && src0 + k < n; k++) a += v[k];
+    }
+#else
     for (uint src = 0; src < hc * CORE_MOE_HC_CHUNKS; src++) a += inj_part[src * hc + s];
+#endif
     return 2.0f * core_moe_sigmoid(a / (float)hc);
 }
 
