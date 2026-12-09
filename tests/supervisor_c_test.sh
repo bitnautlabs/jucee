@@ -63,7 +63,28 @@ for d in "${TMPDIR:-/tmp}"/ds4-c.*; do
 done
 export DS4_LOCK_FILE="$WORK/ds4.lock"
 export HOME="$WORK/home"
-mkdir -p "$HOME"
+mkdir -p "$HOME" "$WORK/py"
+cat > "$WORK/py/sitecustomize.py" <<'PY'
+import http.server
+import socketserver
+
+_orig_server_bind = http.server.HTTPServer.server_bind
+
+
+def _fast_server_bind(self):
+    host = self.server_address[0] if self.server_address else ""
+    if host in ("", "0.0.0.0", "localhost", "::1") or (
+        isinstance(host, str) and host.startswith("127.")
+    ):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+        return
+    _orig_server_bind(self)
+
+
+http.server.HTTPServer.server_bind = _fast_server_bind
+PY
+export PYTHONPATH="$WORK/py${PYTHONPATH:+:$PYTHONPATH}"
 
 cleanup() {
   status=$?
@@ -18179,9 +18200,20 @@ EOF
 )
 cat > "$PL_DIR/eng/ds4-server" <<EOF
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, signal, sys, time
 a = sys.argv[1:]
 if "--print-spans" not in a:
+    if "--port" not in a:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        fd = os.environ.get("DS4_STATUS_FD")
+        if fd:
+            msg = json.dumps({"v": 1, "t": "state", "kind": "stage", "state": "serving"}).encode()
+            try:
+                os.write(int(fd), len(msg).to_bytes(4, "big") + msg)
+            except OSError:
+                pass
+        while True:
+            time.sleep(60)
     os.execv(sys.executable, [sys.executable, "$HERE/fake_model_server.py"] + a)
 if "--role" in a and a[a.index("--role") + 1] == "worker" and "--coordinator" not in a:
     sys.stderr.write("ds4: --role worker requires --coordinator HOST PORT\n")
@@ -18330,7 +18362,7 @@ done
 [ "$code_loc" = "404" ] && grep -q 'missing layers 6, 7' "$PL_DIR/loc.out" \
   && [ "$code_loc_via" = "202" ] && curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
   && ok "a multi-stage local N=3 pipeline unions every local stage's slice ranges" \
-  || bad "a multi-stage local N=3 pipeline unions every local stage's slice ranges" "loc=$code_loc $(cat "$PL_DIR/loc.out") via=$code_loc_via $(cat "$PL_DIR/locvia.out")"
+  || bad "a multi-stage local N=3 pipeline unions every local stage's slice ranges" "loc=$code_loc $(cat "$PL_DIR/loc.out") via=$code_loc_via $(cat "$PL_DIR/locvia.out") inst=$(curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance") pull=$(curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/models/pull") lead=$(tail -8 "$PL_DIR/lead.log") hold=$(tail -8 "$PL_DIR/hold.log")"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PL_LEAD_PORT/instance"
 for _ in $(seq 1 60); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"off"' && break
@@ -20169,8 +20201,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from http.server import HTTPServer
-from legacy_server import Handler, argv_value, status
+from legacy_server import Handler, LocalHTTPServer, argv_value, status
 
 root = Path(__file__).parent
 run = os.environ.get("DS4_RESTORE_DIAG_RUN_ID")
@@ -20329,7 +20360,7 @@ class ProofHandler(Handler):
         self._send(200, dict(usage=dict(prompt_tokens=count, completion_tokens=out, total_tokens=count + out),
                              choices=[dict(index=0, message=dict(role="assistant", content="fixture"), finish_reason="stop")]))
 
-server = HTTPServer(("127.0.0.1", int(argv_value("--port"))), ProofHandler)
+server = LocalHTTPServer(("127.0.0.1", int(argv_value("--port"))), ProofHandler)
 if run:
     status("routing", "coordinator")
     (root / ("http-listening-" + run)).touch()
@@ -20339,7 +20370,7 @@ server.serve_forever()
 ''')
 for program in (engine, root / "ds4"):
     program.write_text(f"#!/bin/sh\n# fixture {program.name}\n"
-                       f"export PYTHONPATH={shlex.quote(str(here))}\n"
+                       f"export PYTHONPATH={shlex.quote(str(here))}${{PYTHONPATH:+:$PYTHONPATH}}\n"
                        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(fixture))} \"$@\"\n")
     program.chmod(0o755)
 

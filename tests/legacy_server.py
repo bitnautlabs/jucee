@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 import json
 import os
+import socketserver
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class LocalHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 MODEL = {
     "id": "qwen3.8-flash-next",
@@ -82,7 +89,7 @@ if __name__ == "__main__":
         port = int(argv[0])
     else:
         port = 8499
-    server = HTTPServer(("127.0.0.1", port), Handler)
+    server = LocalHTTPServer(("127.0.0.1", port), Handler)
     kind = argv_value("--status-kind") or argv_value("--role") or "single"
     when_file = argv_value("--status-when-file")
     if when_file:
