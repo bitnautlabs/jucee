@@ -8198,3 +8198,64 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
     free(w);
     return out;
 }
+
+bool planner_launch_stage_budget(const jv *world, const char *model_id, const char *layers, const char *role,
+                                 double ctx, bool streamed, planner_launch_budget *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!world || !model_id || !model_id[0] || streamed) return false;
+    pw *w = calloc(1, sizeof(*w));
+    if (!w) return false;
+    read_world(w, world);
+    prow rb;
+    if (!find_row(w, model_id, &rb)) {
+        free(w);
+        return false;
+    }
+    const double bytes = row_resident_bytes(&rb);
+    const int blocks = (int)row_blocks(&rb);
+    if (!(bytes > 0)) {
+        free(w);
+        return false;
+    }
+    const double eff_ctx = ctx > 0 ? ctx : row_context(&rb);
+    if (layers && layers[0]) {
+        int from = 0, to = 0;
+        if (blocks < 1 || !slice_range(layers, blocks, &from, &to) || from < 0 || to >= blocks) {
+            free(w);
+            return false;
+        }
+        const bool helper = role && strcmp(role, "helper") == 0;
+        const bool tail = !helper && ends_output(layers);
+        const bool coordinator = !role || !role[0] || strcmp(role, "coordinator") == 0;
+        smodel *model = malloc(sizeof(*model));
+        if (!model) {
+            free(w);
+            return false;
+        }
+        stage_model(model, bytes, blocks, rb.gguf);
+        stage_companions(model, w, &rb, false);
+        if (helper) stage_helper_companions(model, false);
+        else stage_pipeline_companions(model, &rb, false);
+        const double cost = stage_cost(model, from, to, eff_ctx, tail, coordinator);
+        const double cushion = stage_has_overhead(model) ? 2.0 * GIB : 0.0;
+        const double exact = fmax(0.0, cost - cushion);
+        const bool known = model->known && cost > 0;
+        free(model);
+        free(w);
+        if (!known) return false;
+        out->known = true;
+        out->cost = cost;
+        out->exact = exact;
+        return true;
+    }
+    const double session = plan_session_bytes(w, &rb, bytes, eff_ctx, 0, true, false);
+    const double companions = plan_companion_bytes(w, &rb, bytes, false, false);
+    const double exact = bytes + session + companions;
+    free(w);
+    if (!(exact > 0)) return false;
+    out->known = true;
+    out->cost = exact;
+    out->exact = exact;
+    return true;
+}

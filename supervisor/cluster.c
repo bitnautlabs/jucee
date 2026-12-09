@@ -154,6 +154,10 @@ static __thread int t_connect_err = 0;
 
 static __thread bool t_connect_ok = false;
 
+static __thread int t_connect_tried = 0;
+
+static __thread double t_connect_elapsed = 0.0;
+
 #define PEER_ROUTE_SECONDS 30.0
 
 peer g_peers[PEER_MAX];
@@ -3323,8 +3327,12 @@ int connect_raw(const char *host, int port, unsigned ifindex, int timeout_ms) {
     char ip[64];
     if (port <= 0 || !resolve_v4(host, ip, sizeof(ip))) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        t_connect_err = errno;
+        return -1;
+    }
     if (ifindex && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex)) != 0) {
+        t_connect_err = errno;
         close(fd);
         return -1;
     }
@@ -3793,7 +3801,22 @@ static int lan_cand_add(char out[][64], int count, int cap, const char *ip, bool
     return count + 1;
 }
 
+int connect_last_error(void) {
+    return t_connect_err;
+}
+
+int connect_last_tried(void) {
+    return t_connect_tried;
+}
+
+double connect_last_elapsed(void) {
+    return t_connect_elapsed;
+}
+
 int connect_peer_lan(const char *host, int port, int timeout_ms) {
+    const double t0 = now_sec();
+    t_connect_tried = 0;
+    t_connect_elapsed = 0.0;
     char cands[PEER_ALT_MAX + 2][64];
     int count = 0;
     count = lan_cand_add(cands, count, PEER_ALT_MAX + 2, host, false);
@@ -3819,15 +3842,28 @@ int connect_peer_lan(const char *host, int port, int timeout_ms) {
     count = lan_cand_add(cands, count, PEER_ALT_MAX + 2, peer_ip, true);
     for (int a = 0; a < peer_alt_count; a++)
         count = lan_cand_add(cands, count, PEER_ALT_MAX + 2, peer_alts[a], true);
-    const double deadline = now_sec() + (double)(timeout_ms > 0 ? timeout_ms : 4000) / 1000.0;
+    const double deadline = t0 + (double)(timeout_ms > 0 ? timeout_ms : 4000) / 1000.0;
+    int tried = 0;
+    int last_err = 0;
     for (int i = 0; i < count; i++) {
         const int left_ms = (int)((deadline - now_sec()) * 1000.0);
         if (left_ms <= 0) break;
         const int try_ms = left_ms < 1000 ? left_ms : 1000;
+        tried++;
         const int fd = connect_raw(cands[i], port, 0, try_ms);
-        if (fd >= 0) return fd;
+        if (fd >= 0) {
+            t_connect_tried = tried;
+            t_connect_elapsed = now_sec() - t0;
+            return fd;
+        }
+        if (t_connect_err) last_err = t_connect_err;
     }
-    return connect_on(host, port, 0, timeout_ms);
+    tried++;
+    const int fd = connect_on(host, port, 0, timeout_ms);
+    if (fd < 0 && !t_connect_err && last_err) t_connect_err = last_err;
+    t_connect_tried = tried;
+    t_connect_elapsed = now_sec() - t0;
+    return fd;
 }
 
 static void cluster_key_path(char *out, size_t cap) {

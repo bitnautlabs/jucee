@@ -83,6 +83,7 @@ __thread plan_reads * t_plan_reads;
 static void plan_reads_free(plan_reads *r);
 static void plan_world_state(buf *b);
 static void plan_world_json(buf *b, bool with_bench);
+static void plan_local_world_json(buf *b);
 char *plan_for(const char *body, bool *bad);
 void answer_plan(int fd, const char *body);
 void answer_setup_pick(int fd, const char *method, const char *body);
@@ -135,6 +136,31 @@ static void plan_world_json(buf *b, bool with_bench) {
         buf_free(&r);
     }
     buf_puts(b, "}");
+}
+
+static void plan_local_world_json(buf *b) {
+    buf_puts(b, "{\"sup\":");
+    payload_supervisor(b);
+    buf_puts(b, ",\"peers\":{\"peers\":[]},\"registry\":");
+    payload_models(b);
+    buf_puts(b, ",\"scan\":");
+    payload_scan(b);
+    buf_puts(b, ",\"catalog\":{},\"state\":null}");
+}
+
+bool plan_launch_stage_budget(const char *model_id, const char *layers, const char *role,
+                              double ctx, bool streamed, planner_launch_budget *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!model_id || !model_id[0] || streamed) return false;
+    buf w = {0};
+    plan_local_world_json(&w);
+    jv *world = jv_parse(w.ptr ? w.ptr : "");
+    buf_free(&w);
+    if (!world) return false;
+    const bool ok = planner_launch_stage_budget(world, model_id, layers, role, ctx, streamed, out);
+    jv_free(world);
+    return ok;
 }
 
 char *plan_for(const char *body, bool *bad) {

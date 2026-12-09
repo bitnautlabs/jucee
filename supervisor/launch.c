@@ -61,6 +61,7 @@
 #include "registry.h"
 #include "json.h"
 #include "planner.h"
+#include "plan.h"
 
 #include "launch.h"
 
@@ -786,13 +787,16 @@ static uint64_t memory_ceiling_now(void) {
     return memory_ceiling_bytes(&m);
 }
 
-uint64_t rank_memory_ceiling(int ranks_here, int ceiling_permille) {
-    const uint64_t ceiling = memory_ceiling_now();
+static uint64_t rank_budget_share(uint64_t total, int ranks_here, int ceiling_permille) {
     if (ceiling_permille >= 1 && ceiling_permille <= 1000) {
         const uint64_t pin = (uint64_t)ceiling_permille;
-        return ceiling / 1000u * pin + (ceiling % 1000u) * pin / 1000u;
+        return total / 1000u * pin + (total % 1000u) * pin / 1000u;
     }
-    return ceiling / (uint64_t)(ranks_here > 1 ? ranks_here : 1);
+    return total / (uint64_t)(ranks_here > 1 ? ranks_here : 1);
+}
+
+uint64_t rank_memory_ceiling(int ranks_here, int ceiling_permille) {
+    return rank_budget_share(memory_ceiling_now(), ranks_here, ceiling_permille);
 }
 
 const char *partial_suffix(const char *name, char *base, size_t cap) {
@@ -1748,6 +1752,38 @@ static bool hy4_context_refused(const char *arch, const char *ctx) {
     return gguf_arch_is_hy4(arch) && context_tokens(ctx) > HY4_MAX_CONTEXT;
 }
 
+static bool stage_memory_guard_refusal(const char *id, const char *layers, const char *role,
+                                       const char *ctx, int ranks_here, int ceiling_permille,
+                                       char *why, size_t why_cap) {
+    planner_launch_budget budget;
+    const double launch_ctx = (double)context_tokens(ctx);
+    if (!plan_launch_stage_budget(id, layers, role, launch_ctx, false, &budget) || !budget.known)
+        return false;
+    const uint64_t ceiling = rank_memory_ceiling(ranks_here, ceiling_permille);
+    const uint64_t live_free = !engines_running()
+        ? rank_budget_share(memory_guard_available_now(), ranks_here, ceiling_permille) : 0;
+    const bool aggressive = memory_guard_aggressive();
+    const double need = aggressive ? budget.exact + (budget.cost - budget.exact) * 0.5 : budget.exact;
+    const double room_ceil = (double)ceiling;
+    const double room_live = (double)live_free;
+    const bool over_ceil = ceiling > 0 && need > room_ceil;
+    const bool over_live = live_free > 0 && need > room_live;
+    if (!over_ceil && !over_live) return false;
+    const bool by_ceil = over_ceil && (!over_live || room_ceil <= room_live);
+    const double room = by_ceil ? room_ceil : room_live;
+    const char *scope = layers && layers[0] ? layers : "the full model";
+    const char *limit_kind = by_ceil ? "memory ceiling" : "live available memory";
+    snprintf(why, why_cap,
+             "%s (%s, ctx %.0f) needs %.2f GiB on this machine, above its %.2f GiB %s.",
+             id, scope, launch_ctx, need / 1073741824.0, room / 1073741824.0, limit_kind);
+    log_line("launch refused (memory guard): %s (cost %.2f GiB, exact %.2f GiB, ceiling %.2f GiB, "
+             "liveFree %.2f GiB, guard %s)",
+             why, budget.cost / 1073741824.0, budget.exact / 1073741824.0,
+             room_ceil / 1073741824.0, room_live / 1073741824.0,
+             aggressive ? "aggressive" : "balanced");
+    return true;
+}
+
 static bool load_held_locked(char *why, size_t cap) {
     if (g_load_hold_until <= time(NULL)) return false;
     snprintf(why, cap, "The machines are held by %s until its job ends.",
@@ -1806,6 +1842,21 @@ static int extra_rank_launch(const char *model_id, const char *model_path, int s
         snprintf(why, why_cap, "%s", HY4_PER_ROW_TENSOR_REFUSAL);
         return 409;
     }
+    char ctx_default[32];
+    if (!ctx || !ctx[0] || atoi(ctx) <= 0) {
+        snprintf(ctx_default, sizeof(ctx_default), "%d", SUP_DEFAULT_CONTEXT);
+        ctx = ctx_default;
+    }
+    const bool extra_stream_asked = stream_set ? stream : engine_setting_on(registry_value(e, "ssd_streaming"));
+    const engine_launch pre_el = {
+        .arch = gh.arch, .role = "worker", .layers = stage ? layers : "", .tensor = !stage,
+        .stream = extra_stream_asked, .stream_set = true, .model_value = model_setting, .model_ctx = (void *)e,
+    };
+    if (stage && !engine_streams(&pre_el) &&
+        stage_memory_guard_refusal(model_id, layers, "worker", ctx, ranks_here, ceiling_permille, why, why_cap)) {
+        registry_free(&reg);
+        return 409;
+    }
     int slot = -1;
     pthread_mutex_lock(&g_instance_mu);
     if (expected && (atomic_load(cancelled) || strcmp(g_instance.run_id, run_id) != 0 ||
@@ -1831,11 +1882,6 @@ static int extra_rank_launch(const char *model_id, const char *model_path, int s
         registry_free(&reg);
         snprintf(why, why_cap, "This machine is already running %d other parts of the model.", EXTRA_RANK_MAX);
         return 409;
-    }
-    char ctx_default[32];
-    if (!ctx || !ctx[0] || atoi(ctx) <= 0) {
-        snprintf(ctx_default, sizeof(ctx_default), "%d", SUP_DEFAULT_CONTEXT);
-        ctx = ctx_default;
     }
     char world_text[8], seat_text[8];
     snprintf(world_text, sizeof(world_text), "%d", world);
@@ -4025,7 +4071,7 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
         if (tp_lead && pl.tp_shares[0]) {
             tp_split sized;
             (void)tp_balance_plan(id, model_path, &pl, (uint64_t)here.st_size, tp_ctx, &sized, false);
-            if (tp_pinned_short(&sized, pl.tp_shares)) {
+            if (tp_pinned_short(&sized, pl.tp_shares) || sized.short_seen) {
                 sp = sized;
                 char said[256];
                 tp_split_refusal(&sp, said, sizeof(said));
@@ -4065,8 +4111,15 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
         bool extra = false;
         char run_id[sizeof(g_instance.run_id)] = "";
         const bool extra_wanted = extra_rank_wanted(pl.run_id, pl.role, pl.tensor, pl.layers);
+        char stage_mem_why[256] = "";
+        const bool stage_mem_short = !streamed && !pl.tensor &&
+            stage_memory_guard_refusal(id, pl.layers, pl.role, ctx, atoi(pl.ranks_here), atoi(pl.ceiling_permille),
+                                       stage_mem_why, sizeof(stage_mem_why));
         if (sp.short_seen && !streamed) {
             tp_split_refusal(&sp, why, why_cap);
+            status = 409;
+        } else if (stage_mem_short) {
+            snprintf(why, why_cap, "%s", stage_mem_why);
             status = 409;
         } else if (expected && expected->extra && !extra_wanted) {
             snprintf(why, why_cap, "This run stopped before the next part could start.");

@@ -66,6 +66,9 @@ bool placement_asked(const char *body);
 int connect_within(const char *host, int port, int timeout_ms);
 int connect_raw(const char *host, int port, unsigned ifindex, int timeout_ms);
 int connect_peer_lan(const char *host, int port, int timeout_ms);
+int connect_last_error(void);
+int connect_last_tried(void);
+double connect_last_elapsed(void);
 int route_candidate_add(route_candidate *c, int n, int cap, const char *addr, bool known);
 bool peer_route_choose(const route_candidate *c, int n, int port,
                               const peer_route *skip, peer_route *out);

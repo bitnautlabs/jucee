@@ -7522,8 +7522,15 @@ class H(BaseHTTPRequestHandler):
         return self.body(404, 'application/json', b'{"error":"no route"}')
     def do_POST(self):
         n = int(self.headers.get('Content-Length') or 0)
-        self.rfile.read(n)
+        raw = self.rfile.read(n)
         if self.path.startswith('/v1/chat/completions'):
+            if b'CUT-ME-OFF' in raw:
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"PARTIAL"}}]}\n\n')
+                self.wfile.flush()
+                return
             return self.body(200, 'text/event-stream',
                              b'data: {"choices":[{"delta":{"content":"ANSWER-FROM-THE-OTHER-MACHINE"}}]}\n\n'
                              b'data: [DONE]\n\n')
@@ -7578,7 +7585,35 @@ code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   "http://127.0.0.1:$CHAT_PORT/v1/chat/completions?machine=not-a-machine")
 [ "$code" = "404" ] && ok "a message for a machine that is not in the cluster is refused" \
                     || bad "a message for a machine that is not in the cluster is refused" "HTTP $code"
+cutoff=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"CUT-ME-OFF"}],"stream":true}' \
+  "http://127.0.0.1:$CHAT_PORT/v1/chat/completions?machine=peer0001")
+printf '%s' "$cutoff" | grep -q 'PARTIAL' \
+  && printf '%s' "$cutoff" | grep -q 'the machine with the model stopped answering; the answer was cut off' \
+  && printf '%s' "$cutoff" | grep -q '"type":"run_lost"' \
+  && ! printf '%s' "$cutoff" | grep -q 'cause=eof' \
+  && grep -qE 'the machine with the model stopped answering; the answer was cut off \(cause=eof, bytes=[1-9][0-9]*, elapsed=[0-9]+\.[0-9]+s\)' "$WORK/chat.log" \
+  && [ "$(grep -c "relay: 127.0.0.1:$CHAT_PEER via 127.0.0.1 on lo0 (loopback) -> 127.0.0.1:$CHAT_PEER" "$WORK/chat.log")" = "1" ] \
+  && ok "a peer closing mid-stream logs eof and route once without changing client text" \
+  || bad "a peer closing mid-stream logs eof and route once without changing client text" \
+         "$cutoff | $(grep 'relay:' "$WORK/chat.log" | tr '\n' ' ')"
 kill -9 $CHAT_PEER_PID 2>/dev/null
+wait $CHAT_PEER_PID 2>/dev/null
+for _ in $(seq 1 20); do
+  curl -s --noproxy '*' -o /dev/null --max-time 1 "http://127.0.0.1:$CHAT_PEER/supervisor" || break
+  sleep 0.1
+done
+unreach_code=$(curl -s --noproxy '*' -o "$WORK/chat-unreach.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hi"}],"stream":true}' \
+  "http://127.0.0.1:$CHAT_PORT/v1/chat/completions?machine=peer0001")
+[ "$unreach_code" = "502" ] \
+  && grep -q '"code":"machine_unreachable"' "$WORK/chat-unreach.json" \
+  && grep -q 'That machine is not answering\.' "$WORK/chat-unreach.json" \
+  && grep -qE "relay: connect to 127\.0\.0\.1:$CHAT_PEER failed after [1-9][0-9]* address.*Connection refused \(errno=[0-9]+\)" "$WORK/chat.log" \
+  && ok "a peer that refuses connect logs the connect errno while keeping the 502 client text" \
+  || bad "a peer that refuses connect logs the connect errno while keeping the 502 client text" \
+         "HTTP $unreach_code $(cat "$WORK/chat-unreach.json") | $(grep 'relay:' "$WORK/chat.log" | tr '\n' ' ')"
 kill $SUP_CHAT 2>/dev/null
 sleep 1
 SUP_CHAT=
@@ -21486,6 +21521,212 @@ printf '%s\n' "$ergo_out" | grep -q '^ergo_pipe_margin True ' \
   && printf '%s\n' "$ergo_out" | grep -q '^ergo_tp_kv_reserve True ' \
   && ok "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" \
   || bad "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" "$ergo_out"
+
+echo
+echo "== launch memory guard refuses oversized manual splits and single launches before spawning =="
+OOM_PORT=$((PORT + 240))
+OOM_MBP_PORT=$((PORT + 241))
+OOM_LOW_PORT=$((PORT + 242))
+OOM_TIGHT_PORT=$((PORT + 243))
+mkdir -p "$WORK/oom-models" "$WORK/oom-home-studio" "$WORK/oom-home-mbp" "$WORK/oom-home-low" "$WORK/oom-home-tight" "$WORK/oom-bin"
+python3 - "$HERE" "$WORK/oom-models/Ergo-IQ2_XXS-Q2_K.gguf" "$WORK/oom-models/Ergo-DSpark-Q8.gguf" "$WORK/oom-models/tiny.gguf" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as m
+m.ergo(sys.argv[2])
+m.ergo_dspark(sys.argv[3])
+m.gguf(sys.argv[4], "glm5-next", "Tiny", 4, 8192)
+PY
+cat > "$WORK/oom.ini" <<EOF
+[ergo-live-dspark]
+model = $WORK/oom-models/Ergo-IQ2_XXS-Q2_K.gguf
+ctx = 65536
+dspark = true
+mtp_model = $WORK/oom-models/Ergo-DSpark-Q8.gguf
+
+[tiny-chat]
+model = $WORK/oom-models/tiny.gguf
+ctx = 8192
+EOF
+cat > "$WORK/oom-bin/ds4-server" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-studio"
+echo "\$@" >> "$WORK/oom-spawns-studio"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cp "$WORK/oom-bin/ds4-server" "$WORK/oom-bin/ds4"
+cat > "$WORK/oom-engine-mbp.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-mbp"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cat > "$WORK/oom-engine-low.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-low"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cat > "$WORK/oom-engine-tight.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/oom-argv-tight"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+chmod +x "$WORK/oom-bin/ds4-server" "$WORK/oom-bin/ds4" "$WORK/oom-engine-mbp.sh" "$WORK/oom-engine-low.sh" "$WORK/oom-engine-tight.sh"
+HOME="$WORK/oom-home-studio" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 5314619311 4294967296 266287972352" \
+  "$BIN" --port "$OOM_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-studio.log" \
+  --self "$WORK/oom-bin/ds4-server" > "$WORK/oom-studio.out" 2>&1 &
+SUP_OOM=$!
+HOME="$WORK/oom-home-mbp" \
+  JUCEE_TEST_HOST_MEMORY="137438953472 136472592384 5368709120 4294967296 128849018880" \
+  "$BIN" --port "$OOM_MBP_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-mbp.log" \
+  --self "$WORK/oom-engine-mbp.sh" > "$WORK/oom-mbp.out" 2>&1 &
+SUP_OOM_MBP=$!
+HOME="$WORK/oom-home-low" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 5314619311 4294967296 266287972352" \
+  JUCEE_TEST_RESTORE_LIVE_BYTES="107374182400" \
+  "$BIN" --port "$OOM_LOW_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-low.log" \
+  --self "$WORK/oom-engine-low.sh" > "$WORK/oom-low.out" 2>&1 &
+SUP_OOM_LOW=$!
+HOME="$WORK/oom-home-tight" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 6946706965 4294967296 266287972352" \
+  "$BIN" --port "$OOM_TIGHT_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/oom-models" \
+  --registry "$WORK/oom.ini" --log "$WORK/oom-tight.log" \
+  --self "$WORK/oom-engine-tight.sh" > "$WORK/oom-tight.out" 2>&1 &
+SUP_OOM_TIGHT=$!
+for p in "$OOM_PORT" "$OOM_MBP_PORT" "$OOM_LOW_PORT" "$OOM_TIGHT_PORT"; do
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$p/health" && break
+    sleep 0.1
+  done
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$OOM_PORT/engine"
+rm -f "$WORK/oom-argv-studio"
+oom_pipe_agg=$(curl -s --noproxy '*' -o "$WORK/oom-pipe-agg.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:44","ctx":"65536","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_pipe_agg_spawned=false
+[ -e "$WORK/oom-argv-studio" ] && oom_pipe_agg_spawned=true
+oom_single=$(curl -s --noproxy '*' -o "$WORK/oom-single.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","ctx":"65536"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_single_spawned=false
+[ -e "$WORK/oom-argv-studio" ] && oom_single_spawned=true
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":false}' "http://127.0.0.1:$OOM_PORT/engine"
+oom_pipe_bal=$(curl -s --noproxy '*' -o "$WORK/oom-pipe-bal.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:44","ctx":"65536","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_pipe_bal_spawned=false
+[ -e "$WORK/oom-argv-studio" ] && oom_pipe_bal_spawned=true
+[ "$oom_pipe_agg" = 409 ] && [ "$oom_pipe_agg_spawned" = false ] \
+  && grep -q '0:44' "$WORK/oom-pipe-agg.json" && grep -q 'memory ceiling' "$WORK/oom-pipe-agg.json" \
+  && [ "$oom_single" = 409 ] && [ "$oom_single_spawned" = false ] \
+  && [ "$oom_pipe_bal" = 409 ] && [ "$oom_pipe_bal_spawned" = false ] \
+  && ok "oversized manual 0:44 pipeline stage (aggressive and balanced) and oversized resident single launch are refused HTTP 409 before spawning" \
+  || bad "oversized manual 0:44 pipeline stage (aggressive and balanced) and oversized resident single launch are refused HTTP 409 before spawning" "agg=$oom_pipe_agg/$oom_pipe_agg_spawned($(cat "$WORK/oom-pipe-agg.json")) single=$oom_single/$oom_single_spawned($(cat "$WORK/oom-single.json")) bal=$oom_pipe_bal/$oom_pipe_bal_spawned($(cat "$WORK/oom-pipe-bal.json"))"
+
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$OOM_PORT/engine"
+rm -f "$WORK/oom-argv-studio"
+oom_fit_studio=$(curl -s --noproxy '*' -o "$WORK/oom-fit-studio.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:43","ctx":"36864","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-studio" ] && break; sleep 0.1; done
+oom_fit_studio_spawned=false
+[ -s "$WORK/oom-argv-studio" ] && oom_fit_studio_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$OOM_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.1
+done
+rm -f "$WORK/oom-argv-studio"
+oom_stream=$(curl -s --noproxy '*' -o "$WORK/oom-stream.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","ctx":"65536","ssdStreaming":true}' \
+  "http://127.0.0.1:$OOM_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-studio" ] && break; sleep 0.1; done
+oom_stream_spawned=false
+[ -s "$WORK/oom-argv-studio" ] && oom_stream_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$OOM_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.1
+done
+[ "$oom_fit_studio" = 202 ] && [ "$oom_fit_studio_spawned" = true ] \
+  && [ "$oom_stream" = 202 ] && [ "$oom_stream_spawned" = true ] \
+  && ok "valid tight 0:43 stage and ssdStreaming single launch admit cleanly (HTTP 202)" \
+  || bad "valid tight 0:43 stage and ssdStreaming single launch admit cleanly (HTTP 202)" "fit=$oom_fit_studio/$oom_fit_studio_spawned($(cat "$WORK/oom-fit-studio.json")) stream=$oom_stream/$oom_stream_spawned($(cat "$WORK/oom-stream.json"))"
+
+rm -f "$WORK/oom-argv-mbp"
+oom_mbp_over=$(curl -s --noproxy '*' -o "$WORK/oom-mbp-over.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"worker","layers":"40:output","ctx":"36864","coordinator":"127.0.0.1 9911","listen":"0.0.0.0 9913"}' \
+  "http://127.0.0.1:$OOM_MBP_PORT/instance")
+oom_mbp_over_spawned=false
+[ -e "$WORK/oom-argv-mbp" ] && oom_mbp_over_spawned=true
+oom_mbp_fit=$(curl -s --noproxy '*' -o "$WORK/oom-mbp-fit.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"worker","layers":"44:output","ctx":"36864","coordinator":"127.0.0.1 9911","listen":"0.0.0.0 9913"}' \
+  "http://127.0.0.1:$OOM_MBP_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-mbp" ] && break; sleep 0.1; done
+oom_mbp_fit_spawned=false
+[ -s "$WORK/oom-argv-mbp" ] && oom_mbp_fit_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_MBP_PORT/instance"
+rm -f "$WORK/oom-argv-low"
+oom_low_free=$(curl -s --noproxy '*' -o "$WORK/oom-low-free.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:43","ctx":"36864","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_LOW_PORT/instance")
+oom_low_spawned=false
+[ -e "$WORK/oom-argv-low" ] && oom_low_spawned=true
+[ "$oom_mbp_over" = 409 ] && [ "$oom_mbp_over_spawned" = false ] \
+  && [ "$oom_mbp_fit" = 202 ] && [ "$oom_mbp_fit_spawned" = true ] \
+  && [ "$oom_low_free" = 409 ] && [ "$oom_low_spawned" = false ] \
+  && grep -q 'live available memory' "$WORK/oom-low-free.json" \
+  && ok "balanced 128 GB worker refuses 40:output (409), admits tight 44:output (202), and idle host under external memory pressure refuses via live available memory" \
+  || bad "balanced 128 GB worker refuses 40:output (409), admits tight 44:output (202), and idle host under external memory pressure refuses via live available memory" "over=$oom_mbp_over/$oom_mbp_over_spawned($(cat "$WORK/oom-mbp-over.json")) fit=$oom_mbp_fit/$oom_mbp_fit_spawned($(cat "$WORK/oom-mbp-fit.json")) low=$oom_low_free/$oom_low_spawned($(cat "$WORK/oom-low-free.json"))"
+
+rm -f "$WORK/oom-spawns-studio"
+oom_local_extra=$(curl -s --noproxy '*' -o "$WORK/oom-local-extra.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d "{\"modelId\":\"ergo-live-dspark\",\"role\":\"coordinator\",\"layers\":\"0:10\",\"ctx\":\"36864\",\"coordinator\":\"\",\"listen\":\"0.0.0.0 9911\",\"workers\":[{\"host\":\"localhost\",\"port\":$OOM_PORT,\"modelId\":\"ergo-live-dspark\",\"role\":\"worker\",\"listen\":\"0.0.0.0 9913\",\"layers\":\"11:output\"}]}" \
+  "http://127.0.0.1:$OOM_PORT/instance")
+oom_extra_spawned=false
+[ -e "$WORK/oom-spawns-studio" ] && oom_extra_spawned=true
+[ "$oom_local_extra" = 409 ] && [ "$oom_extra_spawned" = false ] \
+  && grep -q '11:output' "$WORK/oom-local-extra.json" \
+  && grep -q 'memory ceiling' "$WORK/oom-local-extra.json" \
+  && grep -q 'launch refused (memory guard): ergo-live-dspark (11:output' "$WORK/oom-studio.log" \
+  && ok "local extra pipeline stage refuses oversized 11:output in extra_rank_launch before spawning any engine" \
+  || bad "local extra pipeline stage refuses oversized 11:output in extra_rank_launch before spawning any engine" "http=$oom_local_extra body=$(cat "$WORK/oom-local-extra.json") spawned=$oom_extra_spawned log=$(grep 'memory guard' "$WORK/oom-studio.log" | tail -2)"
+
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$OOM_TIGHT_PORT/engine"
+rm -f "$WORK/oom-argv-tight"
+oom_tight_fit=$(curl -s --noproxy '*' -o "$WORK/oom-tight-fit.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"ergo-live-dspark","role":"coordinator","layers":"0:43","ctx":"131072","listen":"0.0.0.0 9911"}' \
+  "http://127.0.0.1:$OOM_TIGHT_PORT/instance")
+for _ in $(seq 1 40); do [ -s "$WORK/oom-argv-tight" ] && break; sleep 0.1; done
+oom_tight_spawned=false
+[ -s "$WORK/oom-argv-tight" ] && oom_tight_spawned=true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_TIGHT_PORT/instance"
+[ "$oom_tight_fit" = 202 ] && [ "$oom_tight_spawned" = true ] \
+  && ok "aggressive 243.57 GiB ceiling admits valid 0:43 ctx=131072 (exact 241.77 + 1 GiB <= 243.57) while 245.09 GiB ceiling refuses 0:44 ctx=65536" \
+  || bad "aggressive 243.57 GiB ceiling admits valid 0:43 ctx=131072 (exact 241.77 + 1 GiB <= 243.57) while 245.09 GiB ceiling refuses 0:44 ctx=65536" "http=$oom_tight_fit spawned=$oom_tight_spawned body=$(cat "$WORK/oom-tight-fit.json")"
+kill "$SUP_OOM" "$SUP_OOM_MBP" "$SUP_OOM_LOW" "$SUP_OOM_TIGHT" 2>/dev/null; SUP_OOM=; SUP_OOM_MBP=; SUP_OOM_LOW=; SUP_OOM_TIGHT=
 
 echo "== the states the code keeps are the states docs/STATES.md lists =="
 states_out=$(python3 - "$HERE/.." <<'PYEOF' 2>&1
