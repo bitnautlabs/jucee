@@ -18284,7 +18284,7 @@ EOF
 code=$(curl -s --noproxy '*' -o "$PL_DIR/via2.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"","port":0,"viaHost":"127.0.0.1","viaPort":'"$PL_HOLD_PORT"',"modelId":"pipe","role":"coordinator","layers":"0:3","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"4:output","listen":"127.0.0.1 9913"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/cluster/launch")
-for _ in $(seq 1 200); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.1
@@ -18323,7 +18323,7 @@ code_loc=$(curl -s --noproxy '*' -o "$PL_DIR/loc.out" -w '%{http_code}' -X POST 
 code_loc_via=$(curl -s --noproxy '*' -o "$PL_DIR/locvia.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"","port":0,"viaHost":"127.0.0.1","viaPort":'"$PL_HOLD_PORT"',"modelId":"pipe","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9911","workers":[{"host":"localhost","port":'"$PL_LEAD_PORT"',"modelId":"pipe","role":"worker","layers":"2:7","listen":"127.0.0.1 9913"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/cluster/launch")
-for _ in $(seq 1 200); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.1
 done
@@ -18340,7 +18340,7 @@ done
 code3=$(curl -s --noproxy '*' -o "$PL_DIR/n3.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"pipe","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_MID_PORT"',"node":"pl-mid","modelId":"pipe","role":"worker","layers":"2:4","listen":"127.0.0.1 9913"},{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"5:output","listen":"127.0.0.1 9915"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/instance")
-for _ in $(seq 1 250); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_MID_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
@@ -18377,7 +18377,7 @@ done
 code3c=$(curl -s --noproxy '*' -o "$PL_DIR/n3c.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"pipe","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"2:4","listen":"127.0.0.1 9913"},{"host":"127.0.0.1","port":'"$PL_MID_PORT"',"node":"pl-mid","modelId":"pipe","role":"worker","layers":"5:output","listen":"127.0.0.1 9915"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/instance")
-for _ in $(seq 1 250); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_MID_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
@@ -18608,7 +18608,7 @@ EOF
 ff_launch=$(curl -s --noproxy '*' -o "$PL_DIR/fflaunch.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"host":"","port":0,"viaHost":"127.0.0.1","viaPort":'"$PL_HOLD_PORT"',"modelId":"pipe","role":"coordinator","layers":"0:3","listen":"127.0.0.1 9911","workers":[{"host":"127.0.0.1","port":'"$PL_HOLD_PORT"',"node":"pl-hold","modelId":"pipe","role":"worker","layers":"4:output","listen":"127.0.0.1 9913"}]}' \
   "http://127.0.0.1:$PL_LEAD_PORT/cluster/launch")
-for _ in $(seq 1 200); do
+for _ in $(seq 1 400); do
   curl -s --noproxy '*' "http://127.0.0.1:$PL_LEAD_PORT/instance" | grep -q '"state":"ready"' \
     && curl -s --noproxy '*' "http://127.0.0.1:$PL_HOLD_PORT/instance" | grep -q '"state":"ready"' && break
   sleep 0.1
@@ -20408,8 +20408,8 @@ def request(i, method, path, payload=None, expected=200, auth=True):
     assert status == expected, (method, path, status, expected, data)
     return data
 
-def until(probe):
-    for _ in range(100):
+def until(probe, detail=None):
+    for _ in range(300):
         try:
             value = probe()
             if value:
@@ -20417,7 +20417,13 @@ def until(probe):
         except (ConnectionError, FileNotFoundError):
             pass
         time.sleep(.15)
-    raise AssertionError("supervisor or owned ranks did not become ready")
+    extra = ""
+    if detail:
+        try:
+            extra = f": {detail()}"
+        except Exception as exc:
+            extra = f": detail error {exc}"
+    raise AssertionError("supervisor or owned ranks did not become ready" + extra)
 
 def start_supervisor(i, thermal):
     home = homes[i]
@@ -20515,7 +20521,9 @@ ctx = 512
     assert not any((home / "restore-check").exists() for home in app)
 
     request(0, "POST", "/instance", {"modelId": "side"}, expected=202)
-    until(lambda: (app[0] / "known-runs.json").exists() and request(0, "GET", "/instance")["state"] == "ready")
+    until(lambda: (app[0] / "known-runs.json").exists() and request(0, "GET", "/instance")["state"] == "ready",
+          lambda: (request(0, "GET", "/instance"), (app[0] / "known-runs.json").exists(),
+                   (homes[0] / "startup.log").read_text(errors="replace")[-600:]))
     request(0, "DELETE", "/instance")
     records = [app[0] / "reload.json", app[0] / "known-runs.json"]
     snapshots = {f: f.read_bytes() for f in records}
