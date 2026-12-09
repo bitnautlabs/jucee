@@ -15372,21 +15372,24 @@ for side in a b; do
 model = $WORK/models/DeepSeek-V4-Flash.gguf
 ctx = 8192
 
-[mixed]
-model = $WORK/models/Qwen3.8-Mixed.gguf
-ctx = 8192
-
-[ngram]
-model = $WORK/models/Qwen3.8-Ngram.gguf
-ctx = 8192
-
 [flash-again]
 model = $WORK/models/DeepSeek-V4-Flash.gguf
 ctx = 4096
 
+[mixed]
+model = $WORK/models/Qwen3.8-Mixed.gguf
+ctx = 8192
+mtp = true
+
+[ngram]
+model = $WORK/models/Qwen3.8-Ngram.gguf
+ctx = 8192
+mtp = true
+
 [spare]
 model = $WORK/models/Qwen3.8-Spare.gguf
 ctx = 8192
+mtp = true
 
 [elsewhere-blend]
 blend = flash
@@ -15424,7 +15427,13 @@ for _ in $(seq 1 50); do
     && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$LD_B/health" && break
   sleep 0.1
 done
-sleep 7
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$LD_A/peers" | grep -q '"nodeId":"bbbb6666bbbb6666".*"offline":false' \
+    && curl -s --noproxy '*' "http://127.0.0.1:$LD_B/peers" | grep -q '"nodeId":"aaaa5555aaaa5555".*"offline":false' \
+    && curl -s --noproxy '*' "http://127.0.0.1:$LD_A/peers" | grep -q '"supervisor":{' \
+    && curl -s --noproxy '*' "http://127.0.0.1:$LD_B/peers" | grep -q '"supervisor":{' && break
+  sleep 0.25
+done
 ld_chat() {
   curl -s --noproxy '*' --max-time 60 -X POST -H 'Content-Type: application/json' \
     -d "{\"model\":\"$2\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \

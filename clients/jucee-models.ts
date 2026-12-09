@@ -142,8 +142,18 @@ function unmarkedId(id: string): string {
 
 async function discoverJuceeModels(): Promise<{ url: string; models: any[] }> {
     await refreshApiKey();
-    const url = await resolveBaseUrl();
-    const payload = await getJson(`${url}/models`, REQUEST_TIMEOUT_MS);
+    const localUrl = normalizeBaseUrl(ORIGIN);
+    let url = await resolveBaseUrl();
+    let payload: any;
+    try {
+        payload = await getJson(`${url}/models`, REQUEST_TIMEOUT_MS);
+    } catch (error) {
+        if (url === localUrl || process.env.JUCEE_BASE_URL) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        log(`peer ${url} unreachable (${message}); falling back to ${localUrl}`);
+        url = localUrl;
+        payload = await getJson(`${localUrl}/models`, REQUEST_TIMEOUT_MS);
+    }
     const rows = Array.isArray(payload?.data) ? payload.data : [];
     const entry = rows.length ? await runningModel(url) : {};
     const levels = familyLevels(entry.arch);
