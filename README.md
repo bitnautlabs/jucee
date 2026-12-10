@@ -4,8 +4,8 @@
 
 <h1 align="center">Jucee</h1>
 
-<p align="center"><b>Run large open AI models on your own Macs.</b><br>
-One Mac, or several working together as one.</p>
+<p align="center"><b>The easiest way to cluster your Macs for local AI.</b><br>
+Add a Mac in a few clicks. Run huge open AI models on one Mac or split across mismatched Macs by each one's memory.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0">
@@ -32,21 +32,27 @@ One Mac, or several working together as one.</p>
   </picture>
 </p>
 
-Jucee is a free, open-source Mac app that runs large AI models on your own
-Macs instead of in the cloud. It runs GLM-5.3 Flash (Z.ai), Qwen3.8 Flash Next
-(Alibaba), Muse Spark Open (Meta), DeepSeek V4.1 Flash (DeepSeek), HY4-Flash
-(Tencent) and Amazon Ergo (Amazon). You download a model, click Launch, and chat
-with it, or connect your own apps and coding agents to it. Your prompts and
-answers stay on your Macs.
+Jucee is a free, open-source macOS app that turns your Apple Silicon Macs into
+a local AI cluster in a few clicks. Add another Mac over Thunderbolt 5 or your
+regular network, and Jucee recommends a model that fits your machines, downloads
+it, and splits it across mismatched Macs by each one's memory instead of forcing
+rigid 50/50 splits.
 
-These models are big (177 billion to 1.1 trillion parameters), often too big for one
-Mac's memory. Jucee solves that two ways: it can read part of the model from
-the SSD as needed, and it can join several Macs together so they share the
-model and run it as one. Its Asymmetric Tensor & Expert Parallelism splits the
-model to fit each Mac, so Macs with different amounts of memory work well
-together. Connect the Macs with Thunderbolt 5 cables for the best speed, or just
-use your regular network. If one of the Macs fails, the others take over the
-model on their own, as long as it still fits.
+- **Cluster mismatched Macs effortlessly:** Combine different Macs (for example
+  a 256 GB Mac Studio + 128 GB MacBook Pro) with Asymmetric Tensor & Expert
+  Parallelism, Pipeline, or Co-Prefill over Thunderbolt 5 RDMA or LAN, with
+  automatic failover if a Mac drops.
+- **Run huge open AI models locally:** Runs GLM-5.3 Flash (Z.ai), Qwen3.8 Flash
+  Next (Alibaba), Muse Spark Open (Meta), DeepSeek V4.1 Flash (DeepSeek),
+  HY4-Flash (Tencent) and Amazon Ergo (Amazon), plus SSD streaming when a model
+  exceeds RAM.
+- **Drop-in for coding agents and apps:** Chat directly in the Console, use the
+  built-in `omp` coding terminal, or connect Claude Code, Codex, and OpenAI or
+  Anthropic clients to Jucee's local `/v1/chat/completions`, `/v1/responses`,
+  and `/v1/messages` APIs.
+- **100% local, zero cloud, zero CLI setup:** Drag Jucee to Applications (or use
+  the one-line installer), follow the Setup Wizard, and keep every prompt and
+  answer on your own Macs.
 
 You need an Apple Silicon Mac running macOS 15 or later. The smallest setup is
 a Mac with 64 GB of memory, which runs the 2-bit Qwen3.8 Flash Next with up to
