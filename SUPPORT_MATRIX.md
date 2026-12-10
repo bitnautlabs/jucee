@@ -170,13 +170,13 @@ What fits where, from the guides (resident unless noted):
 
 | Machine | Starting point |
 | --- | --- |
-| 64 GB Mac | Qwen3.8 Q2 at 8K context |
+| 64 GB Mac | Qwen3.8 Q2 at 8K context (chat and short requests; not enough for coding agents) |
 | 96 GB Mac | Qwen3.8 Q2 |
-| 128 GB Mac | GLM 5.3 Flash Q2 with modest context; Qwen3.8 Q4; V4.1 Q2 with SSD streaming; HY4-Flash Q4_K_M (check that the model and its caches fit) |
+| 128 GB Mac | GLM 5.3 Flash Q2 with modest context; Qwen3.8 Q4 (full 262K context); V4.1 Q2 with SSD streaming; HY4-Flash Q4_K_M (check that the model and its caches fit) |
 | Two 128 GB Macs (tensor) | GLM 5.3 Flash Q4; V4.1 Q2; HY4-Flash Q8_0 (or as a pipeline) |
 | Two 128 GB Macs (pipeline) | Muse Spark Open UD-IQ2_XXS |
 | 256 GB Mac | GLM 5.3 Flash Q4; V4.1 Q2; HY4-Flash Q8_0; Muse Spark Open UD-IQ2_XXS |
-| 256 GB + 128 GB pair (tensor or pipeline) | V4.1 MXFP4 |
+| 256 GB + 128 GB pair (tensor or pipeline) | V4.1 MXFP4; Amazon Ergo Q2 (tensor, measured over Thunderbolt 5 RDMA up to 128K context) |
 | 512 GB Mac | V4.1 MXFP4; Amazon Ergo Q2 |
 | 768 GB+ Macs (tensor or pipeline) | Amazon Ergo MXFP4 |
 
