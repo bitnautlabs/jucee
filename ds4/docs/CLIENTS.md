@@ -21,9 +21,9 @@ The examples below target Jucee on localhost (`127.0.0.1:47291`). The
 remote Mac in a cluster, change the address and replace `jucee-local` with the
 cluster's API key.
 
-Replace `ds41f-mxfp4` with the model you run:
-either its entry id in `~/.jucee/models.ini` or an id from
-`curl -s http://127.0.0.1:47291/v1/models`.
+Replace `<model-id>` below with the model you run: either its entry id in
+`~/.jucee/models.ini` (for a model from Downloads, its download name, such as
+`qwen38-q4k`) or a name from `curl -s http://127.0.0.1:47291/v1/models`.
 
 ## Pi
 
@@ -47,7 +47,7 @@ Add this provider to `~/.pi/agent/models.json`:
         "requiresReasoningContentOnAssistantMessages": true
       },
       "models": [{
-        "id": "ds41f-mxfp4",
+        "id": "<model-id>",
         "name": "DeepSeek V4.1 Flash",
         "reasoning": true,
         "thinkingLevelMap": {
@@ -64,7 +64,7 @@ Add this provider to `~/.pi/agent/models.json`:
 }
 ```
 
-Select `jucee/ds41f-mxfp4` (or your active model id
+Select `jucee/<model-id>` (or your active model id
 from `/v1/models`) in Pi. This is a text-only client configuration; image use
 also requires the appropriate client input declaration and server vision
 encoder.
@@ -85,7 +85,7 @@ Merge the provider into `~/.config/opencode/opencode.json`:
         "apiKey": "jucee-local"
       },
       "models": {
-        "ds41f-mxfp4": {
+        "<model-id>": {
           "name": "DeepSeek V4.1 Flash",
           "limit": {"context": 100000, "output": 16384}
         }
@@ -95,11 +95,11 @@ Merge the provider into `~/.config/opencode/opencode.json`:
 }
 ```
 
-Select `jucee/ds41f-mxfp4` as the model.
+Select `jucee/<model-id>` as the model.
 
 ## Codex CLI
 
-Use the Responses API. Add a provider to the Codex configuration:
+Use the Responses API. Add a provider to `~/.codex/config.toml`:
 
 ```toml
 [model_providers.jucee]
@@ -110,7 +110,7 @@ stream_idle_timeout_ms = 1000000
 ```
 
 ```sh
-codex --model ds41f-mxfp4 -c model_provider=jucee
+codex --model <model-id> -c model_provider=jucee
 ```
 
 ## Claude Code
@@ -123,11 +123,11 @@ model for the main agent and its secondary model roles:
 unset ANTHROPIC_API_KEY
 export ANTHROPIC_BASE_URL="http://127.0.0.1:47291"
 export ANTHROPIC_AUTH_TOKEN="jucee-local"
-export ANTHROPIC_MODEL="ds41f-mxfp4"
-export ANTHROPIC_DEFAULT_SONNET_MODEL="ds41f-mxfp4"
-export ANTHROPIC_DEFAULT_HAIKU_MODEL="ds41f-mxfp4"
-export ANTHROPIC_DEFAULT_OPUS_MODEL="ds41f-mxfp4"
-export CLAUDE_CODE_SUBAGENT_MODEL="ds41f-mxfp4"
+export ANTHROPIC_MODEL="<model-id>"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="<model-id>"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="<model-id>"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="<model-id>"
+export CLAUDE_CODE_SUBAGENT_MODEL="<model-id>"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export CLAUDE_STREAM_IDLE_TIMEOUT_MS=600000
 exec claude "$@"

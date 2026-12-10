@@ -50,8 +50,19 @@ model on their own, as long as it still fits.
 
 You need an Apple Silicon Mac running macOS 15 or later. The smallest setup is
 a Mac with 64 GB of memory, which runs the 2-bit Qwen3.8 Flash Next with up to
-8,000 tokens of context. More memory, or more Macs, fits bigger models and
-longer prompts.
+8,000 tokens of context. That is enough for Chat and short requests. For coding
+agents such as Claude Code or Codex, use a Mac with 96 GB or more, or several
+Macs together: Claude Code's system prompt and tool definitions alone take
+roughly 15,000 to 25,000 tokens. On a 128 GB Mac, Qwen3.8 Flash Next (Fresh)
+runs its full 262,144-token context. More memory, or more Macs, fits bigger
+models and longer prompts.
+
+You also need free space on your SSD for the model you download: 137 GiB for
+the smallest tier of Qwen3.8 Flash Next, up to 583 GiB for the largest tier of
+Amazon Ergo. Models that download in parts need up to 155 GiB more while the
+parts are joined. **Downloads** shows each size and tells you when a Mac does
+not have enough free space. The download is the slow step: 137 GiB takes about
+20 minutes on a 1 Gb/s connection and over 3 hours on 100 Mb/s.
 
 ## Features
 
@@ -59,7 +70,8 @@ longer prompts.
 
 Jucee is one app you drag to Applications. There is nothing else to install,
 and you never need the command line (except for a one-time RDMA switch on
-macOS 26; see [Using Thunderbolt 5](#using-thunderbolt-5-between-macs)).
+macOS 26; see [Using Thunderbolt 5](#using-thunderbolt-5-between-macs)). If you
+prefer Terminal, [Install](#install) also has a one-line installer.
 
 - **A Setup Wizard walks you through it.** It opens the first time you start
   Jucee, recommends a model that fits your Macs, and helps you add your other
@@ -106,9 +118,14 @@ macOS 26; see [Using Thunderbolt 5](#using-thunderbolt-5-between-macs)).
   below.
 - **A different model on each Mac.** Run several models at the same time across
   your cluster, each on its own Macs.
-- **Download once.** When you launch a model, any Mac that is missing the model,
-  its drafter or its vision encoder gets a copy from another Mac over your
-  network. No file is sent twice.
+- **Download once.** Download a model on one Mac. When you launch it across
+  several Macs, each Mac that helps receives only its share of the model over
+  your network and keeps it for next time; **Models → Cached slices** lists
+  these shares and can delete them. A Mac that streams the model from its SSD
+  gets the whole file instead. Each Mac also gets the drafter and vision
+  encoder it needs, and no file is sent twice. For example, with Amazon Ergo's
+  Squeezed tier on a 256 GB Mac Studio and a 128 GB MacBook Pro, the MacBook
+  receives about 115 GiB, not the whole 343 GiB file.
 - **One-click Blends.** Save a model, the Macs it runs on, the run mode and your
   settings as a **Blend**, and relaunch the same setup in one click.
 
@@ -245,7 +262,10 @@ Every case is described in [`docs/NODE_LOSS.md`](docs/NODE_LOSS.md).
   Engine settings to also keep conversations on disk, so they resume even after
   a restart.
 - **Several conversations at once.** One model can answer several requests at
-  the same time (2 by default, and you can set more).
+  the same time: 2 by default. A request beyond that waits until one finishes.
+  To raise it, set **Batched sessions** in **Engine settings**; Jucee keeps it
+  to what fits in memory. Coding agents that run subagents in parallel benefit
+  from a higher number.
 - **Built-in benchmarks.** Measure speed (generation, prompt reading and time
   to first token) and accuracy (MMLU, ARC-Challenge, HellaSwag, TruthfulQA,
   Winogrande and GSM8K) from the console, with live GPU
@@ -284,6 +304,12 @@ See [Benchmarks](#benchmarks) for the numbers.
 2. Open the DMG and drag **Jucee** to your Applications folder.
 3. Open Jucee. Its icon appears in the menu bar and the Setup Wizard opens.
 
+Or install from Terminal in one step, instead of steps 1 and 2:
+
+```sh
+curl -fsSL https://jucee.ai/install.sh | sh
+```
+
 To use more Macs, install Jucee on them the same way, or let the Setup Wizard
 install it for you (see step 1 below).
 
@@ -318,9 +344,31 @@ install it for you (see step 1 below).
    ```
 
    Anthropic clients such as Claude Code use the address without `/v1` (for
-   example `http://localhost:47291`). Once your Macs form a cluster, other
-   devices need the cluster's API key. You can copy it from **Engine
-   settings**. Setup guides for common clients are in
+   example `http://localhost:47291`). To start Claude Code on the model you
+   launched, point every model role at it:
+
+   ```sh
+   env -u ANTHROPIC_API_KEY \
+     ANTHROPIC_BASE_URL=http://localhost:47291 \
+     ANTHROPIC_AUTH_TOKEN=jucee-local \
+     ANTHROPIC_MODEL=qwen38-q4k \
+     ANTHROPIC_DEFAULT_SONNET_MODEL=qwen38-q4k \
+     ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen38-q4k \
+     ANTHROPIC_DEFAULT_OPUS_MODEL=qwen38-q4k \
+     CLAUDE_CODE_SUBAGENT_MODEL=qwen38-q4k \
+     claude
+   ```
+
+   Replace `qwen38-q4k` with your model's id. For a model from **Downloads**,
+   the id is its download name, listed in [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md)
+   (for example `glm53-q2` or `hy4-flash-q4km`); the names that
+   `curl -s http://localhost:47291/v1/models` lists work too. A request that
+   names a different model is refused or loads that model instead, so every
+   role has to name the one you run. For Codex, add a `jucee` provider to
+   `~/.codex/config.toml` and run `codex --model qwen38-q4k -c
+   model_provider=jucee` with your model's id. Once your Macs form a cluster,
+   other devices need the cluster's API key. You can copy it from **Engine
+   settings**. Full setup for Claude Code, Codex, Pi and OpenCode is in
    [`ds4/docs/CLIENTS.md`](ds4/docs/CLIENTS.md).
 5. **Save it as a Blend (optional).** Click **Save as blend** on the Topology
    screen. Your Blends appear under
@@ -358,6 +406,9 @@ Thunderbolt 5 and macOS 26.2 or later.
 Jucee does the rest. macOS asks for your password once while Jucee sets up the
 ports. Details are in [`docs/APP_BUNDLE.md`](docs/APP_BUNDLE.md).
 
+To check that a run uses RDMA, open **Topology**: the link between the Macs is
+labeled RDMA. If it says TCP, the run is not using RDMA.
+
 ## Run modes
 
 | Mode | What it does | When to use it |
@@ -383,16 +434,27 @@ built in, so there is nothing extra to download.
 
 | Model | Parameters | Tiers and size | Recommended memory | Drafter | Vision |
 | --- | --- | --- | --- | --- | --- |
-| **DeepSeek V4.1 Flash** | 755B (16.8B active) | **Pure** (`MXFP4`, 278 GiB RAM · 467 GiB dl)<br>**Squeezed** (`Q2`, 152 GiB RAM · 341 GiB dl) | 384 GB+ across several Macs, or a 512 GB Mac<br>256 GB, or 128 GB + SSD streaming | DFly2 (7.5 GiB) | Yes (0.9 GiB) |
-| **GLM-5.3 Flash** | 313B (17.4B active) | **Fresh** (`Q4_K`, 173 GiB RAM · 173.2 GiB dl)<br>**Squeezed** (`Q2`, 90 GiB RAM · 90 GiB dl) | 256 GB, or 128 GB + SSD streaming<br>128 GB | DFly2 (5.5 GiB) + built-in MTP | Yes (1.1 GiB) |
-| **HY4-Flash** | 219B (11.6B active) | **Pure** (`Q8_0`, 154 GiB RAM · 213.1 GiB dl)<br>**Fresh** (`Q4_K_M`, 98 GiB RAM · 157 GiB dl) | 256 GB<br>128 GB | DFly2 (0.8 GiB) | Yes (1.0 GiB) |
+| **DeepSeek V4.1 Flash** | 755B (16.8B active) | **Pure** (`MXFP4`, 278 GiB RAM · 467 GiB dl)<br>**Squeezed** (`Q2`, 152 GiB RAM · 341 GiB dl) | 384 GB+ across Macs (for example a 256 GB + 128 GB pair), or a 512 GB Mac<br>256 GB, or 128 GB + SSD streaming | DFly2 (7.5 GiB) | Yes (0.9 GiB) |
+| **GLM-5.3 Flash** | 313B (17.4B active) | **Fresh** (`Q4_K` + `Q8_0` attention, 173 GiB RAM · 173.2 GiB dl)<br>**Squeezed** (`Q2`, 90 GiB RAM · 90 GiB dl) | 256 GB, or 128 GB + SSD streaming<br>128 GB | DFly2 (5.5 GiB) + built-in MTP | Yes (1.1 GiB) |
+| **HY4-Flash** | 219B (11.6B active) | **Pure** (`Q8_0`, 154 GiB RAM · 213.1 GiB dl)<br>**Fresh** (`Q4_K_M`, 98 GiB RAM · 157 GiB dl) | 256 GB, or two 128 GB Macs<br>128 GB | DFly2 (0.8 GiB) | Yes (1.0 GiB) |
 | **Qwen3.8 Flash Next** | 177B (7.3B active) | **Fresh** (`Q4`, 70 GiB RAM · 165.1 GiB dl)<br>**Squeezed** (`Q2`, 42 GiB RAM · 137.1 GiB dl) | 128 GB<br>64 GB (8K context) | Built-in MTP | Yes (0.6 GiB) |
 | **Muse Spark Open** | 816B (42B active) | **Squeezed** (`UD-IQ2_XXS`, 210 GiB RAM · 210 GiB dl) | 256 GB, or 128 GB + SSD streaming | DFlash 2 (4.4 GiB) | Yes (2.0 GiB) |
-| **Amazon Ergo** | 1.1T (55B active) | **Pure** (`MXFP4`, 575 GiB RAM · 583 GiB dl)<br>**Squeezed** (`Q2`, 335 GiB RAM · 343 GiB dl) | 768 GB+ across Macs, or 128 GB+ with SSD streaming<br>512 GB, 384 GB+ across Macs, or 64 GB+ with SSD streaming | DSpark (3.3 GiB) | No |
+| **Amazon Ergo** | 1.1T (55B active) | **Pure** (`MXFP4`, 575 GiB RAM · 583 GiB dl)<br>**Squeezed** (`Q2`, 335 GiB RAM · 343 GiB dl) | 768 GB+ across Macs, or 128 GB+ with SSD streaming<br>512 GB, 384 GB+ across Macs (for example 256 GB + 128 GB, Tensor), or 64 GB+ with SSD streaming | DSpark (3.3 GiB) | No |
 
 DeepSeek V4.1 Flash, HY4-Flash, Qwen3.8 Flash Next and Amazon Ergo download more
 than they load into memory because their lookup or token-embedding tables stay
 on the SSD. For exact file formats and sizes, see [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md).
+
+Free disk needed is the "dl" size, plus the extra space for joining a split
+download: 95 GiB for DeepSeek V4.1 Flash Pure, 155 GiB for HY4-Flash Pure,
+98 GiB for HY4-Flash Fresh, 47 GiB for Muse Spark Open and 43 GiB for Amazon
+Ergo Pure.
+
+A 256 GB Mac Studio and a 128 GB MacBook Pro together hold Amazon Ergo's
+Squeezed tier (335 GiB) in Tensor mode. The longest context measured on this
+pair is 131,072 tokens (128K), with **Batched sessions** set to 1, and it
+leaves less than 1 GiB of memory free on each Mac. Choose 32K to 64K to leave
+room for the KV cache.
 
 <details>
 <summary>More screenshots: Chat with the built-in omp coding agent</summary>
