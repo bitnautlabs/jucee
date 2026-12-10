@@ -68,18 +68,10 @@ cat > "$WORK/py/sitecustomize.py" <<'PY'
 import http.server
 import socketserver
 
-_orig_server_bind = http.server.HTTPServer.server_bind
-
 
 def _fast_server_bind(self):
-    host = self.server_address[0] if self.server_address else ""
-    if host in ("", "0.0.0.0", "localhost", "::1") or (
-        isinstance(host, str) and host.startswith("127.")
-    ):
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
-        return
-    _orig_server_bind(self)
+    socketserver.TCPServer.server_bind(self)
+    self.server_name, self.server_port = self.server_address[:2]
 
 
 http.server.HTTPServer.server_bind = _fast_server_bind
@@ -11112,9 +11104,9 @@ with HTTPServer(("127.0.0.1", 0), Busy) as server:
     server.serve_forever()
 PY
 pkg_busy_pid=$!
-for _ in $(seq 1 40); do
+for _ in $(seq 1 100); do
   [ -s "$WORK/pkg-busy-port" ] && break
-  sleep 0.05
+  sleep 0.1
 done
 pkg_busy_port=$(cat "$WORK/pkg-busy-port")
 pkg_busy=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' \
@@ -11772,9 +11764,9 @@ with HostOnlyServer(("127.0.0.1", int(sys.argv[5])), Source) as server:
     server.serve_forever()
 PY
 late_source=$!
-for _ in $(seq 1 40); do
+for _ in $(seq 1 100); do
   [ -s "$WORK/pkg-late-port" ] && break
-  sleep 0.05
+  sleep 0.1
 done
 late_port=$(cat "$WORK/pkg-late-port")
 late_code=$(curl -s --noproxy '*' -o "$WORK/pkg-receipt.json" -w '%{http_code}' \
