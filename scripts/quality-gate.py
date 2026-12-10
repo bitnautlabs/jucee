@@ -260,8 +260,9 @@ def baseline_error(model, reason):
     return ValueError(f"{family.upper()} quality baseline missing: {reason}")
 
 
-def main_history(repo, main):
-    return [line.split() for line in git(repo, "log", "--first-parent", "--format=%H %T", main).splitlines()]
+def main_history(repo, main, *, first_parent=False):
+    args = ["log", "--first-parent"] if first_parent else ["log"]
+    return [line.split() for line in git(repo, *args, "--format=%H %T", main).splitlines()]
 
 
 def bench_id(value):
@@ -789,7 +790,7 @@ def check(branch, mode="exact", *, repo=REPO, store=STORE, refs=REFS, hosts=None
 def accept(branch, *, repo=REPO, store=STORE):
     tip = commit(repo, branch)
     tip_tree = tree(repo, tip)
-    history = main_history(repo, commit(repo, MAIN))
+    history = main_history(repo, commit(repo, MAIN), first_parent=True)
     landed = next(((row[0], history[i + 1][0]) for i, row in enumerate(history[:-1]) if row[1] == tip_tree), None)
     if landed is None:
         raise ValueError(f"{tip[:9]}: exact candidate tree has not landed on main")
