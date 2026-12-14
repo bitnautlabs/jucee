@@ -218,7 +218,15 @@ static int ergo_fix_build_vocab(char ***toks_out, int32_t **types_out, char ***m
     return n_vocab;
 }
 
-static int ergo_fix_write_gguf_ex(const char *path, int *vocab_out, uint32_t up_qt, uint32_t down_qt) {
+static uint32_t ergo_fix_dense_type(int dense_mode, uint32_t slot) {
+    if (dense_mode == 1) return DS4Q_TYPE_Q8_0;
+    if (dense_mode == 2) return (slot & 1u) ? DS4Q_TYPE_Q8_0 : DS4Q_TYPE_BF16;
+    if (dense_mode == 3) return (slot & 1u) ? DS4Q_TYPE_BF16 : DS4Q_TYPE_Q8_0;
+    return DS4Q_TYPE_BF16;
+}
+
+static int ergo_fix_write_gguf_dense(const char *path, int *vocab_out, uint32_t up_qt, uint32_t down_qt,
+                                     int dense_mode) {
     char **toks = NULL, **merges = NULL;
     int32_t *ttypes = NULL;
     size_t nmerges = 0;
@@ -306,18 +314,18 @@ static int ergo_fix_write_gguf_ex(const char *path, int *vocab_out, uint32_t up_
             ergo_fix_add(&list, nm, 1, E, 1, 1, DS4Q_TYPE_F32, seed++, s, b);
         }
         snprintf(nm, sizeof(nm), "blk.%u.attn_qkv.weight", il);
-        ergo_fix_add(&list, nm, 2, E, QKV, 1, DS4Q_TYPE_BF16, seed++, 0.12f, 0.0f);
+        ergo_fix_add(&list, nm, 2, E, QKV, 1, ergo_fix_dense_type(dense_mode, il), seed++, 0.12f, 0.0f);
         snprintf(nm, sizeof(nm), "blk.%u.attn_output.weight", il);
-        ergo_fix_add(&list, nm, 2, QD, E, 1, DS4Q_TYPE_BF16, seed++, 0.12f, 0.0f);
+        ergo_fix_add(&list, nm, 2, QD, E, 1, ergo_fix_dense_type(dense_mode, il + 1u), seed++, 0.12f, 0.0f);
         snprintf(nm, sizeof(nm), "blk.%u.attn_q_norm.weight", il);
         ergo_fix_add(&list, nm, 1, D, 1, 1, DS4Q_TYPE_F32, seed++, 0.1f, 1.0f);
         snprintf(nm, sizeof(nm), "blk.%u.attn_k_norm.weight", il);
         ergo_fix_add(&list, nm, 1, D, 1, 1, DS4Q_TYPE_F32, seed++, 0.1f, 1.0f);
         if (il < ERGO_FIX_LEAD_DENSE) {
             snprintf(nm, sizeof(nm), "blk.%u.ffn_up.weight", il);
-            ergo_fix_add(&list, nm, 2, E, ERGO_FIX_FF_DENSE, 1, DS4Q_TYPE_BF16, seed++, 0.12f, 0.0f);
+            ergo_fix_add(&list, nm, 2, E, ERGO_FIX_FF_DENSE, 1, ergo_fix_dense_type(dense_mode, il + 1u), seed++, 0.12f, 0.0f);
             snprintf(nm, sizeof(nm), "blk.%u.ffn_down.weight", il);
-            ergo_fix_add(&list, nm, 2, ERGO_FIX_FF_DENSE, E, 1, DS4Q_TYPE_BF16, seed++, 0.12f, 0.0f);
+            ergo_fix_add(&list, nm, 2, ERGO_FIX_FF_DENSE, E, 1, ergo_fix_dense_type(dense_mode, il), seed++, 0.12f, 0.0f);
         } else {
             snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp.weight", il);
             ergo_fix_add(&list, nm, 2, E, ERGO_FIX_EXPERT, 1, DS4Q_TYPE_BF16, seed++, 0.25f, 0.0f);
@@ -328,9 +336,9 @@ static int ergo_fix_write_gguf_ex(const char *path, int *vocab_out, uint32_t up_
             snprintf(nm, sizeof(nm), "blk.%u.ffn_shexp_norm.weight", il);
             ergo_fix_add(&list, nm, 1, E, 1, 1, DS4Q_TYPE_F32, seed++, 0.1f, 1.0f);
             snprintf(nm, sizeof(nm), "blk.%u.ffn_up_shexp.weight", il);
-            ergo_fix_add(&list, nm, 2, E, ERGO_FIX_FF_SHARED, 1, DS4Q_TYPE_BF16, seed++, 0.12f, 0.0f);
+            ergo_fix_add(&list, nm, 2, E, ERGO_FIX_FF_SHARED, 1, ergo_fix_dense_type(dense_mode, il + 1u), seed++, 0.12f, 0.0f);
             snprintf(nm, sizeof(nm), "blk.%u.ffn_down_shexp.weight", il);
-            ergo_fix_add(&list, nm, 2, ERGO_FIX_FF_SHARED, E, 1, DS4Q_TYPE_BF16, seed++, 0.12f, 0.0f);
+            ergo_fix_add(&list, nm, 2, ERGO_FIX_FF_SHARED, E, 1, ergo_fix_dense_type(dense_mode, il), seed++, 0.12f, 0.0f);
         }
     }
     for (uint32_t il = ERGO_FIX_LEAD_DENSE; il < ERGO_FIX_LAYERS; il++) {
@@ -393,6 +401,10 @@ static int ergo_fix_write_gguf_ex(const char *path, int *vocab_out, uint32_t up_
     for (size_t i = 0; i < nmerges; i++) free(merges[i]);
     free(merges);
     return ok;
+}
+
+static int ergo_fix_write_gguf_ex(const char *path, int *vocab_out, uint32_t up_qt, uint32_t down_qt) {
+    return ergo_fix_write_gguf_dense(path, vocab_out, up_qt, down_qt, 0);
 }
 
 static int ergo_fix_write_gguf(const char *path, int *vocab_out) {

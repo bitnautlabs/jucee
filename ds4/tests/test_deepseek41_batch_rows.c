@@ -640,6 +640,205 @@ static void check_switches(const ds4_model *m, const ds4_layer_weights *engram_l
                     "Engram rows taken and its selection a row at a time\n", rows_on ? "taken" : "refused", tapes_on ? "replayed" : "refused");
 }
 
+static void check_tp_select_and_argmax(const ds4_model *m, const ds4_layer_weights *layers, const uint32_t *ils,
+                                       int n_ils, select_arm *a, select_arm *b, const published_rows *p) {
+    const uint32_t rows = 4u;
+    select_reset(a, b, rows, p);
+    ds41_gpu_graph alone[RMAX], batched[RMAX];
+    for (uint32_t r = 0; r < rows; r++) {
+        select_row_graph(&alone[r], a, r);
+        select_row_graph(&batched[r], b, r);
+        alone[r].tp_world = batched[r].tp_world = 2u;
+        alone[r].tp_rank = batched[r].tp_rank = 1u;
+        alone[r].tp_head0 = batched[r].tp_head0 = 32u;
+        alone[r].tp_heads = batched[r].tp_heads = 32u;
+    }
+    for (int k = 0; k < n_ils; k++) {
+        const uint32_t il = ils[k];
+        const ds4_layer_weights *l = &layers[k];
+        ds41_prefill_row rb = {.norm = b->norm, .qr = b->qr, .index_q = b->index_q,
+                               .index_weights = b->index_weights, .pool_kv = b->pool_kv,
+                               .pool_score = b->pool_score, .latent = b->latent};
+        setenv("DS4_V41_TP_SELECT_ROWS", "0", 1);
+        bool ok = true;
+        CHECK(!ds41_select_rows(&rb, m, l, il, batched, rows, &ok));
+        unsetenv("DS4_V41_TP_SELECT_ROWS");
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t r = 0; r < rows; r++) CHECK(ds41_attention_select(&alone[r], m, l, il));
+        CHECK(ds41_select_rows(&rb, m, l, il, batched, rows, &ok) && ok);
+        for (uint32_t r = 0; r < rows; r++) {
+            batched[r].rows_projected = true;
+            CHECK(ds41_attention_select(&batched[r], m, l, il));
+            batched[r].rows_projected = false;
+        }
+        CHECK(ds4_gpu_end_commands());
+        for (uint32_t r = 0; r < rows; r++) {
+            same("tp index query", il, rows, r, batched[r].index_q, alone[r].index_q, 4096u * 4u);
+            same("tp index weights", il, rows, r, batched[r].index_weights, alone[r].index_weights, 32u * 4u);
+            same("tp selected rows", il, rows, r, batched[r].selected_comp, alone[r].selected_comp,
+                 DS4_N_INDEXER_TOP_K * 4u);
+            if (ds41_kv_source(il)) {
+                same("tp pool kv", il, rows, r, batched[r].pool_kv, alone[r].pool_kv, 512u * 4u);
+                same("tp latent", il, rows, r, batched[r].latent, alone[r].latent, 512u * 4u);
+            }
+        }
+    }
+    for (uint32_t r = 0; r < rows; r++) { select_row_free(&alone[r]); select_row_free(&batched[r]); }
+
+    const uint32_t vocab = DS4_N_VOCAB;
+    ds4_gpu_tensor *logits = alloc_floats((uint64_t)RMAX * vocab);
+    ds4_gpu_tensor *ids = ds4_gpu_tensor_alloc((uint64_t)RMAX * sizeof(int32_t));
+    float *h = malloc((size_t)RMAX * vocab * sizeof(float));
+    CHECK(logits && ids && h);
+    for (uint32_t r = 0; r < RMAX; r++) {
+        for (uint32_t v = 0; v < vocab; v++) h[(size_t)r * vocab + v] = -5.0f + random_value() * 2.0f;
+        const uint32_t peak = (r * 17123u + 19u) % vocab;
+        h[(size_t)r * vocab + peak] = r == 1u ? -0.25f : 3.5f + (float)r * 0.25f;
+        if (r == 2u && peak + 7u < vocab) h[(size_t)r * vocab + peak + 7u] = h[(size_t)r * vocab + peak];
+    }
+    CHECK(ds4_gpu_tensor_write(logits, 0, h, (uint64_t)RMAX * vocab * sizeof(float)));
+    for (uint32_t n = 2u; n <= RMAX; n++) {
+        int32_t got[RMAX];
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_rows_argmax_tensor(ids, logits, vocab, n));
+        CHECK(ds4_gpu_end_commands());
+        CHECK(ds4_gpu_tensor_read(ids, 0, got, (uint64_t)n * sizeof(int32_t)));
+        for (uint32_t r = 0; r < n; r++) {
+            const int want = sample_argmax(h + (size_t)r * vocab, vocab);
+            CHECK(got[r] == want);
+        }
+    }
+    free(h);
+    ds4_gpu_tensor_free(logits);
+    ds4_gpu_tensor_free(ids);
+    fprintf(stderr, "V4.1 session batch rows: TP select_rows bit-exact and rows_argmax_tensor exact over 2-%u rows\n",
+            RMAX);
+}
+
+static void check_b16_helpers(void) {
+    enum { MAX16 = DS41_SESSION_MAX_ROWS, GROUPS = 4, GROUP0 = 4, QDIM = 32 * 512 };
+    const uint32_t low_c = GROUPS * DS4_N_LORA_O;
+    typedef struct { uint16_t d; int8_t qs[32]; } q8_blk;
+    const uint64_t oa_bytes = (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O * (4096u / 32u) * sizeof(q8_blk);
+    const uint64_t ob_bytes = (uint64_t)DS4_N_EMBD * ((uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O / 32u) * sizeof(q8_blk);
+    const uint64_t f32_bytes = (uint64_t)256u * 384u * sizeof(float);
+    const uint64_t page = 16384u;
+    const uint64_t off_oa = 0u;
+    const uint64_t off_ob = (oa_bytes + page - 1u) & ~(page - 1u);
+    const uint64_t off_f32 = (off_ob + ob_bytes + page - 1u) & ~(page - 1u);
+    const uint64_t total = (off_f32 + f32_bytes + page - 1u) & ~(page - 1u);
+    uint8_t *wmap = NULL;
+    CHECK(posix_memalign((void **)&wmap, page, total) == 0);
+    static const uint16_t scs[] = {0x2000, 0x2155, 0x1e66, 0x2312};
+    q8_blk *qb = (q8_blk *)(wmap + off_oa);
+    for (uint64_t i = 0; i < oa_bytes / sizeof(q8_blk); i++) {
+        qb[i].d = scs[i % 4u];
+        for (int j = 0; j < 32; j++) qb[i].qs[j] = (int8_t)((int)(random_value() * 8192) % 127);
+    }
+    qb = (q8_blk *)(wmap + off_ob);
+    for (uint64_t i = 0; i < ob_bytes / sizeof(q8_blk); i++) {
+        qb[i].d = scs[i % 4u];
+        for (int j = 0; j < 32; j++) qb[i].qs[j] = (int8_t)((int)(random_value() * 8192) % 127);
+    }
+    float *fw = (float *)(wmap + off_f32);
+    for (uint64_t i = 0; i < 256u * 384u; i++) fw[i] = random_value() * 0.25f;
+    CHECK(ds4_gpu_set_model_map(wmap, total));
+    const ds4_model wm = {.map = wmap, .size = total};
+    ds4_tensor t_oa = {.ndim = 2, .dim = {4096, (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O},
+                       .type = DS4_TENSOR_Q8_0, .abs_offset = off_oa, .bytes = oa_bytes};
+    ds4_tensor t_ob = {.ndim = 2, .dim = {(uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O, DS4_N_EMBD},
+                       .type = DS4_TENSOR_Q8_0, .abs_offset = off_ob, .bytes = ob_bytes};
+    const ds4_tensor t_f32 = {.ndim = 2, .dim = {256, 384}, .type = DS4_TENSOR_F32,
+                              .abs_offset = off_f32, .bytes = f32_bytes};
+    const ds4_layer_weights lw = {.attn_output_a = &t_oa, .attn_output_b = &t_ob};
+
+    ds4_gpu_tensor *heads = alloc_floats((uint64_t)MAX16 * QDIM);
+    ds4_gpu_tensor *low_a = alloc_floats((uint64_t)MAX16 * low_c);
+    ds4_gpu_tensor *low_b = alloc_floats((uint64_t)MAX16 * low_c);
+    ds4_gpu_tensor *blk_a = alloc_floats((uint64_t)MAX16 * DS4_N_EMBD);
+    ds4_gpu_tensor *blk_b = alloc_floats((uint64_t)MAX16 * DS4_N_EMBD);
+    ds4_gpu_tensor *fx = alloc_floats((uint64_t)MAX16 * 256u);
+    ds4_gpu_tensor *fy_a = alloc_floats((uint64_t)MAX16 * 384u);
+    ds4_gpu_tensor *fy_b = alloc_floats((uint64_t)MAX16 * 384u);
+    upload_random(heads, (uint64_t)MAX16 * QDIM, 0.0f, 0.3f);
+    upload_random(fx, (uint64_t)MAX16 * 256u, 0.0f, 0.4f);
+
+    static const uint32_t big_rows[] = {9u, 12u, 16u, 32u, 48u};
+    for (size_t ci = 0; ci < sizeof(big_rows) / sizeof(big_rows[0]); ci++) {
+        const uint32_t n = big_rows[ci];
+        if (n > MAX16) continue;
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t r = 0; r < n; r++) {
+            ds41_gpu_graph g1 = {.tp_world = 2, .tp_rank = 1, .tp_head0 = 32, .tp_heads = 32,
+                                 .heads = row_of(heads, r, QDIM), .low = row_of(low_a, r, low_c),
+                                 .block = row_of(blk_a, r, DS4_N_EMBD)};
+            CHECK(ds41_attention_output(&g1, &wm, &lw));
+            ds4_gpu_tensor_free(g1.heads); ds4_gpu_tensor_free(g1.low); ds4_gpu_tensor_free(g1.block);
+        }
+        CHECK(ds41_tp_attn_out_rows(low_b, blk_b, &wm, &lw, heads, GROUP0, GROUPS, QDIM, n));
+        g_ds41_session_batch_rows = true;
+        for (uint32_t r = 0; r < n; r++) {
+            ds4_gpu_tensor *xv = row_of(fx, r, 256u), *yv = row_of(fy_a, r, 384u);
+            CHECK(ds41_matmul(yv, &wm, &t_f32, xv, false));
+            ds4_gpu_tensor_free(xv); ds4_gpu_tensor_free(yv);
+        }
+        CHECK(ds41_matmul_batch(fy_b, &wm, &t_f32, fx, n, false));
+        g_ds41_session_batch_rows = false;
+        CHECK(ds4_gpu_end_commands());
+        for (uint32_t r = 0; r < n; r++) {
+            ds4_gpu_tensor *ga = row_of(blk_a, r, DS4_N_EMBD), *gb = row_of(blk_b, r, DS4_N_EMBD);
+            same("B16 TP attn_out", 0, n, r, gb, ga, (uint64_t)DS4_N_EMBD * 4u);
+            ds4_gpu_tensor_free(ga); ds4_gpu_tensor_free(gb);
+            ds4_gpu_tensor *fa = row_of(fy_a, r, 384u), *fb = row_of(fy_b, r, 384u);
+            same("B16 F32 matmul_batch", 0, n, r, fb, fa, 384u * 4u);
+            ds4_gpu_tensor_free(fa); ds4_gpu_tensor_free(fb);
+        }
+    }
+
+    const uint64_t log8_bytes = (uint64_t)8u * DS4_N_VOCAB * sizeof(float);
+    const uint64_t log_max_bytes = (uint64_t)MAX16 * DS4_N_VOCAB * sizeof(float);
+    ds41_gpu_graph lg = {0};
+    lg.batch.mid = ds4_gpu_tensor_alloc((uint64_t)128u * DS4_N_EXPERT_USED * DS4_N_FF_EXP * sizeof(float));
+    lg.batch.q = ds4_gpu_tensor_alloc((uint64_t)256u * DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float));
+    CHECK(lg.batch.mid && lg.batch.q);
+    CHECK(ds4_gpu_tensor_bytes(lg.batch.mid) >= log8_bytes && ds4_gpu_tensor_bytes(lg.batch.mid) < log_max_bytes);
+    CHECK(ds41_batch_logits_storage(&lg, log8_bytes) == lg.batch.mid);
+    CHECK(ds41_batch_logits_storage(&lg, log_max_bytes) == lg.batch.q);
+    ds4_gpu_tensor *ids16 = ds4_gpu_tensor_alloc((uint64_t)MAX16 * sizeof(int32_t));
+    float *lh = malloc((size_t)log_max_bytes);
+    CHECK(ids16 && lh);
+    for (uint32_t r = 0; r < MAX16; r++) {
+        for (uint32_t v = 0; v < DS4_N_VOCAB; v++) lh[(size_t)r * DS4_N_VOCAB + v] = -4.0f + random_value();
+        lh[(size_t)r * DS4_N_VOCAB + ((r * 7919u + 31u) % DS4_N_VOCAB)] = 4.0f + (float)r * 0.1f;
+    }
+    CHECK(ds4_gpu_tensor_write(lg.batch.q, 0, lh, log_max_bytes));
+    for (size_t ci = 0; ci < sizeof(big_rows) / sizeof(big_rows[0]); ci++) {
+        const uint32_t n = big_rows[ci];
+        if (n > MAX16) continue;
+        int32_t got[MAX16];
+        CHECK(ds4_gpu_begin_commands() &&
+              ds4_gpu_rows_argmax_tensor(ids16, lg.batch.q, DS4_N_VOCAB, n) &&
+              ds4_gpu_end_commands() &&
+              ds4_gpu_tensor_read(ids16, 0, got, (uint64_t)n * sizeof(int32_t)));
+        for (uint32_t r = 0; r < n; r++)
+            CHECK(got[r] == sample_argmax(lh + (size_t)r * DS4_N_VOCAB, DS4_N_VOCAB));
+    }
+    ds41_dspark_state *ds = ds41_dspark_alloc(true);
+    CHECK(ds && ds->verify_argmax &&
+          ds4_gpu_tensor_bytes(ds->verify_argmax) >= (uint64_t)MAX16 * sizeof(int32_t));
+    ds41_dspark_free(ds);
+    free(lh);
+    ds4_gpu_tensor_free(ids16);
+    ds4_gpu_tensor_free(lg.batch.mid);
+    ds4_gpu_tensor_free(lg.batch.q);
+    ds4_gpu_tensor_free(heads); ds4_gpu_tensor_free(low_a); ds4_gpu_tensor_free(low_b);
+    ds4_gpu_tensor_free(blk_a); ds4_gpu_tensor_free(blk_b);
+    ds4_gpu_tensor_free(fx); ds4_gpu_tensor_free(fy_a); ds4_gpu_tensor_free(fy_b);
+    free(wmap);
+    fprintf(stderr, "V4.1 session batch rows: B=9..%u TP attn_out, F32 matmul_batch, batch.q logits argmax, and "
+                    "verify_argmax sizing: PASS\n", (unsigned)MAX16);
+}
+
 int main(int argc, char **argv) {
     g_ds4_shape = DS4_SHAPE_FLASH41;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) g_ds4_compress_ratios[il] = ds4_expected_layer_compress_ratio(il);
@@ -777,6 +976,8 @@ int main(int argc, char **argv) {
     }
     g_first_token_rows = 0;
     g_long_rows = false;
-    fprintf(stderr, "PASS V4.1 session batch rows at 2 to 8 sessions\n");
+    check_tp_select_and_argmax(&m, select_layers, ils, N_ILS, a, b, &published);
+    check_b16_helpers();
+    fprintf(stderr, "PASS V4.1 session batch rows at 2 to 16 sessions\n");
     return 0;
 }

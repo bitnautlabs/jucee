@@ -308,8 +308,8 @@ int main(int argc, char **argv) {
                 CHECK(ds4_tp_batch_block_end(tp));
             }
         }
-        fprintf(stderr, "rank=%d phase=%u verify blocks at rows 1-8, whole rows%s: PASS\n",
-                rank, phase, mesh ? "" : " and row ranges");
+        fprintf(stderr, "rank=%d phase=%u verify blocks at rows 1-%u, whole rows%s: PASS\n",
+                rank, phase, (unsigned)DS4_TP_BATCH_MAX_ROWS, mesh ? "" : " and row ranges");
         const uint32_t count = rows[phase] * width;
         fill(out, count, (unsigned)ds4_tp_rank(tp), phase);
         double spent = 0.0;

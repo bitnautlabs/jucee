@@ -51,14 +51,17 @@ static const char *const g_core_tune_mm_names[DS4_CORE_TUNE_MM_VARIANT_COUNT] = 
 static const uint64_t g_core_tune_rows[DS4_CORE_TUNE_ROW_BUCKETS] = {512u, 1024u, 2048u, 8192u};
 
 static const ds4_core_tune_format_info g_core_tune_formats[] = {
-    [DS4_CORE_MM_Q8_0] = {32u, 34u, 0u, 2u},
-    [DS4_CORE_MM_Q4_0] = {32u, 18u, 0u, 2u},
-    [DS4_CORE_MM_Q4_K] = {256u, 144u, 0u, 4u},
-    [DS4_CORE_MM_Q5_K] = {256u, 176u, 0u, 4u},
-    [DS4_CORE_MM_Q6_K] = {256u, 210u, 208u, 2u},
-    [DS4_CORE_MM_F16]  = {1u, 2u, 0u, 2u},
-    [DS4_CORE_MM_BF16] = {1u, 2u, 0u, 2u},
-    [DS4_CORE_MM_F32]  = {1u, 4u, 0u, 0u},
+    [DS4_CORE_MM_Q8_0]    = {32u, 34u, 0u, 2u},
+    [DS4_CORE_MM_Q4_0]    = {32u, 18u, 0u, 2u},
+    [DS4_CORE_MM_Q4_K]    = {256u, 144u, 0u, 4u},
+    [DS4_CORE_MM_Q5_K]    = {256u, 176u, 0u, 4u},
+    [DS4_CORE_MM_Q6_K]    = {256u, 210u, 208u, 2u},
+    [DS4_CORE_MM_Q2_K]    = {256u, 84u, 80u, 4u},
+    [DS4_CORE_MM_IQ2_XXS] = {256u, 66u, 0u, 2u},
+    [DS4_CORE_MM_MXFP4]   = {32u, 17u, 0u, 1u},
+    [DS4_CORE_MM_F16]     = {1u, 2u, 0u, 2u},
+    [DS4_CORE_MM_BF16]    = {1u, 2u, 0u, 2u},
+    [DS4_CORE_MM_F32]     = {1u, 4u, 0u, 0u},
 };
 
 static ds4_core_tune_entry g_core_tune_entries[DS4_CORE_TUNE_ENTRIES];
@@ -277,6 +280,10 @@ static void ds4_core_tune_fill_weights(uint32_t format, id<MTLBuffer> w, uint64_
         return;
     }
     for (uint64_t at = 0; at + info->block_bytes <= bytes; at += info->block_bytes) {
+        if (info->scale_bytes == 1u) {
+            base[at + info->scale_offset] = 120u;
+            continue;
+        }
         const uint16_t d = ds4_core_tune_f16_bits(scale * (0.02f + 0.01f * (float)(at % 8u)));
         memcpy(base + at + info->scale_offset, &d, sizeof(d));
         if (info->scale_bytes > 2u)

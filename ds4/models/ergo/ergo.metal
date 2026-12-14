@@ -20,6 +20,10 @@ inline void ergo_unpack_eight(threadgroup float *dst, device const unsigned char
             uchar q = block[1 + base + j];
             dst[j * STRIDE] = d * ds4_metal_mxfp4_values[hi ? (q >> 4) : (q & 0xfu)];
         }
+    } else if (type == 8) {
+        float d = float(as_type<half>(*(device const unsigned short *)block));
+        for (unsigned j = 0; j < 8; j++)
+            dst[j * STRIDE] = d * (float)(char)block[2 + lane * 8 + j];
     } else {
         unsigned g = lane / 2, start = 16 + 32 * (g / 8) + 16 * (g % 2) + 8 * (lane % 2);
         unsigned shift = 2 * ((g / 2) % 4);
@@ -68,6 +72,11 @@ inline void ergo_dot1(device float *out, device const unsigned char *row,
                         y[16] * ds4_metal_mxfp4_values[q0 >> 4] +
                         y[17] * ds4_metal_mxfp4_values[q1 >> 4]);
         }
+    } else if (type == 8) {
+        for (unsigned base = 0; base < width; base += 32, row += 34) {
+            float d = float(as_type<half>(*(device const unsigned short *)row));
+            sum += d * (float)(char)row[2 + lane] * x[base + lane];
+        }
     } else {
         unsigned group = lane / 2, offset = (lane % 2) * 8;
         unsigned q = 16 + 32 * (group / 8) + 16 * (group % 2) + offset;
@@ -86,7 +95,7 @@ inline void ergo_dot1(device float *out, device const unsigned char *row,
         *out = value;
 }
 
-// layer: own: Ergo projections keep activations in F32 (ReLU2 exceeds FP16 max) and support BF16/IQ2_XXS/Q2_K/MXFP4 with slices
+// layer: own: Ergo projections keep activations in F32 (ReLU2 exceeds FP16 max) and support BF16/Q8_0/IQ2_XXS/Q2_K/MXFP4 with slices
 kernel void kernel_ergo_project(device float *out [[buffer(0)]],
                                 device const unsigned char *weight [[buffer(1)]],
                                 device const float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
@@ -221,10 +230,11 @@ inline void ergo_row(constant ds4_ergo_metal_args &p, device float *out, device 
         unsigned kh = h < p.heads ? 0 : (h - p.heads) % p.kv_heads;
         size_t src = (size_t)row * d;
         if (p.used) {
-            unsigned b = p.rows / heads;
-            if (value) src = ((size_t)b * (p.heads + p.kv_heads) + (size_t)token * p.kv_heads + kh) * d;
-            else if (key) src = ((size_t)b * p.heads + (size_t)token * p.kv_heads + kh) * d;
-            else src = ((size_t)token * p.heads + h) * d;
+            unsigned b = p.used > 1u ? p.used : (p.rows / heads);
+            unsigned srow = p.used > 1u ? p.expert : token;
+            if (value) src = ((size_t)b * (p.heads + p.kv_heads) + (size_t)srow * p.kv_heads + kh) * d;
+            else if (key) src = ((size_t)b * p.heads + (size_t)srow * p.kv_heads + kh) * d;
+            else src = ((size_t)srow * p.heads + h) * d;
         }
         unsigned kvs = p.kv_stride ? p.kv_stride : p.kv_heads;
         size_t cached = (((size_t)value * kvs + (p.kv0 + kh)) * p.cap + (pos % p.cap)) * d;
@@ -344,19 +354,20 @@ kernel void kernel_ergo_norm_wide(constant ds4_ergo_metal_args &p [[buffer(0)]],
     }
 
     bool bf_in = (p.op == ERGO_M_MIX || p.op == ERGO_M_ROUTE || p.used);
+    threadgroup float partials[8];
+    size_t scale4 = p.op == ERGO_M_ROUTE ? (size_t)route_expert * dim4 : 0;
+
     float sum = 0.0f;
     for (unsigned i = tid; i < dim4; i += 256u) {
         float4 a = x4[off4 + i];
         if (bf_in) a = ergo_bf4(a);
         sum += dot(a, a);
     }
-    threadgroup float partials[8];
     float sg = simd_sum(sum);
     if (!lane) partials[simd] = sg;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total = simd_sum(lane < 8u ? partials[lane] : 0.0f);
     float inv = rsqrt(total / (float)p.dim + p.eps);
-    size_t scale4 = p.op == ERGO_M_ROUTE ? (size_t)route_expert * dim4 : 0;
 
     if (p.op == ERGO_M_MIX) {
         for (unsigned i = tid; i < dim4; i += 256u) {
@@ -1469,7 +1480,7 @@ kernel void kernel_ergo_bf16_mm(device float *out [[buffer(0)]], device bfloat *
     acc.store(dest);
 }
 
-// layer: own: Ergo quantized expert matmul unpacks IQ2_XXS, Q2_K, and MXFP4 into F32 tiles with F32 activations for ReLU2 range safety
+// layer: own: Ergo quantized matmul unpacks Q8_0, IQ2_XXS, Q2_K, and MXFP4 into F32 tiles with F32 activations for ReLU2 range safety
 kernel void kernel_ergo_quant_mm(device float *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
                                  device float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
                                  uint2 group [[threadgroup_position_in_grid]],
@@ -1494,6 +1505,8 @@ kernel void kernel_ergo_quant_mm(device float *out [[buffer(0)]], device const u
             device const uchar *packed = weights + (size_t)(row + (int)r) * stride;
             if (p[0] == 39) {
                 ergo_unpack_eight<1>(tile + at * 8, packed + (col / 32) * 17, 39, lane & 3);
+            } else if (p[0] == 8) {
+                ergo_unpack_eight<1>(tile + at * 8, packed + (col / 32) * 34, 8, lane & 3);
             } else {
                 unsigned block_size = p[0] == 16 ? 66 : 84;
                 ergo_unpack_eight<1>(tile + at * 8, packed + (col / 256) * block_size, p[0], lane);
@@ -1508,6 +1521,202 @@ kernel void kernel_ergo_quant_mm(device float *out [[buffer(0)]], device const u
                        dextents<int32_t, 2>(M, live), array<int, 2>({1, out_stride}));
     acc.store(dest);
 }
+
+struct ergo_stage_q8_0_int8 {
+    float d;
+    char4 q[4];
+    void fetch(device const block_q8_0 *xb, short il) thread {
+        device const ushort *p = (device const ushort *)(xb->qs + 16 * il);
+        if (il == 0) d = (float)xb->d;
+        FOR_UNROLL (short i = 0; i < 4; i++) {
+            const ushort u0 = p[i * 2], u1 = p[i * 2 + 1];
+            q[i] = char4((int8_t)(u0 & 0xFF), (int8_t)(u0 >> 8),
+                         (int8_t)(u1 & 0xFF), (int8_t)(u1 >> 8));
+        }
+    }
+    void store(threadgroup bfloat4 *dst) const thread {
+        dst[0] = (bfloat4)q[0];
+        dst[1] = (bfloat4)q[1];
+        dst[2] = (bfloat4)q[2];
+        dst[3] = (bfloat4)q[3];
+    }
+};
+
+// layer: own: Ergo double-buffered NAX Q8_0 matmul with bfloat activations and exact per-block float scales for ReLU2 range safety
+template <bool SPLIT>
+kernel void kernel_ergo_q8_0_bf16_staged_t(
+        constant ds4_metal_args_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        constant int      & k_part,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    constexpr int BKP = BK + 8;
+    constexpr int SM = 16;
+    constexpr int NC = BK / 16;
+    constexpr int TILE = BN * BKP;
+    constexpr int DTILE = 2 * BN;
+    alignas(16) threadgroup bfloat Ws[2 * TILE];
+    alignas(16) threadgroup float Ds[2 * DTILE];
+
+    const int im = SPLIT ? 0 : (int)tgpig.z;
+    const int i12 = im % args.ne12;
+    const int i13 = im / args.ne12;
+    const int r1 = (int)tgpig.x * BM;
+    const int r0 = (int)tgpig.y * BN;
+    const int k0 = SPLIT ? (int)tgpig.z * k_part : 0;
+    const int k1 = SPLIT ? k0 + k_part : args.ne00;
+    const uint64_t offset0 = (uint64_t)(i12 / args.r2) * args.nb02 + (uint64_t)(i13 / args.r3) * args.nb03;
+    device const char *wrow = srcA + offset0 + args.nb01 * (uint64_t)r0;
+
+    const int lrow = (int)tiitg / NC;
+    const int lc16 = (int)tiitg % NC;
+    const short il = (short)(lc16 & 1);
+    const int blk_half = lc16 >> 1;
+    device const block_q8_0 *wl0 = (device const block_q8_0 *)(wrow + args.nb01 * (uint64_t)lrow);
+    device const block_q8_0 *wl1 = (device const block_q8_0 *)(wrow + args.nb01 * (uint64_t)(lrow + 32));
+    const int wd0 = lrow * BKP + lc16 * 16;
+    const int wd1 = (lrow + 32) * BKP + lc16 * 16;
+    ergo_stage_q8_0_int8 st0, st1;
+
+    const int ntok = args.ne1;
+    const int sm = SM * (int)sgitg;
+    const int rows = min(SM, ntok - r1 - sm);
+    const short2 fc = ds4_core_frag_coord(lane);
+    const int ldx = (int)(args.nb11 / sizeof(bfloat));
+    device const bfloat *xb = (device const bfloat *)(srcB + args.nb12 * (uint64_t)i12 + args.nb13 * (uint64_t)i13);
+    const int t0 = min(r1 + sm + fc.y, ntok - 1);
+    const int t1 = min(r1 + sm + fc.y + 8, ntok - 1);
+    device const bfloat *x0 = xb + (uint64_t)t0 * (uint64_t)ldx + fc.x;
+    device const bfloat *x1 = xb + (uint64_t)t1 * (uint64_t)ldx + fc.x;
+
+    vec<float, 8> acc[BN / 16];
+    FOR_UNROLL (short j = 0; j < BN / 16; j++) acc[j] = 0.0f;
+    vec<bfloat, 4> a_cur[NC][2];
+    vec<bfloat, 4> a_next[NC][2];
+
+    {
+        const int kb = (k0 >> 5) + blk_half;
+        st0.fetch(wl0 + kb, il);
+        st1.fetch(wl1 + kb, il);
+        st0.store((threadgroup bfloat4 *)(Ws + wd0));
+        st1.store((threadgroup bfloat4 *)(Ws + wd1));
+        if (il == 0) {
+            Ds[blk_half * BN + lrow] = st0.d;
+            Ds[blk_half * BN + lrow + 32] = st1.d;
+        }
+    }
+    if (rows > 0) {
+        FOR_UNROLL (short s = 0; s < NC; s++) {
+            a_cur[s][0] = *(device const vec<bfloat, 4> *)(x0 + k0 + s * 16);
+            a_cur[s][1] = *(device const vec<bfloat, 4> *)(x1 + k0 + s * 16);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = k0, it = 0; k < k1; k += BK, it++) {
+        const bool more = k + BK < k1;
+        if (more) {
+            const int kb = ((k + BK) >> 5) + blk_half;
+            st0.fetch(wl0 + kb, il);
+            st1.fetch(wl1 + kb, il);
+        }
+        if (rows > 0) {
+            const int kn = more ? k + BK : k;
+            FOR_UNROLL (short s = 0; s < NC; s++) {
+                a_next[s][0] = *(device const vec<bfloat, 4> *)(x0 + kn + s * 16);
+                a_next[s][1] = *(device const vec<bfloat, 4> *)(x1 + kn + s * 16);
+            }
+            threadgroup const bfloat *ws = Ws + (it & 1) * TILE + fc.y * BKP + fc.x;
+            threadgroup const float *ds_base = Ds + (it & 1) * DTILE;
+            FOR_UNROLL (short bi = 0; bi < 2; bi++) {
+                threadgroup const float *ds = ds_base + bi * BN;
+                vec<bfloat, 8> a0, a1;
+                FOR_UNROLL (short c = 0; c < 4; c++) {
+                    a0[c] = a_cur[bi * 2][0][c];
+                    a0[4 + c] = a_cur[bi * 2][1][c];
+                    a1[c] = a_cur[bi * 2 + 1][0][c];
+                    a1[4 + c] = a_cur[bi * 2 + 1][1][c];
+                }
+                FOR_UNROLL (short j = 0; j < BN / 16; j += 2) {
+                    vec<float, 8> blk0 = 0.0f, blk1 = 0.0f;
+                    FOR_UNROLL (short hs = 0; hs < 2; hs++) {
+                        const short s = bi * 2 + hs;
+                        threadgroup const bfloat *p0 = ws + (j * 16) * BKP + s * 16;
+                        threadgroup const bfloat *p1 = p0 + 16 * BKP;
+                        vec<bfloat, 8> b0, b1;
+                        FOR_UNROLL (short c = 0; c < 4; c++) {
+                            b0[c] = p0[c];
+                            b0[4 + c] = p0[8 * BKP + c];
+                            b1[c] = p1[c];
+                            b1[4 + c] = p1[8 * BKP + c];
+                        }
+                        ds4_core_frag_mma<bfloat>(blk0, blk1, hs == 0 ? a0 : a1, b0, b1);
+                    }
+                    const float4 sc0 = *(threadgroup const float4 *)(ds + j * 16 + fc.x);
+                    const float4 sc1 = *(threadgroup const float4 *)(ds + (j + 1) * 16 + fc.x);
+                    FOR_UNROLL (short c = 0; c < 4; c++) {
+                        acc[j][c] = fma(blk0[c], sc0[c], acc[j][c]);
+                        acc[j][4 + c] = fma(blk0[4 + c], sc0[c], acc[j][4 + c]);
+                        acc[j + 1][c] = fma(blk1[c], sc1[c], acc[j + 1][c]);
+                        acc[j + 1][4 + c] = fma(blk1[4 + c], sc1[c], acc[j + 1][4 + c]);
+                    }
+                }
+            }
+            FOR_UNROLL (short s = 0; s < NC; s++) {
+                a_cur[s][0] = a_next[s][0];
+                a_cur[s][1] = a_next[s][1];
+            }
+        }
+        if (more) {
+            const int nxt = (it + 1) & 1;
+            threadgroup bfloat *wn = Ws + nxt * TILE;
+            st0.store((threadgroup bfloat4 *)(wn + wd0));
+            st1.store((threadgroup bfloat4 *)(wn + wd1));
+            if (il == 0) {
+                const int db = nxt * DTILE + blk_half * BN;
+                Ds[db + lrow] = st0.d;
+                Ds[db + lrow + 32] = st1.d;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (rows <= 0) return;
+    const int M = args.ne0;
+    device float *dst_batch;
+    uint64_t ldd;
+    if (SPLIT) {
+        dst_batch = (device float *)dst + (uint64_t)tgpig.z * (uint64_t)ntok * (uint64_t)M;
+        ldd = (uint64_t)M;
+    } else {
+        dst_batch = args.dst_nb1
+            ? (device float *)dst + (uint64_t)im * args.dst_nb2
+            : (device float *)dst + (uint64_t)im * (uint64_t)ntok * (uint64_t)M;
+        ldd = args.dst_nb1 ? args.dst_nb1 : (uint64_t)M;
+    }
+    const bool row0 = fc.y < rows;
+    const bool row1 = fc.y + 8 < rows;
+    device float *d = dst_batch + (uint64_t)(r1 + sm + fc.y) * ldd + r0 + fc.x;
+    FOR_UNROLL (short j = 0; j < BN / 16; j++) {
+        FOR_UNROLL (short c = 0; c < 4; c++) {
+            if (row0) d[j * 16 + c] = acc[j][c];
+            if (row1) d[8 * ldd + j * 16 + c] = acc[j][4 + c];
+        }
+    }
+}
+
+typedef decltype(kernel_ergo_q8_0_bf16_staged_t<false>) ergo_q8_0_bf16_staged_fn_t;
+// layer: own: Ergo double-buffered NAX Q8_0 matmul with bfloat activations and exact per-block float scales for ReLU2 range safety
+template [[host_name("kernel_ergo_q8_0_bf16_staged")]] kernel ergo_q8_0_bf16_staged_fn_t kernel_ergo_q8_0_bf16_staged_t<false>;
+// layer: own: Ergo split-K NAX Q8_0 matmul with bfloat activations and exact per-block float scales for ReLU2 range safety
+template [[host_name("kernel_ergo_q8_0_bf16_staged_split")]] kernel ergo_q8_0_bf16_staged_fn_t kernel_ergo_q8_0_bf16_staged_t<true>;
 
 template <uint D>
 static inline void ergo_attn_decode_nax_part_body(
@@ -1889,3 +2098,1222 @@ kernel void kernel_ergo_attn_decode_nax_part_d128(
     ergo_attn_decode_nax_part_body<128u>(p, out, kv, qbuf, scratch, tg_q, tg_kv, group, n_groups, tid, simd, lane);
 }
 #endif
+
+struct ds4_ergo_attn_row_desc {
+    uint64_t kv_addr;
+    uint pos;
+    uint cap;
+    uint kv0;
+    uint kv_stride;
+};
+
+struct ds4_ergo_attn_batch_args {
+    uint n_rows;
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint window;
+    uint split_qkv;
+    float eps;
+    uint pad0;
+    ds4_ergo_attn_row_desc rows[16];
+};
+
+// layer: own: Multi-session Ergo Q/K norm, sliding RoPE, and BF16 KV cache store in one dispatch
+kernel void kernel_ergo_prep_batch(
+        constant ds4_ergo_attn_batch_args &args [[buffer(0)]],
+        device float *q_out [[buffer(1)]],
+        device const float *qkv_in [[buffer(2)]],
+        device const float *q_norm [[buffer(3)]],
+        device const float *k_norm [[buffer(4)]],
+        device const float *rope_in [[buffer(5)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint simd [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint r = group.y;
+    const uint total_heads = args.heads + 2u * args.kv_heads;
+    const uint h = group.x * 4u + simd;
+    if (r >= args.n_rows || h >= total_heads) return;
+    const ds4_ergo_attn_row_desc desc = args.rows[r];
+    const uint d = args.head_dim;
+    const bool key = h >= args.heads && h < args.heads + args.kv_heads;
+    const bool value = h >= args.heads + args.kv_heads;
+    const uint kh = h < args.heads ? 0u : (h - args.heads) % args.kv_heads;
+    size_t src;
+    if (args.split_qkv) {
+        if (value) src = ((size_t)args.n_rows * (args.heads + args.kv_heads) + (size_t)r * args.kv_heads + kh) * d;
+        else if (key) src = ((size_t)args.n_rows * args.heads + (size_t)r * args.kv_heads + kh) * d;
+        else src = ((size_t)r * args.heads + h) * d;
+    } else {
+        src = ((size_t)r * total_heads + h) * d;
+    }
+    const uint kvs = desc.kv_stride ? desc.kv_stride : args.kv_heads;
+    const size_t cached = (((size_t)value * kvs + (desc.kv0 + kh)) * desc.cap + (desc.pos % desc.cap)) * d;
+    device ushort *aux16 = reinterpret_cast<device ushort *>(desc.kv_addr);
+    if (value) {
+        for (uint i = lane; i < d; i += 32u)
+            aux16[cached + i] = ergo_f32_to_bf16(qkv_in[src + i]);
+        return;
+    }
+    float sum = 0.0f;
+    for (uint i = lane; i < d; i += 32u) {
+        float a = ergo_bf(qkv_in[src + i]);
+        sum += a * a;
+    }
+    const float inv = rsqrt(simd_sum(sum) / (float)d + args.eps);
+    device const float *scale = key ? k_norm : q_norm;
+    device float *qdest = q_out + ((size_t)r * args.heads + h) * d;
+    for (uint i = lane; i < d / 2u; i += 32u) {
+        float a = ergo_bf(ergo_bf(qkv_in[src + 2u * i]) * inv * scale[2u * i]);
+        float b = ergo_bf(ergo_bf(qkv_in[src + 2u * i + 1u]) * inv * scale[2u * i + 1u]);
+        float ra = a, rb = b;
+        if (args.window) {
+            device const float *cs = rope_in + (size_t)r * d + 2u * i;
+            float c = cs[0], s = cs[1];
+            ra = ergo_bf(a * c - b * s);
+            rb = ergo_bf(b * c + a * s);
+        }
+        if (key) {
+            aux16[cached + 2u * i] = (ushort)(as_type<uint>(ra) >> 16);
+            aux16[cached + 2u * i + 1u] = (ushort)(as_type<uint>(rb) >> 16);
+        } else {
+            qdest[2u * i] = ra;
+            qdest[2u * i + 1u] = rb;
+        }
+    }
+}
+
+template <uint D>
+static inline void ergo_attn_decode_batch_gqa_part_body(
+        constant ds4_ergo_attn_batch_args &args, device float *out,
+        device const float *qbuf, device float *scratch,
+        threadgroup bfloat *tg_k, threadgroup bfloat *tg_v,
+        uint3 group, uint3 n_groups, ushort tid, ushort sg, ushort lane) {
+    constexpr uint NSG = 8u;
+    constexpr uint TK = 16u;
+    constexpr uint NPT = D / 32u;
+    constexpr uint D4 = D / 4u;
+    constexpr uint ROWS_PER_STEP = 256u / D4;
+    typedef vec<float, NPT> fvec;
+    typedef vec<bfloat, NPT> bfvec;
+
+    const uint r = group.x;
+    if (r >= args.n_rows) return;
+    const ds4_ergo_attn_row_desc desc = args.rows[r];
+    const uint gqa = args.heads / args.kv_heads;
+    const uint kh = group.y % args.kv_heads;
+    const uint q_group = group.y / args.kv_heads;
+    const uint split = group.z;
+    const uint n_splits = n_groups.z;
+    const uint g_local = q_group * NSG + (uint)sg;
+    const bool active_q = g_local < gqa;
+    const uint h = kh * gqa + min(g_local, gqa - 1u);
+    const float scale_log2 = rsqrt((float)D) * M_LOG2E_F;
+    const uint row = r * args.heads + h;
+
+    fvec qv = fvec(0.0f);
+    if (active_q) {
+        device const fvec *qp = (device const fvec *)(qbuf + (size_t)row * D);
+        qv = qp[lane] * scale_log2;
+    }
+    fvec acc = fvec(0.0f);
+    float mt = -INFINITY;
+    float lt = 0.0f;
+
+    const uint pos = desc.pos;
+    const uint first = args.window != 0u && pos + 1u > args.window ? pos + 1u - args.window : 0u;
+    const uint kv_len = pos - first + 1u;
+    const uint raw_chunk = (kv_len + n_splits - 1u) / n_splits;
+    const uint chunk = n_splits > 1u ? ((raw_chunk + TK - 1u) / TK) * TK : kv_len;
+    const uint s_lo = first + split * chunk;
+    const uint s_hi = min(pos + 1u, s_lo + chunk);
+
+    const uint kvs = desc.kv_stride ? desc.kv_stride : args.kv_heads;
+    const size_t kbase = (size_t)(desc.kv0 + kh) * desc.cap * D;
+    const size_t span = (size_t)kvs * desc.cap * D;
+    device const ushort *kv = reinterpret_cast<device const ushort *>(desc.kv_addr);
+    device const bfloat4 *k4 = (device const bfloat4 *)(kv + kbase);
+    device const bfloat4 *v4 = (device const bfloat4 *)(kv + span + kbase);
+
+    threadgroup bfloat4 *tgk4 = (threadgroup bfloat4 *)tg_k;
+    threadgroup bfloat4 *tgv4 = (threadgroup bfloat4 *)tg_v;
+
+    const uint load_row0 = (uint)tid / D4;
+    const uint load_col4 = (uint)tid % D4;
+    uint cur_slot = s_lo < s_hi ? s_lo % desc.cap : 0u;
+
+    for (uint t0 = s_lo; t0 < s_hi; t0 += TK) {
+        const uint tk = min(TK, s_hi - t0);
+#pragma unroll
+        for (uint rs = 0u; rs < TK; rs += ROWS_PER_STEP) {
+            const uint k_in = rs + load_row0;
+            if (k_in < tk) {
+                uint slot = cur_slot + k_in;
+                if (slot >= desc.cap) slot = desc.cap >= TK ? slot - desc.cap : slot % desc.cap;
+                const size_t src4 = (size_t)slot * D4 + load_col4;
+                const uint dst4 = k_in * D4 + load_col4;
+                tgk4[dst4] = k4[src4];
+                tgv4[dst4] = v4[src4];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_q) {
+            for (uint sub = 0u; sub < tk; sub += 8u) {
+                const uint st = min(8u, tk - sub);
+                float sc[8];
+                float tile_max = -INFINITY;
+                if (st == 8u) {
+#pragma unroll
+                    for (uint k = 0u; k < 8u; k++) {
+                        threadgroup const bfvec *kp = (threadgroup const bfvec *)(tg_k + (sub + k) * D);
+                        const float s = simd_sum(dot(qv, fvec(kp[lane])));
+                        sc[k] = s;
+                        tile_max = max(tile_max, s);
+                    }
+                } else {
+#pragma unroll
+                    for (uint k = 0u; k < 8u; k++) {
+                        if (k < st) {
+                            threadgroup const bfvec *kp = (threadgroup const bfvec *)(tg_k + (sub + k) * D);
+                            const float s = simd_sum(dot(qv, fvec(kp[lane])));
+                            sc[k] = s;
+                            tile_max = max(tile_max, s);
+                        } else {
+                            sc[k] = -INFINITY;
+                        }
+                    }
+                }
+                if (tile_max > -INFINITY) {
+                    const float m_new = max(mt, tile_max);
+                    const float corr = lt > 0.0f ? exp2(mt - m_new) : 0.0f;
+                    acc *= corr;
+                    lt *= corr;
+                    mt = m_new;
+                    if (st == 8u) {
+#pragma unroll
+                        for (uint k = 0u; k < 8u; k++) {
+                            const float w = exp2(sc[k] - m_new);
+                            lt += w;
+                            threadgroup const bfvec *vp = (threadgroup const bfvec *)(tg_v + (sub + k) * D);
+                            acc = fma(fvec(w), fvec(vp[lane]), acc);
+                        }
+                    } else {
+#pragma unroll
+                        for (uint k = 0u; k < 8u; k++) {
+                            if (k < st) {
+                                const float w = exp2(sc[k] - m_new);
+                                lt += w;
+                                threadgroup const bfvec *vp = (threadgroup const bfvec *)(tg_v + (sub + k) * D);
+                                acc = fma(fvec(w), fvec(vp[lane]), acc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur_slot += TK;
+        if (cur_slot >= desc.cap) cur_slot = desc.cap >= TK ? cur_slot - desc.cap : cur_slot % desc.cap;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active_q) {
+        const uint stride = D + 2u;
+        if (n_splits == 1u) {
+            const float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
+            const fvec res = acc * inv;
+            if (D == 128u) {
+                *(device float4 *)(out + (size_t)row * D + (uint)lane * 4u) = ergo_bf4(float4(res[0], res[1], res[2], res[3]));
+            } else {
+                *(device float2 *)(out + (size_t)row * D + (uint)lane * 2u) = float2(ergo_bf(res[0]), ergo_bf(res[1]));
+            }
+        } else {
+            device float *dst = scratch + ((size_t)row * n_splits + split) * stride;
+            if (lane == 0u) {
+                dst[0] = lt > 0.0f ? mt * M_LN2_F : -1.0e30f;
+                dst[1] = lt;
+            }
+#pragma unroll
+            for (uint i = 0u; i < NPT; i++) dst[2u + (uint)lane * NPT + i] = acc[i];
+        }
+    }
+}
+
+// layer: own: Multi-session GQA Split-K FlashDecoding for Ergo BF16-KV ring-buffer attention (D=64)
+kernel void kernel_ergo_attn_decode_batch_gqa_part_d64(
+        constant ds4_ergo_attn_batch_args &args [[buffer(0)]], device float *out [[buffer(1)]],
+        device const float *qbuf [[buffer(2)]], device float *scratch [[buffer(3)]],
+        uint3 group [[threadgroup_position_in_grid]], uint3 n_groups [[threadgroups_per_grid]],
+        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup bfloat tg_k[16u * 64u];
+    alignas(16) threadgroup bfloat tg_v[16u * 64u];
+    ergo_attn_decode_batch_gqa_part_body<64u>(args, out, qbuf, scratch, tg_k, tg_v, group, n_groups, tid, sg, lane);
+}
+
+// layer: own: Multi-session GQA Split-K FlashDecoding for Ergo BF16-KV ring-buffer attention (D=128)
+kernel void kernel_ergo_attn_decode_batch_gqa_part_d128(
+        constant ds4_ergo_attn_batch_args &args [[buffer(0)]], device float *out [[buffer(1)]],
+        device const float *qbuf [[buffer(2)]], device float *scratch [[buffer(3)]],
+        uint3 group [[threadgroup_position_in_grid]], uint3 n_groups [[threadgroups_per_grid]],
+        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup bfloat tg_k[16u * 128u];
+    alignas(16) threadgroup bfloat tg_v[16u * 128u];
+    ergo_attn_decode_batch_gqa_part_body<128u>(args, out, qbuf, scratch, tg_k, tg_v, group, n_groups, tid, sg, lane);
+}
+
+struct ds4_ergo_moe_tiles_args {
+    uint n_tokens;
+    uint n_slots;
+    uint n_total_expert;
+    uint own_first;
+    uint own_count;
+    uint up_row_groups;
+    uint down_row_groups;
+    uint pad0;
+};
+
+struct ds4_ergo_moe_mv_args {
+    uint in_dim;
+    uint out_rows;
+    uint row_bytes;
+    uint n_slots;
+    uint own_first;
+    uint pad0;
+    uint64_t expert_bytes;
+};
+
+// layer: own: GPU active-expert tile planner for Ergo batched ReLU2 MoE indirect dispatch
+kernel void kernel_ergo_moe_active_tiles(
+        constant ds4_ergo_moe_tiles_args &args [[buffer(0)]],
+        device const int32_t *selected [[buffer(1)]],
+        device uint *packed_pairs [[buffer(2)]],
+        device uint4 *tiles [[buffer(3)]],
+        device uint *indirect [[buffer(4)]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint tg_cnt[512];
+    threadgroup uint tg_off[512];
+    threadgroup uint sg_p_sum[8];
+    threadgroup uint sg_t_sum[8];
+    atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_cnt[tid + 256u], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_pairs = args.n_tokens * args.n_slots;
+    int32_t my_e = -1;
+    uint my_pos = 0u;
+    if ((uint)tid < n_pairs) {
+        const int32_t e = selected[tid];
+        if (e >= 0 && (uint)e >= args.own_first && (uint)e < args.own_first + args.own_count &&
+            (uint)e < args.n_total_expert) {
+            my_e = e;
+            my_pos = atomic_fetch_add_explicit(&tg_cnt[(uint)e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint e0 = 2u * (uint)tid;
+    const uint e1 = e0 + 1u;
+    const uint c0 = e0 < args.n_total_expert ? atomic_load_explicit(&tg_cnt[e0], memory_order_relaxed) : 0u;
+    const uint c1 = e1 < args.n_total_expert ? atomic_load_explicit(&tg_cnt[e1], memory_order_relaxed) : 0u;
+    const uint t0 = (c0 + 3u) >> 2;
+    const uint t1 = (c1 + 3u) >> 2;
+    const uint pc = c0 + c1;
+    const uint tc = t0 + t1;
+    const uint sg_p = simd_prefix_exclusive_sum(pc);
+    const uint sg_t = simd_prefix_exclusive_sum(tc);
+    if (tiisg == 31u) {
+        sg_p_sum[sgitg] = sg_p + pc;
+        sg_t_sum[sgitg] = sg_t + tc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0u) {
+        const uint vp = tiisg < 8u ? sg_p_sum[tiisg] : 0u;
+        const uint vt = tiisg < 8u ? sg_t_sum[tiisg] : 0u;
+        const uint sp = simd_prefix_exclusive_sum(vp);
+        const uint st = simd_prefix_exclusive_sum(vt);
+        if (tiisg < 8u) {
+            sg_p_sum[tiisg] = sp;
+            sg_t_sum[tiisg] = st;
+        }
+        if (tiisg == 7u) {
+            const uint total_tiles = st + vt;
+            indirect[0] = args.up_row_groups;
+            indirect[1] = total_tiles;
+            indirect[2] = 1u;
+            indirect[3] = args.down_row_groups;
+            indirect[4] = total_tiles;
+            indirect[5] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_p = sg_p_sum[sgitg] + sg_p;
+    const uint base_t = sg_t_sum[sgitg] + sg_t;
+    if (e0 < args.n_total_expert) tg_off[e0] = base_p;
+    if (e1 < args.n_total_expert) tg_off[e1] = base_p + c0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (my_e >= 0) packed_pairs[tg_off[(uint)my_e] + my_pos] = (uint)tid;
+    if (c0 > 0u) {
+        for (uint j = 0u, ti = 0u; j < c0; j += 4u, ti++)
+            tiles[base_t + ti] = uint4(e0, base_p + j, min(4u, c0 - j), 0u);
+    }
+    if (c1 > 0u) {
+        for (uint j = 0u, ti = 0u; j < c1; j += 4u, ti++)
+            tiles[base_t + t0 + ti] = uint4(e1, base_p + c0 + j, min(4u, c1 - j), 0u);
+    }
+}
+
+static inline float ergo_relu2_bf(float v) {
+    float a = fmax(ergo_bf(v), 0.0f);
+    return ergo_bf(a * a);
+}
+
+template <uint NJ>
+static inline void ergo_iq2xxs_block_acc(threadgroup const ulong *grid, threadgroup const uchar *ksigns,
+                                         device const uchar *blk, uint ib32, uint j_lane,
+                                         thread const float y[NJ][8], thread float acc[NJ]) {
+    const float d = (float)(*(device const half *)blk);
+    device const ushort *q2 = (device const ushort *)(blk + 2) + 4u * ib32;
+    const uint aux_g = (uint)q2[0] | ((uint)q2[1] << 16);
+    const uint aux_s = (uint)q2[2] | ((uint)q2[3] << 16);
+    const float dl = d * (0.5f + (float)(aux_s >> 28)) * 0.25f;
+    threadgroup const uchar *g = (threadgroup const uchar *)(grid + ((aux_g >> (8u * j_lane)) & 0xFFu));
+    const uint signs = ksigns[(aux_s >> (7u * j_lane)) & 127u];
+    float w[8];
+#pragma unroll
+    for (uint i = 0u; i < 8u; i++) w[i] = ((signs >> i) & 1u) ? -(float)g[i] : (float)g[i];
+#pragma unroll
+    for (uint k = 0u; k < NJ; k++) {
+        float part = 0.0f;
+#pragma unroll
+        for (uint i = 0u; i < 8u; i++) part += w[i] * y[k][i];
+        acc[k] += dl * part;
+    }
+}
+
+template <uint NR, uint NJ, bool IS_UP>
+static inline void ergo_moe_tiled_iq2xxs_pairs(
+        constant ds4_ergo_moe_mv_args &args,
+        threadgroup const ulong *grid, threadgroup const uchar *ksigns,
+        device const char *w_base, device const float *x, device float *out,
+        thread const uint *pairs, uint64_t ebase, uint r0, uint nb,
+        uint ib32, uint j_lane, ushort tiisg) {
+    device const float *xs[NJ];
+#pragma unroll
+    for (uint k = 0u; k < NJ; k++) {
+        const uint64_t src_row = IS_UP ? (uint64_t)(pairs[k] / args.n_slots) : (uint64_t)pairs[k];
+        xs[k] = x + src_row * args.in_dim;
+    }
+    float acc[NR][NJ];
+#pragma unroll
+    for (uint r = 0u; r < NR; r++) {
+#pragma unroll
+        for (uint k = 0u; k < NJ; k++) acc[r][k] = 0.0f;
+    }
+    for (uint ib = 0u; ib < nb; ib++) {
+        const uint yo = ib * 256u + ib32 * 32u + j_lane * 8u;
+        float y[NJ][8];
+#pragma unroll
+        for (uint k = 0u; k < NJ; k++) {
+            const float4 ya = *(device const float4 *)(xs[k] + yo);
+            const float4 yb = *(device const float4 *)(xs[k] + yo + 4u);
+            y[k][0] = ya.x; y[k][1] = ya.y; y[k][2] = ya.z; y[k][3] = ya.w;
+            y[k][4] = yb.x; y[k][5] = yb.y; y[k][6] = yb.z; y[k][7] = yb.w;
+        }
+#pragma unroll
+        for (uint r = 0u; r < NR; r++) {
+            if (r0 + r >= args.out_rows) break;
+            const uint64_t off = ebase + (uint64_t)(r0 + r) * args.row_bytes + (uint64_t)ib * 66u;
+            ergo_iq2xxs_block_acc<NJ>(grid, ksigns, (device const uchar *)(w_base + off), ib32, j_lane, y, acc[r]);
+        }
+    }
+#pragma unroll
+    for (uint r = 0u; r < NR; r++) {
+        if (r0 + r >= args.out_rows) break;
+#pragma unroll
+        for (uint k = 0u; k < NJ; k++) {
+            const float v = simd_sum(acc[r][k]);
+            if (tiisg == 0u) out[(uint64_t)pairs[k] * args.out_rows + r0 + r] = IS_UP ? ergo_relu2_bf(v) : v;
+        }
+    }
+}
+
+// layer: own: Ergo active-expert tiled IQ2_XXS MoE matvec with fused BF16 ReLU2
+template <uint NR, bool IS_UP>
+kernel void kernel_ergo_moe_tiled_iq2xxs(
+        constant ds4_ergo_moe_mv_args &args [[buffer(0)]],
+        device const char *w_base [[buffer(1)]],
+        device const uint *packed_pairs [[buffer(2)]],
+        device const uint4 *tiles [[buffer(3)]],
+        device const float *x [[buffer(4)]],
+        device float *out [[buffer(5)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup ulong grid[256];
+    threadgroup uchar ksigns[128];
+    for (uint i = tiitg; i < 256u; i += ntg.x) grid[i] = ds4_metal_iq2xxs_grid[i];
+    for (uint i = tiitg; i < 128u; i += ntg.x) ksigns[i] = ds4_metal_ksigns_iq2xs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * NR;
+    if (r0 >= args.out_rows) return;
+    const uint4 tile = tiles[tgpig.y];
+    const uint expert = tile.x, p_start = tile.y, count = tile.z;
+    const uint64_t ebase = (uint64_t)(expert - args.own_first) * args.expert_bytes;
+    const uint nb = args.in_dim / 256u, ib32 = tiisg / 4u, j_lane = tiisg % 4u;
+    uint pairs[4];
+    for (uint j = 0u; j < count; j++) pairs[j] = packed_pairs[p_start + j];
+    switch (count) {
+    case 1u: ergo_moe_tiled_iq2xxs_pairs<NR, 1, IS_UP>(args, grid, ksigns, w_base, x, out, pairs, ebase, r0, nb, ib32, j_lane, tiisg); break;
+    case 2u: ergo_moe_tiled_iq2xxs_pairs<NR, 2, IS_UP>(args, grid, ksigns, w_base, x, out, pairs, ebase, r0, nb, ib32, j_lane, tiisg); break;
+    case 3u: ergo_moe_tiled_iq2xxs_pairs<NR, 3, IS_UP>(args, grid, ksigns, w_base, x, out, pairs, ebase, r0, nb, ib32, j_lane, tiisg); break;
+    default: ergo_moe_tiled_iq2xxs_pairs<NR, 4, IS_UP>(args, grid, ksigns, w_base, x, out, pairs, ebase, r0, nb, ib32, j_lane, tiisg); break;
+    }
+}
+
+// layer: own: Ergo active-expert tiled IQ2_XXS MoE up projection with fused BF16 ReLU2
+template [[host_name("kernel_ergo_moe_tiled_up_iq2xxs")]]
+kernel void kernel_ergo_moe_tiled_iq2xxs<2, true>(constant ds4_ergo_moe_mv_args &,
+        device const char *, device const uint *, device const uint4 *,
+        device const float *, device float *, uint3, ushort3, ushort, ushort, ushort);
+// layer: own: Ergo active-expert tiled IQ2_XXS MoE down projection
+template [[host_name("kernel_ergo_moe_tiled_down_iq2xxs")]]
+kernel void kernel_ergo_moe_tiled_iq2xxs<2, false>(constant ds4_ergo_moe_mv_args &,
+        device const char *, device const uint *, device const uint4 *,
+        device const float *, device float *, uint3, ushort3, ushort, ushort, ushort);
+
+template <uint NR, uint NJ, bool IS_UP>
+static inline void ergo_moe_tiled_q2k_pairs(
+        constant ds4_ergo_moe_mv_args &args,
+        device const char *w_base, device const float *x, device float *out,
+        thread const uint *pairs, uint64_t ebase, uint row0, uint nb, ushort tiisg) {
+    device const float *xs[NJ];
+#pragma unroll
+    for (uint j = 0u; j < NJ; j++) {
+        const uint64_t src_row = IS_UP ? (uint64_t)(pairs[j] / args.n_slots) : (uint64_t)pairs[j];
+        xs[j] = x + src_row * args.in_dim;
+    }
+    const uint ix = tiisg / 8u, it = tiisg % 8u, iq = it / 4u, ir = it % 4u, is = (8u * ir) / 16u;
+    float sumf[NR][NJ];
+#pragma unroll
+    for (uint r = 0u; r < NR; r++) {
+#pragma unroll
+        for (uint j = 0u; j < NJ; j++) sumf[r][j] = 0.0f;
+    }
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        const uint y_off = ib * 256u + 128u * iq + 8u * ir;
+        ushort qv[NR][4];
+        uchar sv[NR][4];
+        float dall[NR], dmin[NR];
+#pragma unroll
+        for (uint r = 0u; r < NR; r++) {
+            const uint rr = min(row0 + r, args.out_rows - 1u);
+            device const uchar *blk = (device const uchar *)(w_base + ebase + (uint64_t)rr * args.row_bytes + (uint64_t)ib * 84u);
+            device const uchar *sc = blk + 8u * iq + is;
+            device const ushort *qsp = (device const ushort *)(blk + 16u) + 16u * iq + 4u * ir;
+            qv[r][0] = qsp[0]; qv[r][1] = qsp[1]; qv[r][2] = qsp[2]; qv[r][3] = qsp[3];
+            sv[r][0] = sc[0]; sv[r][1] = sc[2]; sv[r][2] = sc[4]; sv[r][3] = sc[6];
+            dall[r] = (float)(*(device const half *)(blk + 80u));
+            dmin[r] = (float)(*(device const half *)(blk + 82u)) * 1.f / 16.f;
+        }
+        for (uint j = 0u; j < NJ; j++) {
+            device const float *y4 = xs[j] + y_off;
+            float yl[32];
+            float4 sumy = {0.f, 0.f, 0.f, 0.f};
+            for (short i = 0; i < 8; ++i) {
+                yl[i + 0] = y4[i + 0]; sumy[0] += yl[i + 0];
+                yl[i + 8] = y4[i + 32]; sumy[1] += yl[i + 8];
+                yl[i + 16] = y4[i + 64]; sumy[2] += yl[i + 16];
+                yl[i + 24] = y4[i + 96]; sumy[3] += yl[i + 24];
+            }
+            for (short r = 0; r < (short)NR; r++) {
+                float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+                float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+                for (int i = 0; i < 8; i += 2) {
+                    acc1[0] += yl[i + 0] * (qv[r][i / 2] & 0x0003);
+                    acc2[0] += yl[i + 1] * (qv[r][i / 2] & 0x0300);
+                    acc1[1] += yl[i + 8] * (qv[r][i / 2] & 0x000c);
+                    acc2[1] += yl[i + 9] * (qv[r][i / 2] & 0x0c00);
+                    acc1[2] += yl[i + 16] * (qv[r][i / 2] & 0x0030);
+                    acc2[2] += yl[i + 17] * (qv[r][i / 2] & 0x3000);
+                    acc1[3] += yl[i + 24] * (qv[r][i / 2] & 0x00c0);
+                    acc2[3] += yl[i + 25] * (qv[r][i / 2] & 0xc000);
+                }
+                sumf[r][j] += dall[r] * ((acc1[0] + 1.f / 256.f * acc2[0]) * (sv[r][0] & 0xF) * 1.f / 1.f +
+                                         (acc1[1] + 1.f / 256.f * acc2[1]) * (sv[r][1] & 0xF) * 1.f / 4.f +
+                                         (acc1[2] + 1.f / 256.f * acc2[2]) * (sv[r][2] & 0xF) * 1.f / 16.f +
+                                         (acc1[3] + 1.f / 256.f * acc2[3]) * (sv[r][3] & 0xF) * 1.f / 64.f) -
+                              dmin[r] * (sumy[0] * (sv[r][0] & 0xF0) + sumy[1] * (sv[r][1] & 0xF0) +
+                                         sumy[2] * (sv[r][2] & 0xF0) + sumy[3] * (sv[r][3] & 0xF0));
+            }
+        }
+    }
+#pragma unroll
+    for (uint r = 0u; r < NR; r++) {
+        if (row0 + r >= args.out_rows) break;
+#pragma unroll
+        for (uint j = 0u; j < NJ; j++) {
+            const float v = simd_sum(sumf[r][j]);
+            if (tiisg == 0u) out[(uint64_t)pairs[j] * args.out_rows + row0 + r] = IS_UP ? ergo_relu2_bf(v) : v;
+        }
+    }
+}
+
+// layer: own: Ergo active-expert tiled Q2_K MoE matvec with fused BF16 ReLU2
+template <uint NR, bool IS_UP>
+kernel void kernel_ergo_moe_tiled_q2k(
+        constant ds4_ergo_moe_mv_args &args [[buffer(0)]],
+        device const char *w_base [[buffer(1)]],
+        device const uint *packed_pairs [[buffer(2)]],
+        device const uint4 *tiles [[buffer(3)]],
+        device const float *x [[buffer(4)]],
+        device float *out [[buffer(5)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * NR;
+    if (row0 >= args.out_rows) return;
+    const uint4 tile = tiles[tgpig.y];
+    const uint expert = tile.x, p_start = tile.y, count = tile.z;
+    const uint64_t ebase = (uint64_t)(expert - args.own_first) * args.expert_bytes;
+    const uint nb = args.in_dim / 256u;
+    uint pairs[4];
+    for (uint j = 0u; j < count; j++) pairs[j] = packed_pairs[p_start + j];
+    switch (count) {
+    case 1u: ergo_moe_tiled_q2k_pairs<NR, 1, IS_UP>(args, w_base, x, out, pairs, ebase, row0, nb, tiisg); break;
+    case 2u: ergo_moe_tiled_q2k_pairs<NR, 2, IS_UP>(args, w_base, x, out, pairs, ebase, row0, nb, tiisg); break;
+    case 3u: ergo_moe_tiled_q2k_pairs<NR, 3, IS_UP>(args, w_base, x, out, pairs, ebase, row0, nb, tiisg); break;
+    default: ergo_moe_tiled_q2k_pairs<NR, 4, IS_UP>(args, w_base, x, out, pairs, ebase, row0, nb, tiisg); break;
+    }
+}
+
+// layer: own: Ergo active-expert tiled Q2_K MoE up projection with fused BF16 ReLU2
+template [[host_name("kernel_ergo_moe_tiled_up_q2k")]]
+kernel void kernel_ergo_moe_tiled_q2k<2, true>(constant ds4_ergo_moe_mv_args &,
+        device const char *, device const uint *, device const uint4 *,
+        device const float *, device float *, uint3, ushort3, ushort, ushort);
+// layer: own: Ergo active-expert tiled Q2_K MoE down projection
+template [[host_name("kernel_ergo_moe_tiled_down_q2k")]]
+kernel void kernel_ergo_moe_tiled_q2k<2, false>(constant ds4_ergo_moe_mv_args &,
+        device const char *, device const uint *, device const uint4 *,
+        device const float *, device float *, uint3, ushort3, ushort, ushort);
+
+template <uint NR, uint NJ, bool IS_UP>
+static inline void ergo_moe_tiled_mxfp4_pairs(
+        constant ds4_ergo_moe_mv_args &args,
+        threadgroup const float *lut,
+        device const char *w_base, device const float *x, device float *out,
+        thread const uint *pairs, uint64_t ebase, uint row0, uint nb,
+        uint ix, uint it, ushort tiisg) {
+    device const float *xs[NJ];
+#pragma unroll
+    for (uint j = 0u; j < NJ; j++) {
+        const uint64_t src_row = IS_UP ? (uint64_t)(pairs[j] / args.n_slots) : (uint64_t)pairs[j];
+        xs[j] = x + src_row * args.in_dim + ix * 32u + it * 8u;
+    }
+    float sumf[NR][NJ];
+#pragma unroll
+    for (uint r = 0u; r < NR; r++) {
+#pragma unroll
+        for (uint j = 0u; j < NJ; j++) sumf[r][j] = 0.0f;
+    }
+    for (uint ib = ix; ib < nb; ib += 16u) {
+#pragma unroll
+        for (uint r = 0u; r < NR; r++) {
+            if (row0 + r >= args.out_rows) break;
+            device const uchar *blk = (device const uchar *)(w_base + ebase + (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 17u);
+            const float e = ds4_metal_e8m0_to_f32(blk[0]);
+            device const uchar *q = blk + 1u + 8u * it;
+            const float4 w0 = float4(lut[q[0] & 15u], lut[q[1] & 15u], lut[q[2] & 15u], lut[q[3] & 15u]) * e;
+            const float4 w1 = float4(lut[q[0] >> 4u], lut[q[1] >> 4u], lut[q[2] >> 4u], lut[q[3] >> 4u]) * e;
+            const float4 w2 = float4(lut[q[4] & 15u], lut[q[5] & 15u], lut[q[6] & 15u], lut[q[7] & 15u]) * e;
+            const float4 w3 = float4(lut[q[4] >> 4u], lut[q[5] >> 4u], lut[q[6] >> 4u], lut[q[7] >> 4u]) * e;
+#pragma unroll
+            for (uint j = 0u; j < NJ; j++) {
+                device const float4 *y4 = (device const float4 *)xs[j];
+                sumf[r][j] += dot(y4[0], w0) + dot(y4[4], w1) + dot(y4[1], w2) + dot(y4[5], w3);
+            }
+        }
+#pragma unroll
+        for (uint j = 0u; j < NJ; j++) xs[j] += 16u * 32u;
+    }
+#pragma unroll
+    for (uint r = 0u; r < NR; r++) {
+        if (row0 + r >= args.out_rows) break;
+#pragma unroll
+        for (uint j = 0u; j < NJ; j++) {
+            const float v = simd_sum(sumf[r][j]);
+            if (tiisg == 0u) out[(uint64_t)pairs[j] * args.out_rows + row0 + r] = IS_UP ? ergo_relu2_bf(v) : v;
+        }
+    }
+}
+
+// layer: own: Ergo active-expert tiled MXFP4 MoE matvec with fused BF16 ReLU2
+template <uint NR, bool IS_UP>
+kernel void kernel_ergo_moe_tiled_mxfp4(
+        constant ds4_ergo_moe_mv_args &args [[buffer(0)]],
+        device const char *w_base [[buffer(1)]],
+        device const uint *packed_pairs [[buffer(2)]],
+        device const uint4 *tiles [[buffer(3)]],
+        device const float *x [[buffer(4)]],
+        device float *out [[buffer(5)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float lut[16];
+    if (sgitg == 0u && tiisg < 16u) lut[tiisg] = ds4_metal_mxfp4_values[tiisg];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * NR;
+    if (row0 >= args.out_rows) return;
+    const uint4 tile = tiles[tgpig.y];
+    const uint expert = tile.x, p_start = tile.y, count = tile.z;
+    const uint64_t ebase = (uint64_t)(expert - args.own_first) * args.expert_bytes;
+    const uint ix = tiisg >> 1u, it = tiisg & 1u, nb = args.in_dim / 32u;
+    uint pairs[4];
+    for (uint j = 0u; j < count; j++) pairs[j] = packed_pairs[p_start + j];
+    switch (count) {
+    case 1u: ergo_moe_tiled_mxfp4_pairs<NR, 1, IS_UP>(args, lut, w_base, x, out, pairs, ebase, row0, nb, ix, it, tiisg); break;
+    case 2u: ergo_moe_tiled_mxfp4_pairs<NR, 2, IS_UP>(args, lut, w_base, x, out, pairs, ebase, row0, nb, ix, it, tiisg); break;
+    case 3u: ergo_moe_tiled_mxfp4_pairs<NR, 3, IS_UP>(args, lut, w_base, x, out, pairs, ebase, row0, nb, ix, it, tiisg); break;
+    default: ergo_moe_tiled_mxfp4_pairs<NR, 4, IS_UP>(args, lut, w_base, x, out, pairs, ebase, row0, nb, ix, it, tiisg); break;
+    }
+}
+
+// layer: own: Ergo active-expert tiled MXFP4 MoE up projection with fused BF16 ReLU2
+template [[host_name("kernel_ergo_moe_tiled_up_mxfp4")]]
+kernel void kernel_ergo_moe_tiled_mxfp4<4, true>(constant ds4_ergo_moe_mv_args &,
+        device const char *, device const uint *, device const uint4 *,
+        device const float *, device float *, uint3, ushort3, ushort, ushort);
+// layer: own: Ergo active-expert tiled MXFP4 MoE down projection
+template [[host_name("kernel_ergo_moe_tiled_down_mxfp4")]]
+kernel void kernel_ergo_moe_tiled_mxfp4<4, false>(constant ds4_ergo_moe_mv_args &,
+        device const char *, device const uint *, device const uint4 *,
+        device const float *, device float *, uint3, ushort3, ushort, ushort);
+
+struct ds4_ergo_bf16_mv_args {
+    uint full_in_dim;
+    uint k_off;
+    uint width;
+    uint rows;
+    uint out_stride;
+    uint out_col0;
+    uint pad0;
+    uint pad1;
+};
+
+struct ds4_ergo_bf16_qkv_args {
+    uint in_dim;
+    uint q_rows;
+    uint kv_rows;
+    uint pad0;
+};
+
+// layer: own: Ergo zero-barrier 2-row BF16 wide matvec with K-slice and output-column offset
+template <uint T>
+kernel void kernel_ergo_bf16_mv_wide(
+        constant ds4_ergo_bf16_mv_args &args [[buffer(0)]],
+        device const bfloat *weights [[buffer(1)]],
+        device const float *x [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint tgx [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgx * 4u + (uint)sg) * 2u;
+    if (row0 >= args.rows) return;
+    const uint width = args.width;
+    const uint full_in = args.full_in_dim;
+    const bool r1_ok = row0 + 1u < args.rows;
+    device const bfloat *w0 = weights + (ulong)row0 * full_in + args.k_off;
+    device const bfloat *w1 = r1_ok ? weights + (ulong)(row0 + 1u) * full_in + args.k_off : w0;
+    device const float *xp[T];
+#pragma unroll
+    for (uint t = 0u; t < T; t++) xp[t] = x + (ulong)t * width;
+    float acc0[T], acc1[T];
+#pragma unroll
+    for (uint t = 0u; t < T; t++) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+    if (r1_ok) {
+        for (uint k = (uint)lane * 8u; k < width; k += 256u) {
+            device const bfloat4 *wp0 = (device const bfloat4 *)(w0 + k);
+            device const bfloat4 *wp1 = (device const bfloat4 *)(w1 + k);
+            const float4 wa0 = float4(wp0[0]), wb0 = float4(wp0[1]);
+            const float4 wa1 = float4(wp1[0]), wb1 = float4(wp1[1]);
+#pragma unroll
+            for (uint t = 0u; t < T; t++) {
+                device const float4 *x4 = (device const float4 *)(xp[t] + k);
+                const float4 xa = x4[0], xb = x4[1];
+                acc0[t] += dot(wa0, xa) + dot(wb0, xb);
+                acc1[t] += dot(wa1, xa) + dot(wb1, xb);
+            }
+        }
+#pragma unroll
+        for (uint t = 0u; t < T; t++) {
+            const float s0 = simd_sum(acc0[t]);
+            const float s1 = simd_sum(acc1[t]);
+            if (lane == 0u) {
+                const ulong o = (ulong)t * args.out_stride + args.out_col0 + row0;
+                out[o] = s0;
+                out[o + 1u] = s1;
+            }
+        }
+    } else {
+        for (uint k = (uint)lane * 8u; k < width; k += 256u) {
+            device const bfloat4 *wp0 = (device const bfloat4 *)(w0 + k);
+            const float4 wa0 = float4(wp0[0]), wb0 = float4(wp0[1]);
+#pragma unroll
+            for (uint t = 0u; t < T; t++) {
+                device const float4 *x4 = (device const float4 *)(xp[t] + k);
+                acc0[t] += dot(wa0, x4[0]) + dot(wb0, x4[1]);
+            }
+        }
+#pragma unroll
+        for (uint t = 0u; t < T; t++) {
+            const float s0 = simd_sum(acc0[t]);
+            if (lane == 0u) out[(ulong)t * args.out_stride + args.out_col0 + row0] = s0;
+        }
+    }
+}
+
+#define ERGO_BF16_MV_WIDE_INSTANCE(T_) \
+template [[host_name("kernel_ergo_bf16_mv_wide_t" #T_)]] \
+kernel void kernel_ergo_bf16_mv_wide<T_>(constant ds4_ergo_bf16_mv_args &, \
+        device const bfloat *, device const float *, device float *, uint, ushort, ushort);
+// layer: own: Ergo zero-barrier 2-row BF16 wide matvec supporting K-slices for B=2..8
+ERGO_BF16_MV_WIDE_INSTANCE(2) ERGO_BF16_MV_WIDE_INSTANCE(3)
+ERGO_BF16_MV_WIDE_INSTANCE(4) ERGO_BF16_MV_WIDE_INSTANCE(5)
+ERGO_BF16_MV_WIDE_INSTANCE(6) ERGO_BF16_MV_WIDE_INSTANCE(7)
+ERGO_BF16_MV_WIDE_INSTANCE(8)
+#undef ERGO_BF16_MV_WIDE_INSTANCE
+
+// layer: own: Ergo 1-dispatch zero-barrier 3-span TP sharded BF16 QKV projection
+template <uint T>
+kernel void kernel_ergo_bf16_mv_qkv(
+        constant ds4_ergo_bf16_qkv_args &args [[buffer(0)]],
+        device const bfloat *w_q [[buffer(1)]],
+        device const bfloat *w_k [[buffer(2)]],
+        device const bfloat *w_v [[buffer(3)]],
+        device const float *x [[buffer(4)]],
+        device float *out [[buffer(5)]],
+        uint tgx [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint total_rows = args.q_rows + 2u * args.kv_rows;
+    const uint vrow0 = (tgx * 4u + (uint)sg) * 2u;
+    if (vrow0 >= total_rows) return;
+    const uint in_dim = args.in_dim;
+    const bool r1_ok = vrow0 + 1u < total_rows;
+    device const bfloat *wp[2] = { w_q, w_q };
+    ulong out_base[2] = { 0ul, 0ul };
+    uint out_stride[2] = { 0u, 0u };
+    uint out_col[2] = { 0u, 0u };
+#pragma unroll
+    for (uint rr = 0u; rr < 2u; rr++) {
+        const uint vr = vrow0 + rr;
+        if (vr < args.q_rows) {
+            wp[rr] = w_q + (ulong)vr * in_dim;
+            out_base[rr] = 0ul;
+            out_stride[rr] = args.q_rows;
+            out_col[rr] = vr;
+        } else if (vr < args.q_rows + args.kv_rows) {
+            const uint lr = vr - args.q_rows;
+            wp[rr] = w_k + (ulong)lr * in_dim;
+            out_base[rr] = (ulong)T * args.q_rows;
+            out_stride[rr] = args.kv_rows;
+            out_col[rr] = lr;
+        } else if (vr < total_rows) {
+            const uint lr = vr - args.q_rows - args.kv_rows;
+            wp[rr] = w_v + (ulong)lr * in_dim;
+            out_base[rr] = (ulong)T * (args.q_rows + args.kv_rows);
+            out_stride[rr] = args.kv_rows;
+            out_col[rr] = lr;
+        }
+    }
+    device const bfloat *w0 = wp[0];
+    device const bfloat *w1 = r1_ok ? wp[1] : w0;
+    device const float *xp[T];
+#pragma unroll
+    for (uint t = 0u; t < T; t++) xp[t] = x + (ulong)t * in_dim;
+    float acc0[T], acc1[T];
+#pragma unroll
+    for (uint t = 0u; t < T; t++) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+    if (r1_ok) {
+        for (uint k = (uint)lane * 8u; k < in_dim; k += 256u) {
+            device const bfloat4 *wp0 = (device const bfloat4 *)(w0 + k);
+            device const bfloat4 *wp1 = (device const bfloat4 *)(w1 + k);
+            const float4 wa0 = float4(wp0[0]), wb0 = float4(wp0[1]);
+            const float4 wa1 = float4(wp1[0]), wb1 = float4(wp1[1]);
+#pragma unroll
+            for (uint t = 0u; t < T; t++) {
+                device const float4 *x4 = (device const float4 *)(xp[t] + k);
+                const float4 xa = x4[0], xb = x4[1];
+                acc0[t] += dot(wa0, xa) + dot(wb0, xb);
+                acc1[t] += dot(wa1, xa) + dot(wb1, xb);
+            }
+        }
+#pragma unroll
+        for (uint t = 0u; t < T; t++) {
+            const float s0 = simd_sum(acc0[t]);
+            const float s1 = simd_sum(acc1[t]);
+            if (lane == 0u) {
+                out[out_base[0] + (ulong)t * out_stride[0] + out_col[0]] = s0;
+                out[out_base[1] + (ulong)t * out_stride[1] + out_col[1]] = s1;
+            }
+        }
+    } else {
+        for (uint k = (uint)lane * 8u; k < in_dim; k += 256u) {
+            device const bfloat4 *wp0 = (device const bfloat4 *)(w0 + k);
+            const float4 wa0 = float4(wp0[0]), wb0 = float4(wp0[1]);
+#pragma unroll
+            for (uint t = 0u; t < T; t++) {
+                device const float4 *x4 = (device const float4 *)(xp[t] + k);
+                acc0[t] += dot(wa0, x4[0]) + dot(wb0, x4[1]);
+            }
+        }
+#pragma unroll
+        for (uint t = 0u; t < T; t++) {
+            const float s0 = simd_sum(acc0[t]);
+            if (lane == 0u) out[out_base[0] + (ulong)t * out_stride[0] + out_col[0]] = s0;
+        }
+    }
+}
+
+#define ERGO_BF16_MV_QKV_INSTANCE(T_) \
+template [[host_name("kernel_ergo_bf16_mv_qkv_t" #T_)]] \
+kernel void kernel_ergo_bf16_mv_qkv<T_>(constant ds4_ergo_bf16_qkv_args &, \
+        device const bfloat *, device const bfloat *, device const bfloat *, \
+        device const float *, device float *, uint, ushort, ushort);
+// layer: own: Ergo single-dispatch zero-barrier TP-sliced BF16 QKV projection for B=1..8
+ERGO_BF16_MV_QKV_INSTANCE(1) ERGO_BF16_MV_QKV_INSTANCE(2)
+ERGO_BF16_MV_QKV_INSTANCE(3) ERGO_BF16_MV_QKV_INSTANCE(4)
+ERGO_BF16_MV_QKV_INSTANCE(5) ERGO_BF16_MV_QKV_INSTANCE(6)
+ERGO_BF16_MV_QKV_INSTANCE(7) ERGO_BF16_MV_QKV_INSTANCE(8)
+#undef ERGO_BF16_MV_QKV_INSTANCE
+
+// layer: own: Ergo zero-barrier 1-row BF16 wide matvec with K-slice and output-column offset for B=9..16
+template <uint T>
+kernel void kernel_ergo_bf16_mv_wide1(
+        constant ds4_ergo_bf16_mv_args &args [[buffer(0)]],
+        device const bfloat *weights [[buffer(1)]],
+        device const float *x [[buffer(2)]],
+        device float *out [[buffer(3)]],
+        uint tgx [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgx * 4u + (uint)sg;
+    if (row >= args.rows) return;
+    const uint width = args.width;
+    device const bfloat *w0 = weights + (ulong)row * args.full_in_dim + args.k_off;
+    float acc[T];
+#pragma unroll
+    for (uint t = 0u; t < T; t++) acc[t] = 0.0f;
+
+    for (uint k = (uint)lane * 8u; k < width; k += 256u) {
+        device const bfloat4 *wp = (device const bfloat4 *)(w0 + k);
+        const float4 wa = float4(wp[0]), wb = float4(wp[1]);
+        device const float *xt = x + k;
+#pragma unroll
+        for (uint t = 0u; t < T; t++) {
+            device const float4 *x4 = (device const float4 *)xt;
+            acc[t] += dot(wa, x4[0]) + dot(wb, x4[1]);
+            xt += width;
+        }
+    }
+#pragma unroll
+    for (uint t = 0u; t < T; t++) {
+        const float s = simd_sum(acc[t]);
+        if (lane == 0u) out[(ulong)t * args.out_stride + args.out_col0 + row] = s;
+    }
+}
+
+#define ERGO_BF16_MV_WIDE1_INSTANCE(T_) \
+template [[host_name("kernel_ergo_bf16_mv_wide1_t" #T_)]] \
+kernel void kernel_ergo_bf16_mv_wide1<T_>(constant ds4_ergo_bf16_mv_args &, \
+        device const bfloat *, device const float *, device float *, uint, ushort, ushort);
+// layer: own: Ergo zero-barrier 1-row BF16 wide matvec supporting K-slices for B=9..16
+ERGO_BF16_MV_WIDE1_INSTANCE(9) ERGO_BF16_MV_WIDE1_INSTANCE(10)
+ERGO_BF16_MV_WIDE1_INSTANCE(11) ERGO_BF16_MV_WIDE1_INSTANCE(12)
+ERGO_BF16_MV_WIDE1_INSTANCE(13) ERGO_BF16_MV_WIDE1_INSTANCE(14)
+ERGO_BF16_MV_WIDE1_INSTANCE(15) ERGO_BF16_MV_WIDE1_INSTANCE(16)
+#undef ERGO_BF16_MV_WIDE1_INSTANCE
+
+// layer: own: Ergo 1-dispatch zero-barrier 1-row 3-span TP sharded BF16 QKV projection for B=9..16
+template <uint T>
+kernel void kernel_ergo_bf16_mv_qkv1(
+        constant ds4_ergo_bf16_qkv_args &args [[buffer(0)]],
+        device const bfloat *w_q [[buffer(1)]],
+        device const bfloat *w_k [[buffer(2)]],
+        device const bfloat *w_v [[buffer(3)]],
+        device const float *x [[buffer(4)]],
+        device float *out [[buffer(5)]],
+        uint tgx [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint total_rows = args.q_rows + 2u * args.kv_rows;
+    const uint vr = tgx * 4u + (uint)sg;
+    if (vr >= total_rows) return;
+    const uint in_dim = args.in_dim;
+    device const bfloat *w0;
+    ulong out_base;
+    uint out_stride;
+    uint out_col;
+    if (vr < args.q_rows) {
+        w0 = w_q + (ulong)vr * in_dim;
+        out_base = 0ul;
+        out_stride = args.q_rows;
+        out_col = vr;
+    } else if (vr < args.q_rows + args.kv_rows) {
+        const uint lr = vr - args.q_rows;
+        w0 = w_k + (ulong)lr * in_dim;
+        out_base = (ulong)T * args.q_rows;
+        out_stride = args.kv_rows;
+        out_col = lr;
+    } else {
+        const uint lr = vr - args.q_rows - args.kv_rows;
+        w0 = w_v + (ulong)lr * in_dim;
+        out_base = (ulong)T * (args.q_rows + args.kv_rows);
+        out_stride = args.kv_rows;
+        out_col = lr;
+    }
+    float acc[T];
+#pragma unroll
+    for (uint t = 0u; t < T; t++) acc[t] = 0.0f;
+
+    for (uint k = (uint)lane * 8u; k < in_dim; k += 256u) {
+        device const bfloat4 *wp = (device const bfloat4 *)(w0 + k);
+        const float4 wa = float4(wp[0]), wb = float4(wp[1]);
+        device const float *xt = x + k;
+#pragma unroll
+        for (uint t = 0u; t < T; t++) {
+            device const float4 *x4 = (device const float4 *)xt;
+            acc[t] += dot(wa, x4[0]) + dot(wb, x4[1]);
+            xt += in_dim;
+        }
+    }
+#pragma unroll
+    for (uint t = 0u; t < T; t++) {
+        const float s = simd_sum(acc[t]);
+        if (lane == 0u) out[out_base + (ulong)t * out_stride + out_col] = s;
+    }
+}
+
+#define ERGO_BF16_MV_QKV1_INSTANCE(T_) \
+template [[host_name("kernel_ergo_bf16_mv_qkv1_t" #T_)]] \
+kernel void kernel_ergo_bf16_mv_qkv1<T_>(constant ds4_ergo_bf16_qkv_args &, \
+        device const bfloat *, device const bfloat *, device const bfloat *, \
+        device const float *, device float *, uint, ushort, ushort);
+// layer: own: Ergo single-dispatch zero-barrier TP-sliced BF16 QKV projection for B=9..16
+ERGO_BF16_MV_QKV1_INSTANCE(9) ERGO_BF16_MV_QKV1_INSTANCE(10)
+ERGO_BF16_MV_QKV1_INSTANCE(11) ERGO_BF16_MV_QKV1_INSTANCE(12)
+ERGO_BF16_MV_QKV1_INSTANCE(13) ERGO_BF16_MV_QKV1_INSTANCE(14)
+ERGO_BF16_MV_QKV1_INSTANCE(15) ERGO_BF16_MV_QKV1_INSTANCE(16)
+#undef ERGO_BF16_MV_QKV1_INSTANCE
+
+// layer: own: Ergo Metal 3 simdgroup_float8x8 Q8_0 matmul with bfloat activations and exact Q8_0 float scales for ReLU2 range safety
+template <uint BM, bool SPLIT>
+kernel void kernel_ergo_q8_0_bf16_m3_t(
+        constant ds4_metal_args_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        constant int      & k_part,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    constexpr uint BKP = 36u;
+    constexpr uint SM = 32u;
+    constexpr uint SN = BM == 64u ? 32u : 16u;
+    constexpr uint MT = SM / 8u;
+    constexpr uint NT_SG = SN / 8u;
+    alignas(16) threadgroup float Ws[BN * BKP];
+    alignas(16) threadgroup float Xs[BM * BKP];
+
+    const int im = SPLIT ? 0 : (int)tgpig.z;
+    const int i12 = im % args.ne12;
+    const int i13 = im / args.ne12;
+    const uint r1 = tgpig.x * BM;
+    const uint r0 = tgpig.y * BN;
+    const uint ntok = (uint)args.ne1;
+    if (r1 >= ntok) return;
+    const uint n_tile = min(BM, ntok - r1);
+    const uint k0 = SPLIT ? tgpig.z * (uint)k_part : 0u;
+    const uint k1 = SPLIT ? k0 + (uint)k_part : (uint)args.ne00;
+    const uint64_t offset0 = (uint64_t)(i12 / args.r2) * args.nb02 + (uint64_t)(i13 / args.r3) * args.nb03;
+    device const char *wrow = srcA + offset0 + args.nb01 * (uint64_t)r0;
+    const uint ldx = (uint)(args.nb11 / sizeof(bfloat));
+    device const bfloat *xb = (device const bfloat *)(srcB + args.nb12 * (uint64_t)i12 + args.nb13 * (uint64_t)i13);
+
+    const uint wrow_i = (uint)tiitg >> 1u;
+    const uint whalf = (uint)tiitg & 1u;
+    device const block_q8_0 *wr = (device const block_q8_0 *)(wrow + args.nb01 * (uint64_t)wrow_i);
+
+    const uint xlrow = (uint)tiitg >> 2u;
+    const uint xc8 = ((uint)tiitg & 3u) * 8u;
+    const bool x0_valid = r1 + xlrow < ntok;
+    const bool x1_valid = BM == 64u && (r1 + xlrow + 32u < ntok);
+    device const bfloat *xr0 = xb + (uint64_t)min(r1 + xlrow, ntok - 1u) * ldx;
+    device const bfloat *xr1 = xb + (uint64_t)min(r1 + xlrow + 32u, ntok - 1u) * ldx;
+
+    const uint tm = BM == 64u ? ((uint)sgitg >> 1u) * 32u : 0u;
+    const uint tn = BM == 64u ? ((uint)sgitg & 1u) * 32u : (uint)sgitg * 16u;
+    const uint sg_rows = n_tile > tm ? min(SM, n_tile - tm) : 0u;
+    const uint m_tiles = (sg_rows + 7u) >> 3u;
+
+    simdgroup_float8x8 acc[MT][NT_SG];
+    FOR_UNROLL (uint m = 0; m < MT; m++) {
+        FOR_UNROLL (uint n = 0; n < NT_SG; n++) {
+            acc[m][n] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    float wd = 0.0f;
+    ushort wq[8];
+    {
+        device const block_q8_0 *blk = wr + (k0 >> 5u);
+        wd = (float)blk->d;
+        device const ushort *qp = (device const ushort *)(blk->qs + 16u * whalf);
+        FOR_UNROLL (uint i = 0; i < 8u; i++) wq[i] = qp[i];
+    }
+    bfloat4 x0a = x0_valid ? *(device const bfloat4 *)(xr0 + k0 + xc8) : bfloat4(0);
+    bfloat4 x0b = x0_valid ? *(device const bfloat4 *)(xr0 + k0 + xc8 + 4u) : bfloat4(0);
+    bfloat4 x1a = bfloat4(0), x1b = bfloat4(0);
+    if constexpr (BM == 64u) {
+        if (x1_valid) {
+            x1a = *(device const bfloat4 *)(xr1 + k0 + xc8);
+            x1b = *(device const bfloat4 *)(xr1 + k0 + xc8 + 4u);
+        }
+    }
+    {
+        threadgroup float4 *wdst = (threadgroup float4 *)(Ws + wrow_i * BKP + whalf * 16u);
+        FOR_UNROLL (uint i = 0; i < 4u; i++) {
+            const ushort a = wq[i * 2u], b = wq[i * 2u + 1u];
+            wdst[i] = float4((float)(int8_t)(a & 0xFFu) * wd,
+                             (float)(int8_t)(a >> 8u) * wd,
+                             (float)(int8_t)(b & 0xFFu) * wd,
+                             (float)(int8_t)(b >> 8u) * wd);
+        }
+    }
+    *(threadgroup float4 *)(Xs + xlrow * BKP + xc8) = float4(x0a);
+    *(threadgroup float4 *)(Xs + xlrow * BKP + xc8 + 4u) = float4(x0b);
+    if constexpr (BM == 64u) {
+        *(threadgroup float4 *)(Xs + (xlrow + 32u) * BKP + xc8) = float4(x1a);
+        *(threadgroup float4 *)(Xs + (xlrow + 32u) * BKP + xc8 + 4u) = float4(x1b);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = k0; k < k1; k += BK) {
+        const bool more = k + BK < k1;
+        if (more) {
+            const uint kn = k + BK;
+            device const block_q8_0 *blk = wr + (kn >> 5u);
+            wd = (float)blk->d;
+            device const ushort *qp = (device const ushort *)(blk->qs + 16u * whalf);
+            FOR_UNROLL (uint i = 0; i < 8u; i++) wq[i] = qp[i];
+            x0a = x0_valid ? *(device const bfloat4 *)(xr0 + kn + xc8) : bfloat4(0);
+            x0b = x0_valid ? *(device const bfloat4 *)(xr0 + kn + xc8 + 4u) : bfloat4(0);
+            if constexpr (BM == 64u) {
+                x1a = x1_valid ? *(device const bfloat4 *)(xr1 + kn + xc8) : bfloat4(0);
+                x1b = x1_valid ? *(device const bfloat4 *)(xr1 + kn + xc8 + 4u) : bfloat4(0);
+            }
+        }
+        if (m_tiles > 0u) {
+            FOR_UNROLL (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 mb[NT_SG];
+                FOR_UNROLL (uint n = 0; n < NT_SG; n++) {
+                    simdgroup_load(mb[n], Ws + (tn + n * 8u) * BKP + kk, BKP, ulong2(0, 0), true);
+                }
+                FOR_UNROLL (uint m = 0; m < MT; m++) {
+                    if (m < m_tiles) {
+                        simdgroup_float8x8 ma;
+                        simdgroup_load(ma, Xs + (tm + m * 8u) * BKP + kk, BKP, ulong2(0, 0), false);
+                        FOR_UNROLL (uint n = 0; n < NT_SG; n++) {
+                            simdgroup_multiply_accumulate(acc[m][n], ma, mb[n], acc[m][n]);
+                        }
+                    }
+                }
+            }
+        }
+        if (more) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup float4 *wdst = (threadgroup float4 *)(Ws + wrow_i * BKP + whalf * 16u);
+            FOR_UNROLL (uint i = 0; i < 4u; i++) {
+                const ushort a = wq[i * 2u], b = wq[i * 2u + 1u];
+                wdst[i] = float4((float)(int8_t)(a & 0xFFu) * wd,
+                                 (float)(int8_t)(a >> 8u) * wd,
+                                 (float)(int8_t)(b & 0xFFu) * wd,
+                                 (float)(int8_t)(b >> 8u) * wd);
+            }
+            *(threadgroup float4 *)(Xs + xlrow * BKP + xc8) = float4(x0a);
+            *(threadgroup float4 *)(Xs + xlrow * BKP + xc8 + 4u) = float4(x0b);
+            if constexpr (BM == 64u) {
+                *(threadgroup float4 *)(Xs + (xlrow + 32u) * BKP + xc8) = float4(x1a);
+                *(threadgroup float4 *)(Xs + (xlrow + 32u) * BKP + xc8 + 4u) = float4(x1b);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint M = (uint)args.ne0;
+    device float *dst_batch;
+    uint64_t ldd;
+    if (SPLIT) {
+        dst_batch = (device float *)dst + (uint64_t)tgpig.z * (uint64_t)ntok * M;
+        ldd = (uint64_t)M;
+    } else {
+        dst_batch = args.dst_nb1
+            ? (device float *)dst + (uint64_t)im * args.dst_nb2
+            : (device float *)dst + (uint64_t)im * ntok * M;
+        ldd = args.dst_nb1 ? args.dst_nb1 : (uint64_t)M;
+    }
+
+    if (r1 + BM <= ntok) {
+        FOR_UNROLL (uint m = 0; m < MT; m++) {
+            FOR_UNROLL (uint n = 0; n < NT_SG; n++) {
+                simdgroup_store(acc[m][n],
+                                dst_batch + (uint64_t)(r1 + tm + m * 8u) * ldd + r0 + tn + n * 8u,
+                                ldd, ulong2(0, 0), false);
+            }
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float *Cs = Xs + (uint)sgitg * (8u * SN);
+        FOR_UNROLL (uint m = 0; m < MT; m++) {
+            if (m < m_tiles) {
+                const uint row_m = r1 + tm + m * 8u;
+                FOR_UNROLL (uint n = 0; n < NT_SG; n++) {
+                    simdgroup_store(acc[m][n], Cs + n * 8u, SN, ulong2(0, 0), false);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const uint live = min(8u, ntok - row_m);
+                for (uint idx = lane; idx < live * SN; idx += 32u) {
+                    const uint rr = idx / SN, cc = idx % SN;
+                    dst_batch[(uint64_t)(row_m + rr) * ldd + r0 + tn + cc] = Cs[rr * SN + cc];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_ergo_q8_0_bf16_m3_t<32u, false>) ergo_q8_0_bf16_m3_fn_t;
+// layer: own: Ergo Metal 3 simdgroup_float8x8 Q8_0 matmul (BM=32) with bfloat activations for ReLU2 range safety
+template [[host_name("kernel_ergo_q8_0_bf16_m3_bm32")]] kernel ergo_q8_0_bf16_m3_fn_t kernel_ergo_q8_0_bf16_m3_t<32u, false>;
+// layer: own: Ergo Metal 3 split-K simdgroup_float8x8 Q8_0 matmul (BM=32) with bfloat activations for ReLU2 range safety
+template [[host_name("kernel_ergo_q8_0_bf16_m3_split_bm32")]] kernel ergo_q8_0_bf16_m3_fn_t kernel_ergo_q8_0_bf16_m3_t<32u, true>;
+// layer: own: Ergo Metal 3 simdgroup_float8x8 Q8_0 matmul (BM=64) with bfloat activations for ReLU2 range safety
+template [[host_name("kernel_ergo_q8_0_bf16_m3_bm64")]] kernel ergo_q8_0_bf16_m3_fn_t kernel_ergo_q8_0_bf16_m3_t<64u, false>;
+// layer: own: Ergo Metal 3 split-K simdgroup_float8x8 Q8_0 matmul (BM=64) with bfloat activations for ReLU2 range safety
+template [[host_name("kernel_ergo_q8_0_bf16_m3_split_bm64")]] kernel ergo_q8_0_bf16_m3_fn_t kernel_ergo_q8_0_bf16_m3_t<64u, true>;

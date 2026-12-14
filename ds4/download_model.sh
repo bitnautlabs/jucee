@@ -56,6 +56,10 @@ MUSE_SPARK_IQ2XXS_REMOTE_BASE="UD-IQ2_XXS/Muse-Spark-Open-816B-A42B-UD-IQ2_XXS"
 MUSE_SPARK_IQ2XXS_LOCAL_BASE="Muse-Spark-Open-816B-A42B-UD-IQ2_XXS"
 MUSE_SPARK_IQ2XXS_FILE="$MUSE_SPARK_IQ2XXS_LOCAL_BASE.gguf"
 MUSE_SPARK_IQ2XXS_SHARDS=6
+MUSE_SPARK_MXFP4_REMOTE_BASE="MXFP4/Muse-Spark-Open-816B-A42B-MXFP4"
+MUSE_SPARK_MXFP4_LOCAL_BASE="Muse-Spark-Open-816B-A42B-MXFP4"
+MUSE_SPARK_MXFP4_FILE="$MUSE_SPARK_MXFP4_LOCAL_BASE.gguf"
+MUSE_SPARK_MXFP4_SHARDS=10
 MUSE_SPARK_Q8_REPO="ggml-org/Muse-Spark-Open-816B-A42B-GGUF"
 MUSE_SPARK_Q8_BASE="Muse-Spark-Open-816B-A42B-Q8_0"
 MUSE_SPARK_Q8_SHARDS=10
@@ -80,7 +84,12 @@ HY4_VISION_FILE="mmproj-Hy4-flash-bf16.gguf"
 HY4_DFLY2_REPO="jucee/Hy4-flash-DFly2"
 HY4_DFLY2_FILE="Hy4-flash-DFly2-Q8_0.gguf"
 ERGO_REPO="jucee/Amazon-Ergo-GGUF"
-ERGO_Q2_FILE="Ergo-IQ2_XXS-Q2_K.gguf"
+ERGO_Q2_BASE="Ergo-IQ2_XXS-Q2_K-DenseQ8"
+ERGO_Q2_FILE="$ERGO_Q2_BASE.gguf"
+ERGO_Q2_SHARDS=8
+ERGO_FRESH_BASE="Ergo-IQ2_XXS-MXFP4-DenseQ8"
+ERGO_FRESH_FILE="$ERGO_FRESH_BASE.gguf"
+ERGO_FRESH_SHARDS=10
 ERGO_MXFP4_BASE="Ergo-MXFP4"
 ERGO_MXFP4_FILE="$ERGO_MXFP4_BASE.gguf"
 ERGO_MXFP4_SHARDS=15
@@ -124,10 +133,12 @@ Usage:
   ./download_model.sh hy4-vision [--token TOKEN]
   ./download_model.sh hy4-dfly2 [--token TOKEN]
   ./download_model.sh muse-spark-iq2xxs [--token TOKEN]
+  ./download_model.sh muse-spark-mxfp4 [--token TOKEN]
   ./download_model.sh muse-spark-q8-split [--token TOKEN]
   ./download_model.sh muse-spark-vision [--token TOKEN]
   ./download_model.sh muse-spark-dflash2 [--token TOKEN]
   ./download_model.sh ergo-q2 [--token TOKEN]
+  ./download_model.sh ergo-iq2-mxfp4 [--token TOKEN]
   ./download_model.sh ergo-mxfp4 [--token TOKEN]
   ./download_model.sh ergo-dspark [--token TOKEN]
 
@@ -234,6 +245,14 @@ Targets:
        resident with room for its caches, runs on 128 GB with SSD streaming,
        or runs across two Macs as a pipeline or tensor world.
 
+  muse-spark-mxfp4
+       Muse Spark Open 816B-A42B, MXFP4 routed experts (layers 1 to 60) with
+       Q8_0 edge layers (0, 61) and Q8_0 dense projections. Ten shards, about
+       429.29 GiB on disk, joined into one GGUF here; allow another 45 GiB of
+       free disk space while joining. Fits a 512 GB Mac resident, runs across
+       Macs with tensor parallelism or as a pipeline, or on 128 GB+ Macs with
+       SSD streaming.
+
   muse-spark-q8-split
        Muse Spark Open 816B-A42B, ggml-org's Q8_0 as published, about 814 GiB
        on disk: ten shards kept as a split in their own folder, with Unsloth's
@@ -253,10 +272,20 @@ Targets:
        does not update ./ds4flash.gguf.
 
   ergo-q2 (alias: ergo)
-       Amazon Ergo with IQ2_XXS up and Q2_K down routed experts, about 342.83 GiB
-       on disk. Token embeddings (8 GiB) stay on disk. Keep the file on a local
-       SSD and run with --ssd-streaming, across Macs with tensor parallelism or
-       as a pipeline, or resident on a 512 GB Mac.
+       Amazon Ergo with IQ2_XXS up and Q2_K down routed experts and Q8_0 dense
+       projections, about 326.54 GiB joined on disk. Eight shards, joined into
+       one GGUF here; allow another 43 GiB of free disk space while joining.
+       Token embeddings (8 GiB) stay on disk. Keep the file on a local SSD and
+       run with --ssd-streaming, across 384 GB+ of Macs with tensor parallelism
+       or as a pipeline, or resident on a 512 GB Mac.
+
+  ergo-iq2-mxfp4
+       Amazon Ergo with IQ2_XXS up and lossless native MXFP4 down routed experts
+       and Q8_0 dense projections, about 428.92 GiB joined on disk. Ten shards,
+       joined into one GGUF here; allow another 45 GiB of free disk space while
+       joining. Token embeddings (8 GiB) stay on disk. Runs resident on a 512 GB
+       Mac, across 512 GB+ of Macs with tensor parallelism or as a pipeline, or
+       on 128 GB+ Macs with SSD streaming.
 
   ergo-mxfp4
        Amazon Ergo native MXFP4 routed experts losslessly repacked from
@@ -691,6 +720,12 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         FLATTEN_DOWNLOADS=1
         ;;
+    muse-spark-mxfp4)
+        REPO=$MUSE_SPARK_REPO
+        MODEL_FILE=$MUSE_SPARK_MXFP4_FILE
+        FORCE_HF_DOWNLOAD=1
+        FLATTEN_DOWNLOADS=1
+        ;;
     muse-spark-vision)
         REPO=$MUSE_SPARK_REPO
         MODEL_FILE=$MUSE_SPARK_VISION_REMOTE_FILE
@@ -718,6 +753,11 @@ case "$MODEL" in
     ergo-q2|ergo)
         REPO=$ERGO_REPO
         MODEL_FILE=$ERGO_Q2_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
+    ergo-iq2-mxfp4)
+        REPO=$ERGO_REPO
+        MODEL_FILE=$ERGO_FRESH_FILE
         FORCE_HF_DOWNLOAD=1
         ;;
     ergo-mxfp4)
@@ -1007,6 +1047,14 @@ check_target() {
             check_joined "$DS41_MXFP4_BASE" "$DS41_MXFP4_SHARDS" "$DS41_MXFP4_FILE"
             return 0
             ;;
+        ergo-q2|ergo)
+            check_joined "$ERGO_Q2_BASE" "$ERGO_Q2_SHARDS" "$ERGO_Q2_FILE"
+            return 0
+            ;;
+        ergo-iq2-mxfp4)
+            check_joined "$ERGO_FRESH_BASE" "$ERGO_FRESH_SHARDS" "$ERGO_FRESH_FILE"
+            return 0
+            ;;
         ergo-mxfp4)
             check_joined "$ERGO_MXFP4_BASE" "$ERGO_MXFP4_SHARDS" "$ERGO_MXFP4_FILE"
             return 0
@@ -1021,6 +1069,10 @@ check_target() {
             ;;
         muse-spark-iq2xxs)
             check_joined "$MUSE_SPARK_IQ2XXS_REMOTE_BASE" "$MUSE_SPARK_IQ2XXS_SHARDS" "$MUSE_SPARK_IQ2XXS_FILE"
+            return 0
+            ;;
+        muse-spark-mxfp4)
+            check_joined "$MUSE_SPARK_MXFP4_REMOTE_BASE" "$MUSE_SPARK_MXFP4_SHARDS" "$MUSE_SPARK_MXFP4_FILE"
             return 0
             ;;
         muse-spark-q8-split)
@@ -1179,6 +1231,46 @@ artifact_identity() {
             expected_bytes=26914281664
             expected_sha=d3de32896c0bafff1dd438389b5d488216d971cd31ebb811aa6d640857e7b42c
             ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00001-of-00010.gguf")
+            expected_bytes=36548427776
+            expected_sha=9b769e3385510240d3bbae46d2c21dba2c1acfeb8738cb1f5f70d4531168e903
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00002-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=4050fb0d89fe6dbc7eae6963c5f487a8136ce17f1d334baf0b7b63e18f0fd123
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00003-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=611c0ceac1b2a4a9dedd9cdcaa42c808ad743d5473ed68ba1c5ff1d0be161327
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00004-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=ada12dec47a5c9feb8189f31a296767c3b5d5a25f2687f7ed8faca54b915986b
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00005-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=b0cb0deb96e29a7ab7f0a7d3f94ddd1ddc6af96047ddc2332eadd91b793fc31c
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00006-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=c6ae83e4d53600653d256fd796b1f460371cd5dde467a471b296facb2ca31aa0
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00007-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=904a1ecaef52681810df4bc0b4b122240d2b04e449b360c7e80185b01dfa7f93
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00008-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=fc5958103f255414f2b7df53d18099650fc3c2980cfc8213e68ba594834baa4f
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00009-of-00010.gguf")
+            expected_bytes=47915745280
+            expected_sha=2bc5a01542b98140913d63c322b84e280cd70784117eb462279bae95d70e8aa2
+            ;;
+        "$MUSE_SPARK_MXFP4_REMOTE_BASE-00010-of-00010.gguf")
+            expected_bytes=41070641152
+            expected_sha=4717aa67f4c0fcf03a82a6bcdf5e5446397605031c1db403c0305cf42de94799
+            ;;
         "$MUSE_SPARK_Q8_BASE-00001-of-00010.gguf")
             expected_bytes=13075817
             expected_sha=f5d73f5091cfc885efcf98c976a4e5b611ac401a47620f71b57624ff51d9c9f0
@@ -1223,9 +1315,77 @@ artifact_identity() {
             expected_bytes=795674144
             expected_sha=b0cfec2311a7455f7411a328894eedc78b72d2595bbaadfae430e7850d72376e
             ;;
-        "$ERGO_Q2_FILE")
-            expected_bytes=368112467968
-            expected_sha=5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72
+        "$ERGO_Q2_BASE-00001-of-00008.gguf")
+            expected_bytes=43599167488
+            expected_sha=65bfb1a870b91304408230b3c69502251eac3b10a2f240e5179b009401f2a8d7
+            ;;
+        "$ERGO_Q2_BASE-00002-of-00008.gguf")
+            expected_bytes=45298499584
+            expected_sha=f10bd417df6cf932c7241ab5b25879ef94add351da48f0fb549bdbe372e230f8
+            ;;
+        "$ERGO_Q2_BASE-00003-of-00008.gguf")
+            expected_bytes=45298499584
+            expected_sha=b160078d3c83419caf54996d80c53a987ac69f5ee1b4d5235caa9d4f9a29f6f4
+            ;;
+        "$ERGO_Q2_BASE-00004-of-00008.gguf")
+            expected_bytes=45298499584
+            expected_sha=6b278517256cb1145260cb82fb02998f6c860f902eb0ed66e3ee40ce3472240b
+            ;;
+        "$ERGO_Q2_BASE-00005-of-00008.gguf")
+            expected_bytes=45298499584
+            expected_sha=639f338f9fb4eb6c88a01a98226e02b38e2ab315eb21888fc81bda8c637e8a90
+            ;;
+        "$ERGO_Q2_BASE-00006-of-00008.gguf")
+            expected_bytes=45298499584
+            expected_sha=07dba7595038695990068ddc554af447e32d17935471e395b6e1d50b36f82729
+            ;;
+        "$ERGO_Q2_BASE-00007-of-00008.gguf")
+            expected_bytes=45298499584
+            expected_sha=594995ece827061ae4a9b87dcb6d47f2ae00ddddd3972dee5893af79d3786ca2
+            ;;
+        "$ERGO_Q2_BASE-00008-of-00008.gguf")
+            expected_bytes=35232169984
+            expected_sha=0b12c9daa871792e5151da3bdae95b1ffd2d871675ba3a9c266db50088ff527b
+            ;;
+        "$ERGO_FRESH_BASE-00001-of-00010.gguf")
+            expected_bytes=33532837888
+            expected_sha=fa626b3c90f87307c21149fc74e69662521d5b2596566b6937bad13cce3a35bc
+            ;;
+        "$ERGO_FRESH_BASE-00002-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=252163410e428f8d15434141f0d939cba052a2b678b7500e3eb0fb33b1e9f30c
+            ;;
+        "$ERGO_FRESH_BASE-00003-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=1a6ad4d35e9f85ea63e4dd0a0c38abaac0e779ea6b31b1e073564af3e686a46b
+            ;;
+        "$ERGO_FRESH_BASE-00004-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=ba5317873832625867e1b9fe3c9939ec8b126f48ced149a20eab2c9012873adb
+            ;;
+        "$ERGO_FRESH_BASE-00005-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=8db69f3d59fc39dbeac662ebde7edda45c77cb0fa10fa2d1b6231e015d52375f
+            ;;
+        "$ERGO_FRESH_BASE-00006-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=d3adadc6ac6556c3405b9caf23c1094b12cc314d026de8de01349f43fa303844
+            ;;
+        "$ERGO_FRESH_BASE-00007-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=cae6c2c6a362cfbe4e19db74fa6301b612afa214a240804caa1d0c955186e36f
+            ;;
+        "$ERGO_FRESH_BASE-00008-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=2159c3d1739adb77fe52abf0edffb0c6bd5e0029379f8862d7ede52077881561
+            ;;
+        "$ERGO_FRESH_BASE-00009-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=e0c7d60728799031ad088bcdc5c400ee326d526bb8ed239ef47101cb5341ff98
+            ;;
+        "$ERGO_FRESH_BASE-00010-of-00010.gguf")
+            expected_bytes=47445983232
+            expected_sha=f1e007ef34202662e907cc0796e0f479c9bfc28f4a05705543e07b056453339c
             ;;
         "$ERGO_MXFP4_BASE-00001-of-00015.gguf")
             expected_bytes=25941704704
@@ -1742,11 +1902,18 @@ download_muse_spark_q8_split() {
 
 if [ "$MODEL" = "ds41f-mxfp4" ]; then
     download_joined_split "$DS41_MXFP4_BASE" "$DS41_MXFP4_BASE" "$DS41_MXFP4_SHARDS" "$DS41_MXFP4_FILE"
+elif [ "$MODEL" = "ergo-q2" ] || [ "$MODEL" = "ergo" ]; then
+    download_joined_split "$ERGO_Q2_BASE" "$ERGO_Q2_BASE" "$ERGO_Q2_SHARDS" "$ERGO_Q2_FILE"
+elif [ "$MODEL" = "ergo-iq2-mxfp4" ]; then
+    download_joined_split "$ERGO_FRESH_BASE" "$ERGO_FRESH_BASE" "$ERGO_FRESH_SHARDS" "$ERGO_FRESH_FILE"
 elif [ "$MODEL" = "ergo-mxfp4" ]; then
     download_joined_split "$ERGO_MXFP4_BASE" "$ERGO_MXFP4_BASE" "$ERGO_MXFP4_SHARDS" "$ERGO_MXFP4_FILE"
 elif [ "$MODEL" = "muse-spark-iq2xxs" ]; then
     download_joined_split "$MUSE_SPARK_IQ2XXS_REMOTE_BASE" "$MUSE_SPARK_IQ2XXS_LOCAL_BASE" \
         "$MUSE_SPARK_IQ2XXS_SHARDS" "$MUSE_SPARK_IQ2XXS_FILE" muse_spark_validate_gguf.py
+elif [ "$MODEL" = "muse-spark-mxfp4" ]; then
+    download_joined_split "$MUSE_SPARK_MXFP4_REMOTE_BASE" "$MUSE_SPARK_MXFP4_LOCAL_BASE" \
+        "$MUSE_SPARK_MXFP4_SHARDS" "$MUSE_SPARK_MXFP4_FILE" muse_spark_validate_gguf.py
 elif [ "$MODEL" = "hy4-flash-q4km" ]; then
     download_joined_split "$HY4_Q4KM_REMOTE_BASE" "$HY4_Q4KM_LOCAL_BASE" \
         "$HY4_Q4KM_SHARDS" "$HY4_Q4KM_FILE"
@@ -1804,7 +1971,7 @@ if [ "$MODEL" = qwen38-q2 ] || [ "$MODEL" = qwen38-iq2 ]; then
     echo "Add --mtp to enable speculation."
 elif [ "$MODEL" = qwen38-q4k ]; then
     echo "Run ./ds4. Add --mtp to enable speculation."
-elif [ "$MODEL_FILE" = "$ERGO_Q2_FILE" ] || [ "$MODEL_FILE" = "$ERGO_MXFP4_FILE" ]; then
+elif [ "$MODEL_FILE" = "$ERGO_Q2_FILE" ] || [ "$MODEL_FILE" = "$ERGO_FRESH_FILE" ] || [ "$MODEL_FILE" = "$ERGO_MXFP4_FILE" ]; then
     echo "Run ./ds4 --ssd-streaming --ctx 8192"
 fi
 if [ "$MODEL" = qwen38-vision ]; then

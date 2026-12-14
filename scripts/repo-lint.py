@@ -16,11 +16,13 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUPERVISOR_CONTROL_ONLY = frozenset({
     "supervisor/access.c",
     "supervisor/bench.c",
+    "supervisor/catalog_meta.c",
     "supervisor/console.c",
     "supervisor/metrics.c",
     "supervisor/pages.c",
     "supervisor/restore.c",
     "supervisor/setup.c",
+    "supervisor/share.c",
     "supervisor/update.c",
 })
 ALLOWED_CPP = frozenset({
@@ -396,7 +398,7 @@ def check_launcher_and_notices(errors):
 
 
 def parse_package_metadata():
-    text = read_text("supervisor/settings.c")
+    text = read_text("supervisor/catalog_meta.c")
     m = re.search(r"static\s+const\s+package_meta\s+package_metadata\[\]\s*=\s*\{(.*?)\n\};", text, re.S)
     if not m:
         return None
@@ -527,7 +529,7 @@ def check_downloader_and_catalogs(errors):
 
     packages = parse_package_metadata()
     if packages is None:
-        errors.append("supervisor/settings.c: could not parse package_metadata[] table")
+        errors.append("supervisor/catalog_meta.c: could not parse package_metadata[] table")
     else:
         vision_fams = ds4_vision_families()
         for pid, (vision_id, _support_id) in sorted(packages.items()):
@@ -535,15 +537,15 @@ def check_downloader_and_catalogs(errors):
                 continue
             if vision_id not in all_dl_ids:
                 errors.append(
-                    f"supervisor/settings.c: package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh"
+                    f"supervisor/catalog_meta.c: package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh"
                 )
             elif pid in offered_id_set and vision_id not in offered_id_set:
                 errors.append(
-                    f"supervisor/settings.c: shipped package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh --list-tsv"
+                    f"supervisor/catalog_meta.c: shipped package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh --list-tsv"
                 )
         for tid in runnable_ids:
             if tid not in packages:
-                errors.append(f"supervisor/settings.c: shipped runnable target `{tid}` missing from package_metadata[]")
+                errors.append(f"supervisor/catalog_meta.c: shipped runnable target `{tid}` missing from package_metadata[]")
                 continue
             fam = next((f for pfx, f in CATALOG_PREFIX_TO_FAMILY if tid.startswith(pfx)), None)
             if fam is None:
@@ -551,7 +553,7 @@ def check_downloader_and_catalogs(errors):
             vision_id, _ = packages[tid]
             if fam in vision_fams and not vision_id:
                 errors.append(
-                    f"supervisor/settings.c: shipped package `{tid}` (family `{fam}` implements vision in ds4/models/{fam}/) has empty vision download ID"
+                    f"supervisor/catalog_meta.c: shipped package `{tid}` (family `{fam}` implements vision in ds4/models/{fam}/) has empty vision download ID"
                 )
 
     for doc in ("SUPPORT_MATRIX.md", "ds4/docs/MODELS.md"):
@@ -569,6 +571,12 @@ def check_downloader_and_catalogs(errors):
             rel = sh_file[len("recipes/"):]
             if rel not in recipes_doc and os.path.basename(rel) not in recipes_doc:
                 errors.append(f"recipes/README.md: missing recipe script `{rel}`")
+
+    bh_mod = load_module("generate_block_hashes_lint", "ds4/gguf-tools/generate_block_hashes.py")
+    errors.extend(bh_mod.verify_manifest(
+        os.path.join(REPO, "ds4/block_hashes.json"),
+        os.path.join(REPO, "ds4/download_model.sh"),
+    ))
 
 
 def check_sources_ledger(errors):

@@ -419,9 +419,21 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
     g_pull.rate_at = now_sec();
     g_pull.rate_have = *have;
     pthread_mutex_unlock(&g_pull.mu);
+    int idle_ticks = 0;
     for (;;) {
         if (cancel && *cancel) { fclose(out); close(fd); return -4; }
         if (sidecar && g_pull.reroute) { fclose(out); close(fd); return -10; }
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        const int pr = poll(&pfd, 1, 100);
+        if (pr == 0) {
+            if (++idle_ticks >= 300) break;
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        idle_ticks = 0;
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
         if (n <= 0) break;
         if (fwrite(chunk, 1, (size_t)n, out) != (size_t)n) {

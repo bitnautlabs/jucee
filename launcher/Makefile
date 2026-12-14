@@ -11,6 +11,7 @@ NOTARY_PROFILE ?=
 SIGN_KEYCHAIN ?=
 HARDENED ?=
 RELEASE_REPO ?=
+RELEASE_BASE ?=
 APP_VERSION ?=
 MACOS_MIN ?= 15.0
 NATIVE_CPU_FLAG ?= -mcpu=apple-m1
@@ -37,6 +38,7 @@ DS4_CONSOLE ?= $(abspath $(CURDIR)/../console)
 DS4_CLIENT_EXT ?= $(abspath $(CURDIR)/../clients/jucee-models.ts)
 DS4_SUPERVISOR ?= $(abspath $(CURDIR)/../supervisor)
 DS4_DOWNLOADER ?= $(DS4_ENGINE)/download_model.sh
+DS4_BLOCK_HASHES ?= $(dir $(DS4_DOWNLOADER))block_hashes.json
 OMP_VERSION := v19.0.1
 OMP_URL := https://github.com/can1357/oh-my-pi/releases/download/$(OMP_VERSION)/omp-darwin-arm64
 OMP_LICENSE_URL := https://github.com/can1357/oh-my-pi/releases/download/$(OMP_VERSION)/LICENSE
@@ -185,6 +187,7 @@ app: omp build
 		[ -f "$(DS4_CONSOLE)/$$f" ] || { echo "Console is missing $$f (looked in $(DS4_CONSOLE))"; exit 1; }; \
 	done
 	@[ -f "$(DS4_DOWNLOADER)" ] || { echo "No downloader at $(DS4_DOWNLOADER) — set DS4_DOWNLOADER=/path/to/download_model.sh"; exit 1; }
+	@[ -f "$(DS4_BLOCK_HASHES)" ] || { echo "No block hashes manifest at $(DS4_BLOCK_HASHES)"; exit 1; }
 	@[ -x "$(DS4_SERVER)" ] || { echo "No built ds4-server at $(DS4_SERVER) — run make -C $(DS4_ENGINE) ds4-server (or make ds4-server from the repo root) and re-run"; exit 1; }
 	@[ -x "$(DS4_CLI)" ] || { echo "No built ds4 at $(DS4_CLI) — run make -C $(DS4_ENGINE) ds4 and re-run"; exit 1; }
 	@[ -x "$(DS4_JOINER)" ] || { echo "No built ds4-gguf-join at $(DS4_JOINER): run make -C $(DS4_ENGINE) ds4-gguf-join and re-run"; exit 1; }
@@ -224,11 +227,13 @@ app: omp build
 	 COMMIT="$$ENG$$DIRTY$$SUFFIX"; \
 	 VER='$(subst ','\'',$(strip $(value APP_VERSION)))'; [ -n "$$VER" ] || VER="$$COMMIT"; \
 	 REPO='$(subst ','\'',$(strip $(value RELEASE_REPO)))'; \
+	 BASE='$(subst ','\'',$(strip $(value RELEASE_BASE)))'; \
 	 EPOCH=$$(date +%s); \
 	 /usr/bin/plutil -replace CFBundleShortVersionString -string "$$VER" $(APP_NAME)/Contents/Info.plist; \
 	 /usr/bin/plutil -replace CFBundleVersion -string "$$EPOCH" $(APP_NAME)/Contents/Info.plist; \
 	 /usr/bin/plutil -replace JuceeBuildCommit -string "$$COMMIT" $(APP_NAME)/Contents/Info.plist; \
 	 [ -z "$$REPO" ] || /usr/bin/plutil -replace JuceeReleaseRepo -string "$$REPO" $(APP_NAME)/Contents/Info.plist; \
+	 [ -z "$$BASE" ] || /usr/bin/plutil -replace JuceeReleaseBase -string "$$BASE" $(APP_NAME)/Contents/Info.plist; \
 	 echo "version $$VER ($$COMMIT, $$EPOCH)"
 	@cp Resources/AppIcon.icns $(APP_NAME)/Contents/Resources/AppIcon.icns
 	@cp $(RESOURCE_DIR)/jucee.png $(RESOURCE_DIR)/jucee-outline.png $(APP_NAME)/Contents/Resources/
@@ -281,6 +286,7 @@ app: omp build
 	@cp $(OMP_LICENSE) $(APP_NAME)/Contents/Resources/licenses/OMP-LICENSE
 	@cp $(BUILD_DIR)/checkouts/SwiftTerm/LICENSE $(APP_NAME)/Contents/Resources/licenses/SwiftTerm-LICENSE
 	@cp $(DS4_DOWNLOADER) $(APP_NAME)/Contents/Resources/download_model.sh
+	@cp $(DS4_BLOCK_HASHES) $(APP_NAME)/Contents/Resources/block_hashes.json
 	@# The Python the downloader runs from beside itself ($$ROOT/gguf-tools): the
 	@# split join and Muse Spark's validator among them. Without it the app
 	@# fetched V4.1 MXFP4's nine shards and then failed at the join, "can't open

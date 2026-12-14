@@ -102,8 +102,10 @@ static int ds4_gpu_attention_output_q8_batch_impl(
         (void)group_tmp;
         (void)low_tmp;
 
+        const uint64_t attn_nax_min =
+            ds4_core_mm_small_nax_enabled(n_tokens) ? ds4_core_nax_min_rows() : 32u;
         const bool use_direct_low =
-            n_tokens < 32u && getenv("DS4_METAL_DISABLE_ATTN_OUT_LOW_DIRECT") == NULL;
+            n_tokens < attn_nax_min && getenv("DS4_METAL_DISABLE_ATTN_OUT_LOW_DIRECT") == NULL;
         const uint64_t padded_n_tokens_u64 =
             ((uint64_t)n_tokens + DS4_METAL_ATTN_OUT_MPP_TILE_N - 1u) /
             DS4_METAL_ATTN_OUT_MPP_TILE_N * DS4_METAL_ATTN_OUT_MPP_TILE_N;
@@ -117,9 +119,14 @@ static int ds4_gpu_attention_output_q8_batch_impl(
                 (uint64_t)padded_n_tokens * n_groups * group_dim * sizeof(float) &&
             ds4_gpu_tensor_bytes(low) >=
                 (uint64_t)padded_n_tokens * low_dim * sizeof(float);
+        const bool use_mpp_unpadded =
+            n_tokens >= attn_nax_min &&
+            (n_tokens % DS4_METAL_ATTN_OUT_MPP_TILE_N) != 0 &&
+            (group_dim % 32u) == 0 &&
+            ds4_core_mm_small_nax_enabled(n_tokens);
         const bool use_mpp_low =
-            n_tokens >= 32u &&
-            ((n_tokens % DS4_METAL_ATTN_OUT_MPP_TILE_N) == 0 || use_mpp_padding) &&
+            n_tokens >= attn_nax_min &&
+            ((n_tokens % DS4_METAL_ATTN_OUT_MPP_TILE_N) == 0 || use_mpp_padding || use_mpp_unpadded) &&
             (rank % 64u) == 0 &&
             ds4_gpu_use_mpp_attn_out_low_matmul();
         const NSUInteger ids_bytes = (NSUInteger)n_tokens * (NSUInteger)n_groups * sizeof(int32_t);
@@ -202,16 +209,27 @@ static int ds4_gpu_attention_output_q8_batch_impl(
                 ds4_gpu_mul_mm_id_args mm_args = ds4_gpu_attn_out_low_mm_args(
                     group_dim, rank, n_groups, row_a_bytes, use_mpp_padding ? padded_n_tokens : n_tokens);
                 bool rbf16 = fold_low;
-                ok = ds4_gpu_encode_attn_out_low_mpp(cb,
-                                                    DS4_CORE_MM_Q8_0,
-                                                    &mm_args,
-                                                    out_a_buf,
-                                                    (NSUInteger)out_a_inner,
-                                                    ds4_gpu_tensor_buffer(heads),
-                                                    ds4_gpu_tensor_offset(heads),
-                                                    ds4_gpu_tensor_buffer(low),
-                                                    ds4_gpu_tensor_offset(low),
-                                                    &rbf16) != 0;
+                ok = ((use_mpp_unpadded && !use_mpp_padding)
+                      ? ds4_core_attn_out_low_encode(cb,
+                                                     DS4_CORE_MM_Q8_0,
+                                                     &mm_args,
+                                                     out_a_buf,
+                                                     (NSUInteger)out_a_inner,
+                                                     ds4_gpu_tensor_buffer(heads),
+                                                     ds4_gpu_tensor_offset(heads),
+                                                     ds4_gpu_tensor_buffer(low),
+                                                     ds4_gpu_tensor_offset(low),
+                                                     &rbf16)
+                      : ds4_gpu_encode_attn_out_low_mpp(cb,
+                                                        DS4_CORE_MM_Q8_0,
+                                                        &mm_args,
+                                                        out_a_buf,
+                                                        (NSUInteger)out_a_inner,
+                                                        ds4_gpu_tensor_buffer(heads),
+                                                        ds4_gpu_tensor_offset(heads),
+                                                        ds4_gpu_tensor_buffer(low),
+                                                        ds4_gpu_tensor_offset(low),
+                                                        &rbf16)) != 0;
                 low_rounded = ok && rbf16;
                 if (!ok) {
                     ds4_gpu_warn_mpp_fallback();
@@ -441,27 +459,71 @@ static int ds4_gpu_tp_flag_fold_take(const ds4_gpu_tensor *out, uint64_t out_byt
 }
 
 static int16_t ds4_gpu_q8_0_mv_nsg_for_k(int16_t nsg, uint64_t in_dim);
+static int16_t ds4_gpu_q8_0_mv_nsg_for_shape(int16_t nsg, uint64_t in_dim, uint64_t out_dim);
 static bool ds4_gpu_q8_rows_wins_at(uint64_t n_rows, uint64_t in_dim, uint64_t out_dim);
-static const char *const ds4_gpu_q6_tok_fn[5] = { NULL, NULL, "kernel_mul_mv_q6_K_dense_tok2_f32",
-    "kernel_mul_mv_q6_K_dense_tok3_f32", "kernel_mul_mv_q6_K_dense_tok4_f32" };
-static const char *const ds4_gpu_q4_tok_fn[4] = { NULL,
+static const char *const ds4_gpu_q6_tok_fn[17] = { NULL, NULL,
+    "kernel_mul_mv_q6_K_dense_tok2_f32", "kernel_mul_mv_q6_K_dense_tok3_f32",
+    "kernel_mul_mv_q6_K_dense_tok4_f32", "kernel_mul_mv_q6_K_dense_tok5_f32",
+    "kernel_mul_mv_q6_K_dense_tok6_f32", "kernel_mul_mv_q6_K_dense_tok7_f32",
+    "kernel_mul_mv_q6_K_dense_tok8_f32", "kernel_mul_mv_q6_K_dense_tok9_f32",
+    "kernel_mul_mv_q6_K_dense_tok10_f32", "kernel_mul_mv_q6_K_dense_tok11_f32",
+    "kernel_mul_mv_q6_K_dense_tok12_f32", "kernel_mul_mv_q6_K_dense_tok13_f32",
+    "kernel_mul_mv_q6_K_dense_tok14_f32", "kernel_mul_mv_q6_K_dense_tok15_f32",
+    "kernel_mul_mv_q6_K_dense_tok16_f32" };
+static const char *const ds4_gpu_q4_tok_fn[9] = { NULL,
     "kernel_mul_mv_q4_K_dense_tok1_f32", "kernel_mul_mv_q4_K_dense_tok2_f32",
-    "kernel_mul_mv_q4_K_dense_tok3_f32" };
+    "kernel_mul_mv_q4_K_dense_tok3_f32", "kernel_mul_mv_q4_K_dense_tok4_f32",
+    "kernel_mul_mv_q4_K_dense_tok5_f32", "kernel_mul_mv_q4_K_dense_tok6_f32",
+    "kernel_mul_mv_q4_K_dense_tok7_f32", "kernel_mul_mv_q4_K_dense_tok8_f32" };
+
+static inline uint32_t ds4_gpu_tok8_chunk(uint32_t rem) {
+    if (rem <= 8u) return rem;
+    if (rem <= 16u) return (rem + 1u) / 2u;
+    return 8u;
+}
+
+static bool ds4_gpu_q6_tok8_enabled(void) {
+    return ds4_gpu_env_bool("DS4_CORE_Q6K_OPT") != 0 &&
+           getenv("DS4_METAL_DISABLE_Q6_TOK8") == NULL;
+}
+
+static bool ds4_gpu_q6_tok16_enabled(void) {
+    return ds4_gpu_q6_tok8_enabled() &&
+           getenv("DS4_METAL_DISABLE_Q6_TOK16") == NULL;
+}
 
 static bool ds4_gpu_q4_mv_join_enabled(void) {
     const char *env = getenv("DS4_METAL_Q4_MV_JOIN");
     return !env || !env[0] || strcmp(env, "0") != 0;
 }
 
-static const char *const ds4_gpu_q4_join_fn[4] = { NULL,
+static const char *const ds4_gpu_q4_join_fn[9] = { NULL,
     "kernel_core_mv_join4_q4_K_tok1",
     "kernel_core_mv_join4_q4_K_tok2",
-    "kernel_core_mv_join4_q4_K_tok3" };
+    "kernel_core_mv_join4_q4_K_tok3",
+    "kernel_core_mv_join4_q4_K_tok4",
+    "kernel_core_mv_join4_q4_K_tok5",
+    "kernel_core_mv_join4_q4_K_tok6",
+    "kernel_core_mv_join4_q4_K_tok7",
+    "kernel_core_mv_join4_q4_K_tok8" };
 
 static inline void ds4_gpu_q4_tok_tile_step(uint64_t rem, uint32_t *tile_out, uint32_t *tiles_out) {
-    if (rem % 3u == 0u) { *tile_out = 3u; *tiles_out = (uint32_t)(rem / 3u); }
-    else if (rem % 2u == 0u) { *tile_out = 2u; *tiles_out = (uint32_t)(rem / 2u); }
-    else if (rem >= 3u) { *tile_out = 3u; *tiles_out = (uint32_t)(rem / 3u); }
+    const uint32_t max_tile = (uint32_t)ds4_gpu_env_u64("DS4_METAL_Q4_MV_TOK_MAX", 8u, 1u, 8u);
+    if (max_tile >= 4u) {
+        if (rem <= max_tile) { *tile_out = (uint32_t)rem; *tiles_out = 1u; return; }
+        if (rem <= 2u * max_tile) {
+            const uint32_t half = (uint32_t)((rem + 1u) / 2u);
+            if (rem == 2u * half) { *tile_out = half; *tiles_out = 2u; return; }
+            *tile_out = half; *tiles_out = 1u; return;
+        }
+        *tile_out = max_tile;
+        *tiles_out = (uint32_t)(rem / max_tile);
+        return;
+    }
+    if (max_tile >= 3u && rem % 3u == 0u) { *tile_out = 3u; *tiles_out = (uint32_t)(rem / 3u); }
+    else if (max_tile >= 2u && rem % 2u == 0u) { *tile_out = 2u; *tiles_out = (uint32_t)(rem / 2u); }
+    else if (max_tile >= 3u && rem >= 3u) { *tile_out = 3u; *tiles_out = (uint32_t)(rem / 3u); }
+    else if (max_tile >= 2u && rem >= 2u) { *tile_out = 2u; *tiles_out = (uint32_t)(rem / 2u); }
     else { *tile_out = 1u; *tiles_out = 1u; }
 }
 
@@ -509,26 +571,39 @@ static int ds4_gpu_matmul_q8_0_concat_rows(
         ds4_gpu_q8_0_matvec_args args1 = ds4_gpu_make_q8_0_mv_args(in_dim, out1_dim);
         args0.nb01 = args1.nb01 = row_bytes;
         args0.nr0 = args1.nr0 = d.nr0;
-        char fn[48];
-        snprintf(fn, sizeof(fn), "kernel_core_q8_concat_tok%u%s", n_tok, rbf16 ? "_rbf16" : "");
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, d.nsg);
-        if (!pipeline) return 0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
-        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&args0 length:sizeof(args0) atIndex:0];
-        [enc setBytes:&args1 length:sizeof(args1) atIndex:1];
-        [enc setBuffer:weight0buf offset:(NSUInteger)inner0 atIndex:2];
-        [enc setBuffer:weight1buf offset:(NSUInteger)inner1 atIndex:3];
-        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:4];
-        [enc setBuffer:out0buf offset:ds4_gpu_tensor_offset(out0) atIndex:5];
-        [enc setBuffer:out1buf offset:ds4_gpu_tensor_offset(out1) atIndex:6];
-        [enc setThreadgroupMemoryLength:32u * (NSUInteger)d.nr0 * n_tok * sizeof(float) atIndex:0];
         const NSUInteger groups = ((NSUInteger)out0_dim + (NSUInteger)d.nr0 - 1u) / (NSUInteger)d.nr0 +
                                   ((NSUInteger)out1_dim + (NSUInteger)d.nr0 - 1u) / (NSUInteger)d.nr0;
-        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)d.nsg, 1)];
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        for (uint32_t done = 0u; done < n_tok; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk(n_tok - done);
+            char fn[48];
+            snprintf(fn, sizeof(fn), "kernel_core_q8_concat_tok%u%s", chunk, rbf16 ? "_rbf16" : "");
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, d.nsg);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&args0 length:sizeof(args0) atIndex:0];
+            [enc setBytes:&args1 length:sizeof(args1) atIndex:1];
+            [enc setBuffer:weight0buf offset:(NSUInteger)inner0 atIndex:2];
+            [enc setBuffer:weight1buf offset:(NSUInteger)inner1 atIndex:3];
+            [enc setBuffer:xbuf
+                    offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                   atIndex:4];
+            [enc setBuffer:out0buf
+                    offset:ds4_gpu_tensor_offset(out0) + (NSUInteger)((uint64_t)done * out0_dim * sizeof(float))
+                   atIndex:5];
+            [enc setBuffer:out1buf
+                    offset:ds4_gpu_tensor_offset(out1) + (NSUInteger)((uint64_t)done * out1_dim * sizeof(float))
+                   atIndex:6];
+            [enc setThreadgroupMemoryLength:32u * (NSUInteger)d.nr0 * chunk * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)d.nsg, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "paired Q8_0 rows matvec");
     }
@@ -548,7 +623,7 @@ static int ds4_gpu_matmul_q8_0_pair_impl(
         uint64_t                n_tok, bool concat, bool rbf16) {
     if (concat && rbf16) return 0;
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if ((concat || rbf16) && n_tok >= 2u && n_tok <= 8u)
+    if ((concat || rbf16) && n_tok >= 2u && n_tok <= 16u)
         return ds4_gpu_matmul_q8_0_concat_rows(out0, out1, model_map, model_size, weight0_offset, weight1_offset,
                                                in_dim, out0_dim, out1_dim, x, (uint32_t)n_tok, rbf16);
     if (concat && (!in_dim || ((out0_dim | out1_dim) & 1u))) return 0;
@@ -594,8 +669,8 @@ static int ds4_gpu_matmul_q8_0_pair_impl(
 
         ds4_gpu_mv_dispatch dispatch0 = ds4_gpu_make_q8_0_mv_dispatch();
         ds4_gpu_mv_dispatch dispatch1 = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out0_dim > 65536u) dispatch0.nsg = 8;
-        if (out1_dim > 65536u) dispatch1.nsg = 8;
+        dispatch0.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(dispatch0.nsg, in_dim, out0_dim);
+        dispatch1.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(dispatch1.nsg, in_dim, out1_dim);
         if (dispatch0.nsg != dispatch1.nsg) return 0;
 
         ds4_gpu_q8_0_matvec_args args0 = ds4_gpu_make_q8_0_mv_args(in_dim, out0_dim);
@@ -681,7 +756,7 @@ int ds4_gpu_matmul_q8_0_pair_rows_tensor(
         const ds4_gpu_tensor *x,
         uint32_t              n_rows) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (n_rows < 2u || n_rows > 8u || ds4_gpu_store_bf16_wanted() ||
+    if (n_rows < 2u || n_rows > 16u || ds4_gpu_store_bf16_wanted() ||
         ds4_gpu_q8_0_pair_rows_other_kernel(n_rows, in_dim, out0_dim, out1_dim)) return 0;
     return ds4_gpu_matmul_q8_0_concat_rows(out0, out1, model_map, model_size, weight0_offset, weight1_offset,
                                            in_dim, out0_dim, out1_dim, x, n_rows, false);
@@ -904,7 +979,7 @@ int ds4_gpu_shared_mid_swiglu_q8_0_rbf16_rows_tensor(
         return ds4_gpu_shared_mid_swiglu_q8_0_rbf16_tensor(mid, model_map, model_size, gate_offset, up_offset,
                                                            in_dim, out_dim, x, clamp);
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (!mid || !x || !model_map || rows < 2u || rows > 8u || (in_dim & 31u) != 0 || in_dim > UINT32_MAX ||
+    if (!mid || !x || !model_map || rows < 2u || rows > 16u || (in_dim & 31u) != 0 || in_dim > UINT32_MAX ||
         out_dim == 0 || (out_dim & 3u) != 0 || out_dim > 65536u || !isfinite(clamp) || clamp < 0.0f) return 0;
     const ds4_gpu_mv_dispatch d = ds4_gpu_make_q8_0_mv_dispatch();
     if (ds4_gpu_q8_0_mv_nsg_for_k(d.nsg, in_dim) != 4 || d.nr0 != 2 || g_rows_r8 || g_rows_r8_min_out != 0u ||
@@ -921,26 +996,37 @@ int ds4_gpu_shared_mid_swiglu_q8_0_rbf16_rows_tensor(
         id<MTLBuffer> gate_wbuf = ds4_gpu_wrap_model_range(model_map, model_size, gate_offset, weight_bytes, &gate_inner);
         id<MTLBuffer> up_wbuf = ds4_gpu_wrap_model_range(model_map, model_size, up_offset, weight_bytes, &up_inner);
         if (!gate_wbuf || !up_wbuf) return 0;
-        char fn[64];
-        snprintf(fn, sizeof(fn), "kernel_core_shared_mid_swiglu_q8_0_tok%u_rbf16", (unsigned)rows);
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(fn);
-        if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256u) return 0;
         ds4_gpu_q8_0_matvec_args args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
         args.nr0 = 2;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:gate_wbuf offset:(NSUInteger)gate_inner atIndex:1];
-        [enc setBuffer:up_wbuf offset:(NSUInteger)up_inner atIndex:2];
-        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
-        [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) atIndex:4];
-        [enc setBytes:&clamp length:sizeof(clamp) atIndex:5];
-        [enc setThreadgroupMemoryLength:(NSUInteger)rows * 256u * sizeof(float) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim / 2u + 1u) / 2u, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        for (uint32_t done = 0u; done < rows; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk(rows - done);
+            char fn[64];
+            snprintf(fn, sizeof(fn), "kernel_core_shared_mid_swiglu_q8_0_tok%u_rbf16", (unsigned)chunk);
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(fn);
+            if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256u) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:gate_wbuf offset:(NSUInteger)gate_inner atIndex:1];
+            [enc setBuffer:up_wbuf offset:(NSUInteger)up_inner atIndex:2];
+            [enc setBuffer:xbuf
+                    offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                   atIndex:3];
+            [enc setBuffer:midbuf
+                    offset:ds4_gpu_tensor_offset(mid) + (NSUInteger)((uint64_t)done * out_dim * sizeof(float))
+                   atIndex:4];
+            [enc setBytes:&clamp length:sizeof(clamp) atIndex:5];
+            [enc setThreadgroupMemoryLength:(NSUInteger)chunk * 256u * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim / 2u + 1u) / 2u, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "shared expert rows fused mid")) return 0;
     }
@@ -993,7 +1079,7 @@ int ds4_gpu_matmul_q8_0_kslice_tensor(
         mv_args.ne00 = (int32_t)k_cnt;
         mv_args.ne10 = (int32_t)k_cnt;
         ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
+        mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, k_cnt, out_dim);
         mv_args.nr0 = mv_dispatch.nr0;
         uint32_t fold_slot = 0, fold_value = 0;
         const int fold = !owned &&
@@ -1465,10 +1551,13 @@ static const char *ds4_gpu_q4_mv_ext_name(uint32_t weight_type, int16_t r1ptg) {
 
 static const char *ds4_gpu_q4_mm_name(uint32_t weight_type) {
     switch (weight_type) {
-    case DS4_METAL_TENSOR_Q4_0: return "kernel_mul_mm_q4_0_f32";
-    case DS4_METAL_TENSOR_Q4_K: return "kernel_mul_mm_q4_K_f32";
-    case DS4_METAL_TENSOR_Q5_K: return "kernel_mul_mm_q5_K_f32";
-    case DS4_METAL_TENSOR_Q6_K: return "kernel_mul_mm_q6_K_f32";
+    case DS4_METAL_TENSOR_Q4_0:    return "kernel_mul_mm_q4_0_f32";
+    case DS4_METAL_TENSOR_Q4_K:    return "kernel_mul_mm_q4_K_f32";
+    case DS4_METAL_TENSOR_Q5_K:    return "kernel_mul_mm_q5_K_f32";
+    case DS4_METAL_TENSOR_Q6_K:    return "kernel_mul_mm_q6_K_f32";
+    case DS4_METAL_TENSOR_Q2_K:    return "kernel_mul_mm_q2_K_f32";
+    case DS4_METAL_TENSOR_IQ2_XXS: return "kernel_mul_mm_iq2_xxs_f32";
+    case DS4_METAL_TENSOR_MXFP4:   return "kernel_mul_mm_mxfp4_f32";
     default: return NULL;
     }
 }
@@ -1489,8 +1578,8 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
     uint64_t stride = 0, start = 0;
     if (full_in_dim) {
         if (k_off > full_in_dim || in_dim > full_in_dim - k_off ||
-            !ds4_gpu_quant_row_bytes(weight_type, (uint32_t)full_in_dim, &stride) ||
-            (k_off && !ds4_gpu_quant_row_bytes(weight_type, (uint32_t)k_off, &start))) {
+            !ds4_core_quant_row_bytes(weight_type, (uint32_t)full_in_dim, &stride) ||
+            (k_off && !ds4_core_quant_row_bytes(weight_type, (uint32_t)k_off, &start))) {
             fprintf(stderr, "ds4: Metal quant matmul K-slice [%llu, +%llu) of %llu is not on blocks\n",
                     (unsigned long long)k_off, (unsigned long long)in_dim, (unsigned long long)full_in_dim);
             return 0;
@@ -1508,6 +1597,14 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
                                                  n_tok,
                                                  prefer_decode_mpp, false);
     }
+    if (!full_in_dim && weight_type == DS4_METAL_TENSOR_F16) {
+        return ds4_gpu_matmul_f16_tensor(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok);
+    }
+    if (!full_in_dim && weight_type == DS4_METAL_TENSOR_BF16 &&
+        in_dim <= UINT32_MAX && out_dim <= UINT32_MAX && n_tok <= UINT32_MAX) {
+        return ds4_gpu_core_matmul_bf16(out, model_map, model_size, weight_offset,
+                                        (uint32_t)in_dim, (uint32_t)out_dim, x, (uint32_t)n_tok);
+    }
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !x || !model_map ||
         in_dim == 0 || out_dim == 0 || n_tok == 0 ||
@@ -1516,7 +1613,7 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
     }
 
     uint64_t row_bytes = 0;
-    if (!ds4_gpu_quant_row_bytes(weight_type, (uint32_t)in_dim, &row_bytes)) {
+    if (!ds4_core_quant_row_bytes(weight_type, (uint32_t)in_dim, &row_bytes)) {
         fprintf(stderr, "ds4: Metal quant matmul received unsupported type/dim (%u, in=%llu)\n",
                 weight_type,
                 (unsigned long long)in_dim);
@@ -1556,15 +1653,29 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
 
+        const int core_format = ds4_core_mm_format_of_tensor(weight_type);
+        const uint32_t w_align = weight_type == DS4_METAL_TENSOR_MXFP4 ? 1u : 2u;
+        const bool q4_tok_pinned = weight_type == DS4_METAL_TENSOR_Q4_K &&
+            getenv("DS4_METAL_Q4_MV_TOK") != NULL && getenv("DS4_CORE_NAX_MIN_ROWS") == NULL;
+        const bool q6_tok8_pinned = weight_type == DS4_METAL_TENSOR_Q6_K &&
+            n_tok >= 2u && n_tok <= 8u && ds4_gpu_q6_tok8_enabled() && (in_dim % 256u) == 0u &&
+            getenv("DS4_METAL_DISABLE_Q4_MV_CLASSIC") == NULL &&
+            (getenv("DS4_CORE_NAX_MIN_ROWS") == NULL || ds4_core_nax_min_rows() > 8u);
+        const bool small_nax = core_format >= 0 && !q4_tok_pinned && !q6_tok8_pinned &&
+            (inner_offset % w_align) == 0u &&
+            ds4_core_mm_small_nax_takes(in_dim, out_dim, n_tok);
+
         const bool k_classic = weight_type == DS4_METAL_TENSOR_Q5_K || weight_type == DS4_METAL_TENSOR_Q6_K;
-        if ((weight_type == DS4_METAL_TENSOR_Q4_K || k_classic) &&
-            n_tok <= 8u &&
+        ds4_gpu_q4_mv_tiling q4_tiling = ds4_gpu_q4_mv_tiling_get();
+        const uint64_t q6_tok_max = ds4_gpu_q6_tok16_enabled() ? 16u : (ds4_gpu_q6_tok8_enabled() ? 8u : 4u);
+        const bool q6_tok = weight_type == DS4_METAL_TENSOR_Q6_K && n_tok >= 2u && n_tok <= q6_tok_max;
+        const bool q4_tok = weight_type == DS4_METAL_TENSOR_Q4_K && n_tok >= 1u && n_tok <= 16u &&
+                            q4_tiling.nr0 == 2 && ds4_gpu_q4_mv_tok_enabled();
+        if (!small_nax &&
+            (((weight_type == DS4_METAL_TENSOR_Q4_K || k_classic) && n_tok <= 8u) || q4_tok || q6_tok) &&
             (in_dim % 256u) == 0 &&
             getenv("DS4_METAL_DISABLE_Q4_MV_CLASSIC") == NULL) {
-            ds4_gpu_q4_mv_tiling tiling = ds4_gpu_q4_mv_tiling_get();
-            const bool q6_tok = weight_type == DS4_METAL_TENSOR_Q6_K && n_tok >= 2u && n_tok <= 4u;
-            const bool q4_tok = weight_type == DS4_METAL_TENSOR_Q4_K && n_tok >= 1u && n_tok <= 8u &&
-                                tiling.nr0 == 2 && ds4_gpu_q4_mv_tok_enabled();
+            ds4_gpu_q4_mv_tiling tiling = q4_tiling;
             if (q4_tok) {
                 const int16_t tok_nsg = 4;
                 const NSUInteger tok_groups = (NSUInteger)((out_dim + (uint64_t)tok_nsg - 1u) / (uint64_t)tok_nsg);
@@ -1656,7 +1767,7 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
             }
         }
 
-        if (n_tok <= 8u && (in_dim % 128u) == 0) {
+        if (!small_nax && n_tok <= 8u && (in_dim % 128u) == 0) {
             const int16_t nsg = 2;
             const int16_t nxpsg = ds4_gpu_mv_ext_nxpsg(in_dim, n_tok);
             const int16_t r1ptg = (n_tok == 1u) ? 1 : ds4_gpu_mv_ext_r1ptg(n_tok);
@@ -1686,19 +1797,17 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
             }
         }
 
-        const int whole_format = ds4_core_mm_format_of_tensor(weight_type);
-        if (whole_format >= 0 &&
-            ds4_core_mm_encode_rows(cb, (ds4_core_mm_format)whole_format, in_dim, out_dim, n_tok, stride, 192u,
+        if (core_format >= 0 && (small_nax || n_tok > 16u) &&
+            ds4_core_mm_encode_rows(cb, (ds4_core_mm_format)core_format, in_dim, out_dim, n_tok, stride, 192u,
                                     wbuf, (NSUInteger)inner_offset, xbuf, ds4_gpu_tensor_offset(x),
                                     outbuf, ds4_gpu_tensor_offset(out), NULL)) {
             if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4 tensor matmul")) return 0;
             return 1;
         }
 
-        const uint64_t core_rows = ds4_gpu_matmul_core_rows(n_tok);
+        const uint64_t core_rows = small_nax ? (n_tok - (n_tok % 32u)) : ds4_gpu_matmul_core_rows(n_tok);
         uint64_t rest_row0 = 0u, rest_rows = n_tok;
-        const int core_format = ds4_core_mm_format_of_tensor(weight_type);
-        if (core_format >= 0 && core_rows >= 32u &&
+        if (core_format >= 0 && n_tok >= ds4_core_nax_min_rows() && core_rows >= 32u &&
             ds4_core_mm_encode(cb, (ds4_core_mm_format)core_format,
                                ds4_gpu_make_mm_args(in_dim, out_dim, core_rows, stride), 1u,
                                wbuf, (NSUInteger)inner_offset,
@@ -1717,6 +1826,13 @@ static int ds4_gpu_matmul_quant_impl_kslice_tensor(
                 if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4 tensor matmul")) return 0;
                 return 1;
             }
+        } else if (core_format >= 0 && small_nax && n_tok < 32u &&
+                   ds4_core_mm_encode_tail(cb, (ds4_core_mm_format)core_format, in_dim, out_dim, n_tok, stride,
+                                           wbuf, (NSUInteger)inner_offset,
+                                           xbuf, ds4_gpu_tensor_offset(x),
+                                           outbuf, ds4_gpu_tensor_offset(out), NULL)) {
+            if (!ds4_gpu_finish_command_buffer(cb, owned, "Q4 tensor matmul")) return 0;
+            return 1;
         }
 
         const char *mm_fn = ds4_gpu_q4_mm_name(weight_type);
@@ -1835,7 +1951,7 @@ int ds4_gpu_attention_output_q4_K_batch_tensor(
         group_dim > UINT32_MAX || rank > UINT32_MAX || out_dim > UINT32_MAX) {
         return 0;
     }
-    if (n_tokens < 32u) return 0;
+    if (n_tokens < ds4_core_nax_min_rows()) return 0;
 
     @autoreleasepool {
         const uint64_t low_dim = (uint64_t)n_groups * rank;
@@ -1845,8 +1961,8 @@ int ds4_gpu_attention_output_q4_K_batch_tensor(
 
         uint64_t row_a_bytes = 0;
         uint64_t row_b_bytes = 0;
-        if (!ds4_gpu_quant_row_bytes(DS4_METAL_TENSOR_Q4_K, (uint32_t)group_dim, &row_a_bytes) ||
-            !ds4_gpu_quant_row_bytes(out_b_type, (uint32_t)low_dim, &row_b_bytes)) {
+        if (!ds4_core_quant_row_bytes(DS4_METAL_TENSOR_Q4_K, (uint32_t)group_dim, &row_a_bytes) ||
+            !ds4_core_quant_row_bytes(out_b_type, (uint32_t)low_dim, &row_b_bytes)) {
             return 0;
         }
 
@@ -1882,9 +1998,13 @@ int ds4_gpu_attention_output_q4_K_batch_tensor(
                 (uint64_t)padded_n_tokens * n_groups * group_dim * sizeof(float) &&
             ds4_gpu_tensor_bytes(low) >=
                 (uint64_t)padded_n_tokens * low_dim * sizeof(float);
+        const bool use_mpp_unpadded =
+            (n_tokens % DS4_METAL_ATTN_OUT_MPP_TILE_N) != 0 &&
+            ds4_core_mm_small_nax_enabled(n_tokens);
         const bool use_mpp_low =
+            n_tokens >= ds4_core_nax_min_rows() &&
             ((n_tokens % DS4_METAL_ATTN_OUT_MPP_TILE_N) == 0 ||
-             use_mpp_padding) &&
+             use_mpp_padding || use_mpp_unpadded) &&
             (rank % 64u) == 0 &&
             ds4_gpu_use_mpp_attn_out_low_matmul();
         const NSUInteger ids_bytes = (NSUInteger)n_tokens * (NSUInteger)n_groups * sizeof(int32_t);
@@ -1937,16 +2057,27 @@ int ds4_gpu_attention_output_q4_K_batch_tensor(
                                                 ? padded_n_tokens
                                                 : n_tokens);
             if (use_mpp_low) {
-                ok = ds4_gpu_encode_attn_out_low_mpp(
-                        cb,
-                        DS4_CORE_MM_Q4_K,
-                        &mm_args,
-                        out_a_buf,
-                        (NSUInteger)out_a_inner,
-                        ds4_gpu_tensor_buffer(heads),
-                        ds4_gpu_tensor_offset(heads),
-                        ds4_gpu_tensor_buffer(low),
-                        ds4_gpu_tensor_offset(low), NULL) != 0;
+                ok = ((use_mpp_unpadded && !use_mpp_padding)
+                      ? ds4_core_attn_out_low_encode(
+                              cb,
+                              DS4_CORE_MM_Q4_K,
+                              &mm_args,
+                              out_a_buf,
+                              (NSUInteger)out_a_inner,
+                              ds4_gpu_tensor_buffer(heads),
+                              ds4_gpu_tensor_offset(heads),
+                              ds4_gpu_tensor_buffer(low),
+                              ds4_gpu_tensor_offset(low), NULL)
+                      : ds4_gpu_encode_attn_out_low_mpp(
+                              cb,
+                              DS4_CORE_MM_Q4_K,
+                              &mm_args,
+                              out_a_buf,
+                              (NSUInteger)out_a_inner,
+                              ds4_gpu_tensor_buffer(heads),
+                              ds4_gpu_tensor_offset(heads),
+                              ds4_gpu_tensor_buffer(low),
+                              ds4_gpu_tensor_offset(low), NULL)) != 0;
             } else {
                 ds4_gpu_mul_mm_id_map_args map_args =
                     ds4_gpu_make_mul_mm_id_map_args((uint32_t)group_dim,
@@ -2578,6 +2709,21 @@ static int16_t ds4_gpu_q8_0_mv_nsg_for_k(int16_t nsg, uint64_t in_dim) {
     return nsg;
 }
 
+static int16_t ds4_gpu_q8_0_mv_nsg_for_shape(int16_t nsg, uint64_t in_dim, uint64_t out_dim) {
+    if (out_dim > 65536u) {
+        const uint64_t ov = ds4_gpu_env_u64("DS4_METAL_Q8_HEAD_NSG", 0u, 0u, 8u);
+        if (ov == 1u || ov == 2u || ov == 4u || ov == 8u) {
+            nsg = (int16_t)ov;
+        } else if (getenv("DS4_METAL_DISABLE_Q8_HEAD_NSG_FIT") == NULL) {
+            const uint64_t nb = in_dim / 32u;
+            nsg = (nb % 16u == 0u) ? 2 : 4;
+        } else {
+            nsg = 8;
+        }
+    }
+    return ds4_gpu_q8_0_mv_nsg_for_k(nsg, in_dim);
+}
+
 static bool ds4_gpu_plain_mv_single_row(uint64_t out_dim) {
     const uint64_t override = ds4_gpu_env_u64("DS4_METAL_PLAIN_MV_NR0", 0u, 0u, 2u);
     if (override) return override == 1u;
@@ -2854,10 +3000,10 @@ typedef struct {
 static const ds4_gpu_q8_rows_win ds4_gpu_q8_rows_wins[] = {
     {"M5 Max", 4u, 20480u, 0u},
     {"M5 Max", 8u, 8192u, 0u},
-    {"M5 Max", 8u, 4096u, 129280u},
+    {"M5 Max", 8u, 4096u, 120832u},
     {"M5 Ultra", 8u, 12288u, 0u},
-    {"M5 Ultra", 8u, 8192u, 8192u},
-    {"M5 Ultra", 8u, 4096u, 129280u},
+    {"M5 Ultra", 8u, 8192u, 4096u},
+    {"M5 Ultra", 8u, 4096u, 120832u},
 };
 
 static bool ds4_gpu_q8_rows_forced(void) {
@@ -2906,13 +3052,18 @@ static const ds4_gpu_q8_exact_rows_pick ds4_gpu_q8_exact_rows_picks[] = {
     {"M5 Ultra", 5120u, 129280u, "tttrrr-"},
     {"M5 Ultra", 8192u, 8192u, "tttttr-"},
     {"M5 Ultra", 8192u, 1024u, "ttttttt"},
-    {"M5 Max", 4096u, 8192u, "ttttttr"},
+    {"M5 Ultra", 8192u, 202048u, "trrrrr-"},
+    {"M5 Ultra", 2560u, 248320u, "ttttttt"},
+    {"M5 Ultra", 3072u, 120832u, "ttttttt"},
+    {"M5 Ultra", 16384u, 3072u, "tttrrr-"},
+    {"M5 Ultra", 8192u, 3072u, "ttttttr"},
+    {"M5 Max", 4096u, 8192u, "ttttttt"},
     {"M5 Max", 8192u, 4096u, "tttttr-"},
     {"M5 Max", 4096u, 1536u, "ttttttt"},
     {"M5 Max", 1536u, 16384u, "ttttttt"},
     {"M5 Max", 4096u, 512u, "-tttttt"},
     {"M5 Max", 16384u, 4096u, "ttrrrr-"},
-    {"M5 Max", 4096u, 12288u, "ttttttr"},
+    {"M5 Max", 4096u, 12288u, "ttttttt"},
     {"M5 Max", 12288u, 4096u, "tttrrr-"},
     {"M5 Max", 4096u, 2048u, "ttttttt"},
     {"M5 Max", 2048u, 4096u, "ttttttt"},
@@ -2925,13 +3076,34 @@ static const ds4_gpu_q8_exact_rows_pick ds4_gpu_q8_exact_rows_picks[] = {
     {"M5 Max", 4096u, 129280u, "tttrrr-"},
     {"M5 Max", 5120u, 512u, "-tttttt"},
     {"M5 Max", 8192u, 5120u, "ttttrr-"},
-    {"M5 Max", 5120u, 1280u, "ttttrrr"},
-    {"M5 Max", 1280u, 32768u, "ttttttr"},
+    {"M5 Max", 5120u, 1280u, "ttttttt"},
+    {"M5 Max", 1280u, 32768u, "ttttttt"},
     {"M5 Max", 2304u, 5120u, "ttttttt"},
     {"M5 Max", 5120u, 2304u, "ttttttt"},
     {"M5 Max", 5120u, 129280u, "tttrrr-"},
     {"M5 Max", 8192u, 8192u, "ttttrr-"},
     {"M5 Max", 8192u, 1024u, "tttrrr-"},
+    {"M5 Max", 8192u, 202048u, "trrrrr-"},
+    {"M5 Max", 2560u, 248320u, "ttttttt"},
+    {"M5 Max", 2560u, 12288u, "ttttttt"},
+    {"M5 Max", 2560u, 10240u, "ttttttt"},
+    {"M5 Max", 2560u, 6144u, "ttttttt"},
+    {"M5 Max", 6144u, 2560u, "ttttttt"},
+    {"M5 Max", 2560u, 2560u, "ttttttt"},
+    {"M5 Max", 5120u, 2560u, "ttttttt"},
+    {"M5 Max", 2560u, 640u, "ttttttt"},
+    {"M5 Max", 640u, 2560u, "ttttttt"},
+    {"M5 Max", 2560u, 512u, "-tttttt"},
+    {"M5 Max", 2560u, 128u, "-t-----"},
+    {"M5 Max", 3072u, 120832u, "ttttttt"},
+    {"M5 Max", 16384u, 3072u, "ttrrrr-"},
+    {"M5 Max", 8192u, 3072u, "tttttr-"},
+    {"M5 Max", 3072u, 16384u, "ttttttt"},
+    {"M5 Max", 3072u, 8192u, "ttttttt"},
+    {"M5 Max", 1024u, 16384u, "ttttttt"},
+    {"M5 Max", 1024u, 8192u, "ttttttt"},
+    {"M5 Max", 3072u, 1536u, "ttttttt"},
+    {"M5 Max", 1536u, 3072u, "ttttttt"},
 };
 
 static char ds4_gpu_q8_exact_rows_form(uint32_t n_rows, uint64_t in_dim, uint64_t out_dim, bool table,
@@ -2948,6 +3120,9 @@ static char ds4_gpu_q8_exact_rows_form(uint32_t n_rows, uint64_t in_dim, uint64_
         *measured = true;
         return form;
     }
+    if (main_form == 'g' && ds4_gpu_matmul_q8_0_rows_read_weights_once(n_rows) &&
+        getenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_DEFAULT_TOK") == NULL)
+        return 't';
     return main_form;
 }
 
@@ -2985,9 +3160,32 @@ static void ds4_gpu_encode_q8_0_mv_rows(
         NSUInteger                       x_off,
         id<MTLBuffer>                    outbuf,
         NSUInteger                       out_off) {
-    args.nr0 = DS4_GPU_Q8_ROWS_OUTPUTS;
     const ds4_gpu_mv_rows_args rows_args = { .rows = (uint32_t)n_rows, .dst_stride = (uint32_t)dst_stride };
-    const NSUInteger outs_tg = DS4_GPU_Q8_ROWS_OUTPUTS;
+    const NSUInteger rmax = 8u;
+    const NSUInteger nr0 = DS4_GPU_Q8_ROWS_OUTPUTS;
+    NSUInteger cohorts = 1u;
+    if (nsg == 2 && args.ne01 > 65536 &&
+        ((n_rows >= 8u && args.ne00 >= 8192) || (n_rows >= 13u && args.ne00 >= 4096)) &&
+        getenv("DS4_METAL_DISABLE_Q8_ROWS_COHORT") == NULL) {
+        const char *cfn = rounding ? "kernel_mul_mv_q8_0_f32_rows_c4_rbf16" : "kernel_mul_mv_q8_0_f32_rows_c4";
+        id<MTLComputePipelineState> cp = ds4_gpu_get_mul_mv_pipeline(cfn, nsg);
+        if (cp && 32u * (NSUInteger)nsg * 4u <= cp.maxTotalThreadsPerThreadgroup) {
+            pipeline = cp;
+            cohorts = 4u;
+        }
+    } else if (nsg == 2 && args.ne01 > 65536 && (n_rows % 8u) == 0u &&
+               getenv("DS4_METAL_DISABLE_Q8_ROWS_PACKED") == NULL) {
+        const char *pfn = rounding ? "kernel_mul_mv_q8_0_f32_rows_p4_rbf16" : "kernel_mul_mv_q8_0_f32_rows_p4";
+        id<MTLComputePipelineState> pp = ds4_gpu_get_mul_mv_pipeline(pfn, nsg);
+        if (pp && 32u * (NSUInteger)nsg <= pp.maxTotalThreadsPerThreadgroup) {
+            pipeline = pp;
+        }
+    }
+    args.nr0 = (int32_t)nr0;
+    const NSUInteger outs_tg = nr0 * cohorts;
+    const NSUInteger smem_red = cohorts * 32u * rmax * nr0 * sizeof(float);
+    const NSUInteger smem_y = cohorts > 1u ? 8u * (NSUInteger)nsg * 32u * 8u * sizeof(float) : 0u;
+    const NSUInteger smem = smem_red > smem_y ? smem_red : smem_y;
     id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
     if (rounding) ds4_gpu_store_bf16_took();
     [enc setComputePipelineState:pipeline];
@@ -2996,10 +3194,10 @@ static void ds4_gpu_encode_q8_0_mv_rows(
     [enc setBuffer:wbuf offset:w_off atIndex:2];
     [enc setBuffer:xbuf offset:x_off atIndex:3];
     [enc setBuffer:outbuf offset:out_off atIndex:4];
-    [enc setThreadgroupMemoryLength:32u * 8u * outs_tg * sizeof(float) atIndex:0];
+    [enc setThreadgroupMemoryLength:smem atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)args.ne01 + outs_tg - 1u) / outs_tg,
-                                          (NSUInteger)((n_rows + 7u) / 8u), 1)
-         threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                                          (NSUInteger)((n_rows + rmax - 1u) / rmax), 1)
+         threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg * cohorts, 1)];
     ds4_gpu_end_compute_encoder(cb, enc);
     static bool said;
     if (!said) {
@@ -3097,8 +3295,7 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
             ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
             mv_args.nb01 = row_bytes;
             ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-            if (out_dim > 65536u) mv_dispatch.nsg = 8;
-            mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_k(mv_dispatch.nsg, in_dim);
+            mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, in_dim, out_dim);
             mv_args.nr0 = mv_dispatch.nr0;
             id<MTLComputePipelineState> rounding = ds4_gpu_store_bf16_wanted() ?
                 ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_q8_0_f32_rbf16", mv_dispatch.nsg) : nil;
@@ -3126,12 +3323,22 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
             return 1;
         }
 
-        if (ds4_gpu_matmul_q8_0_rows_read_weights_once(n_tok)) {
+        const uint64_t mv_ext_max_tokens =
+            ds4_gpu_env_u64("DS4_METAL_Q8_MV_EXT_MAX_TOKENS", 16u, 2u, 128u);
+        const uint64_t q8_simt_cap = mv_ext_max_tokens > 16u ? mv_ext_max_tokens : 16u;
+        const bool q8_force_nax = getenv("DS4_CORE_NAX_MIN_ROWS") != NULL &&
+            ds4_core_nax_min_rows() <= q8_simt_cap;
+        const bool q8_rows_test = (g_test_flags & DS4_GPU_TEST_Q8_ROWS_EVERY_SHAPE) != 0u &&
+            !q8_force_nax;
+        const bool small_nax = !q8_rows_test && (q8_force_nax || n_tok > q8_simt_cap) &&
+            (inner_offset % sizeof(uint16_t)) == 0u &&
+            ds4_core_mm_small_nax_takes(in_dim, out_dim, n_tok);
+
+        if (!small_nax && ds4_gpu_matmul_q8_0_rows_read_weights_once(n_tok)) {
             ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
             mv_args.nb01 = row_bytes;
             ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-            if (out_dim > 65536u) mv_dispatch.nsg = 8;
-            mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_k(mv_dispatch.nsg, in_dim);
+            mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, in_dim, out_dim);
             mv_dispatch.smem = 32u * (NSUInteger)mv_dispatch.nr0 * (NSUInteger)n_tok * sizeof(float);
             mv_args.nr0 = mv_dispatch.nr0;
             const bool rounding = ds4_gpu_store_bf16_wanted();
@@ -3174,9 +3381,25 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
             return 1;
         }
 
-        const uint64_t mv_ext_max_tokens =
-            ds4_gpu_env_u64("DS4_METAL_Q8_MV_EXT_MAX_TOKENS", 16u, 2u, 128u);
-        if (n_tok <= mv_ext_max_tokens && (in_dim % 128u) == 0) {
+        if (!small_nax && n_tok >= 9u && n_tok <= 16u && !prefer_decode_mpp &&
+            getenv("DS4_METAL_DISABLE_Q8_MV_TOK") == NULL &&
+            getenv("DS4_METAL_DISABLE_Q8_ROWS_B16") == NULL) {
+            ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
+            mv_args.nb01 = row_bytes;
+            ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
+            mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, in_dim, out_dim);
+            const bool rounding = ds4_gpu_store_bf16_wanted();
+            id<MTLComputePipelineState> rows_pipeline =
+                ds4_gpu_q8_rows_pipeline(true, mv_dispatch.nsg, rounding);
+            if (rows_pipeline) {
+                ds4_gpu_encode_q8_0_mv_rows(cb, rows_pipeline, mv_args, mv_dispatch.nsg, rounding,
+                                            n_tok, out_dim, wbuf, (NSUInteger)inner_offset,
+                                            xbuf, ds4_gpu_tensor_offset(x), outbuf, ds4_gpu_tensor_offset(out));
+                return ds4_gpu_finish_command_buffer(cb, owned, "Q8_0 rows matvec") ? 1 : 0;
+            }
+        }
+
+        if (!small_nax && n_tok <= mv_ext_max_tokens && (in_dim % 128u) == 0) {
             const int16_t nsg = ds4_gpu_mv_ext_nsg();
             const int16_t nxpsg = ds4_gpu_mv_ext_nxpsg(in_dim, n_tok);
             const int16_t r1ptg = ds4_gpu_mv_ext_r1ptg(n_tok);
@@ -3210,7 +3433,8 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
 
         const bool rbf16 = ds4_gpu_store_bf16_wanted();
         bool rows_rb = rbf16;
-        if (ds4_core_mm_encode_rows(cb, DS4_CORE_MM_Q8_0, in_dim, out_dim, n_tok, row_bytes, 192u,
+        if (!q8_rows_test && (small_nax || n_tok > q8_simt_cap) &&
+            ds4_core_mm_encode_rows(cb, DS4_CORE_MM_Q8_0, in_dim, out_dim, n_tok, row_bytes, 192u,
                                     wbuf, (NSUInteger)inner_offset, xbuf, ds4_gpu_tensor_offset(x),
                                     outbuf, ds4_gpu_tensor_offset(out), &rows_rb)) {
             if (rows_rb) ds4_gpu_store_bf16_took();
@@ -3218,14 +3442,14 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
             return 1;
         }
         const bool split_nax_prefix =
-            !g_quality_mode && n_tok >= 192u && (n_tok % 32u) != 0u;
+            !g_quality_mode && (small_nax || n_tok >= 192u) && (n_tok % 32u) != 0u;
         const uint64_t nax_rows =
             (n_tok % 32u) == 0u ? n_tok :
             (split_nax_prefix ? n_tok - (n_tok % 32u) : 0u);
         uint64_t generic_row0 = 0u;
         uint64_t generic_rows = n_tok;
         bool body_rb = rbf16, tail_rb = rbf16;
-        if (nax_rows >= 32u &&
+        if (n_tok >= ds4_core_nax_min_rows() && nax_rows >= 32u &&
             ds4_core_mm_encode(cb, DS4_CORE_MM_Q8_0,
                                ds4_gpu_make_mm_args(in_dim, out_dim, nax_rows, row_bytes), 1u,
                                wbuf, (NSUInteger)inner_offset,
@@ -3248,6 +3472,14 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
                 if (!ds4_gpu_finish_command_buffer(cb, owned, "Q8_0 tensor matmul")) return 0;
                 return 1;
             }
+        } else if (small_nax && n_tok < 32u &&
+                   ds4_core_mm_encode_tail(cb, DS4_CORE_MM_Q8_0, in_dim, out_dim, n_tok, row_bytes,
+                                           wbuf, (NSUInteger)inner_offset,
+                                           xbuf, ds4_gpu_tensor_offset(x),
+                                           outbuf, ds4_gpu_tensor_offset(out), &tail_rb)) {
+            if (tail_rb) ds4_gpu_store_bf16_took();
+            if (!ds4_gpu_finish_command_buffer(cb, owned, "Q8_0 tensor matmul")) return 0;
+            return 1;
         }
 
         const bool bc_inp = (in_dim % 32u) != 0;
@@ -3443,8 +3675,7 @@ static int ds4_gpu_matmul_q8_0_decode_rows_exact_impl(
         if (!wbuf) return 0;
 
         ds4_gpu_mv_dispatch dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) dispatch.nsg = 8;
-        dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_k(dispatch.nsg, in_dim);
+        dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(dispatch.nsg, in_dim, out_dim);
         ds4_gpu_q8_0_matvec_args args =
             ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
         const uint32_t first = split ? 8u : n_rows;
@@ -3454,9 +3685,12 @@ static int ds4_gpu_matmul_q8_0_decode_rows_exact_impl(
         args.nr0 = dispatch.nr0;
 
         bool measured = false;
+        const bool b16_rows = !split && n_rows >= 9u && n_rows <= 16u && table &&
+                              getenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_TABLE") == NULL &&
+                              getenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_B16") == NULL;
         const char picked = n_rows >= 2u && n_rows <= 8u
             ? ds4_gpu_q8_exact_rows_form(n_rows, in_dim, out_dim, table, &measured)
-            : 'g';
+            : b16_rows ? 'r' : 'g';
         id<MTLComputePipelineState> regs =
             picked == 'r' ? ds4_gpu_q8_rows_pipeline(true, dispatch.nsg, false) : nil;
         const char form = picked == 'r' && !regs ? 'g' : picked;
@@ -3604,8 +3838,7 @@ static int ds4_gpu_matmul_q8_0_rows_tiled_tensor(
                                                       &inner_offset);
         if (!wbuf) return 0;
         ds4_gpu_mv_dispatch dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) dispatch.nsg = 8;
-        dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_k(dispatch.nsg, in_dim);
+        dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(dispatch.nsg, in_dim, out_dim);
         id<MTLComputePipelineState> pipeline = ds4_gpu_q8_rows_pipeline(true, dispatch.nsg, rounding);
         if (!pipeline) return 0;
         ds4_gpu_q8_0_matvec_args args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
@@ -3639,7 +3872,10 @@ int ds4_gpu_matmul_q8_0_batch_rows_tensor(
         const char form = n_rows <= 8u
             ? ds4_gpu_q8_exact_rows_form(n_rows, in_dim, out_dim, true, &measured)
             : 'g';
-        const bool keep_tok = !rounding && n_rows <= 6u && measured && form == 't';
+        const bool allow_tok8 = getenv("DS4_METAL_DISABLE_Q8_BATCH_TOK8") == NULL;
+        const bool keep_tok = !rounding && (allow_tok8
+            ? (n_rows <= 8u && form == 't')
+            : (n_rows <= 6u && measured && form == 't'));
         if (!keep_tok &&
             ds4_gpu_matmul_q8_0_rows_tiled_tensor(out, model_map, model_size, weight_offset,
                                                   in_dim, out_dim, x, n_rows, rounding)) {
@@ -3674,21 +3910,30 @@ int ds4_gpu_matmul_q6_K_batch_rows_tensor(
                     uint64_t inner = 0;
                     id<MTLBuffer> wbuf = ds4_gpu_wrap_model_range(model_map, model_size, weight_offset,
                                                                   out_dim * row_bytes, &inner);
-                    const uint32_t full_tiles = n_rows / 4u;
-                    const uint32_t rem = n_rows % 4u;
+                    const bool q6_tok8 = ds4_gpu_q6_tok8_enabled();
+                    const bool q6_tok16 = ds4_gpu_q6_tok16_enabled();
+                    const uint32_t tile_w = q6_tok16 ? 16u : (q6_tok8 ? 8u : 4u);
+                    const uint32_t full_tiles = n_rows / tile_w;
+                    const uint32_t rem = n_rows % tile_w;
                     const int16_t nsg = joined ? ds4_gpu_matvec_join_nsg(in_dim) : ds4_gpu_q4_mv_tiling_get().nsg;
-                    id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_ext_pipeline(
-                        "kernel_mul_mv_q6_K_dense_tok4_tiles_f32", nsg, 8);
+                    id<MTLComputePipelineState> pipeline = nil;
+                    if (full_tiles > 0u) {
+                        pipeline = ds4_gpu_get_mul_mv_ext_pipeline(
+                            q6_tok16 ? "kernel_mul_mv_q6_K_dense_tok16_tiles_f32"
+                                     : q6_tok8 ? "kernel_mul_mv_q6_K_dense_tok8_tiles_f32"
+                                               : "kernel_mul_mv_q6_K_dense_tok4_tiles_f32",
+                            nsg, 8);
+                    }
                     id<MTLComputePipelineState> rem_pipeline = nil;
                     if (rem > 0u) {
                         rem_pipeline = ds4_gpu_get_mul_mv_ext_pipeline(
                             rem == 1u ? "kernel_mul_mv_q6_K_dense_f32" : ds4_gpu_q6_tok_fn[rem], nsg, 8);
                     }
                     int owned = 0;
-                    id<MTLCommandBuffer> cb = (wbuf && pipeline && (rem == 0u || rem_pipeline))
+                    id<MTLCommandBuffer> cb = (wbuf && (full_tiles == 0u || pipeline) && (rem == 0u || rem_pipeline))
                                               ? ds4_gpu_command_buffer(&owned) : nil;
                     if (cb) {
-                        const uint32_t full_rows = full_tiles * 4u;
+                        const uint32_t full_rows = full_tiles * tile_w;
                         ds4_gpu_q8_0_matvec_args args = {
                             .ne00 = (int32_t)in_dim, .ne01 = (int32_t)out_dim, .ne02 = 1,
                             .nb00 = 1, .nb01 = row_bytes, .nb02 = row_bytes * out_dim, .nb03 = row_bytes * out_dim,
@@ -3701,14 +3946,16 @@ int ds4_gpu_matmul_q6_K_batch_rows_tensor(
                         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
                         const uint64_t rows_ptg = (uint64_t)nsg * 2u;
                         const NSUInteger groups = (NSUInteger)((out_dim + rows_ptg - 1u) / rows_ptg);
-                        [enc setComputePipelineState:pipeline];
-                        [enc setBytes:&args length:sizeof(args) atIndex:0];
-                        [enc setBuffer:wbuf offset:(NSUInteger)inner atIndex:1];
-                        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
-                        [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:3];
-                        [enc setThreadgroupMemoryLength:32 atIndex:0];
-                        [enc dispatchThreadgroups:MTLSizeMake(groups, (NSUInteger)full_tiles, 1)
-                             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                        if (full_tiles > 0u) {
+                            [enc setComputePipelineState:pipeline];
+                            [enc setBytes:&args length:sizeof(args) atIndex:0];
+                            [enc setBuffer:wbuf offset:(NSUInteger)inner atIndex:1];
+                            [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                            [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                            [enc setThreadgroupMemoryLength:32 atIndex:0];
+                            [enc dispatchThreadgroups:MTLSizeMake(groups, (NSUInteger)full_tiles, 1)
+                                 threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                        }
                         if (rem > 0u) {
                             args.ne11 = (int32_t)rem;
                             args.nb12 = (uint64_t)rem * in_dim * sizeof(float);
@@ -3728,7 +3975,8 @@ int ds4_gpu_matmul_q6_K_batch_rows_tensor(
                                  threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
                         }
                         ds4_gpu_end_compute_encoder(cb, enc);
-                        return ds4_gpu_finish_command_buffer(cb, owned, "Q6_K batch tok4 tiles");
+                        return ds4_gpu_finish_command_buffer(cb, owned,
+                            q6_tok8 ? "Q6_K batch tok8 tiles" : "Q6_K batch tok4 tiles");
                     }
                 }
             }
@@ -3800,7 +4048,60 @@ int ds4_gpu_matmul_q6_K_decode_rows_exact_tensor(
             .r2 = 1,
             .r3 = 1,
         };
-        const bool tok = n_rows >= 2u && n_rows <= 4u;
+        const bool q6_tok16 = ds4_gpu_q6_tok16_enabled();
+        const bool q6_tok8 = ds4_gpu_q6_tok8_enabled();
+        const uint32_t q6_tok_max = q6_tok16 ? 16u : (q6_tok8 ? 8u : 4u);
+        const bool tok = n_rows >= 2u && n_rows <= q6_tok_max;
+        const bool tiled = n_rows > q6_tok_max && q6_tok8;
+        if (tiled) {
+            const uint32_t tile_w = q6_tok_max;
+            const uint32_t full_tiles = n_rows / tile_w;
+            const uint32_t rem = n_rows % tile_w;
+            const uint32_t full_rows = full_tiles * tile_w;
+            id<MTLComputePipelineState> full_pipe = ds4_gpu_get_mul_mv_ext_pipeline(
+                q6_tok16 ? "kernel_mul_mv_q6_K_dense_tok16_tiles_f32"
+                         : "kernel_mul_mv_q6_K_dense_tok8_tiles_f32", nsg, 8);
+            id<MTLComputePipelineState> rem_pipe = rem > 0u
+                ? ds4_gpu_get_mul_mv_ext_pipeline(
+                    rem == 1u ? "kernel_mul_mv_q6_K_dense_f32" : ds4_gpu_q6_tok_fn[rem], nsg, 8)
+                : nil;
+            if (full_pipe && (rem == 0u || rem_pipe)) {
+                int owned = 0;
+                id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+                if (!cb) return 0;
+                id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+                const uint64_t rows_ptg = (uint64_t)nsg * (uint64_t)nr0;
+                const NSUInteger groups = (NSUInteger)((out_dim + rows_ptg - 1u) / rows_ptg);
+                args.ne11 = args.ne1 = (int32_t)full_rows;
+                args.nb12 = args.nb13 = (uint64_t)full_rows * in_dim * sizeof(float);
+                [enc setComputePipelineState:full_pipe];
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+                [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                [enc setThreadgroupMemoryLength:32 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, (NSUInteger)full_tiles, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                if (rem > 0u) {
+                    args.ne11 = args.ne1 = (int32_t)rem;
+                    args.nb12 = args.nb13 = (uint64_t)rem * in_dim * sizeof(float);
+                    [enc setComputePipelineState:rem_pipe];
+                    [enc setBytes:&args length:sizeof(args) atIndex:0];
+                    [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+                    [enc setBuffer:xbuf
+                            offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)full_rows * in_dim * sizeof(float))
+                           atIndex:2];
+                    [enc setBuffer:outbuf
+                            offset:ds4_gpu_tensor_offset(out) + (NSUInteger)((uint64_t)full_rows * out_dim * sizeof(float))
+                           atIndex:3];
+                    [enc setThreadgroupMemoryLength:32 atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                         threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                }
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return ds4_gpu_finish_command_buffer(cb, owned, "Q6_K exact decode-row matvec");
+            }
+        }
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_ext_pipeline(
                 n_rows == 1u ? "kernel_mul_mv_q6_K_dense_f32"
                 : tok        ? ds4_gpu_q6_tok_fn[n_rows]
@@ -3948,7 +4249,7 @@ static int ds4_gpu_matmul_join_q4_K_rows_impl(
         uint32_t                        n_rows) {
     enum { JOIN_MAX = 4 };
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (!ds4_gpu_matmul_join_all_q4_K(items, count, in_dim) || !model_map || !x || n_rows == 0 || n_rows > 8u) {
+    if (!ds4_gpu_matmul_join_all_q4_K(items, count, in_dim) || !model_map || !x || n_rows == 0 || n_rows > 16u) {
         return 0;
     }
 
@@ -4156,7 +4457,7 @@ bool ds4_gpu_matmul_join_rows_takes(
         int                             count,
         uint64_t                        in_dim,
         uint32_t                        n_rows) {
-    if (items && count >= 2 && count <= 4 && n_rows >= 2u && n_rows <= 8u &&
+    if (items && count >= 2 && count <= 4 && n_rows >= 2u && n_rows <= 16u &&
         items[0].weight_type == DS4_METAL_TENSOR_Q4_K) {
         return ds4_gpu_matmul_join_all_q4_K(items, count, in_dim);
     }
@@ -4221,28 +4522,42 @@ int ds4_gpu_matmul_join_rows_tensor(
         }
         for (int i = count; i < JOIN_MAX; i++) join.end[i] = (uint32_t)groups;
 
-        char fn[40];
-        snprintf(fn, sizeof(fn), "kernel_core_mv_join4_tok%u", (unsigned)n_rows);
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, dispatch.nsg);
-        if (!pipeline) return 0;
-
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         if (!enc) return 0;
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&join length:sizeof(join) atIndex:0];
-        for (int slot = 0; slot < JOIN_MAX; slot++) {
-            const int i = slot < count ? slot : count - 1;
-            [enc setBytes:&args[i] length:sizeof(args[i]) atIndex:(NSUInteger)(1 + slot)];
-            [enc setBuffer:wbuf[i] offset:(NSUInteger)inner[i] atIndex:(NSUInteger)(5 + slot)];
-            [enc setBuffer:xbuf[i] offset:ds4_gpu_tensor_offset(items[i].x ? items[i].x : x) atIndex:(NSUInteger)(9 + slot)];
-            [enc setBuffer:obuf[i] offset:ds4_gpu_tensor_offset(items[i].out) atIndex:(NSUInteger)(13 + slot)];
+        for (uint32_t done = 0u; done < n_rows; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk(n_rows - done);
+            char fn[40];
+            snprintf(fn, sizeof(fn), "kernel_core_mv_join4_tok%u", (unsigned)chunk);
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, dispatch.nsg);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&join length:sizeof(join) atIndex:0];
+            for (int slot = 0; slot < JOIN_MAX; slot++) {
+                const int i = slot < count ? slot : count - 1;
+                const ds4_gpu_tensor *in = items[i].x ? items[i].x : x;
+                [enc setBytes:&args[i] length:sizeof(args[i]) atIndex:(NSUInteger)(1 + slot)];
+                [enc setBuffer:wbuf[i] offset:(NSUInteger)inner[i] atIndex:(NSUInteger)(5 + slot)];
+                [enc setBuffer:xbuf[i]
+                        offset:ds4_gpu_tensor_offset(in) +
+                               (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                       atIndex:(NSUInteger)(9 + slot)];
+                [enc setBuffer:obuf[i]
+                        offset:ds4_gpu_tensor_offset(items[i].out) +
+                               (NSUInteger)((uint64_t)done * items[i].out_dim * sizeof(float))
+                       atIndex:(NSUInteger)(13 + slot)];
+            }
+            [enc setThreadgroupMemoryLength:32u * (NSUInteger)dispatch.nr0 * (NSUInteger)chunk * sizeof(float)
+                                    atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)dispatch.nsg, 1)];
+            done += chunk;
         }
-        [enc setThreadgroupMemoryLength:dispatch.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)groups, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)dispatch.nsg, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "joined rows matvecs");
     }
@@ -4303,14 +4618,56 @@ int ds4_gpu_matmul_q8_0_multi_rows_tensor(
         ds4_gpu_mv_dispatch dispatch = ds4_gpu_make_q8_0_mv_dispatch();
         dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_k(dispatch.nsg, max_in);
         for (int i = 0; i < count; i++) args[i].nr0 = dispatch.nr0;
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_q8_0_f32_multi3_rows", dispatch.nsg);
-        if (!pipeline) return 0;
-
+        const bool multi_tok = n_rows >= 2u && getenv("DS4_METAL_DISABLE_Q8_MULTI_TOK") == NULL &&
+                               getenv("DS4_METAL_DISABLE_Q8_MV_TOK") == NULL;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        if (!enc) return 0;
+        if (multi_tok) {
+            const NSUInteger groups = ((NSUInteger)max_rows + (NSUInteger)dispatch.nr0 - 1u) /
+                                      (NSUInteger)dispatch.nr0;
+            for (uint32_t done = 0; done < n_rows; ) {
+                const uint32_t chunk = (n_rows - done) >= 8u ? 8u : (n_rows - done);
+                char fn[48];
+                if (chunk == 1u) snprintf(fn, sizeof(fn), "kernel_mul_mv_q8_0_f32_multi3_rows");
+                else snprintf(fn, sizeof(fn), "kernel_mul_mv_q8_0_f32_multi3_tok%u", chunk);
+                id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, dispatch.nsg);
+                if (!pipeline) {
+                    ds4_gpu_end_compute_encoder(cb, enc);
+                    return 0;
+                }
+                [enc setComputePipelineState:pipeline];
+                for (int slot = 0; slot < 3; slot++) {
+                    const int i = slot < count ? slot : count - 1;
+                    [enc setBytes:&args[i] length:sizeof(args[i]) atIndex:(NSUInteger)slot];
+                    [enc setBuffer:wbuf[i] offset:(NSUInteger)inner[i] atIndex:(NSUInteger)(3 + slot)];
+                    [enc setBuffer:xbuf[i]
+                            offset:ds4_gpu_tensor_offset(items[i].x) +
+                                   (NSUInteger)((uint64_t)done * items[i].in_dim * sizeof(float))
+                           atIndex:(NSUInteger)(6 + slot)];
+                    [enc setBuffer:obuf[i]
+                            offset:ds4_gpu_tensor_offset(items[i].out) +
+                                   (NSUInteger)((uint64_t)done * items[i].out_dim * sizeof(float))
+                           atIndex:(NSUInteger)(9 + slot)];
+                }
+                [enc setThreadgroupMemoryLength:32u * (NSUInteger)dispatch.nr0 * (NSUInteger)chunk * sizeof(float)
+                                        atIndex:0];
+                [enc dispatchThreadgroups:(chunk == 1u ? MTLSizeMake(1, groups, (NSUInteger)count)
+                                                       : MTLSizeMake(groups, 1, (NSUInteger)count))
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)dispatch.nsg, 1)];
+                done += chunk;
+            }
+            ds4_gpu_end_compute_encoder(cb, enc);
+            return ds4_gpu_finish_command_buffer(cb, owned, "Q8_0 multi tok matvec");
+        }
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_q8_0_f32_multi3_rows", dispatch.nsg);
+        if (!pipeline) {
+            ds4_gpu_end_compute_encoder(cb, enc);
+            return 0;
+        }
         [enc setComputePipelineState:pipeline];
         for (int slot = 0; slot < 3; slot++) {
             const int i = slot < count ? slot : count - 1;
@@ -4566,7 +4923,7 @@ int ds4_gpu_matmul_q8_0_rows_scalar_tensor(
 
         ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
         ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
+        mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, in_dim, out_dim);
         mv_args.nr0 = mv_dispatch.nr0;
         id<MTLComputePipelineState> pipeline =
             ds4_gpu_get_mul_mv_pipeline(mv_dispatch.function_name, mv_dispatch.nsg);
@@ -4800,35 +5157,42 @@ int ds4_gpu_shared_gate_up_swiglu_q8_0_rows_scalar_tensor(
         ds4_gpu_q8_0_matvec_args args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
         ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
         args.nr0 = mv_dispatch.nr0;
-        if (n_tok >= 2u && n_tok <= 8u &&
+        if (n_tok >= 2u && n_tok <= 16u &&
             getenv("DS4_METAL_DISABLE_SHARED_Q8_TOK") == NULL) {
-            char tok_fn[64];
-            snprintf(tok_fn, sizeof(tok_fn),
-                     "kernel_core_shared_gate_up_swiglu_q8_0_tok%u", (unsigned)n_tok);
-            id<MTLComputePipelineState> tok_pipeline =
-                ds4_gpu_get_mul_mv_pipeline(tok_fn, mv_dispatch.nsg);
-            if (!tok_pipeline) return 0;
             int owned = 0;
             id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
             if (!cb) return 0;
             id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-            [enc setComputePipelineState:tok_pipeline];
-            [enc setBytes:&args length:sizeof(args) atIndex:0];
-            [enc setBuffer:gate_wbuf offset:(NSUInteger)gate_inner atIndex:1];
-            [enc setBuffer:up_wbuf offset:(NSUInteger)up_inner atIndex:2];
-            [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
-            [enc setBuffer:gatebuf offset:ds4_gpu_tensor_offset(gate) atIndex:4];
-            [enc setBuffer:upbuf offset:ds4_gpu_tensor_offset(up) atIndex:5];
-            [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) atIndex:6];
-            [enc setBytes:&clamp length:sizeof(clamp) atIndex:7];
-            [enc setThreadgroupMemoryLength:2u * mv_dispatch.smem * (NSUInteger)n_tok atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(
-                    ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
-                        (NSUInteger)mv_dispatch.nr0,
-                    1,
-                    1)
-                 threadsPerThreadgroup:
-                    MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+            const NSUInteger groups = ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
+                                      (NSUInteger)mv_dispatch.nr0;
+            for (uint32_t done = 0u; done < (uint32_t)n_tok; ) {
+                const uint32_t chunk = ds4_gpu_tok8_chunk((uint32_t)n_tok - done);
+                char tok_fn[64];
+                snprintf(tok_fn, sizeof(tok_fn),
+                         "kernel_core_shared_gate_up_swiglu_q8_0_tok%u", (unsigned)chunk);
+                id<MTLComputePipelineState> tok_pipeline =
+                    ds4_gpu_get_mul_mv_pipeline(tok_fn, mv_dispatch.nsg);
+                if (!tok_pipeline) {
+                    ds4_gpu_end_compute_encoder(cb, enc);
+                    return 0;
+                }
+                const NSUInteger x_off = ds4_gpu_tensor_offset(x) +
+                    (NSUInteger)((uint64_t)done * in_dim * sizeof(float));
+                const NSUInteger o_off_delta = (NSUInteger)((uint64_t)done * out_dim * sizeof(float));
+                [enc setComputePipelineState:tok_pipeline];
+                [enc setBytes:&args length:sizeof(args) atIndex:0];
+                [enc setBuffer:gate_wbuf offset:(NSUInteger)gate_inner atIndex:1];
+                [enc setBuffer:up_wbuf offset:(NSUInteger)up_inner atIndex:2];
+                [enc setBuffer:xbuf offset:x_off atIndex:3];
+                [enc setBuffer:gatebuf offset:ds4_gpu_tensor_offset(gate) + o_off_delta atIndex:4];
+                [enc setBuffer:upbuf offset:ds4_gpu_tensor_offset(up) + o_off_delta atIndex:5];
+                [enc setBuffer:midbuf offset:ds4_gpu_tensor_offset(mid) + o_off_delta atIndex:6];
+                [enc setBytes:&clamp length:sizeof(clamp) atIndex:7];
+                [enc setThreadgroupMemoryLength:2u * mv_dispatch.smem * (NSUInteger)chunk atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+                done += chunk;
+            }
             ds4_gpu_end_compute_encoder(cb, enc);
             return ds4_gpu_finish_command_buffer(cb, owned,
                                                  "shared expert multi-row fused gate/up") ? 1 : 0;
@@ -5088,33 +5452,49 @@ static int ds4_gpu_matmul_f16_tensor_impl(
             return 1;
         }
 
-        if (class_rows >= 2u && class_rows <= 4u && in_dim >= 1024u && (in_dim % 4u) == 0 &&
+        const bool small_nax = n_tok == class_rows && !exact_rows &&
+            (inner_offset % sizeof(uint16_t)) == 0u &&
+            ds4_core_mm_small_nax_takes(in_dim, out_dim, n_tok);
+
+        if (!small_nax && n_tok >= 2u && n_tok <= 16u && class_rows >= 2u && class_rows <= 16u &&
+            in_dim >= 1024u && (in_dim % 4u) == 0 &&
             ds4_gpu_plain_mv_single_row(out_dim) &&
             ds4_gpu_make_plain_mv_dispatch(in_dim, 0).nsg == 8 &&
             getenv("DS4_METAL_DISABLE_F16_MV_TOK") == NULL) {
             ds4_gpu_f16_matvec_args mv_args = ds4_gpu_make_f16_mv_args(in_dim, out_dim);
             mv_args.nr0 = 2;
             const uint32_t dst_stride = (uint32_t)out_dim;
-            char tok_fn[48];
-            snprintf(tok_fn, sizeof(tok_fn), "kernel_mul_mv_f16_f32_4_tok%u", (unsigned)n_tok);
-            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(tok_fn, 8);
-            if (!pipeline) return 0;
             id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-            [enc setComputePipelineState:pipeline];
-            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-            [enc setBytes:&dst_stride length:sizeof(dst_stride) atIndex:1];
-            [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:2];
-            [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
-            [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:4];
-            [enc setThreadgroupMemoryLength:32u * 2u * sizeof(float) atIndex:0];
-            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + 1u) / 2u, 1, 1)
-                 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            for (uint32_t done = 0u; done < (uint32_t)n_tok; ) {
+                const uint32_t chunk = ds4_gpu_tok8_chunk((uint32_t)n_tok - done);
+                char tok_fn[48];
+                snprintf(tok_fn, sizeof(tok_fn), "kernel_mul_mv_f16_f32_4_tok%u", (unsigned)chunk);
+                id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(tok_fn, 8);
+                if (!pipeline) {
+                    ds4_gpu_end_compute_encoder(cb, enc);
+                    return 0;
+                }
+                [enc setComputePipelineState:pipeline];
+                [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+                [enc setBytes:&dst_stride length:sizeof(dst_stride) atIndex:1];
+                [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:2];
+                [enc setBuffer:xbuf
+                        offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                       atIndex:3];
+                [enc setBuffer:outbuf
+                        offset:ds4_gpu_tensor_offset(out) + (NSUInteger)((uint64_t)done * out_dim * sizeof(float))
+                       atIndex:4];
+                [enc setThreadgroupMemoryLength:32u * 2u * (NSUInteger)chunk * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + 1u) / 2u, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                done += chunk;
+            }
             ds4_gpu_end_compute_encoder(cb, enc);
             if (!ds4_gpu_finish_command_buffer(cb, owned, "F16 tensor matvec, tokens")) return 0;
             return 1;
         }
 
-        if (class_rows <= 8 && (in_dim % 128u) == 0) {
+        if (!small_nax && class_rows <= 8 && (in_dim % 128u) == 0) {
             const int16_t nsg = ds4_gpu_mv_ext_nsg();
             const int16_t nxpsg = ds4_gpu_mv_ext_nxpsg(in_dim, n_tok);
             const int16_t r1ptg = ds4_gpu_mv_ext_r1ptg(n_tok);
@@ -5144,8 +5524,9 @@ static int ds4_gpu_matmul_f16_tensor_impl(
             return 1;
         }
 
-        const bool tensor_class = ds4_gpu_matmul_core_rows(class_rows) >= 32u;
-        if (n_tok < 32u && tensor_class &&
+        const bool tensor_class = small_nax ||
+            (class_rows >= ds4_core_nax_min_rows() && ds4_gpu_matmul_core_rows(class_rows) >= 32u);
+        if (n_tok < 32u && n_tok != class_rows && tensor_class &&
             ds4_core_mm_encode_tail(cb, DS4_CORE_MM_F16, in_dim, out_dim, n_tok, row_bytes,
                                     wbuf, (NSUInteger)inner_offset, xbuf, ds4_gpu_tensor_offset(x),
                                     outbuf, ds4_gpu_tensor_offset(out), NULL)) {
@@ -5153,7 +5534,8 @@ static int ds4_gpu_matmul_f16_tensor_impl(
             return 1;
         }
 
-        if (ds4_core_mm_encode_rows(cb, DS4_CORE_MM_F16, in_dim, out_dim, n_tok, row_bytes, 192u,
+        if (!exact_rows && (small_nax || n_tok > 16u) &&
+            ds4_core_mm_encode_rows(cb, DS4_CORE_MM_F16, in_dim, out_dim, n_tok, row_bytes, 192u,
                                     wbuf, (NSUInteger)inner_offset, xbuf, ds4_gpu_tensor_offset(x),
                                     outbuf, ds4_gpu_tensor_offset(out), NULL)) {
             if (!ds4_gpu_finish_command_buffer(cb, owned, "F16 tensor matmul")) return 0;
@@ -5181,6 +5563,13 @@ static int ds4_gpu_matmul_f16_tensor_impl(
                 if (!ds4_gpu_finish_command_buffer(cb, owned, "F16 tensor matmul")) return 0;
                 return 1;
             }
+        } else if (small_nax && n_tok < 32u &&
+                   ds4_core_mm_encode_tail(cb, DS4_CORE_MM_F16, in_dim, out_dim, n_tok, row_bytes,
+                                           wbuf, (NSUInteger)inner_offset,
+                                           xbuf, ds4_gpu_tensor_offset(x),
+                                           outbuf, ds4_gpu_tensor_offset(out), NULL)) {
+            if (!ds4_gpu_finish_command_buffer(cb, owned, "F16 tensor matmul")) return 0;
+            return 1;
         }
 
         const bool bc_inp = (in_dim % 32u) != 0;
@@ -5217,11 +5606,6 @@ int ds4_gpu_matmul_f16_tensor(ds4_gpu_tensor *out,
                             uint64_t n_tok) {
     return ds4_gpu_matmul_f16_tensor_impl(out, model_map, model_size,
         weight_offset, in_dim, out_dim, x, n_tok, n_tok, false);
-}
-
-static bool ds4_core_mm_switched_off(const char *name) {
-    const char *e = getenv(name);
-    return e && strcmp(e, "0") == 0;
 }
 
 int ds4_gpu_matmul_f16_class_holds(uint64_t n_tok, uint64_t class_rows) {
@@ -5357,15 +5741,65 @@ static int ds4_gpu_matmul_bf16w_buffer_rows(ds4_gpu_tensor *out, id<MTLBuffer> w
             mv_dispatch.smem = 32u * sizeof(float);
         }
         mv_args.nr0 = mv_dispatch.nr0;
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
-            rows == 1u ? "kernel_mul_mv_bf16w_f32_4" : "kernel_mul_mv_bf16w_f32_4_rows", mv_dispatch.nsg);
-        if (!pipeline) return 0;
         const NSUInteger groups = ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
                                   (NSUInteger)mv_dispatch.nr0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        if (!enc) return 0;
+        if (rows >= 2u && getenv("DS4_METAL_DISABLE_BF16W_MV_TOK") == NULL) {
+            const uint32_t full = rows / 8u;
+            const uint32_t rem = rows % 8u;
+            if (full > 0u) {
+                id<MTLComputePipelineState> p8 = ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_bf16w_f32_4_tok8",
+                                                                             mv_dispatch.nsg);
+                if (!p8) {
+                    ds4_gpu_end_compute_encoder(cb, enc);
+                    return 0;
+                }
+                [enc setComputePipelineState:p8];
+                [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+                [enc setBuffer:wbuf offset:woff atIndex:1];
+                [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:3];
+                [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 * 8u * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, full, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+            }
+            if (rem > 0u) {
+                char fn[48];
+                if (rem == 1u) snprintf(fn, sizeof(fn), "kernel_mul_mv_bf16w_f32_4");
+                else snprintf(fn, sizeof(fn), "kernel_mul_mv_bf16w_f32_4_tok%u", rem);
+                id<MTLComputePipelineState> pr = ds4_gpu_get_mul_mv_pipeline(fn, mv_dispatch.nsg);
+                if (!pr) {
+                    ds4_gpu_end_compute_encoder(cb, enc);
+                    return 0;
+                }
+                const NSUInteger x_off = ds4_gpu_tensor_offset(x) +
+                    (NSUInteger)((uint64_t)full * 8u * in_dim * sizeof(float));
+                const NSUInteger o_off = ds4_gpu_tensor_offset(out) +
+                    (NSUInteger)((uint64_t)full * 8u * out_dim * sizeof(float));
+                [enc setComputePipelineState:pr];
+                [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+                [enc setBuffer:wbuf offset:woff atIndex:1];
+                [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:x_off atIndex:2];
+                [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:o_off atIndex:3];
+                [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 * (NSUInteger)rem * sizeof(float)
+                                        atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+            }
+            ds4_gpu_end_compute_encoder(cb, enc);
+            if (!ds4_gpu_finish_command_buffer(cb, owned, "BF16-weight tensor matvec, tokens")) return 0;
+            return 1;
+        }
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(
+            rows == 1u ? "kernel_mul_mv_bf16w_f32_4" : "kernel_mul_mv_bf16w_f32_4_rows", mv_dispatch.nsg);
+        if (!pipeline) {
+            ds4_gpu_end_compute_encoder(cb, enc);
+            return 0;
+        }
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
         [enc setBuffer:wbuf offset:woff atIndex:1];
@@ -5562,27 +5996,56 @@ static int ds4_gpu_matmul_e4m3b_rows_encode(ds4_gpu_tensor *out, const ds4_gpu_t
         if (ds4_gpu_plain_mv_single_row(out_dim)) mv_dispatch.nr0 = 1;
         if (form == DS4_E4M3B_HELD && mv_dispatch.nr0 != 2) return 0;
         mv_args.nr0 = mv_dispatch.nr0;
-        mv_dispatch.smem = 32u * (NSUInteger)mv_dispatch.nr0 * (grid ? 1u : rows) * sizeof(float);
-        char fn[48];
-        if (grid) snprintf(fn, sizeof(fn), "kernel_mul_mv_e4m3b_f32_4");
-        else snprintf(fn, sizeof(fn), "kernel_mul_mv_e4m3b_f32_4_%s%u", form == DS4_E4M3B_HELD ? "held" : "tok",
-                      rows);
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, mv_dispatch.nsg);
-        if (!pipeline) return 0;
+        const NSUInteger groups = ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
+                                  (NSUInteger)mv_dispatch.nr0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-        [enc setBuffer:ds4_gpu_tensor_buffer(codes) offset:ds4_gpu_tensor_offset(codes) atIndex:1];
-        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
-        [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:3];
-        [enc setBuffer:ds4_gpu_tensor_buffer(scales) offset:ds4_gpu_tensor_offset(scales) atIndex:4];
-        [enc setThreadgroupMemoryLength:mv_dispatch.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
-                                                  (NSUInteger)mv_dispatch.nr0, grid ? rows : 1u, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        if (grid) {
+            id<MTLComputePipelineState> pipeline =
+                ds4_gpu_get_mul_mv_pipeline("kernel_mul_mv_e4m3b_f32_4", mv_dispatch.nsg);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+            [enc setBuffer:ds4_gpu_tensor_buffer(codes) offset:ds4_gpu_tensor_offset(codes) atIndex:1];
+            [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
+            [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:3];
+            [enc setBuffer:ds4_gpu_tensor_buffer(scales) offset:ds4_gpu_tensor_offset(scales) atIndex:4];
+            [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, rows, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        } else {
+            for (uint32_t done = 0u; done < rows; ) {
+                const uint32_t chunk = ds4_gpu_tok8_chunk(rows - done);
+                char fn[48];
+                snprintf(fn, sizeof(fn), "kernel_mul_mv_e4m3b_f32_4_%s%u",
+                         form == DS4_E4M3B_HELD ? "held" : "tok", chunk);
+                id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, mv_dispatch.nsg);
+                if (!pipeline) {
+                    ds4_gpu_end_compute_encoder(cb, enc);
+                    return 0;
+                }
+                [enc setComputePipelineState:pipeline];
+                [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+                [enc setBuffer:ds4_gpu_tensor_buffer(codes) offset:ds4_gpu_tensor_offset(codes) atIndex:1];
+                [enc setBuffer:ds4_gpu_tensor_buffer(x)
+                        offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                       atIndex:2];
+                [enc setBuffer:ds4_gpu_tensor_buffer(out)
+                        offset:ds4_gpu_tensor_offset(out) + (NSUInteger)((uint64_t)done * out_dim * sizeof(float))
+                       atIndex:3];
+                [enc setBuffer:ds4_gpu_tensor_buffer(scales) offset:ds4_gpu_tensor_offset(scales) atIndex:4];
+                [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 * (NSUInteger)chunk * sizeof(float)
+                                        atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1u, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+                done += chunk;
+            }
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, grid ? "E4M3-block weight matvec, one-row kernel over rows"
                                                            : "E4M3-block weight matvec, rows")) return 0;
@@ -5604,7 +6067,7 @@ int ds4_gpu_matmul_e4m3b_form_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *
                                      const char *form) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     const int f = ds4_e4m3b_wide_form(form);
-    if (f < 0 || rows < 2u || rows > 8u ||
+    if (f < 0 || rows < 2u || rows > 16u ||
         !ds4_gpu_matmul_e4m3b_rows_fit(out, codes, scales, in_dim, out_dim, x, rows)) return 0;
     return ds4_gpu_matmul_e4m3b_rows_encode(out, codes, scales, in_dim, out_dim, x, rows, f);
 }
@@ -5616,7 +6079,7 @@ int ds4_gpu_matmul_e4m3b_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *
     if (!ds4_gpu_matmul_e4m3b_rows_fit(out, codes, scales, in_dim, out_dim, x, rows)) return 0;
     static int no_tok = -1;
     if (no_tok < 0) no_tok = getenv("DS4_METAL_DISABLE_E4M3B_TOK") != NULL;
-    if (rows == 1u || rows > 8u || no_tok) {
+    if (rows == 1u || rows > 16u || no_tok) {
         int ok = 1;
         for (uint32_t r = 0; ok && r < rows; r++) {
             ds4_gpu_tensor *xr = ds4_gpu_tensor_view((ds4_gpu_tensor *)x, (uint64_t)r * in_dim * sizeof(float),
@@ -5875,7 +6338,7 @@ static int ds4_gpu_matmul_f32_impl(
             return ds4_gpu_finish_command_buffer(cb, owned, "F32 router prefill matmul");
         }
 
-        if ((plan_tok <= 8 || router_batch) && (in_dim % 128u) == 0) {
+        if ((plan_tok <= 16 || router_batch) && (in_dim % 128u) == 0) {
             const int16_t nsg = router_batch ? 2 : ds4_gpu_mv_ext_nsg();
             const int16_t nxpsg = ds4_gpu_mv_ext_nxpsg(in_dim, n_tok);
             const int16_t r1ptg = ds4_gpu_mv_ext_r1ptg(n_tok);
@@ -5971,7 +6434,7 @@ int ds4_gpu_matmul_f32_rows_exact_tensor(
         const ds4_gpu_tensor *x,
         uint64_t              n_tok) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (n_tok < 2u || n_tok > 8u || in_dim < 32u || (in_dim % 4u) != 0 ||
+    if (n_tok < 2u || n_tok > 16u || in_dim < 32u || (in_dim % 4u) != 0 ||
         in_dim > UINT32_MAX || out_dim > UINT32_MAX ||
         getenv("DS4_METAL_DISABLE_F32_MV_TOK") != NULL) {
         return 0;
@@ -6001,29 +6464,38 @@ int ds4_gpu_matmul_f32_rows_exact_tensor(
         if (!ds4_gpu_f32_mv_wide(&mv_dispatch, in_dim, out_dim) && ds4_gpu_plain_mv_single_row(out_dim))
             mv_dispatch.nr0 = 1;
         mv_args.nr0 = mv_dispatch.nr0;
-        char tok_fn[48];
-        snprintf(tok_fn, sizeof(tok_fn), "kernel_mul_mv_f32_f32_4_tok%u", (unsigned)n_tok);
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_get_mul_mv_pipeline(tok_fn, mv_dispatch.nsg);
-        if (!pipeline) return 0;
-
+        const NSUInteger groups = ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
+                                  (NSUInteger)mv_dispatch.nr0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-        [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
-        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:2];
-        [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3];
-        [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 *
-                                        (NSUInteger)n_tok * sizeof(float)
-                                atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
-                                                  (NSUInteger)mv_dispatch.nr0,
-                                              1,
-                                              1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        for (uint32_t done = 0u; done < (uint32_t)n_tok; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk((uint32_t)n_tok - done);
+            char tok_fn[48];
+            snprintf(tok_fn, sizeof(tok_fn), "kernel_mul_mv_f32_f32_4_tok%u", (unsigned)chunk);
+            id<MTLComputePipelineState> pipeline =
+                ds4_gpu_get_mul_mv_pipeline(tok_fn, mv_dispatch.nsg);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+            [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:1];
+            [enc setBuffer:xbuf
+                    offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                   atIndex:2];
+            [enc setBuffer:outbuf
+                    offset:ds4_gpu_tensor_offset(out) + (NSUInteger)((uint64_t)done * out_dim * sizeof(float))
+                   atIndex:3];
+            [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 *
+                                            (NSUInteger)chunk * sizeof(float)
+                                    atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "F32 multi-row exact matvec")) return 0;
     }
@@ -6233,7 +6705,7 @@ static int ds4_gpu_matmul_q8_0_kslice_tok_impl(
         uint64_t              out_row_stride,
         uint64_t              n_rows) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (n_rows < 2u || n_rows > 8u ||
+    if (n_rows < 2u || n_rows > 16u ||
         (full_in_dim & 31u) != 0 || (k_off & 31u) != 0 || (k_cnt & 31u) != 0 ||
         k_cnt == 0 || k_off + k_cnt > full_in_dim || x_row_stride < k_cnt ||
         out_row_stride < out_dim || out_row_stride > UINT32_MAX ||
@@ -6265,11 +6737,12 @@ static int ds4_gpu_matmul_q8_0_kslice_tok_impl(
         mv_args.ne10 = (int32_t)k_cnt;
         mv_args.nb11 = x_row_stride * sizeof(float);
         ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
-        mv_dispatch.smem = 32u * (NSUInteger)mv_dispatch.nr0 * (NSUInteger)n_rows * sizeof(float);
+        mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, k_cnt, out_dim);
         mv_args.nr0 = mv_dispatch.nr0;
         id<MTLComputePipelineState> rows_pipeline =
-            ds4_gpu_q8_rows_pipeline(ds4_gpu_q8_rows_forced(), mv_dispatch.nsg, false);
+            ds4_gpu_q8_rows_pipeline(ds4_gpu_q8_rows_forced() ||
+                                     (n_rows > 8u && getenv("DS4_METAL_DISABLE_Q8_ROWS_B16") == NULL),
+                                     mv_dispatch.nsg, false);
         if (rows_pipeline) {
             ds4_gpu_encode_q8_0_mv_rows(cb, rows_pipeline, mv_args, mv_dispatch.nsg, false, n_rows,
                                         out_row_stride, wbuf, (NSUInteger)(inner + (k_off / 32u) * 34u),
@@ -6280,25 +6753,38 @@ static int ds4_gpu_matmul_q8_0_kslice_tok_impl(
         const bool strided = out_row_stride != out_dim;
         const uint32_t stride32 = (uint32_t)out_row_stride;
         const NSUInteger at = strided ? 1u : 0u;
-        char tok_fn[48];
-        snprintf(tok_fn, sizeof(tok_fn), "kernel_mul_mv_q8_0_f32_tok%u%s", (unsigned)n_rows,
-                 strided ? "_s" : "");
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_get_mul_mv_pipeline(tok_fn, mv_dispatch.nsg);
-        if (!pipeline) return 0;
+        const NSUInteger groups = ((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
+                                  (NSUInteger)mv_dispatch.nr0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-        if (strided) [enc setBytes:&stride32 length:sizeof(stride32) atIndex:1];
-        [enc setBuffer:wbuf offset:(NSUInteger)(inner + (k_off / 32u) * 34u) atIndex:1 + at];
-        [enc setBuffer:xbuf
-                offset:(NSUInteger)(ds4_gpu_tensor_offset(x) + x_elem_off * sizeof(float))
-               atIndex:2 + at];
-        [enc setBuffer:outbuf offset:ds4_gpu_tensor_offset(out) atIndex:3 + at];
-        [enc setThreadgroupMemoryLength:mv_dispatch.smem atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) /
-                                                  (NSUInteger)mv_dispatch.nr0, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        for (uint32_t done = 0u; done < (uint32_t)n_rows; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk((uint32_t)n_rows - done);
+            char tok_fn[48];
+            snprintf(tok_fn, sizeof(tok_fn), "kernel_mul_mv_q8_0_f32_tok%u%s", (unsigned)chunk,
+                     strided ? "_s" : "");
+            id<MTLComputePipelineState> pipeline =
+                ds4_gpu_get_mul_mv_pipeline(tok_fn, mv_dispatch.nsg);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+            if (strided) [enc setBytes:&stride32 length:sizeof(stride32) atIndex:1];
+            [enc setBuffer:wbuf offset:(NSUInteger)(inner + (k_off / 32u) * 34u) atIndex:1 + at];
+            [enc setBuffer:xbuf
+                    offset:(NSUInteger)(ds4_gpu_tensor_offset(x) +
+                                        (x_elem_off + (uint64_t)done * x_row_stride) * sizeof(float))
+                   atIndex:2 + at];
+            [enc setBuffer:outbuf
+                    offset:ds4_gpu_tensor_offset(out) +
+                           (NSUInteger)((uint64_t)done * out_row_stride * sizeof(float))
+                   atIndex:3 + at];
+            [enc setThreadgroupMemoryLength:32u * (NSUInteger)mv_dispatch.nr0 * (NSUInteger)chunk * sizeof(float)
+                                    atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Q8_0 kslice rows matvec");
     }
@@ -6354,7 +6840,7 @@ int ds4_gpu_matmul_f16_pair_rows_tensor(
         const ds4_gpu_tensor *x,
         uint32_t              n_rows) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (!out_a || !out_b || !x || !model_map || n_rows == 0 || n_rows > 8 ||
+    if (!out_a || !out_b || !x || !model_map || n_rows == 0 || n_rows > 16 ||
         (in_dim % 32u) != 0 || width == 0 || dst_stride < width ||
         ds4_gpu_tensor_bytes(x) < (uint64_t)n_rows * in_dim * sizeof(float) ||
         ds4_gpu_tensor_bytes(out_a) < ((uint64_t)(n_rows - 1u) * dst_stride + width) * sizeof(float) ||
@@ -6371,25 +6857,38 @@ int ds4_gpu_matmul_f16_pair_rows_tensor(
         if (!abuf || !bbuf) return 0;
         ds4_gpu_f16_matvec_args mv_args = ds4_gpu_make_f16_mv_args(in_dim, width);
         mv_args.nr0 = 2;
-        char fn[48];
-        snprintf(fn, sizeof(fn), "kernel_mul_mv_f16_f32_pair_4_tok%u", n_rows);
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, 8);
-        if (!pipeline) return 0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-        [enc setBytes:&dst_stride length:sizeof(dst_stride) atIndex:1];
-        [enc setBuffer:abuf offset:(NSUInteger)a_inner atIndex:2];
-        [enc setBuffer:bbuf offset:(NSUInteger)b_inner atIndex:3];
-        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:4];
-        [enc setBuffer:ds4_gpu_tensor_buffer(out_a) offset:ds4_gpu_tensor_offset(out_a) atIndex:5];
-        [enc setBuffer:ds4_gpu_tensor_buffer(out_b) offset:ds4_gpu_tensor_offset(out_b) atIndex:6];
-        [enc setThreadgroupMemoryLength:32u * 2u * sizeof(float) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)width + 1u) / 2u, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        for (uint32_t done = 0u; done < n_rows; ) {
+            const uint32_t chunk = n_rows == 1u ? 1u : ds4_gpu_tok8_chunk(n_rows - done);
+            char fn[48];
+            snprintf(fn, sizeof(fn), "kernel_mul_mv_f16_f32_pair_4_tok%u", chunk);
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, 8);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+            [enc setBytes:&dst_stride length:sizeof(dst_stride) atIndex:1];
+            [enc setBuffer:abuf offset:(NSUInteger)a_inner atIndex:2];
+            [enc setBuffer:bbuf offset:(NSUInteger)b_inner atIndex:3];
+            [enc setBuffer:ds4_gpu_tensor_buffer(x)
+                    offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                   atIndex:4];
+            [enc setBuffer:ds4_gpu_tensor_buffer(out_a)
+                    offset:ds4_gpu_tensor_offset(out_a) + (NSUInteger)((uint64_t)done * dst_stride * sizeof(float))
+                   atIndex:5];
+            [enc setBuffer:ds4_gpu_tensor_buffer(out_b)
+                    offset:ds4_gpu_tensor_offset(out_b) + (NSUInteger)((uint64_t)done * dst_stride * sizeof(float))
+                   atIndex:6];
+            [enc setThreadgroupMemoryLength:2u * 32u * 2u * (NSUInteger)chunk * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)width + 1u) / 2u, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "F16 pair rows")) return 0;
     }
@@ -6409,7 +6908,7 @@ static int ds4_gpu_matmul_f16_rows_exact_impl(
         int16_t               forced_nr0) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     const bool legacy = !forced_nr0 && getenv("DS4_METAL_DISABLE_F16_ROWS_EXACT_LAYOUT") != NULL;
-    if (!out || !x || !model_map || n_rows < 2 || n_rows > 8 ||
+    if (!out || !x || !model_map || n_rows < 2 || n_rows > 16 ||
         (in_dim % 128u) != 0 || width == 0 || dst_stride < width ||
         (legacy && ds4_gpu_plain_mv_single_row(width)) ||
         (forced_nr0 && width % (uint64_t)forced_nr0 != 0) ||
@@ -6435,24 +6934,35 @@ static int ds4_gpu_matmul_f16_rows_exact_impl(
         if (!wbuf) return 0;
         ds4_gpu_f16_matvec_args mv_args = ds4_gpu_make_f16_mv_args(in_dim, width);
         mv_args.nr0 = nr0;
-        char fn[48];
-        if (nr0 == 2) snprintf(fn, sizeof(fn), "kernel_mul_mv_f16_f32_4_tok%u", n_rows);
-        else snprintf(fn, sizeof(fn), "kernel_mul_mv_f16_f32_4_nr%d_tok%u", nr0, n_rows);
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, 8);
-        if (!pipeline) return 0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-        [enc setBytes:&dst_stride length:sizeof(dst_stride) atIndex:1];
-        [enc setBuffer:wbuf offset:(NSUInteger)w_inner atIndex:2];
-        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:3];
-        [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:4];
-        [enc setThreadgroupMemoryLength:32u * (NSUInteger)nr0 * sizeof(float) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)width + (NSUInteger)nr0 - 1u) / (NSUInteger)nr0, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        for (uint32_t done = 0u; done < n_rows; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk(n_rows - done);
+            char fn[48];
+            if (nr0 == 2) snprintf(fn, sizeof(fn), "kernel_mul_mv_f16_f32_4_tok%u", chunk);
+            else snprintf(fn, sizeof(fn), "kernel_mul_mv_f16_f32_4_nr%d_tok%u", nr0, chunk);
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, 8);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+            [enc setBytes:&dst_stride length:sizeof(dst_stride) atIndex:1];
+            [enc setBuffer:wbuf offset:(NSUInteger)w_inner atIndex:2];
+            [enc setBuffer:ds4_gpu_tensor_buffer(x)
+                    offset:ds4_gpu_tensor_offset(x) + (NSUInteger)((uint64_t)done * in_dim * sizeof(float))
+                   atIndex:3];
+            [enc setBuffer:ds4_gpu_tensor_buffer(out)
+                    offset:ds4_gpu_tensor_offset(out) + (NSUInteger)((uint64_t)done * dst_stride * sizeof(float))
+                   atIndex:4];
+            [enc setThreadgroupMemoryLength:32u * (NSUInteger)nr0 * (NSUInteger)chunk * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)width + (NSUInteger)nr0 - 1u) / (NSUInteger)nr0, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "F16 rows exact")) return 0;
     }
@@ -6509,7 +7019,7 @@ static int ds4_gpu_attn_out_low_q8_rows_impl(
     if (!low || !heads || !model_map || group_dim == 0 || rank == 0 ||
         group_cnt == 0 || group0 + group_cnt > n_groups_total ||
         low_row_groups < group_cnt || heads_row_stride < (uint64_t)group_cnt * group_dim ||
-        n_rows < 2 || n_rows > 8 || (group_dim % 32u) != 0 ||
+        n_rows < 2 || n_rows > 16 || (group_dim % 32u) != 0 ||
         group_dim > UINT32_MAX || rank > UINT32_MAX) {
         return 0;
     }
@@ -6554,28 +7064,38 @@ static int ds4_gpu_attn_out_low_q8_rows_impl(
         };
         const NSUInteger rows_tg = g_rows_r8 ? 8u : 2u;
         const bool rounding = ds4_gpu_store_bf16_wanted();
-        char fn[64];
-        snprintf(fn, sizeof(fn), "kernel_core_attn_out_low_q8_0_f32_tok%u%s%s", n_rows,
-                 g_rows_r8 ? "_r8" : "", rounding ? "_rbf16" : "");
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, 4);
-        if (!pipeline) return 0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         if (rounding) ds4_gpu_store_bf16_took();
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:out_a_buf offset:(NSUInteger)out_a_inner atIndex:1];
-        [enc setBuffer:ds4_gpu_tensor_buffer(heads)
-                offset:ds4_gpu_tensor_offset(heads) + (NSUInteger)(heads_elem_off * sizeof(float))
-               atIndex:2];
-        [enc setBuffer:ds4_gpu_tensor_buffer(low)
-                offset:ds4_gpu_tensor_offset(low) + (NSUInteger)(low_elem_off * sizeof(float))
-               atIndex:3];
-        [enc setThreadgroupMemoryLength:32u * rows_tg * sizeof(float) * (NSUInteger)n_rows atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rank + rows_tg - 1u) / rows_tg, 1, group_cnt)
-             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        for (uint32_t done = 0u; done < n_rows; ) {
+            const uint32_t chunk = ds4_gpu_tok8_chunk(n_rows - done);
+            char fn[64];
+            snprintf(fn, sizeof(fn), "kernel_core_attn_out_low_q8_0_f32_tok%u%s%s", chunk,
+                     g_rows_r8 ? "_r8" : "", rounding ? "_rbf16" : "");
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, 4);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            args.ne12 = (int32_t)chunk;
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:out_a_buf offset:(NSUInteger)out_a_inner atIndex:1];
+            [enc setBuffer:ds4_gpu_tensor_buffer(heads)
+                    offset:ds4_gpu_tensor_offset(heads) +
+                           (NSUInteger)((heads_elem_off + (uint64_t)done * heads_row_stride) * sizeof(float))
+                   atIndex:2];
+            [enc setBuffer:ds4_gpu_tensor_buffer(low)
+                    offset:ds4_gpu_tensor_offset(low) +
+                           (NSUInteger)((low_elem_off + (uint64_t)done * low_row_groups * rank) * sizeof(float))
+                   atIndex:3];
+            [enc setThreadgroupMemoryLength:32u * rows_tg * sizeof(float) * (NSUInteger)chunk atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rank + rows_tg - 1u) / rows_tg, 1, group_cnt)
+                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "attention output low rows")) return 0;
     }
@@ -6626,7 +7146,7 @@ int ds4_gpu_core_matvec_q8_0_weights_tensor(ds4_gpu_tensor *out, const ds4_gpu_t
         if (!cb) return 0;
         ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_q8_0_mv_args(in_dim, out_dim);
         ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_q8_0_mv_dispatch();
-        if (out_dim > 65536u) mv_dispatch.nsg = 8;
+        mv_dispatch.nsg = ds4_gpu_q8_0_mv_nsg_for_shape(mv_dispatch.nsg, in_dim, out_dim);
         mv_args.nr0 = mv_dispatch.nr0;
         id<MTLComputePipelineState> pipeline =
             ds4_gpu_get_mul_mv_pipeline(mv_dispatch.function_name, mv_dispatch.nsg);

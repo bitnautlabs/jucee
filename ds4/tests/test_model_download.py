@@ -58,7 +58,12 @@ HY4_DFLY2 = "Hy4-flash-DFly2-Q8_0.gguf"
 MUSE_DFLASH2 = "Muse-Spark-Open-DFlash2-Q8_0.gguf"
 MUSE_VISION_REMOTE = "mmproj-Q8_0.gguf"
 MUSE_VISION = "mmproj-Muse-Spark-Open-Q8_0.gguf"
-ERGO_Q2 = "Ergo-IQ2_XXS-Q2_K.gguf"
+ERGO_Q2_BASE = "Ergo-IQ2_XXS-Q2_K-DenseQ8"
+ERGO_Q2 = ERGO_Q2_BASE + ".gguf"
+ERGO_Q2_SHARDS = [f"{ERGO_Q2_BASE}-{i:05d}-of-00008.gguf" for i in range(1, 9)]
+ERGO_FRESH_BASE = "Ergo-IQ2_XXS-MXFP4-DenseQ8"
+ERGO_FRESH = ERGO_FRESH_BASE + ".gguf"
+ERGO_FRESH_SHARDS = [f"{ERGO_FRESH_BASE}-{i:05d}-of-00010.gguf" for i in range(1, 11)]
 ERGO_DSPARK = "Ergo-DSpark-Q8.gguf"
 ERGO_MX_BASE = "Ergo-MXFP4"
 ERGO_MX = ERGO_MX_BASE + ".gguf"
@@ -67,7 +72,24 @@ ARTIFACTS.update({
     HY4_DFLY2: (898757760, "561f56fb1d4349be4f3eda8956597ad349314f09c9471267b24bc5ca9d1f9ff2"),
     MUSE_VISION_REMOTE: (2183868768, "c3a0613bb2be1dde38faec3d1d1bf2c118013626ab9623936de500a656232ed3"),
     MUSE_DFLASH2: (4756414848, "3c48c7cb13fed916f9276cb9564dbc53018d629c26e6241eee0d15b468b17d29"),
-    ERGO_Q2: (368112467968, "5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72"),
+    ERGO_Q2_SHARDS[0]: (43599167488, "65bfb1a870b91304408230b3c69502251eac3b10a2f240e5179b009401f2a8d7"),
+    ERGO_Q2_SHARDS[1]: (45298499584, "f10bd417df6cf932c7241ab5b25879ef94add351da48f0fb549bdbe372e230f8"),
+    ERGO_Q2_SHARDS[2]: (45298499584, "b160078d3c83419caf54996d80c53a987ac69f5ee1b4d5235caa9d4f9a29f6f4"),
+    ERGO_Q2_SHARDS[3]: (45298499584, "6b278517256cb1145260cb82fb02998f6c860f902eb0ed66e3ee40ce3472240b"),
+    ERGO_Q2_SHARDS[4]: (45298499584, "639f338f9fb4eb6c88a01a98226e02b38e2ab315eb21888fc81bda8c637e8a90"),
+    ERGO_Q2_SHARDS[5]: (45298499584, "07dba7595038695990068ddc554af447e32d17935471e395b6e1d50b36f82729"),
+    ERGO_Q2_SHARDS[6]: (45298499584, "594995ece827061ae4a9b87dcb6d47f2ae00ddddd3972dee5893af79d3786ca2"),
+    ERGO_Q2_SHARDS[7]: (35232169984, "0b12c9daa871792e5151da3bdae95b1ffd2d871675ba3a9c266db50088ff527b"),
+    ERGO_FRESH_SHARDS[0]: (33532837888, "fa626b3c90f87307c21149fc74e69662521d5b2596566b6937bad13cce3a35bc"),
+    ERGO_FRESH_SHARDS[1]: (47445983232, "252163410e428f8d15434141f0d939cba052a2b678b7500e3eb0fb33b1e9f30c"),
+    ERGO_FRESH_SHARDS[2]: (47445983232, "1a6ad4d35e9f85ea63e4dd0a0c38abaac0e779ea6b31b1e073564af3e686a46b"),
+    ERGO_FRESH_SHARDS[3]: (47445983232, "ba5317873832625867e1b9fe3c9939ec8b126f48ced149a20eab2c9012873adb"),
+    ERGO_FRESH_SHARDS[4]: (47445983232, "8db69f3d59fc39dbeac662ebde7edda45c77cb0fa10fa2d1b6231e015d52375f"),
+    ERGO_FRESH_SHARDS[5]: (47445983232, "d3adadc6ac6556c3405b9caf23c1094b12cc314d026de8de01349f43fa303844"),
+    ERGO_FRESH_SHARDS[6]: (47445983232, "cae6c2c6a362cfbe4e19db74fa6301b612afa214a240804caa1d0c955186e36f"),
+    ERGO_FRESH_SHARDS[7]: (47445983232, "2159c3d1739adb77fe52abf0edffb0c6bd5e0029379f8862d7ede52077881561"),
+    ERGO_FRESH_SHARDS[8]: (47445983232, "e0c7d60728799031ad088bcdc5c400ee326d526bb8ed239ef47101cb5341ff98"),
+    ERGO_FRESH_SHARDS[9]: (47445983232, "f1e007ef34202662e907cc0796e0f479c9bfc28f4a05705543e07b056453339c"),
     ERGO_DSPARK: (3566643808, "c4873ba87d13feb5145b7f487e9bd4371da17bd676c853656c70461c4d630619"),
     ERGO_MX_SHARDS[0]: (25941704704, "447e47caee342fd89c7b2b4f7be05be2a277da23abba3b8401b364c3038b9d9b"),
     ERGO_MX_SHARDS[1]: (25081380864, "6bf7868c7e331900642d08fbd8717ff4f6ed5f5365ebb27ed19a2722d566521d"),
@@ -96,6 +118,22 @@ ARTIFACTS.update({
     MUSE_SHARDS[3]: (49416673632, "92dcd5cc651dc092b3e48a19ebdcbd3d6e5cba02cabf859e8c2e892fb6616e9c"),
     MUSE_SHARDS[4]: (49263704352, "a68a5629e50437c88da9a21b82313786aef712531bd3144799d055454614f6a7"),
     MUSE_SHARDS[5]: (26914281664, "d3de32896c0bafff1dd438389b5d488216d971cd31ebb811aa6d640857e7b42c"),
+})
+MUSE_MX_BASE = "Muse-Spark-Open-816B-A42B-MXFP4"
+MUSE_MX_REMOTE = "MXFP4/" + MUSE_MX_BASE
+MUSE_MX = MUSE_MX_BASE + ".gguf"
+MUSE_MX_SHARDS = [f"{MUSE_MX_REMOTE}-{i:05d}-of-00010.gguf" for i in range(1, 11)]
+ARTIFACTS.update({
+    MUSE_MX_SHARDS[0]: (36548427776, "9b769e3385510240d3bbae46d2c21dba2c1acfeb8738cb1f5f70d4531168e903"),
+    MUSE_MX_SHARDS[1]: (47915745280, "4050fb0d89fe6dbc7eae6963c5f487a8136ce17f1d334baf0b7b63e18f0fd123"),
+    MUSE_MX_SHARDS[2]: (47915745280, "611c0ceac1b2a4a9dedd9cdcaa42c808ad743d5473ed68ba1c5ff1d0be161327"),
+    MUSE_MX_SHARDS[3]: (47915745280, "ada12dec47a5c9feb8189f31a296767c3b5d5a25f2687f7ed8faca54b915986b"),
+    MUSE_MX_SHARDS[4]: (47915745280, "b0cb0deb96e29a7ab7f0a7d3f94ddd1ddc6af96047ddc2332eadd91b793fc31c"),
+    MUSE_MX_SHARDS[5]: (47915745280, "c6ae83e4d53600653d256fd796b1f460371cd5dde467a471b296facb2ca31aa0"),
+    MUSE_MX_SHARDS[6]: (47915745280, "904a1ecaef52681810df4bc0b4b122240d2b04e449b360c7e80185b01dfa7f93"),
+    MUSE_MX_SHARDS[7]: (47915745280, "fc5958103f255414f2b7df53d18099650fc3c2980cfc8213e68ba594834baa4f"),
+    MUSE_MX_SHARDS[8]: (47915745280, "2bc5a01542b98140913d63c322b84e280cd70784117eb462279bae95d70e8aa2"),
+    MUSE_MX_SHARDS[9]: (41070641152, "4717aa67f4c0fcf03a82a6bcdf5e5446397605031c1db403c0305cf42de94799"),
 })
 
 MX_BASE = "DeepSeek-V4.1-Flash-1017-MXFP4-experts"
@@ -133,6 +171,7 @@ ARTIFACTS.update({
 
 _MUSE_DIR = tempfile.TemporaryDirectory()
 _MUSE_PATHS, MUSE_TENSORS, _, _ = fx.muse_split(_MUSE_DIR.name, base=MUSE_BASE, data_shards=5)
+_MUSE_MX_PATHS, _, _, _ = fx.muse_split(_MUSE_DIR.name, base=MUSE_MX_BASE, data_shards=9)
 _Q8_PATHS, _, _, _ = fx.muse_split(_MUSE_DIR.name, base=Q8_BASE, data_shards=9)
 _MX_KVS, _MX_SHAPE = fx.muse_kvs()
 _MX_TENSORS = (fx.muse_outer_tensors(_MX_SHAPE)[:1]
@@ -151,6 +190,22 @@ for _i, _t in enumerate(_ERGO_TENSORS):
     ]
     _ERGO_PATHS.append(fx.write_gguf(str(Path(_MUSE_DIR.name) / ERGO_MX_SHARDS[_i]), _kvs, [_t]))
 assert len(_ERGO_PATHS) == 15
+_ERGO_FRESH_TENSORS = [(f"blk.{i}.weight", [2], 0, f"efrs{i:02d}yy".encode()) for i in range(10)]
+_ERGO_FRESH_PATHS = []
+for _i, _t in enumerate(_ERGO_FRESH_TENSORS):
+    _kvs = (_ERGO_KVS if _i == 0 else []) + [
+        ("split.no", fx.U16, _i), ("split.count", fx.U16, 10), ("split.tensors.count", fx.I32, 10),
+    ]
+    _ERGO_FRESH_PATHS.append(fx.write_gguf(str(Path(_MUSE_DIR.name) / ERGO_FRESH_SHARDS[_i]), _kvs, [_t]))
+assert len(_ERGO_FRESH_PATHS) == 10
+_ERGO_Q2_TENSORS = [(f"blk.{i}.weight", [2], 0, f"eq2_{i:02d}zz".encode()) for i in range(8)]
+_ERGO_Q2_PATHS = []
+for _i, _t in enumerate(_ERGO_Q2_TENSORS):
+    _kvs = (_ERGO_KVS if _i == 0 else []) + [
+        ("split.no", fx.U16, _i), ("split.count", fx.U16, 8), ("split.tensors.count", fx.I32, 8),
+    ]
+    _ERGO_Q2_PATHS.append(fx.write_gguf(str(Path(_MUSE_DIR.name) / ERGO_Q2_SHARDS[_i]), _kvs, [_t]))
+assert len(_ERGO_Q2_PATHS) == 8
 _HY4_Q4_PATHS = []
 _HY4_Q8_PATHS = []
 for _base, _dest in ((HY4_BASE, _HY4_Q4_PATHS), (HY4_Q8_BASE, _HY4_Q8_PATHS)):
@@ -164,6 +219,10 @@ for _base, _dest in ((HY4_BASE, _HY4_Q4_PATHS), (HY4_Q8_BASE, _HY4_Q8_PATHS)):
 def payload(name):
     if name in ERGO_MX_SHARDS:
         return Path(_ERGO_PATHS[ERGO_MX_SHARDS.index(name)]).read_bytes()
+    if name in ERGO_FRESH_SHARDS:
+        return Path(_ERGO_FRESH_PATHS[ERGO_FRESH_SHARDS.index(name)]).read_bytes()
+    if name in ERGO_Q2_SHARDS:
+        return Path(_ERGO_Q2_PATHS[ERGO_Q2_SHARDS.index(name)]).read_bytes()
     if name in HY4_SHARDS:
         return Path(_HY4_Q4_PATHS[HY4_SHARDS.index(name)]).read_bytes()
     if name in HY4_Q8_SHARDS:
@@ -172,6 +231,8 @@ def payload(name):
         return Path(_MX_PATHS[MX_SHARDS.index(name)]).read_bytes()
     if name in MUSE_SHARDS:
         return Path(_MUSE_PATHS[MUSE_SHARDS.index(name)]).read_bytes()
+    if name in MUSE_MX_SHARDS:
+        return Path(_MUSE_MX_PATHS[MUSE_MX_SHARDS.index(name)]).read_bytes()
     if name in Q8_SHARDS:
         return Path(_Q8_PATHS[Q8_SHARDS.index(name)]).read_bytes()
     return (name + "\n").encode()
@@ -217,7 +278,7 @@ assert args[1] == ('jucee/Qwen3.8-Flash-Next-GGUF' if args[2].startswith(('Qwen'
                    else 'jucee/Hy4-flash-DFly2' if args[2] == 'Hy4-flash-DFly2-Q8_0.gguf'
                    else 'jucee/Hy4-flash-GGUF' if args[2].startswith(('Hy4-flash-', 'mmproj-Hy4-'))
                    else 'jucee/Muse-Spark-Open-DFlash2' if args[2] == 'Muse-Spark-Open-DFlash2-Q8_0.gguf'
-                   else 'jucee/Muse-Spark-Open-GGUF' if args[2].startswith('UD-IQ2_XXS/') or args[2] == 'mmproj-Q8_0.gguf'
+                   else 'jucee/Muse-Spark-Open-GGUF' if args[2].startswith(('UD-IQ2_XXS/', 'MXFP4/')) or args[2] == 'mmproj-Q8_0.gguf'
                    else 'unsloth/Muse-Spark-Open-816B-A42B-GGUF' if args[2] == 'imatrix_unsloth.gguf'
                    else 'ggml-org/Muse-Spark-Open-816B-A42B-GGUF' if args[2].startswith('Muse-Spark-Open-816B-A42B-Q8_0')
                    else 'jucee/DeepSeek-V4.1-Flash-DFly2' if args[2] == 'DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf'
@@ -228,7 +289,7 @@ if os.environ.get('FAIL_DOWNLOAD'):
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
 (out / args[2]).parent.mkdir(parents=True, exist_ok=True)
-if args[2].startswith(('UD-IQ2_XXS/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
+if args[2].startswith(('UD-IQ2_XXS/', 'MXFP4/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Ergo-IQ2_XXS-MXFP4-DenseQ8-', 'Ergo-IQ2_XXS-Q2_K-DenseQ8-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
     (out / args[2]).write_bytes((Path(os.environ['MUSE_REMOTE']) / Path(args[2]).name).read_bytes())
 else:
     (out / args[2]).write_bytes((args[2] + '\\n').encode())
@@ -266,7 +327,7 @@ expected_repo = ('jucee/Qwen3.8-Flash-Next-GGUF' if file_path.startswith(('Qwen'
                  else 'jucee/Hy4-flash-DFly2' if file_path == 'Hy4-flash-DFly2-Q8_0.gguf'
                  else 'jucee/Hy4-flash-GGUF' if file_path.startswith(('Hy4-flash-', 'mmproj-Hy4-'))
                  else 'jucee/Muse-Spark-Open-DFlash2' if file_path == 'Muse-Spark-Open-DFlash2-Q8_0.gguf'
-                 else 'jucee/Muse-Spark-Open-GGUF' if file_path.startswith('UD-IQ2_XXS/') or file_path == 'mmproj-Q8_0.gguf'
+                 else 'jucee/Muse-Spark-Open-GGUF' if file_path.startswith(('UD-IQ2_XXS/', 'MXFP4/')) or file_path == 'mmproj-Q8_0.gguf'
                  else 'unsloth/Muse-Spark-Open-816B-A42B-GGUF' if file_path == 'imatrix_unsloth.gguf'
                  else 'ggml-org/Muse-Spark-Open-816B-A42B-GGUF' if file_path.startswith('Muse-Spark-Open-816B-A42B-Q8_0')
                  else 'jucee/DeepSeek-V4.1-Flash-DFly2' if file_path == 'DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf'
@@ -274,7 +335,7 @@ expected_repo = ('jucee/Qwen3.8-Flash-Next-GGUF' if file_path.startswith(('Qwen'
                  else 'jucee/Amazon-Ergo-GGUF' if file_path.startswith('Ergo-')
                  else 'jucee/DeepSeek-V4.1-Flash-GGUF')
 assert repo == expected_repo, (repo, expected_repo, file_path)
-if file_path.startswith(('UD-IQ2_XXS/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
+if file_path.startswith(('UD-IQ2_XXS/', 'MXFP4/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Ergo-IQ2_XXS-MXFP4-DenseQ8-', 'Ergo-IQ2_XXS-Q2_K-DenseQ8-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
     data = (Path(os.environ['MUSE_REMOTE']) / Path(file_path).name).read_bytes()
 else:
     data = (file_path + '\\n').encode()
@@ -361,7 +422,7 @@ else:
                              ("ds41f-dfly2", DS41_DFLY2), ("glm53-dfly2", GLM53_DFLY2),
                              ("hy4-dfly2", HY4_DFLY2), ("muse-spark-dflash2", MUSE_DFLASH2),
                              ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
-                             ("ergo-q2", ERGO_Q2), ("ergo-mxfp4", ERGO_MX_SHARDS[0]), ("ergo-dspark", ERGO_DSPARK)):
+                             ("ergo-q2", ERGO_Q2_SHARDS[0]), ("ergo-iq2-mxfp4", ERGO_FRESH_SHARDS[0]), ("ergo-mxfp4", ERGO_MX_SHARDS[0]), ("ergo-dspark", ERGO_DSPARK)):
             with self.subTest(target=target):
                 path = self.out / name
                 path.write_bytes(b"short")
@@ -478,17 +539,35 @@ else:
         self.assertEqual({p.name for p in self.out.iterdir()}, {MUSE})
         self.assertIn("Already downloaded", self.run_download("muse-spark-iq2xxs"))
 
+    def test_muse_spark_mxfp4_fetches_ten_shards_and_joins_them(self):
+        out = self.run_download("muse-spark-mxfp4")
+        self.assertEqual(out.count("Verifying SHA-256"), 10, out)
+        self.assertIn("Joining 10 shards", out)
+        self.assertIn("joined 10 shards", out)
+        self.assertIn("Muse Spark, 2 layers", out)
+        self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / MUSE_MX)
+        self.assertEqual(self.joined_tensors(MUSE_MX), self.shard_tensors(_MUSE_MX_PATHS))
+        self.assertEqual({p.name for p in self.out.iterdir()}, {MUSE_MX})
+        self.assertIn("Already downloaded", self.run_download("muse-spark-mxfp4"))
+
     def test_ergo_targets_and_fifteen_shard_join(self):
-        self.assertIn("Verifying SHA-256", self.run_download("ergo-q2"))
+        out_q2 = self.run_download("ergo-q2")
+        self.assertEqual(out_q2.count("Verifying SHA-256"), 8, out_q2)
+        self.assertIn("Joining 8 shards", out_q2)
+        self.assertIn("joined 8 shards", out_q2)
         link = self.root / "ds4flash.gguf"
         self.assertEqual(link.resolve(), self.out / ERGO_Q2)
+        self.assertEqual(self.joined_tensors(ERGO_Q2), self.shard_tensors(_ERGO_Q2_PATHS))
         self.assertIn("Already downloaded", self.run_download("ergo"))
         saved_hf = self.env["DS4_HF_CMD"]
         saved_curl = self.env["DS4_CURL_CMD"]
         self.env["DS4_HF_CMD"] = str(self.bin / "no-hf")
+        self.run_download("ergo-q2", "--check")
         self.run_download("ergo-mxfp4", "--check")
+        self.run_download("ergo-iq2-mxfp4", "--check")
         self.env["DS4_CURL_CMD"] = str(self.bin / "no-curl")
         self.assertIn(ERGO_MX_SHARDS[0], self.run_download("ergo-mxfp4", "--check", ok=False))
+        self.assertIn(ERGO_FRESH_SHARDS[0], self.run_download("ergo-iq2-mxfp4", "--check", ok=False))
         self.env["DS4_HF_CMD"] = saved_hf
         self.env["DS4_CURL_CMD"] = saved_curl
         out = self.run_download("ergo-mxfp4")
@@ -503,6 +582,14 @@ else:
         self.assertEqual(link.resolve(), self.out / ERGO_MX)
         self.assertIn("Already downloaded", self.run_download("ergo-dspark"))
         self.run_download("ergo-mxfp4", "--check")
+        out_fresh = self.run_download("ergo-iq2-mxfp4")
+        self.assertEqual(out_fresh.count("Verifying SHA-256"), 10, out_fresh)
+        self.assertIn("Joining 10 shards", out_fresh)
+        self.assertIn("joined 10 shards", out_fresh)
+        self.assertEqual(link.resolve(), self.out / ERGO_FRESH)
+        self.assertEqual(self.joined_tensors(ERGO_FRESH), self.shard_tensors(_ERGO_FRESH_PATHS))
+        self.assertIn("Already downloaded", self.run_download("ergo-iq2-mxfp4"))
+        self.run_download("ergo-iq2-mxfp4", "--check")
 
     def test_muse_spark_resumes_a_join_without_refetching_consumed_shards(self):
         self.out.mkdir()
@@ -786,6 +873,7 @@ else:
         self.assertIn("./download_model.sh glm53-dfly2", help_text)
         self.assertIn("./download_model.sh hy4-dfly2", help_text)
         self.assertIn("./download_model.sh ergo-q2", help_text)
+        self.assertIn("./download_model.sh ergo-iq2-mxfp4", help_text)
         self.assertIn("./download_model.sh ergo-mxfp4", help_text)
         self.assertIn("./download_model.sh ergo-dspark", help_text)
         listed = {l.split("\t")[0] for l in self.run_download("--list-tsv").splitlines()}
@@ -808,6 +896,7 @@ else:
         self.assertNotIn("ds41f-dspark", listed)
         self.assertIn("hy4-dfly2", listed)
         self.assertIn("ergo-q2", listed)
+        self.assertIn("ergo-iq2-mxfp4", listed)
         self.assertIn("ergo-mxfp4", listed)
         self.assertIn("ergo-dspark", listed)
         self.assertIn("Unknown model", self.run_download("nonexistent", ok=False))
@@ -956,8 +1045,8 @@ else:
             "glm53-q2", "glm53-q4", "glm53-vision", "glm53-dfly2",
             "qwen38-q2", "qwen38-q4k", "qwen38-vision",
             "hy4-flash-q4km", "hy4-flash-q8", "hy4-vision", "hy4-dfly2",
-            "muse-spark-iq2xxs", "muse-spark-dflash2",
-            "ergo-q2", "ergo-mxfp4", "ergo-dspark",
+            "muse-spark-iq2xxs", "muse-spark-mxfp4", "muse-spark-dflash2",
+            "ergo-q2", "ergo-iq2-mxfp4", "ergo-mxfp4", "ergo-dspark",
         )
         for t in release_targets:
             with self.subTest(check=t):
@@ -1055,13 +1144,16 @@ else:
         real_script = ROOT / "download_model.sh"
         listed = subprocess.run(["sh", str(real_script), "--list-tsv"], text=True,
                                 capture_output=True, check=True, timeout=15).stdout.splitlines()
-        self.assertGreaterEqual(len(listed), 22)
+        self.assertGreaterEqual(len(listed), 23)
         joined_shards = {
             "ds41f-mxfp4": MX_SHARDS,
+            "ergo-q2": ERGO_Q2_SHARDS,
+            "ergo-iq2-mxfp4": ERGO_FRESH_SHARDS,
             "ergo-mxfp4": ERGO_MX_SHARDS,
             "hy4-flash-q4km": HY4_SHARDS,
             "hy4-flash-q8": HY4_Q8_SHARDS,
             "muse-spark-iq2xxs": MUSE_SHARDS,
+            "muse-spark-mxfp4": MUSE_MX_SHARDS,
             "muse-spark-vision": [MUSE_VISION_REMOTE],
         }
         remote_files = []

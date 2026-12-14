@@ -9,6 +9,7 @@
 extern node g_node;
 extern uint64_t g_system_wired;
 extern uint64_t g_system_app;
+extern uint64_t g_system_compressor;
 extern instance g_instance;
 extern pthread_mutex_t g_instance_mu;
 extern bench_state g_bench;
@@ -34,6 +35,7 @@ extern pid_t g_serving_pid;
 void sysctl_str(const char *name, char *out, size_t cap);
 uint64_t metal_working_set_bytes(void);
 uint64_t memory_ceiling_bytes(const host_metrics *m);
+void memory_ceilings_bytes(const host_metrics *m, uint64_t *gpu_out, uint64_t *ram_out);
 uint64_t memory_guard_available_bytes(const host_metrics *m);
 const char *run_state_name(run_state state);
 run_state run_state_from_name(const char *name);
@@ -45,6 +47,8 @@ void on_signal(int sig);
 void instance_clear_wait(void);
 void host_read_cached(host_metrics *m);
 uint64_t memory_guard_available_now(void);
+uint64_t memory_wired_now(void);
+uint64_t memory_physical_now(void);
 const char *restore_thermal_state(void);
 bool engine_activity_begin(void);
 void engine_activity_end(const bool *held);
@@ -59,6 +63,8 @@ _Noreturn void engine_exec_proof_child(const char *program, argv_list *cmd, char
 void gguf_read_cached(const char *path, gguf_header *out);
 bool memory_guard_aggressive(void);
 uint64_t rank_memory_ceiling(int ranks_here, int ceiling_permille);
+void rank_memory_ceilings(int ranks_here, int ceiling_permille,
+                          uint64_t *gpu_out, uint64_t *ram_out);
 const char *partial_suffix(const char *name, char *base, size_t cap);
 bool partial_catalog_id(const char *base, char *id, size_t cap);
 bool partial_writing(const char *base, const char *partial_path);
@@ -70,7 +76,16 @@ long long download_package_bytes(const catalog_item *items, int count, const cat
 long long process_phys_footprint(pid_t pid);
 double metrics_worker_quiet_limit_locked(void);
 bool child_serving(int port);
-void model_stopped_sentence(run_state was, int slot, int code, char *out, size_t cap);
+typedef struct {
+    char model_id[128];
+    char layers[64];
+    char role[32];
+    int ctx;
+    bool tensor;
+    bool streamed;
+} stopped_run_info;
+void stopped_run_info_capture(int slot, stopped_run_info *out);
+void model_stopped_sentence(run_state was, int slot, int code, const stopped_run_info *info, char *out, size_t cap);
 void extra_ranks_stop(void);
 void extra_ranks_json(buf *b);
 int launch(const char *model_id, const char *model_path, const char *ctx,
@@ -117,9 +132,29 @@ typedef struct {
 void launch_reserve_companions_locked(launch_settings_snapshot *expected, const placement *pl, const char *failover);
 int instance_launch_deferred(const char *body, const char *from_ip, const atomic_bool *cancelled,
                              const launch_settings_snapshot *expected, char *why, size_t why_cap);
+int instance_launch_recovered(const char *body, const char *from_ip, bool respect_load_hold,
+                              uint64_t replay_owner, char *why, size_t why_cap);
+void slice_manifest_path(const char *model_path, char *out, size_t cap);
 bool slice_present(const char *model_path);
+bool slice_identity_is_content(const char *id);
+bool slice_identity_is_pinned(const char *id);
+bool slice_content_identity(const char *const *hashes, int count, unsigned long long joined_size,
+                            char out[SLICE_IDENTITY_SIZE]);
+bool slice_range_covered(const slice_manifest *m, unsigned long long off, unsigned long long end);
 bool slice_load(const char *model_path, slice_manifest *m);
 bool slice_save(const char *model_path, slice_manifest *m);
+int slice_placement_spans(const char *model_id, const char *model_path, const placement *pl,
+                          slice_range *out, int cap, char *why, size_t why_cap);
+int slice_fetch_range(const char *host, int port, unsigned ifindex, const char *url_path,
+                      int file_fd, unsigned long long off, unsigned long long end,
+                      unsigned long long size, long long *have, bool compare);
+int slice_fetch_range_ex(const char *host, int port, unsigned ifindex, const char *url_path,
+                         int file_fd, unsigned long long off, unsigned long long end,
+                         unsigned long long size, long long *have, bool compare, bool track_pull);
+unsigned long long slice_disk_floor(const struct statfs *fs);
+int slice_reads_in_flight_for(const char *path);
+int slice_reads_in_flight_enter(const char *path);
+void slice_reads_in_flight_leave(int slot);
 bool slice_in_use(const char *model_path);
 long long slice_punch(const char *model_path, unsigned long long off,
                              unsigned long long end);

@@ -148,6 +148,7 @@ typedef struct {
     int sessions_asked;
     const char *ngram_tables;
     uint64_t memory_ceiling_bytes;
+    uint64_t kv_memory_ceiling_bytes;
     const char *restore_cache;
     const char *restore_draft;
     bool restore_check;

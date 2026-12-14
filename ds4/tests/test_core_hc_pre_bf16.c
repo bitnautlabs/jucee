@@ -41,7 +41,7 @@ static int cmp_double(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-enum { E = 4096, HC = 4, N = E * HC, MIX = 24, ROWS = 8 };
+enum { E = 4096, HC = 4, N = E * HC, MIX = 24, ROWS = 16 };
 
 typedef struct { ds4_gpu_tensor *x, *col, *nrm, *split, *mix; } outs_t;
 
@@ -107,6 +107,7 @@ int main(void) {
     const uint32_t iters = 20;
     const float eps = 1e-6f, hc_eps = 1e-6f;
     unsigned cases = 0;
+    static const uint32_t round_rows[12] = {2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 16};
     for (int round = 0; round < 12; round++) {
         const float amp = round % 3 == 0 ? 0.5f : round % 3 == 1 ? 4.0f : 0.02f;
         for (uint64_t i = 0; i < (uint64_t)ROWS * E; i++) h[i] = urandf() * amp;
@@ -117,7 +118,7 @@ int main(void) {
             for (int i = 0; i < MIX; i++) h[r * MIX + i] = i < 8 ? 0.2f + 0.8f * (urandf() * 0.5f + 0.5f) : 0.25f + urandf() * 0.05f;
         }
         require(ds4_gpu_tensor_write(split_in, 0, h, (uint64_t)ROWS * MIX * 4), "split in");
-        const uint32_t rows = 2u + (uint32_t)(round % 7);
+        const uint32_t rows = round_rows[round];
         const bool expand = round % 4 != 3;
         const bool in_place = expand && round % 2 == 1;
         poison(&a);
@@ -175,7 +176,7 @@ int main(void) {
         }
         cases++;
     }
-    fprintf(stderr, "test_core_hc_pre_bf16: %u calls (2-8 rows against one at a time, with and without the expand, "
+    fprintf(stderr, "test_core_hc_pre_bf16: %u calls (2-16 rows against one at a time, with and without the expand, "
             "the split given apart and read and written in place as the batch passes it), every output bit for bit, the expand the plain expand's, nothing past the rows: PASS\n", cases);
     double t[2][9];
     ds4_gpu_tensor *v0 = ds4_gpu_tensor_view(a.x, 0, N * 4), *bo = ds4_gpu_tensor_view(block, 0, E * 4);
@@ -199,7 +200,7 @@ int main(void) {
     qsort(t[1], 9, sizeof(double), cmp_double);
     fprintf(stderr, "test_core_hc_pre_bf16: one row at GLM-5.3 Flash's shape: the seam %.1f us a call (quartiles %.1f-%.1f), "
             "the expand alone %.1f (%.1f-%.1f)\n", t[0][4], t[0][2], t[0][6], t[1][4], t[1][2], t[1][6]);
-    static const uint32_t seam_rows[] = {1, 2, 3, 4, 8};
+    static const uint32_t seam_rows[] = {1, 2, 3, 4, 8, 16};
     for (size_t ri = 0; ri < sizeof(seam_rows) / sizeof(seam_rows[0]); ri++) {
         const uint32_t rows = seam_rows[ri];
         ds4_gpu_tensor *bx = ds4_gpu_tensor_view(b.x, 0, (uint64_t)rows * N * 4);

@@ -151,6 +151,7 @@ typedef struct {
     uint64_t usable;
     uint64_t wired;
     uint64_t app;
+    uint64_t compressor;
     double load1;
     uint64_t disk_free;
     uint64_t disk_total;
@@ -413,13 +414,34 @@ typedef struct {
     pid_t pid;
     int generation;
     char queue[8][128];
+    char queue_body[8][4096];
     int queue_n;
     double rate;
     double sample_at;
     long long sample_bytes;
     long long have_seen;
     argv_list argv;
+    bool split;
+    bool paused;
+    bool cancel;
+    char waiting_for[128];
+    char split_summary[256];
+    long long split_have;
+    long long split_total;
 } sup_g_dl;
+
+typedef struct {
+    pthread_mutex_t mu;
+    bool active;
+    char id[128];
+    char label[256];
+    char node_id[64];
+    char name[128];
+    char host[256];
+    int port;
+    char reason[256];
+    bool split;
+} sup_g_handoff;
 
 #define IFACE_MAX 64
 
@@ -892,6 +914,8 @@ typedef struct {
 } machine_inst;
 
 #define SLICE_RANGES_MAX 8192
+#define SLICE_IDENTITY_SIZE 96
+#define SLICE_SOURCES_MAX 16
 
 typedef struct {
     unsigned long long off, end;
@@ -901,7 +925,7 @@ typedef struct {
 
 typedef struct {
     char model[256];
-    char identity[96];
+    char identity[SLICE_IDENTITY_SIZE];
     unsigned long long size;
     int count;
     slice_range r[SLICE_RANGES_MAX];

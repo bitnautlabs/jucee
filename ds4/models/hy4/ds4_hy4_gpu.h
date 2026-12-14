@@ -100,6 +100,19 @@ int ds4_gpu_hy4_kv_fold_tensor(ds4_gpu_tensor *ring_latent, ds4_gpu_tensor *ring
                                uint32_t ring, uint32_t pos0, uint32_t rope_pos0, uint32_t n_ctx_orig,
                                float rope_base, uint32_t rows, float eps, bool ring_half);
 
+typedef struct {
+    ds4_gpu_tensor *ring_latent;
+    ds4_gpu_tensor *ring_rot;
+    uint32_t ring;
+    uint32_t pos0;
+    uint32_t rope_pos0;
+} ds4_gpu_hy4_kv_fold_row;
+
+int ds4_gpu_hy4_kv_fold_batch_tensor(const ds4_gpu_hy4_kv_fold_row *desc, ds4_gpu_tensor *latent,
+                                     ds4_gpu_tensor *rot, const ds4_gpu_tensor *kv, const void *model_map,
+                                     uint64_t model_size, uint64_t weight_offset, uint32_t latent_w, uint32_t rot_w,
+                                     uint32_t n_ctx_orig, float rope_base, uint32_t rows, float eps, bool ring_half);
+
 int ds4_gpu_hy4_qb_kv_fold_available(uint32_t in_dim, uint32_t out_dim, uint32_t latent_w);
 
 int ds4_gpu_hy4_qb_kv_fold_tensor(ds4_gpu_tensor *q, uint64_t q_offset, uint32_t q_out, ds4_gpu_tensor *iq,
@@ -151,8 +164,30 @@ int ds4_gpu_hy4_pool_norm_rope_tensor(ds4_gpu_tensor *pool,
                                       uint32_t first_pool, uint32_t n_new, uint32_t ratio,
                                       const ds4_gpu_tensor *pos3, uint32_t n_h, uint32_t n_w);
 
+typedef struct {
+    ds4_gpu_tensor *pool;
+    ds4_gpu_tensor *carry;
+    uint32_t pos0;
+    uint32_t first_pool;
+    uint32_t n_new;
+    bool positioned;
+} ds4_gpu_hy4_pool_step_row;
+
+int ds4_gpu_hy4_pool_step_batch_tensor(const ds4_gpu_hy4_pool_step_row *desc,
+                                       const ds4_gpu_tensor *value,
+                                       const ds4_gpu_tensor *gate,
+                                       const void *model_map, uint64_t model_size,
+                                       uint64_t ape_offset, uint64_t norm_offset,
+                                       float eps, float freq_base,
+                                       uint32_t width, uint32_t n_rot, uint32_t ratio,
+                                       const ds4_gpu_tensor *pos3, uint32_t n_h, uint32_t n_w,
+                                       uint32_t rows);
+
 int ds4_gpu_hy4_mrope_tensor(ds4_gpu_tensor *x, const ds4_gpu_tensor *pos3, uint32_t rows, uint32_t heads,
                              uint32_t head_dim, uint32_t n_rot, uint32_t n_h, uint32_t n_w, float freq_base);
+
+int ds4_gpu_hy4_rope_tail_batch_tensor(ds4_gpu_tensor *x, const uint32_t *row_pos, uint32_t rows, uint32_t heads,
+                                       uint32_t head_dim, uint32_t n_rot, uint32_t n_ctx_orig, float freq_base);
 
 bool ds4_gpu_hy4_select_score_nax_available(void);
 
@@ -163,6 +198,20 @@ int ds4_gpu_hy4_select_score_tensor(ds4_gpu_tensor *scores,
                                     uint32_t n_head, uint32_t head_dim,
                                     uint32_t n_pool, uint32_t pos0, uint32_t rows,
                                     uint32_t ratio, bool tensor_units);
+
+typedef struct {
+    const ds4_gpu_tensor *pool;
+    uint32_t n_pool;
+    uint32_t pos0;
+} ds4_gpu_hy4_select_row;
+
+int ds4_gpu_hy4_select_score_batch_tensor(ds4_gpu_tensor *scores,
+                                          uint32_t scores_stride,
+                                          const ds4_gpu_tensor *query,
+                                          const ds4_gpu_hy4_select_row *desc,
+                                          const ds4_gpu_tensor *weights,
+                                          uint32_t n_head, uint32_t head_dim,
+                                          uint32_t ratio, uint32_t rows);
 
 int ds4_gpu_hy4_pool_expand_tensor(ds4_gpu_tensor *selected,
                                    const ds4_gpu_tensor *picked,
@@ -175,6 +224,19 @@ int ds4_gpu_hy4_topk_expand_tensor(ds4_gpu_tensor *selected,
                                    const ds4_gpu_tensor *scores,
                                    uint32_t n_top, uint32_t n_comp,
                                    uint32_t pos0, uint32_t rows, uint32_t ratio);
+
+typedef struct {
+    uint32_t n_comp;
+    uint32_t n_top;
+    uint32_t pos0;
+} ds4_gpu_hy4_topk_row;
+
+int ds4_gpu_hy4_topk_expand_batch_tensor(ds4_gpu_tensor *selected,
+                                         uint32_t sel_stride,
+                                         const ds4_gpu_tensor *scores,
+                                         uint32_t scores_stride,
+                                         const ds4_gpu_hy4_topk_row *desc,
+                                         uint32_t ratio, uint32_t rows);
 
 int ds4_gpu_hy4_attention_tensor(ds4_gpu_tensor *heads,
                                  const ds4_gpu_tensor *q_abs,
@@ -204,8 +266,35 @@ int ds4_gpu_hy4_attention_nax_tensor(ds4_gpu_tensor *heads,
                                      uint32_t ring, uint32_t pos0, uint32_t rows,
                                      uint32_t window, uint32_t top_k, bool sparse);
 
+typedef struct {
+    const ds4_gpu_tensor *ring_latent;
+    const ds4_gpu_tensor *ring_rot;
+    uint32_t ring;
+    uint32_t pos0;
+    uint32_t top_k;
+} ds4_gpu_hy4_attn_row;
+
+bool ds4_gpu_hy4_attention_nax_batch_available(void);
+
+int ds4_gpu_hy4_attention_nax_batch_tensor(ds4_gpu_tensor *heads,
+                                           const ds4_gpu_tensor *q_abs,
+                                           const ds4_gpu_tensor *q,
+                                           const ds4_gpu_hy4_attn_row *desc,
+                                           const void *model_map, uint64_t model_size, uint64_t sinks_offset,
+                                           const ds4_gpu_tensor *selected, uint32_t sel_stride,
+                                           uint32_t n_head, uint32_t n_head_run, uint32_t head0,
+                                           uint32_t n_latent, uint32_t n_rot, uint32_t n_key,
+                                           uint32_t rows, uint32_t window, bool sparse);
+
 void ds4_gpu_hy4_attention_counters_reset(void);
 
+int ds4_gpu_hy4_engram_gather_tensor(ds4_gpu_tensor *out,
+                                     ds4_gpu_tensor *bad,
+                                     const ds4_gpu_tensor *ids,
+                                     const void *table_map, uint64_t table_map_bytes,
+                                     uint64_t table_offset, uint64_t table_rows,
+                                     uint32_t cols, uint32_t head_dim, uint32_t rows,
+                                     bool clear_bad);
 int ds4_gpu_hy4_engram_lookup_tensor(ds4_gpu_tensor *out,
                                      const ds4_gpu_tensor *rows_in,
                                      const void *model_map, uint64_t model_size,

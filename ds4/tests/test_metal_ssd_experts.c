@@ -4,6 +4,7 @@
 #include "ds4_ssd.h"
 #include "core/ds4_core_moe_exact.h"
 
+#include <errno.h>
 #include <math.h>
 #include <mach/mach.h>
 #include <stdint.h>
@@ -681,6 +682,22 @@ static void hy4_fill(uint8_t *p, uint64_t bytes, uint32_t type) {
     }
 }
 
+static int pwrite_all(int fd, const void *buf, size_t len, off_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        const ssize_t n = pwrite(fd, p, len, off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        p += (size_t)n;
+        off += (off_t)n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
 typedef struct { uint32_t gate, down; } hy4_layer;
 
 static int check_hy4_layout(const hy4_layer *layer) {
@@ -713,19 +730,29 @@ static int check_hy4_layout(const hy4_layer *layer) {
     FILE *file = tmpfile();
     if (!file) return 0;
     if (ftruncate(fileno(file), (off_t)bytes)) { fclose(file); return 0; }
-    uint8_t *model = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+    uint8_t *model = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (model == MAP_FAILED) { fclose(file); return 0; }
     int32_t pool[HY4_POOL];
-    for (int k = 0; k < HY4_POOL; k++) {
+    int wrote_ok = 1;
+    for (int k = 0; k < HY4_POOL && wrote_ok; k++) {
         pool[k] = k == 3 ? HY4_EXPERTS - 1 : (k * 37 + 11) % HY4_EXPERTS;
-        for (uint32_t l = 0; l < LAYERS; l++) {
-            hy4_fill(model + gate_off[l] + (uint64_t)pool[k] * gate_expert[l], gate_expert[l], layer[l].gate);
-            hy4_fill(model + up_off[l] + (uint64_t)pool[k] * gate_expert[l], gate_expert[l], layer[l].gate);
-            hy4_fill(model + down_off[l] + (uint64_t)pool[k] * down_expert[l], down_expert[l], layer[l].down);
+        for (uint32_t l = 0; l < LAYERS && wrote_ok; l++) {
+            const uint64_t go = gate_off[l] + (uint64_t)pool[k] * gate_expert[l];
+            const uint64_t uo = up_off[l] + (uint64_t)pool[k] * gate_expert[l];
+            const uint64_t doff = down_off[l] + (uint64_t)pool[k] * down_expert[l];
+            hy4_fill(model + go, gate_expert[l], layer[l].gate);
+            hy4_fill(model + uo, gate_expert[l], layer[l].gate);
+            hy4_fill(model + doff, down_expert[l], layer[l].down);
+            wrote_ok = pwrite_all(fileno(file), model + go, (size_t)gate_expert[l], (off_t)go) &&
+                       pwrite_all(fileno(file), model + uo, (size_t)gate_expert[l], (off_t)uo) &&
+                       pwrite_all(fileno(file), model + doff, (size_t)down_expert[l], (off_t)doff);
         }
     }
-    model = remap_readonly(model, bytes, fileno(file));
-    if (model == MAP_FAILED) { fclose(file); return 0; }
+    if (!wrote_ok || mprotect(model, bytes, PROT_READ) != 0) {
+        munmap(model, bytes);
+        fclose(file);
+        return 0;
+    }
     if (!ds4_gpu_init()) { munmap(model, bytes); fclose(file); return 0; }
     const size_t xb = TMAX * L * sizeof(float), sb = TMAX * K * sizeof(int32_t);
     const size_t exact_row = ds4_moe_exact_compact_row_bytes(HY4_LAT), mid_slot = L * sizeof(float);

@@ -13,7 +13,7 @@ bool ds4_log_is_tty(FILE *fp) {
     return false;
 }
 
-enum { RMAX = 8 };
+enum { RMAX = 16 };
 
 typedef struct {
     uint32_t in, out;

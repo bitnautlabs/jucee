@@ -130,42 +130,51 @@ static int check_project(uint32_t type, unsigned R, unsigned B, unsigned W) {
     return ok;
 }
 
-static int check_slice_map(unsigned B, unsigned k_w) {
-    enum { FULL_K = 768, K_OFF = 256, ROWS = 64, OUT_STRIDE = 128, OUT_COL0 = 32 };
-    const size_t w_bytes = (size_t)ROWS * FULL_K * sizeof(uint16_t);
+static int check_slice_map_type(uint32_t type, unsigned B, unsigned k_w, unsigned out_stride, unsigned out_col0) {
+    enum { FULL_K = 768, K_OFF = 256, ROWS = 64 };
+    const size_t stride = ds4q_row_size((ds4q_type)type, FULL_K);
+    const size_t w_bytes = (size_t)ROWS * stride;
     const size_t map_size = 65536u + w_bytes;
     const uint64_t w_off = 16384u;
     uint8_t *map = calloc(1, map_size);
     float *src = malloc((size_t)ROWS * FULL_K * sizeof(float));
     float *deq = malloc((size_t)ROWS * FULL_K * sizeof(float));
     float *x = malloc((size_t)B * k_w * sizeof(float));
-    float *out = malloc((size_t)B * OUT_STRIDE * sizeof(float));
-    if (!map || !src || !deq || !x || !out) return 0;
+    float *out = malloc((size_t)B * out_stride * sizeof(float));
+    float *importance = malloc((size_t)FULL_K * sizeof(float));
+    if (!map || !src || !deq || !x || !out || !importance) return 0;
     for (unsigned i = 0; i < ROWS * FULL_K; i++) src[i] = cosf(i * 0.09f) * 0.5f;
-    ds4q_f32_to_bf16_row(src, (uint16_t *)(map + w_off), (int64_t)ROWS * FULL_K);
+    for (unsigned i = 0; i < FULL_K; i++) importance[i] = 1.0f;
+    if (type == DS4Q_TYPE_BF16) {
+        ds4q_f32_to_bf16_row(src, (uint16_t *)(map + w_off), (int64_t)ROWS * FULL_K);
+    } else {
+        ds4q_quantize_init((ds4q_type)type);
+        if (ds4q_quantize_chunk((ds4q_type)type, src, map + w_off, 0, ROWS, FULL_K, importance) != ROWS * stride)
+            return 0;
+    }
     for (unsigned r = 0; r < ROWS; r++)
-        deq_row_any(DS4Q_TYPE_BF16, map + w_off + (size_t)r * FULL_K * 2, deq + (size_t)r * FULL_K, FULL_K);
+        deq_row_any(type, map + w_off + (size_t)r * stride, deq + (size_t)r * FULL_K, FULL_K);
     for (unsigned i = 0; i < B * k_w; i++) x[i] = ergo_bf(sinf(i * 0.05f) + (i % 131 == 0 ? 131072.0f : 0.0f));
-    for (unsigned i = 0; i < B * OUT_STRIDE; i++) out[i] = 7.25f;
+    for (unsigned i = 0; i < B * out_stride; i++) out[i] = 7.25f;
 
     ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc((uint64_t)B * k_w * sizeof(float));
-    ds4_gpu_tensor *ot = ds4_gpu_tensor_alloc((uint64_t)B * OUT_STRIDE * sizeof(float));
+    ds4_gpu_tensor *ot = ds4_gpu_tensor_alloc((uint64_t)B * out_stride * sizeof(float));
     int ok = xt && ot &&
              ds4_gpu_set_model_map(map, map_size) &&
              ds4_gpu_tensor_write(xt, 0, x, (uint64_t)B * k_w * sizeof(float)) &&
-             ds4_gpu_tensor_write(ot, 0, out, (uint64_t)B * OUT_STRIDE * sizeof(float)) &&
+             ds4_gpu_tensor_write(ot, 0, out, (uint64_t)B * out_stride * sizeof(float)) &&
              ds4_gpu_ergo_project_slice_map(ot, map, map_size, w_off, w_bytes, xt,
-                                            30u, FULL_K, K_OFF, k_w, ROWS, OUT_STRIDE, OUT_COL0, B) &&
-             ds4_gpu_tensor_read(ot, 0, out, (uint64_t)B * OUT_STRIDE * sizeof(float));
+                                            type, FULL_K, K_OFF, k_w, ROWS, out_stride, out_col0, B) &&
+             ds4_gpu_tensor_read(ot, 0, out, (uint64_t)B * out_stride * sizeof(float));
     double worst = 0.0;
     for (unsigned b = 0; b < B && ok; b++) {
-        for (unsigned c = 0; c < OUT_STRIDE; c++) {
-            const float got = out[(size_t)b * OUT_STRIDE + c];
-            if (c < OUT_COL0 || c >= OUT_COL0 + ROWS) {
+        for (unsigned c = 0; c < out_stride; c++) {
+            const float got = out[(size_t)b * out_stride + c];
+            if (c < out_col0 || c >= out_col0 + ROWS) {
                 if (got != 7.25f) ok = 0;
                 continue;
             }
-            const unsigned r = c - OUT_COL0;
+            const unsigned r = c - out_col0;
             double dot = 0.0, abs_sum = 0.0;
             for (unsigned k = 0; k < k_w; k++) {
                 const double term = (double)deq[(size_t)r * FULL_K + K_OFF + k] * (double)x[(size_t)b * k_w + k];
@@ -177,15 +186,112 @@ static int check_slice_map(unsigned B, unsigned k_w) {
             if (err > worst) worst = err;
         }
     }
-    printf("slice_map B=%u W=%u max_err=%.6g: %s\n", B, k_w, worst, ok ? "ok" : "FAIL");
+    printf("slice_map type=%u B=%u W=%u stride=%u col0=%u max_err=%.6g: %s\n",
+           type, B, k_w, out_stride, out_col0, worst, ok ? "ok" : "FAIL");
     ds4_gpu_tensor_free(ot);
     ds4_gpu_tensor_free(xt);
+    free(importance);
     free(out);
     free(x);
     free(deq);
     free(src);
     free(map);
     return ok;
+}
+
+static int check_slice_map(unsigned B, unsigned k_w) {
+    return check_slice_map_type(DS4Q_TYPE_BF16, B, k_w, 128u, 32u);
+}
+
+static int check_q8_rows_exact_form(unsigned R, unsigned FULL_K, unsigned K_OFF, unsigned k_w, int rows_kernel) {
+    enum { MAX_B = 8 };
+    const size_t stride = ds4q_row_size(DS4Q_TYPE_Q8_0, FULL_K);
+    const size_t part = ds4q_row_size(DS4Q_TYPE_Q8_0, k_w);
+    const size_t w_bytes = (size_t)R * stride;
+    const size_t map_size = 65536u + w_bytes;
+    const uint64_t w_off = 16384u;
+    uint8_t *map = calloc(1, map_size);
+    uint8_t *packed = calloc(R, part);
+    float *src = malloc((size_t)R * FULL_K * sizeof(float));
+    float *x = malloc((size_t)MAX_B * k_w * sizeof(float));
+    float *one = malloc((size_t)MAX_B * R * sizeof(float));
+    float *many = malloc((size_t)MAX_B * R * sizeof(float));
+    float *importance = malloc((size_t)FULL_K * sizeof(float));
+    float *deq = malloc((size_t)k_w * sizeof(float));
+    if (!map || !packed || !src || !x || !one || !many || !importance || !deq) return 0;
+    for (unsigned i = 0; i < R * FULL_K; i++) src[i] = sinf(i * 0.011f) * cosf(i * 0.37f);
+    for (unsigned i = 0; i < FULL_K; i++) importance[i] = 1.0f;
+    for (unsigned i = 0; i < MAX_B * k_w; i++) x[i] = sinf(i * 0.021f) * (i % 211 == 0 ? 131072.0f : 3.0f);
+    ds4q_quantize_init(DS4Q_TYPE_Q8_0);
+    if (ds4q_quantize_chunk(DS4Q_TYPE_Q8_0, src, map + w_off, 0, R, FULL_K, importance) != R * stride) return 0;
+    for (unsigned r = 0; r < R; r++)
+        memcpy(packed + (size_t)r * part, map + w_off + (size_t)r * stride + (size_t)K_OFF / 32u * 34u, part);
+    ds4_gpu_test_set_flags(rows_kernel ? DS4_GPU_TEST_Q8_ROWS_EVERY_SHAPE : 0u);
+
+    ds4_gpu_tensor *wt = ds4_gpu_tensor_alloc((uint64_t)R * part);
+    ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc((uint64_t)MAX_B * k_w * sizeof(float));
+    ds4_gpu_tensor *ot = ds4_gpu_tensor_alloc((uint64_t)MAX_B * R * sizeof(float));
+    int ok = wt && xt && ot && ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(wt, 0, packed, (uint64_t)R * part);
+    for (unsigned b = 0; b < MAX_B && ok; b++) {
+        poison_tensor(ot, R);
+        ok = ds4_gpu_tensor_write(xt, 0, x + (size_t)b * k_w, (uint64_t)k_w * sizeof(float)) &&
+             ds4_gpu_ergo_project_slice_map(ot, map, map_size, w_off, w_bytes, xt,
+                                            DS4Q_TYPE_Q8_0, FULL_K, K_OFF, k_w, R, R, 0u, 1u) &&
+             ds4_gpu_tensor_read(ot, 0, one + (size_t)b * R, (uint64_t)R * sizeof(float));
+    }
+    double worst = 0.0;
+    for (unsigned r = 0; r < R && ok; r++) {
+        if (!ds4q_dequantize_row(DS4Q_TYPE_Q8_0, packed + (size_t)r * part, deq, (int64_t)k_w)) ok = 0;
+        for (unsigned b = 0; b < MAX_B && ok; b++) {
+            double dot = 0.0, abs_sum = 0.0;
+            for (unsigned k = 0; k < k_w; k++) {
+                const double term = (double)deq[k] * (double)x[(size_t)b * k_w + k];
+                dot += term;
+                abs_sum += fabs(term);
+            }
+            const float got = one[(size_t)b * R + r];
+            const double err = fabs((double)got - dot);
+            if (!isfinite(got) || err > 2e-5 * (1.0 + abs_sum)) ok = 0;
+            if (err > worst) worst = err;
+        }
+    }
+    unsigned bad_rows = 0, bad_pack = 0;
+    for (unsigned n = 1; n <= MAX_B && ok; n++) {
+        for (int from_pack = 0; from_pack < 2 && ok; from_pack++) {
+            poison_tensor(ot, (size_t)n * R);
+            ok = ds4_gpu_tensor_write(xt, 0, x, (uint64_t)n * k_w * sizeof(float)) &&
+                 (from_pack
+                    ? ds4_gpu_ergo_project_tensor(ot, wt, xt, DS4Q_TYPE_Q8_0, k_w, R, n)
+                    : ds4_gpu_ergo_project_slice_map(ot, map, map_size, w_off, w_bytes, xt,
+                                                     DS4Q_TYPE_Q8_0, FULL_K, K_OFF, k_w, R, R, 0u, n)) &&
+                 ds4_gpu_tensor_read(ot, 0, many, (uint64_t)n * R * sizeof(float));
+            if (ok && memcmp(many, one, (size_t)n * R * sizeof(float)) != 0) {
+                if (from_pack) bad_pack++;
+                else bad_rows++;
+            }
+        }
+    }
+    ok = ok && bad_rows == 0 && bad_pack == 0;
+    ds4_gpu_test_set_flags(0u);
+    printf("q8 rows exact%s R=%u K=%u+%u of %u: one row max_err=%.6g, %u row counts differ from it, %u packed: %s\n",
+           rows_kernel ? " (rows kernel)" : "", R, K_OFF, k_w, FULL_K, worst, bad_rows, bad_pack, ok ? "ok" : "FAIL");
+    ds4_gpu_tensor_free(ot);
+    ds4_gpu_tensor_free(xt);
+    ds4_gpu_tensor_free(wt);
+    free(deq);
+    free(importance);
+    free(many);
+    free(one);
+    free(x);
+    free(src);
+    free(packed);
+    free(map);
+    return ok;
+}
+
+static int check_q8_rows_exact(unsigned R, unsigned FULL_K, unsigned K_OFF, unsigned k_w) {
+    return check_q8_rows_exact_form(R, FULL_K, K_OFF, k_w, 0) && check_q8_rows_exact_form(R, FULL_K, K_OFF, k_w, 1);
 }
 
 static int check_moe_id_map(uint32_t qt, unsigned src1_rows, unsigned B,
@@ -1209,9 +1315,12 @@ static int check_ergo_fast_wide_and_prep(void) {
     float *rope = malloc((size_t)B * HD * sizeof(float));
     float *q_out1 = malloc((size_t)B * H * HD * sizeof(float));
     float *q_out2 = malloc((size_t)B * H * HD * sizeof(float));
+    float *q_out3 = malloc((size_t)B * H * HD * sizeof(float));
     uint16_t *kv_out1 = malloc((size_t)2u * HK * CAP * HD * sizeof(uint16_t));
     uint16_t *kv_out2 = malloc((size_t)2u * HK * CAP * HD * sizeof(uint16_t));
-    if (!qkv_split || !qkv_inter || !qn || !kn || !rope || !q_out1 || !q_out2 || !kv_out1 || !kv_out2) return 0;
+    uint16_t *kv_out3 = malloc((size_t)2u * HK * CAP * HD * sizeof(uint16_t));
+    if (!qkv_split || !qkv_inter || !qn || !kn || !rope ||
+        !q_out1 || !q_out2 || !q_out3 || !kv_out1 || !kv_out2 || !kv_out3) return 0;
     for (uint32_t t = 0; t < B; t++) {
         for (uint32_t h = 0; h < H + 2u * HK; h++) {
             for (uint32_t i = 0; i < HD; i++) {
@@ -1237,9 +1346,11 @@ static int check_ergo_fast_wide_and_prep(void) {
     ds4_gpu_tensor *trope = ds4_gpu_tensor_alloc((uint64_t)B * HD * sizeof(float));
     ds4_gpu_tensor *tq1 = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
     ds4_gpu_tensor *tq2 = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
+    ds4_gpu_tensor *tq3 = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
     ds4_gpu_tensor *tkv1 = ds4_gpu_tensor_alloc((uint64_t)2u * HK * CAP * HD * sizeof(uint16_t));
     ds4_gpu_tensor *tkv2 = ds4_gpu_tensor_alloc((uint64_t)2u * HK * CAP * HD * sizeof(uint16_t));
-    ok = ok && tqkv1 && tqkv2 && tqn && tkn && trope && tq1 && tq2 && tkv1 && tkv2 &&
+    ds4_gpu_tensor *tkv3 = ds4_gpu_tensor_alloc((uint64_t)2u * HK * CAP * HD * sizeof(uint16_t));
+    ok = ok && tqkv1 && tqkv2 && tqn && tkn && trope && tq1 && tq2 && tq3 && tkv1 && tkv2 && tkv3 &&
          ds4_gpu_tensor_write(tqkv1, 0, qkv_inter, qkv_n * sizeof(float)) &&
          ds4_gpu_tensor_write(tqkv2, 0, qkv_split, qkv_n * sizeof(float)) &&
          ds4_gpu_tensor_write(tqn, 0, qn, (uint64_t)HD * sizeof(float)) &&
@@ -1252,22 +1363,40 @@ static int check_ergo_fast_wide_and_prep(void) {
     prep2.used = 1u;
     ok = ok && ds4_gpu_begin_commands() &&
          ds4_gpu_ergo_rows_tensor(&prep1, tq1, tkv1, tqkv1, tqn, tkn, trope) &&
-         ds4_gpu_ergo_rows_tensor(&prep2, tq2, tkv2, tqkv2, tqn, tkn, trope) &&
-         ds4_gpu_end_commands() &&
+         ds4_gpu_ergo_rows_tensor(&prep2, tq2, tkv2, tqkv2, tqn, tkn, trope);
+    for (uint32_t r = 0; ok && r < B; r++) {
+        ds4_gpu_tensor *q_r = ds4_gpu_tensor_view(tq3, (uint64_t)r * H * HD * sizeof(float),
+                                                  (uint64_t)H * HD * sizeof(float));
+        ds4_gpu_tensor *rope_r = ds4_gpu_tensor_view(trope, (uint64_t)r * HD * sizeof(float),
+                                                     (uint64_t)HD * sizeof(float));
+        ds4_ergo_args prep3 = prep1;
+        prep3.rows = H + 2u * HK;
+        prep3.pos = 3u + r;
+        prep3.used = B;
+        prep3.expert = r;
+        ok = q_r && rope_r && ds4_gpu_ergo_rows_tensor(&prep3, q_r, tkv3, tqkv2, tqn, tkn, rope_r);
+        ds4_gpu_tensor_free(rope_r);
+        ds4_gpu_tensor_free(q_r);
+    }
+    ok = ok && ds4_gpu_end_commands() &&
          ds4_gpu_tensor_read(tq1, 0, q_out1, (uint64_t)B * H * HD * sizeof(float)) &&
          ds4_gpu_tensor_read(tq2, 0, q_out2, (uint64_t)B * H * HD * sizeof(float)) &&
+         ds4_gpu_tensor_read(tq3, 0, q_out3, (uint64_t)B * H * HD * sizeof(float)) &&
          ds4_gpu_tensor_read(tkv1, 0, kv_out1, (uint64_t)2u * HK * CAP * HD * sizeof(uint16_t)) &&
          ds4_gpu_tensor_read(tkv2, 0, kv_out2, (uint64_t)2u * HK * CAP * HD * sizeof(uint16_t)) &&
+         ds4_gpu_tensor_read(tkv3, 0, kv_out3, (uint64_t)2u * HK * CAP * HD * sizeof(uint16_t)) &&
          memcmp(q_out1, q_out2, (size_t)B * H * HD * sizeof(float)) == 0 &&
-         memcmp(kv_out1, kv_out2, (size_t)2u * HK * CAP * HD * sizeof(uint16_t)) == 0;
-    printf("ergo_fast_wide_and_prep mix_err=%.6g relu2+prep_split=exact: %s\n", worst, ok ? "ok" : "FAIL");
-    ds4_gpu_tensor_free(tkv2); ds4_gpu_tensor_free(tkv1);
-    ds4_gpu_tensor_free(tq2); ds4_gpu_tensor_free(tq1);
+         memcmp(kv_out1, kv_out2, (size_t)2u * HK * CAP * HD * sizeof(uint16_t)) == 0 &&
+         memcmp(q_out1, q_out3, (size_t)B * H * HD * sizeof(float)) == 0 &&
+         memcmp(kv_out1, kv_out3, (size_t)2u * HK * CAP * HD * sizeof(uint16_t)) == 0;
+    printf("ergo_fast_wide_and_prep mix_err=%.6g relu2+prep_split+prep_row=exact: %s\n", worst, ok ? "ok" : "FAIL");
+    ds4_gpu_tensor_free(tkv3); ds4_gpu_tensor_free(tkv2); ds4_gpu_tensor_free(tkv1);
+    ds4_gpu_tensor_free(tq3); ds4_gpu_tensor_free(tq2); ds4_gpu_tensor_free(tq1);
     ds4_gpu_tensor_free(trope); ds4_gpu_tensor_free(tkn); ds4_gpu_tensor_free(tqn);
     ds4_gpu_tensor_free(tqkv2); ds4_gpu_tensor_free(tqkv1);
     ds4_gpu_tensor_free(tout); ds4_gpu_tensor_free(tv); ds4_gpu_tensor_free(tw);
     ds4_gpu_tensor_free(taux); ds4_gpu_tensor_free(tx);
-    free(kv_out2); free(kv_out1); free(q_out2); free(q_out1);
+    free(kv_out3); free(kv_out2); free(kv_out1); free(q_out3); free(q_out2); free(q_out1);
     free(rope); free(kn); free(qn); free(qkv_inter); free(qkv_split);
     free(out); free(v); free(w); free(aux); free(x);
     return ok;
@@ -1591,6 +1720,1053 @@ static int check_moe_relu2_prefill_bench(unsigned IN_D, unsigned FF_D, unsigned 
     return check_moe_relu2_prefill_bench_qt(16u, 10u, IN_D, FF_D, OUT_D, B, N_EXP, own_count);
 }
 
+static int check_ergo_moe_tiled_case(uint32_t up_qt, uint32_t dn_qt,
+                                     unsigned IN_D, unsigned FF_D, unsigned OUT_D,
+                                     unsigned N_EXP, unsigned K_USED, unsigned B,
+                                     unsigned own_first, unsigned own_count, int id_mode) {
+    const size_t up_rb = ds4q_row_size((ds4q_type)up_qt, IN_D);
+    const size_t dn_rb = ds4q_row_size((ds4q_type)dn_qt, FF_D);
+    const size_t up_eb = up_rb * FF_D;
+    const size_t dn_eb = dn_rb * OUT_D;
+    const uint64_t up_off = 16384u;
+    const uint64_t dn_off = up_off + ((up_eb * N_EXP + 16383u) & ~16383u);
+    const size_t map_size = (size_t)(dn_off + dn_eb * N_EXP + 16384u);
+    uint8_t *map = calloc(1, map_size);
+    float *src_u = malloc((size_t)N_EXP * FF_D * IN_D * sizeof(float));
+    float *deq_u = malloc((size_t)N_EXP * FF_D * IN_D * sizeof(float));
+    float *src_d = malloc((size_t)N_EXP * OUT_D * FF_D * sizeof(float));
+    float *deq_d = malloc((size_t)N_EXP * OUT_D * FF_D * sizeof(float));
+    float *imp = malloc((size_t)(IN_D > FF_D ? IN_D : FF_D) * sizeof(float));
+    float *x = malloc((size_t)B * IN_D * sizeof(float));
+    int32_t *ids = malloc((size_t)B * K_USED * sizeof(int32_t));
+    float *out = malloc((size_t)B * K_USED * OUT_D * sizeof(float));
+    float *ref_gpu = malloc((size_t)B * K_USED * OUT_D * sizeof(float));
+    if (!map || !src_u || !deq_u || !src_d || !deq_d || !imp || !x || !ids || !out || !ref_gpu)
+        return 0;
+    for (unsigned i = 0; i < (IN_D > FF_D ? IN_D : FF_D); i++) imp[i] = 1.0f;
+    ds4q_quantize_init((ds4q_type)up_qt);
+    ds4q_quantize_init((ds4q_type)dn_qt);
+    for (unsigned e = 0; e < N_EXP; e++) {
+        float *eu = src_u + (size_t)e * FF_D * IN_D;
+        uint8_t *pu = map + up_off + (size_t)e * up_eb;
+        for (unsigned i = 0; i < FF_D * IN_D; i++)
+            eu[i] = sinf((float)(e * 73u + i) * 0.13f) * cosf((float)(i + e * 3u) * 0.05f);
+        if (ds4q_quantize_chunk((ds4q_type)up_qt, eu, pu, 0, FF_D, IN_D, imp) != up_eb) return 0;
+        for (unsigned r = 0; r < FF_D; r++)
+            ds4q_dequantize_row((ds4q_type)up_qt, pu + (size_t)r * up_rb,
+                                deq_u + ((size_t)e * FF_D + r) * IN_D, IN_D);
+        float *ed = src_d + (size_t)e * OUT_D * FF_D;
+        uint8_t *pd = map + dn_off + (size_t)e * dn_eb;
+        for (unsigned i = 0; i < OUT_D * FF_D; i++)
+            ed[i] = cosf((float)(e * 59u + i) * 0.11f) * sinf((float)(i + e * 5u) * 0.07f);
+        if (ds4q_quantize_chunk((ds4q_type)dn_qt, ed, pd, 0, OUT_D, FF_D, imp) != dn_eb) return 0;
+        for (unsigned r = 0; r < OUT_D; r++)
+            ds4q_dequantize_row((ds4q_type)dn_qt, pd + (size_t)r * dn_rb,
+                                deq_d + ((size_t)e * OUT_D + r) * FF_D, FF_D);
+    }
+    for (unsigned i = 0; i < B * IN_D; i++) {
+        x[i] = sinf((float)i * 0.07f + 0.15f);
+        if (i % IN_D == IN_D - 1u) x[i] = 1024.0f;
+    }
+    for (unsigned b = 0; b < B; b++) {
+        for (unsigned s = 0; s < K_USED; s++) {
+            if (id_mode == 1) {
+                ids[b * K_USED + s] = (int32_t)((s == 0 ? 1u : (b % 2u == 0u ? 2u : (b + s) % N_EXP)) % N_EXP);
+            } else if (id_mode == 2) {
+                ids[b * K_USED + s] = (int32_t)(s % own_first);
+            } else {
+                ids[b * K_USED + s] = (int32_t)((b * 3u + s * 2u) % N_EXP);
+            }
+        }
+    }
+    ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B * IN_D * sizeof(float));
+    ds4_gpu_tensor *tids = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * sizeof(int32_t));
+    ds4_gpu_tensor *tmid = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * FF_D * sizeof(float));
+    ds4_gpu_tensor *tout = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * OUT_D * sizeof(float));
+    ds4_gpu_tensor *tref = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * OUT_D * sizeof(float));
+    int ok = tx && tids && tmid && tout && tref &&
+             ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(tx, 0, x, (uint64_t)B * IN_D * sizeof(float)) &&
+             ds4_gpu_tensor_write(tids, 0, ids, (uint64_t)B * K_USED * sizeof(int32_t));
+    const int has_ref_gpu = (FF_D % 4u) == 0u && (OUT_D % 4u) == 0u;
+    if (ok) {
+        poison_tensor(tmid, (size_t)B * K_USED * FF_D);
+        poison_tensor(tout, (size_t)B * K_USED * OUT_D);
+        poison_tensor(tref, (size_t)B * K_USED * OUT_D);
+        const uint32_t tp_world = (own_first == 0u && own_count == N_EXP) ? 1u : 2u;
+        ok = ds4_gpu_begin_commands() &&
+             ds4_gpu_ergo_moe_tiled_map(tout, tmid, map, map_size,
+                                        up_off, up_eb * N_EXP, dn_off, dn_eb * N_EXP,
+                                        tx, tids, up_qt, dn_qt, IN_D, FF_D, OUT_D,
+                                        N_EXP, K_USED, B, own_first, own_count) &&
+             ds4_gpu_end_commands() &&
+             ds4_gpu_tensor_read(tout, 0, out, (uint64_t)B * K_USED * OUT_D * sizeof(float));
+        if (ok && has_ref_gpu) {
+            poison_tensor(tmid, (size_t)B * K_USED * FF_D);
+            const ds4_ergo_args ra = { .op = DS4_ERGO_RELU2, .dim = FF_D, .rows = B * K_USED };
+            ok = ds4_gpu_begin_commands() &&
+                 ds4_gpu_ergo_moe_id_map(tmid, map, map_size, up_off, up_eb * N_EXP,
+                                         tx, tids, up_qt, IN_D, FF_D, N_EXP, 1u, K_USED, B,
+                                         0u, tp_world, own_first, own_count) &&
+                 ds4_gpu_ergo_rows_tensor(&ra, tmid, NULL, tmid, NULL, NULL, NULL) &&
+                 ds4_gpu_ergo_moe_id_map(tref, map, map_size, dn_off, dn_eb * N_EXP,
+                                         tmid, tids, dn_qt, FF_D, OUT_D, N_EXP, K_USED, K_USED, B,
+                                         0u, tp_world, own_first, own_count) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(tref, 0, ref_gpu, (uint64_t)B * K_USED * OUT_D * sizeof(float));
+        }
+    }
+    double worst_cpu = 0.0, worst_gpu = 0.0;
+    float *mid_cpu = malloc((size_t)FF_D * sizeof(float));
+    if (!mid_cpu) ok = 0;
+    for (unsigned b = 0; b < B && ok; b++) {
+        for (unsigned s = 0; s < K_USED && ok; s++) {
+            const unsigned ex = (unsigned)ids[b * K_USED + s];
+            if (ex < own_first || ex >= own_first + own_count) continue;
+            for (unsigned f = 0; f < FF_D; f++) {
+                double dot = 0.0;
+                for (unsigned k = 0; k < IN_D; k++)
+                    dot += (double)deq_u[((size_t)ex * FF_D + f) * IN_D + k] * (double)x[(size_t)b * IN_D + k];
+                const float a = fmaxf(ergo_bf((float)dot), 0.0f);
+                mid_cpu[f] = ergo_bf(a * a);
+            }
+            double abs_m = 0.0;
+            for (unsigned f = 0; f < FF_D; f++) abs_m += fabs((double)mid_cpu[f]);
+            for (unsigned r = 0; r < OUT_D; r++) {
+                double dot = 0.0, abs_s = 0.0;
+                for (unsigned f = 0; f < FF_D; f++) {
+                    const double term = (double)deq_d[((size_t)ex * OUT_D + r) * FF_D + f] * (double)mid_cpu[f];
+                    dot += term;
+                    abs_s += fabs(term);
+                }
+                const size_t idx = ((size_t)b * K_USED + s) * OUT_D + r;
+                const float got = out[idx];
+                const double ec = fabs((double)got - dot);
+                const double bound = 5e-5 * (1.0 + abs_s + (dn_qt == 10u ? 2.0 * abs_m : 0.0));
+                if (!isfinite(got) || ec > bound) ok = 0;
+                if (has_ref_gpu) {
+                    const float rg = ref_gpu[idx];
+                    const double eg = fabs((double)got - (double)rg);
+                    if (eg > bound) ok = 0;
+                    if (eg > worst_gpu) worst_gpu = eg;
+                }
+                if (ec > worst_cpu) worst_cpu = ec;
+            }
+        }
+    }
+    printf("moe_tiled q=%u/%u %ux%ux%u B=%u own=[%u+%u] mode=%d cpu=%.3g gpu=%.3g: %s\n",
+           up_qt, dn_qt, IN_D, FF_D, OUT_D, B, own_first, own_count, id_mode,
+           worst_cpu, worst_gpu, ok ? "ok" : "FAIL");
+    free(mid_cpu);
+    ds4_gpu_tensor_free(tref); ds4_gpu_tensor_free(tout); ds4_gpu_tensor_free(tmid);
+    ds4_gpu_tensor_free(tids); ds4_gpu_tensor_free(tx);
+    free(ref_gpu); free(out); free(ids); free(x); free(imp);
+    free(deq_d); free(src_d); free(deq_u); free(src_u); free(map);
+    return ok;
+}
+
+static int check_ergo_moe_b8_bench_case(uint32_t up_qt, uint32_t dn_qt, unsigned B, int skewed) {
+    enum { IN_D = 8192, FF_D = 4096, OUT_D = 8192, N_EXP = 64, K_USED = 8 };
+    const size_t up_rb = ds4q_row_size((ds4q_type)up_qt, IN_D);
+    const size_t dn_rb = ds4q_row_size((ds4q_type)dn_qt, FF_D);
+    const size_t up_eb = up_rb * FF_D;
+    const size_t dn_eb = dn_rb * OUT_D;
+    const uint64_t up_off = 16384u;
+    const uint64_t dn_off = up_off + ((up_eb * N_EXP + 16383u) & ~16383u);
+    const size_t map_size = (size_t)(dn_off + dn_eb * N_EXP + 16384u);
+    uint8_t *map = calloc(1, map_size);
+    float *row_u = malloc((size_t)IN_D * sizeof(float));
+    float *row_d = malloc((size_t)FF_D * sizeof(float));
+    float *imp = malloc((size_t)IN_D * sizeof(float));
+    float *x = malloc((size_t)B * IN_D * sizeof(float));
+    int32_t *ids = malloc((size_t)B * K_USED * sizeof(int32_t));
+    if (!map || !row_u || !row_d || !imp || !x || !ids) return 0;
+    for (unsigned i = 0; i < IN_D; i++) {
+        imp[i] = 1.0f;
+        row_u[i] = sinf((float)i * 0.13f) * 0.4f;
+    }
+    for (unsigned i = 0; i < FF_D; i++) row_d[i] = (cosf((float)i * 0.11f) + 0.3f) * 0.4f;
+    ds4q_quantize_init((ds4q_type)up_qt);
+    ds4q_quantize_init((ds4q_type)dn_qt);
+    if (ds4q_quantize_chunk((ds4q_type)up_qt, row_u, map + up_off, 0, 1, IN_D, imp) != up_rb) return 0;
+    if (ds4q_quantize_chunk((ds4q_type)dn_qt, row_d, map + dn_off, 0, 1, FF_D, imp) != dn_rb) return 0;
+    for (unsigned r = 1; r < FF_D; r++) memcpy(map + up_off + r * up_rb, map + up_off, up_rb);
+    for (unsigned r = 1; r < OUT_D; r++) memcpy(map + dn_off + r * dn_rb, map + dn_off, dn_rb);
+    for (unsigned e = 1; e < N_EXP; e++) {
+        memcpy(map + up_off + e * up_eb, map + up_off, up_eb);
+        memcpy(map + dn_off + e * dn_eb, map + dn_off, dn_eb);
+    }
+    for (size_t i = 0; i < (size_t)B * IN_D; i++) x[i] = ergo_bf(sinf((float)(i % IN_D) * 0.09f) * 0.5f);
+    unsigned seen[N_EXP];
+    memset(seen, 0, sizeof(seen));
+    for (unsigned b = 0; b < B; b++) {
+        for (unsigned s = 0; s < K_USED; s++) {
+            unsigned e = skewed
+                ? (s < 3u ? s : (s < 6u ? (3u + (b % 4u) * 3u + (s - 3u)) : ((15u + b * 5u + s) % N_EXP)))
+                : ((b * 5u + s * 7u) % N_EXP);
+            ids[(size_t)b * K_USED + s] = (int32_t)e;
+            seen[e]++;
+        }
+    }
+    unsigned uniq = 0;
+    for (unsigned e = 0; e < N_EXP; e++) if (seen[e]) uniq++;
+
+    ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B * IN_D * sizeof(float));
+    ds4_gpu_tensor *tids = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * sizeof(int32_t));
+    ds4_gpu_tensor *tmid = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * FF_D * sizeof(float));
+    ds4_gpu_tensor *tout = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * OUT_D * sizeof(float));
+    ds4_gpu_tensor *towned = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * sizeof(int32_t));
+    ds4_gpu_tensor *tmids = ds4_gpu_tensor_alloc((uint64_t)B * K_USED * FF_D * sizeof(uint16_t));
+    int ok = tx && tids && tmid && tout && towned && tmids &&
+             ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(tx, 0, x, (uint64_t)B * IN_D * sizeof(float)) &&
+             ds4_gpu_tensor_write(tids, 0, ids, (uint64_t)B * K_USED * sizeof(int32_t));
+    const int warmup = 4, iters = 8;
+    double ms_untiled = 0.0, ms_tiled = 0.0, ms_nax = 0.0;
+    const ds4_ergo_args ra = { .op = DS4_ERGO_RELU2, .dim = FF_D, .rows = B * K_USED };
+    for (int it = 0; it < warmup + iters && ok; it++) {
+        const double t0 = now_ms();
+        ok = ds4_gpu_begin_commands() &&
+             ds4_gpu_ergo_moe_id_map(tmid, map, map_size, up_off, up_eb * N_EXP,
+                                     tx, tids, up_qt, IN_D, FF_D, N_EXP, 1u, K_USED, B,
+                                     0u, 1u, 0u, N_EXP) &&
+             ds4_gpu_ergo_rows_tensor(&ra, tmid, NULL, tmid, NULL, NULL, NULL) &&
+             ds4_gpu_ergo_moe_id_map(tout, map, map_size, dn_off, dn_eb * N_EXP,
+                                     tmid, tids, dn_qt, FF_D, OUT_D, N_EXP, K_USED, K_USED, B,
+                                     0u, 1u, 0u, N_EXP) &&
+             ds4_gpu_end_commands() && ds4_gpu_synchronize();
+        if (it >= warmup) ms_untiled += now_ms() - t0;
+    }
+    for (int it = 0; it < warmup + iters && ok; it++) {
+        const double t0 = now_ms();
+        ok = ds4_gpu_begin_commands() &&
+             ds4_gpu_ergo_moe_tiled_map(tout, tmid, map, map_size,
+                                        up_off, up_eb * N_EXP, dn_off, dn_eb * N_EXP,
+                                        tx, tids, up_qt, dn_qt, IN_D, FF_D, OUT_D,
+                                        N_EXP, K_USED, B, 0u, N_EXP) &&
+             ds4_gpu_end_commands() && ds4_gpu_synchronize();
+        if (it >= warmup) ms_tiled += now_ms() - t0;
+    }
+    if (ok && B >= 8u && ds4_gpu_core_moe_mm_relu2_bf16_available()) {
+        for (int it = 0; it < warmup + iters && ok; it++) {
+            const double t0 = now_ms();
+            ok = ds4_gpu_begin_commands() &&
+                 ds4_gpu_core_moe_mm_relu2_bf16_tensor(
+                     tout, tx, tids, towned, tout, tmids,
+                     map, map_size, up_off, dn_off, up_qt, dn_qt,
+                     N_EXP, 0u, N_EXP, B, K_USED, IN_D, FF_D, OUT_D) &&
+                 ds4_gpu_end_commands() && ds4_gpu_synchronize();
+            if (it >= warmup) ms_nax += now_ms() - t0;
+        }
+    }
+    ms_untiled /= iters;
+    ms_tiled /= iters;
+    ms_nax /= iters;
+    const double uniq_mb = (double)uniq * (double)(up_eb + dn_eb) / 1e6;
+    printf("moe_b8_bench q=%u/%u B=%u skew=%d uniq=%u/%.0fMB untiled=%.3fms tiled=%.3fms (%.2fx, %.0fGB/s)",
+           up_qt, dn_qt, B, skewed, uniq, uniq_mb, ms_untiled, ms_tiled,
+           ms_tiled > 0.0 ? ms_untiled / ms_tiled : 0.0,
+           ms_tiled > 0.0 ? uniq_mb / ms_tiled : 0.0);
+    if (ms_nax > 0.0) printf(" nax=%.3fms (tiled/nax=%.2fx)", ms_nax, ms_nax / ms_tiled);
+    printf(": %s\n", ok ? "ok" : "FAIL");
+    ds4_gpu_tensor_free(tmids); ds4_gpu_tensor_free(towned); ds4_gpu_tensor_free(tout);
+    ds4_gpu_tensor_free(tmid); ds4_gpu_tensor_free(tids); ds4_gpu_tensor_free(tx);
+    free(ids); free(x); free(imp); free(row_d); free(row_u); free(map);
+    return ok;
+}
+
+static int check_ergo_attn_batch_case(unsigned B, unsigned H, unsigned HK, unsigned HD,
+                                      unsigned window, bool split_qkv, unsigned kv0, unsigned kv_stride,
+                                      int bench) {
+    const unsigned total_heads = H + 2u * HK;
+    const float eps = 1e-6f;
+    const uint64_t qn_off = 16384u;
+    const uint64_t kn_off = qn_off + 16384u;
+    const size_t map_size = (size_t)kn_off + 16384u;
+    uint8_t *map = calloc(1, map_size);
+    float *qkv = malloc((size_t)B * total_heads * HD * sizeof(float));
+    float *rope = malloc((size_t)B * HD * sizeof(float));
+    float *out_b = malloc((size_t)B * H * HD * sizeof(float));
+    float *out_r = malloc((size_t)B * H * HD * sizeof(float));
+    float *q_b = malloc((size_t)B * H * HD * sizeof(float));
+    float *q_r = malloc((size_t)B * H * HD * sizeof(float));
+    if (!map || !qkv || !rope || !out_b || !out_r || !q_b || !q_r) return 0;
+    float *qn = (float *)(map + qn_off);
+    float *kn = (float *)(map + kn_off);
+    for (unsigned i = 0; i < HD; i++) {
+        qn[i] = 0.85f + 0.01f * (float)(i % 17u);
+        kn[i] = 0.92f + 0.01f * (float)(i % 13u);
+    }
+    for (size_t i = 0; i < (size_t)B * total_heads * HD; i++)
+        qkv[i] = sinf((float)i * 0.13f + 0.2f) * 0.6f;
+    unsigned pos[16], cap[16];
+    static const unsigned base_pos[16] = { 0u, 17u, 511u, 1025u, 63u, 520u, 3u, 777u,
+                                           12u, 255u, 512u, 900u, 1u, 300u, 640u, 1023u };
+    for (unsigned r = 0; r < B; r++) {
+        pos[r] = bench ? (window ? 700u + r * 31u : 1024u + r * 17u) : base_pos[r % 16u];
+        cap[r] = window ? (window + 32u) : (pos[r] + 32u);
+        if (cap[r] < 64u) cap[r] = 64u;
+        for (unsigned j = 0; j < HD; j += 2u) {
+            const double ph = (double)pos[r] / pow(10000.0, (double)j / (double)HD);
+            rope[(size_t)r * HD + j] = (float)cos(ph);
+            rope[(size_t)r * HD + j + 1u] = (float)sin(ph);
+        }
+    }
+    ds4_gpu_tensor *tqkv = ds4_gpu_tensor_alloc((uint64_t)B * total_heads * HD * sizeof(float));
+    ds4_gpu_tensor *trope = ds4_gpu_tensor_alloc((uint64_t)B * HD * sizeof(float));
+    ds4_gpu_tensor *tqb = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
+    ds4_gpu_tensor *tqr = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
+    ds4_gpu_tensor *tab = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
+    ds4_gpu_tensor *tar = ds4_gpu_tensor_alloc((uint64_t)B * H * HD * sizeof(float));
+    ds4_gpu_tensor *kv_b[16], *kv_r[16];
+    memset(kv_b, 0, sizeof(kv_b));
+    memset(kv_r, 0, sizeof(kv_r));
+    int ok = tqkv && trope && tqb && tqr && tab && tar &&
+             ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(tqkv, 0, qkv, (uint64_t)B * total_heads * HD * sizeof(float)) &&
+             ds4_gpu_tensor_write(trope, 0, rope, (uint64_t)B * HD * sizeof(float));
+    for (unsigned r = 0; r < B && ok; r++) {
+        const size_t n_u16 = (size_t)2u * cap[r] * kv_stride * HD;
+        uint16_t *init_kv = malloc(n_u16 * sizeof(uint16_t));
+        if (!init_kv) { ok = 0; break; }
+        for (size_t i = 0; i < n_u16; i++)
+            init_kv[i] = ergo_f32_to_bf16(sinf((float)((i + r * 37u) % 4093u) * 0.09f) * 0.4f);
+        kv_b[r] = ds4_gpu_tensor_alloc((uint64_t)n_u16 * sizeof(uint16_t));
+        kv_r[r] = ds4_gpu_tensor_alloc((uint64_t)n_u16 * sizeof(uint16_t));
+        ok = kv_b[r] && kv_r[r] &&
+             ds4_gpu_tensor_write(kv_b[r], 0, init_kv, (uint64_t)n_u16 * sizeof(uint16_t)) &&
+             ds4_gpu_tensor_write(kv_r[r], 0, init_kv, (uint64_t)n_u16 * sizeof(uint16_t));
+        free(init_kv);
+    }
+    ds4_gpu_ergo_attn_row arows[16];
+    for (unsigned r = 0; r < B; r++) {
+        arows[r] = (ds4_gpu_ergo_attn_row){
+            .kv = kv_b[r], .pos = pos[r], .cap = cap[r], .kv0 = kv0, .kv_stride = kv_stride
+        };
+    }
+    if (ok) {
+        poison_tensor(tqb, (size_t)B * H * HD);
+        poison_tensor(tab, (size_t)B * H * HD);
+        poison_tensor(tqr, (size_t)B * H * HD);
+        poison_tensor(tar, (size_t)B * H * HD);
+        ok = ds4_gpu_begin_commands() &&
+             ds4_gpu_ergo_attn_batch_map(arows, B, H, HK, HD, window, split_qkv, eps,
+                                         tqb, tab, tqkv, trope, map, map_size,
+                                         qn_off, (uint64_t)HD * sizeof(float),
+                                         kn_off, (uint64_t)HD * sizeof(float)) &&
+             ds4_gpu_end_commands() &&
+             ds4_gpu_tensor_read(tqb, 0, q_b, (uint64_t)B * H * HD * sizeof(float)) &&
+             ds4_gpu_tensor_read(tab, 0, out_b, (uint64_t)B * H * HD * sizeof(float));
+    }
+    if (ok && ds4_gpu_begin_commands()) {
+        for (unsigned r = 0; r < B && ok; r++) {
+            ds4_gpu_tensor *qkv_v = split_qkv ? NULL : ds4_gpu_tensor_view(tqkv, (uint64_t)r * total_heads * HD * sizeof(float),
+                                                                           (uint64_t)total_heads * HD * sizeof(float));
+            ds4_gpu_tensor *q_v = ds4_gpu_tensor_view(tqr, (uint64_t)r * H * HD * sizeof(float),
+                                                      (uint64_t)H * HD * sizeof(float));
+            ds4_gpu_tensor *a_v = ds4_gpu_tensor_view(tar, (uint64_t)r * H * HD * sizeof(float),
+                                                      (uint64_t)H * HD * sizeof(float));
+            ds4_gpu_tensor *rp_v = ds4_gpu_tensor_view(trope, (uint64_t)r * HD * sizeof(float),
+                                                       (uint64_t)HD * sizeof(float));
+            ds4_ergo_args p = {
+                .op = DS4_ERGO_PREP, .dim = H * HD, .rows = total_heads,
+                .heads = H, .kv_heads = HK, .head_dim = HD,
+                .pos = pos[r], .cap = cap[r], .window = window,
+                .used = split_qkv ? B : 0u, .expert = split_qkv ? r : 0u,
+                .kv0 = kv0, .kv_stride = kv_stride, .eps = eps,
+            };
+            ok = (split_qkv || qkv_v) && q_v && a_v && rp_v &&
+                 ds4_gpu_ergo_rows_map(&p, q_v, kv_r[r], split_qkv ? tqkv : qkv_v,
+                                       map, map_size, qn_off, (uint64_t)HD * sizeof(float),
+                                       kn_off, (uint64_t)HD * sizeof(float), NULL, rp_v);
+            if (ok) {
+                p.op = DS4_ERGO_ATTN;
+                p.rows = H;
+                p.used = 0u;
+                p.expert = 0u;
+                ok = ds4_gpu_ergo_rows_map(&p, a_v, kv_r[r], q_v, NULL, 0u, 0u, 0u, 0u, 0u, NULL, NULL);
+            }
+            ds4_gpu_tensor_free(rp_v); ds4_gpu_tensor_free(a_v);
+            ds4_gpu_tensor_free(q_v); ds4_gpu_tensor_free(qkv_v);
+        }
+        const int end_ok = ds4_gpu_end_commands();
+        ok = ok && end_ok &&
+             ds4_gpu_tensor_read(tqr, 0, q_r, (uint64_t)B * H * HD * sizeof(float)) &&
+             ds4_gpu_tensor_read(tar, 0, out_r, (uint64_t)B * H * HD * sizeof(float));
+    } else {
+        ok = 0;
+    }
+    double max_q = 0.0, max_a = 0.0;
+    unsigned kv_diffs = 0;
+    for (size_t i = 0; ok && i < (size_t)B * H * HD; i++) {
+        const double eq = fabs((double)q_b[i] - (double)q_r[i]);
+        const double ea = fabs((double)out_b[i] - (double)out_r[i]);
+        if (!isfinite(q_b[i]) || eq > 1e-6) ok = 0;
+        if (!isfinite(out_b[i]) || ea > 5e-3 * (1.0 + fabs((double)out_r[i]))) ok = 0;
+        if (eq > max_q) max_q = eq;
+        if (ea > max_a) max_a = ea;
+    }
+    for (unsigned r = 0; ok && r < B; r++) {
+        const size_t n_u16 = (size_t)2u * cap[r] * kv_stride * HD;
+        uint16_t *kb = malloc(n_u16 * sizeof(uint16_t));
+        uint16_t *kr = malloc(n_u16 * sizeof(uint16_t));
+        if (!kb || !kr ||
+            !ds4_gpu_tensor_read(kv_b[r], 0, kb, (uint64_t)n_u16 * sizeof(uint16_t)) ||
+            !ds4_gpu_tensor_read(kv_r[r], 0, kr, (uint64_t)n_u16 * sizeof(uint16_t))) {
+            ok = 0;
+        } else {
+            for (size_t i = 0; i < n_u16; i++) if (kb[i] != kr[i]) kv_diffs++;
+        }
+        free(kr); free(kb);
+    }
+    if (kv_diffs) ok = 0;
+    double ms_batch = 0.0, ms_loop = 0.0;
+    if (ok && bench) {
+        const int warmup = 4, iters = 12;
+        for (int it = 0; it < warmup + iters && ok; it++) {
+            const double t0 = now_ms();
+            ok = ds4_gpu_begin_commands() &&
+                 ds4_gpu_ergo_attn_batch_map(arows, B, H, HK, HD, window, split_qkv, eps,
+                                             tqb, tab, tqkv, trope, map, map_size,
+                                             qn_off, (uint64_t)HD * sizeof(float),
+                                             kn_off, (uint64_t)HD * sizeof(float)) &&
+                 ds4_gpu_end_commands() && ds4_gpu_synchronize();
+            if (it >= warmup) ms_batch += now_ms() - t0;
+        }
+        for (int it = 0; it < warmup + iters && ok; it++) {
+            const double t0 = now_ms();
+            if (!ds4_gpu_begin_commands()) { ok = 0; break; }
+            for (unsigned r = 0; r < B && ok; r++) {
+                ds4_gpu_tensor *qkv_v = split_qkv ? NULL : ds4_gpu_tensor_view(tqkv, (uint64_t)r * total_heads * HD * sizeof(float),
+                                                                               (uint64_t)total_heads * HD * sizeof(float));
+                ds4_gpu_tensor *q_v = ds4_gpu_tensor_view(tqr, (uint64_t)r * H * HD * sizeof(float),
+                                                          (uint64_t)H * HD * sizeof(float));
+                ds4_gpu_tensor *a_v = ds4_gpu_tensor_view(tar, (uint64_t)r * H * HD * sizeof(float),
+                                                          (uint64_t)H * HD * sizeof(float));
+                ds4_gpu_tensor *rp_v = ds4_gpu_tensor_view(trope, (uint64_t)r * HD * sizeof(float),
+                                                           (uint64_t)HD * sizeof(float));
+                ds4_ergo_args p = {
+                    .op = DS4_ERGO_PREP, .dim = H * HD, .rows = total_heads,
+                    .heads = H, .kv_heads = HK, .head_dim = HD,
+                    .pos = pos[r], .cap = cap[r], .window = window,
+                    .used = split_qkv ? B : 0u, .expert = split_qkv ? r : 0u,
+                    .kv0 = kv0, .kv_stride = kv_stride, .eps = eps,
+                };
+                ok = (split_qkv || qkv_v) && q_v && a_v && rp_v &&
+                     ds4_gpu_ergo_rows_map(&p, q_v, kv_r[r], split_qkv ? tqkv : qkv_v,
+                                           map, map_size, qn_off, (uint64_t)HD * sizeof(float),
+                                           kn_off, (uint64_t)HD * sizeof(float), NULL, rp_v);
+                if (ok) {
+                    p.op = DS4_ERGO_ATTN;
+                    p.rows = H;
+                    p.used = 0u;
+                    p.expert = 0u;
+                    ok = ds4_gpu_ergo_rows_map(&p, a_v, kv_r[r], q_v, NULL, 0u, 0u, 0u, 0u, 0u, NULL, NULL);
+                }
+                ds4_gpu_tensor_free(rp_v); ds4_gpu_tensor_free(a_v);
+                ds4_gpu_tensor_free(q_v); ds4_gpu_tensor_free(qkv_v);
+            }
+            const int end_ok = ds4_gpu_end_commands();
+            ok = ok && end_ok && ds4_gpu_synchronize();
+            if (it >= warmup) ms_loop += now_ms() - t0;
+        }
+        ms_batch /= iters;
+        ms_loop /= iters;
+    }
+    printf("attn_batch B=%u H=%u/%u D=%u win=%u split=%d kv=%u/%u q=%.2g a=%.2g kv_diff=%u",
+           B, H, HK, HD, window, split_qkv ? 1 : 0, kv0, kv_stride, max_q, max_a, kv_diffs);
+    if (bench) printf(" (%.3fms vs %.3fms, %.2fx)", ms_batch, ms_loop, ms_batch > 0.0 ? ms_loop / ms_batch : 0.0);
+    printf(": %s\n", ok ? "ok" : "FAIL");
+    for (unsigned r = 0; r < B; r++) { ds4_gpu_tensor_free(kv_r[r]); ds4_gpu_tensor_free(kv_b[r]); }
+    ds4_gpu_tensor_free(tar); ds4_gpu_tensor_free(tab); ds4_gpu_tensor_free(tqr);
+    ds4_gpu_tensor_free(tqb); ds4_gpu_tensor_free(trope); ds4_gpu_tensor_free(tqkv);
+    free(q_r); free(q_b); free(out_r); free(out_b); free(rope); free(qkv); free(map);
+    return ok;
+}
+
+static int check_ergo_bf16_qkv_and_wide_bench(void) {
+    const char *orig_wide = getenv("DS4_ERGO_BF16_MV_WIDE");
+    const char *orig_staged = getenv("DS4_ERGO_BF16_STAGED");
+    char *saved_wide = orig_wide ? strdup(orig_wide) : NULL;
+    char *saved_staged = orig_staged ? strdup(orig_staged) : NULL;
+    int ok = 1;
+    {
+        enum { IN_D = 512, Q_R = 128, KV_R = 32, B_MAX = 16 };
+        const size_t q_bytes = (size_t)Q_R * IN_D * sizeof(uint16_t);
+        const size_t kv_bytes = (size_t)KV_R * IN_D * sizeof(uint16_t);
+        const uint64_t q_off = 16384u;
+        const uint64_t k_off = q_off + ((q_bytes + 32767u) & ~16383u);
+        const uint64_t v_off = k_off + ((kv_bytes + 32767u) & ~16383u);
+        const size_t map_size = (size_t)(v_off + kv_bytes + 16384u);
+        uint8_t *map = calloc(1, map_size);
+        float *wtmp = malloc((size_t)Q_R * IN_D * sizeof(float));
+        float *x = malloc((size_t)B_MAX * IN_D * sizeof(float));
+        const size_t out_n = (size_t)B_MAX * (Q_R + 2u * KV_R);
+        float *of = malloc(out_n * sizeof(float));
+        float *or_ = malloc(out_n * sizeof(float));
+        if (!map || !wtmp || !x || !of || !or_) ok = 0;
+        if (ok) {
+            for (unsigned i = 0; i < Q_R * IN_D; i++) wtmp[i] = sinf((float)i * 0.13f) * 0.5f;
+            ds4q_f32_to_bf16_row(wtmp, (uint16_t *)(map + q_off), (int64_t)Q_R * IN_D);
+            for (unsigned i = 0; i < KV_R * IN_D; i++) wtmp[i] = cosf((float)i * 0.17f) * 0.5f;
+            ds4q_f32_to_bf16_row(wtmp, (uint16_t *)(map + k_off), (int64_t)KV_R * IN_D);
+            for (unsigned i = 0; i < KV_R * IN_D; i++) wtmp[i] = sinf((float)i * 0.19f + 0.4f) * 0.5f;
+            ds4q_f32_to_bf16_row(wtmp, (uint16_t *)(map + v_off), (int64_t)KV_R * IN_D);
+            for (unsigned i = 0; i < B_MAX * IN_D; i++) x[i] = ergo_bf(sinf((float)i * 0.07f));
+        }
+        ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B_MAX * IN_D * sizeof(float));
+        ds4_gpu_tensor *tof = ds4_gpu_tensor_alloc((uint64_t)out_n * sizeof(float));
+        ds4_gpu_tensor *tor = ds4_gpu_tensor_alloc((uint64_t)out_n * sizeof(float));
+        ok = ok && tx && tof && tor && ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(tx, 0, x, (uint64_t)B_MAX * IN_D * sizeof(float));
+        static const unsigned bs[] = { 1u, 2u, 3u, 4u, 7u, 8u, 9u, 12u, 16u };
+        for (size_t bi = 0; ok && bi < sizeof(bs) / sizeof(bs[0]); bi++) {
+            const unsigned B = bs[bi];
+            const size_t n_el = (size_t)B * (Q_R + 2u * KV_R);
+            const uint64_t qo_b = (uint64_t)B * Q_R * sizeof(float);
+            const uint64_t ko_b = (uint64_t)B * KV_R * sizeof(float);
+            poison_tensor(tof, n_el);
+            poison_tensor(tor, n_el);
+            ds4_gpu_tensor *qv = ds4_gpu_tensor_view(tor, 0u, qo_b);
+            ds4_gpu_tensor *kv = ds4_gpu_tensor_view(tor, qo_b, ko_b);
+            ds4_gpu_tensor *vv = ds4_gpu_tensor_view(tor, qo_b + ko_b, ko_b);
+            setenv("DS4_ERGO_BF16_MV_WIDE", "0", 1);
+            setenv("DS4_ERGO_BF16_STAGED", "0", 1);
+            ok = qv && kv && vv && ds4_gpu_begin_commands() &&
+                 ds4_gpu_ergo_project_qkv_map(tof, map, map_size, q_off, k_off, v_off, tx, IN_D, Q_R, KV_R, B) &&
+                 ds4_gpu_ergo_project_map(qv, map, map_size, q_off, q_bytes, tx, 30u, IN_D, Q_R, B) &&
+                 ds4_gpu_ergo_project_map(kv, map, map_size, k_off, kv_bytes, tx, 30u, IN_D, KV_R, B) &&
+                 ds4_gpu_ergo_project_map(vv, map, map_size, v_off, kv_bytes, tx, 30u, IN_D, KV_R, B) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(tof, 0, of, (uint64_t)n_el * sizeof(float)) &&
+                 ds4_gpu_tensor_read(tor, 0, or_, (uint64_t)n_el * sizeof(float));
+            ds4_gpu_tensor_free(vv); ds4_gpu_tensor_free(kv); ds4_gpu_tensor_free(qv);
+            double worst = 0.0;
+            for (size_t i = 0; ok && i < n_el; i++) {
+                const double e = fabs((double)of[i] - (double)or_[i]);
+                if (!isfinite(of[i]) || e > 2e-4 * (1.0 + fabs((double)or_[i]))) ok = 0;
+                if (e > worst) worst = e;
+            }
+            printf("project_qkv_tp B=%u max_err=%.3g: %s\n", B, worst, ok ? "ok" : "FAIL");
+        }
+        ds4_gpu_tensor_free(tor); ds4_gpu_tensor_free(tof); ds4_gpu_tensor_free(tx);
+        free(or_); free(of); free(x); free(wtmp); free(map);
+    }
+    if (ok) {
+        enum { IN_D = 512, MAX_R = 96, B_MAX = 33 };
+        const size_t w_bytes = (size_t)MAX_R * IN_D * sizeof(uint16_t);
+        const uint64_t w_off = 16384u;
+        const size_t map_size = (size_t)(w_off + w_bytes + 16384u);
+        uint8_t *map = calloc(1, map_size);
+        float *wtmp = malloc((size_t)MAX_R * IN_D * sizeof(float));
+        float *x = malloc((size_t)B_MAX * IN_D * sizeof(float));
+        float *of = malloc((size_t)B_MAX * MAX_R * sizeof(float));
+        float *or_ = malloc((size_t)B_MAX * MAX_R * sizeof(float));
+        if (!map || !wtmp || !x || !of || !or_) ok = 0;
+        if (ok) {
+            for (unsigned i = 0; i < MAX_R * IN_D; i++) wtmp[i] = sinf((float)i * 0.11f + 0.3f) * 0.4f;
+            ds4q_f32_to_bf16_row(wtmp, (uint16_t *)(map + w_off), (int64_t)MAX_R * IN_D);
+            for (unsigned i = 0; i < B_MAX * IN_D; i++) x[i] = ergo_bf(cosf((float)i * 0.05f));
+        }
+        ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B_MAX * IN_D * sizeof(float));
+        ds4_gpu_tensor *tof = ds4_gpu_tensor_alloc((uint64_t)B_MAX * MAX_R * sizeof(float));
+        ds4_gpu_tensor *tor = ds4_gpu_tensor_alloc((uint64_t)B_MAX * MAX_R * sizeof(float));
+        ok = ok && tx && tof && tor && ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(tx, 0, x, (uint64_t)B_MAX * IN_D * sizeof(float));
+        static const struct { unsigned R; unsigned B; unsigned k_off; unsigned width; } wcases[] = {
+            { 96u,  9u,   0u, 512u },
+            { 96u, 12u, 256u, 256u },
+            { 96u, 16u,   0u, 512u },
+            { 70u, 16u, 256u, 256u },
+            { 96u, 17u,   0u, 512u },
+            { 96u, 33u, 256u, 256u },
+        };
+        for (size_t ci = 0; ok && ci < sizeof(wcases) / sizeof(wcases[0]); ci++) {
+            const unsigned R = wcases[ci].R, B = wcases[ci].B;
+            const unsigned ko = wcases[ci].k_off, wd = wcases[ci].width;
+            const size_t n_el = (size_t)B * R;
+            poison_tensor(tof, n_el);
+            poison_tensor(tor, n_el);
+            setenv("DS4_ERGO_BF16_STAGED", "0", 1);
+            setenv("DS4_ERGO_BF16_MV_WIDE", "1", 1);
+            ok = ds4_gpu_begin_commands() &&
+                 ds4_gpu_ergo_project_slice_map(tof, map, map_size, w_off, (uint64_t)R * IN_D * 2u,
+                                                tx, 30u, IN_D, ko, wd, R, R, 0u, B) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(tof, 0, of, (uint64_t)n_el * sizeof(float));
+            setenv("DS4_ERGO_BF16_MV_WIDE", "0", 1);
+            ok = ok && ds4_gpu_begin_commands() &&
+                 ds4_gpu_ergo_project_slice_map(tor, map, map_size, w_off, (uint64_t)R * IN_D * 2u,
+                                                tx, 30u, IN_D, ko, wd, R, R, 0u, B) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(tor, 0, or_, (uint64_t)n_el * sizeof(float));
+            double worst = 0.0;
+            for (size_t i = 0; ok && i < n_el; i++) {
+                const double e = fabs((double)of[i] - (double)or_[i]);
+                if (!isfinite(of[i]) || e > 2e-4 * (1.0 + fabs((double)or_[i]))) ok = 0;
+                if (e > worst) worst = e;
+            }
+            printf("bf16_wide1 R=%u B=%u k=%u+%u max_err=%.3g: %s\n", R, B, ko, wd, worst, ok ? "ok" : "FAIL");
+        }
+        ds4_gpu_tensor_free(tor); ds4_gpu_tensor_free(tof); ds4_gpu_tensor_free(tx);
+        free(or_); free(of); free(x); free(wtmp); free(map);
+    }
+    if (ok) {
+        enum { IN_D = 8192, MAX_R = 16384, B_MAX = 16 };
+        const size_t w_bytes = (size_t)MAX_R * IN_D * sizeof(uint16_t);
+        const uint64_t w_off = 16384u;
+        const size_t map_size = (size_t)(w_off + w_bytes + 16384u);
+        uint8_t *map = calloc(1, map_size);
+        float *x = malloc((size_t)B_MAX * IN_D * sizeof(float));
+        if (!map || !x) ok = 0;
+        if (ok) {
+            uint16_t *w16 = (uint16_t *)(map + w_off);
+            for (size_t i = 0; i < (size_t)IN_D; i++) w16[i] = ergo_f32_to_bf16(sinf((float)i * 0.11f) * 0.25f);
+            for (unsigned r = 1u; r < MAX_R; r++) memcpy(w16 + (size_t)r * IN_D, w16, (size_t)IN_D * sizeof(uint16_t));
+            for (size_t i = 0; i < (size_t)B_MAX * IN_D; i++) x[i] = ergo_bf(cosf((float)(i % IN_D) * 0.07f) * 0.5f);
+        }
+        ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B_MAX * IN_D * sizeof(float));
+        ds4_gpu_tensor *to = ds4_gpu_tensor_alloc((uint64_t)B_MAX * MAX_R * sizeof(float));
+        ok = ok && tx && to && ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(tx, 0, x, (uint64_t)B_MAX * IN_D * sizeof(float));
+        static const struct { const char *name; unsigned R; unsigned B; int slice; } cases[] = {
+            { "qkv_solo",   10240u,  4u, 0 },
+            { "qkv_solo",   10240u,  8u, 0 },
+            { "qkv_solo",   10240u, 12u, 0 },
+            { "qkv_solo",   10240u, 16u, 0 },
+            { "dense_8k",    8192u,  4u, 0 },
+            { "dense_8k",    8192u,  8u, 0 },
+            { "dense_8k",    8192u, 12u, 0 },
+            { "dense_8k",    8192u, 16u, 0 },
+            { "router",       256u,  8u, 0 },
+            { "router",       256u, 16u, 0 },
+            { "head_16k",   16384u,  8u, 0 },
+            { "head_16k",   16384u, 12u, 0 },
+            { "head_16k",   16384u, 16u, 0 },
+            { "vocab_o32",  16352u, 16u, 0 },
+            { "tp_kslice",   8192u,  4u, 1 },
+            { "tp_kslice",   8192u,  8u, 1 },
+            { "tp_kslice",   8192u, 12u, 1 },
+            { "tp_kslice",   8192u, 16u, 1 },
+            { "tp_qkv",      6400u,  8u, 2 },
+            { "tp_qkv",      6400u, 12u, 2 },
+            { "tp_qkv",      6400u, 16u, 2 },
+        };
+        const int warmup = 6, iters = 10;
+        restore_env("DS4_ERGO_BF16_STAGED", saved_staged);
+        if (ok) {
+            setenv("DS4_ERGO_BF16_MV_WIDE", "1", 1);
+            ok = ds4_gpu_begin_commands() &&
+                 ds4_gpu_ergo_project_map(to, map, map_size, w_off, (uint64_t)MAX_R * IN_D * 2u,
+                                          tx, 30u, IN_D, MAX_R, 4u) &&
+                 ds4_gpu_end_commands() && ds4_gpu_synchronize();
+        }
+        for (size_t ci = 0; ok && ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            const unsigned R = cases[ci].R, B = cases[ci].B;
+            const int sl = cases[ci].slice;
+            double ms_new = 0.0, ms_old = 0.0;
+            for (int mode = 0; mode < 2 && ok; mode++) {
+                setenv("DS4_ERGO_BF16_MV_WIDE", mode == 0 ? "1" : "0", 1);
+                double acc = 0.0;
+                for (int it = 0; it < warmup + iters && ok; it++) {
+                    const double t0 = now_ms();
+                    if (sl == 0) {
+                        ok = ds4_gpu_begin_commands() &&
+                             ds4_gpu_ergo_project_map(to, map, map_size, w_off, (uint64_t)R * IN_D * 2u,
+                                                      tx, 30u, IN_D, R, B) &&
+                             ds4_gpu_end_commands() && ds4_gpu_synchronize();
+                    } else if (sl == 1) {
+                        ok = ds4_gpu_begin_commands() &&
+                             ds4_gpu_ergo_project_slice_map(to, map, map_size, w_off, (uint64_t)R * IN_D * 2u,
+                                                            tx, 30u, IN_D, 4096u, 4096u, R, R, 0u, B) &&
+                             ds4_gpu_end_commands() && ds4_gpu_synchronize();
+                    } else if (mode == 0) {
+                        ok = ds4_gpu_begin_commands() &&
+                             ds4_gpu_ergo_project_qkv_map(to, map, map_size, w_off,
+                                                          w_off + (uint64_t)5120u * IN_D * 2u,
+                                                          w_off + (uint64_t)5760u * IN_D * 2u,
+                                                          tx, IN_D, 5120u, 640u, B) &&
+                             ds4_gpu_end_commands() && ds4_gpu_synchronize();
+                    } else {
+                        const uint64_t qb = (uint64_t)B * 5120u * sizeof(float);
+                        const uint64_t kb = (uint64_t)B * 640u * sizeof(float);
+                        ds4_gpu_tensor *qv = ds4_gpu_tensor_view(to, 0u, qb);
+                        ds4_gpu_tensor *kv = ds4_gpu_tensor_view(to, qb, kb);
+                        ds4_gpu_tensor *vv = ds4_gpu_tensor_view(to, qb + kb, kb);
+                        if (B >= 9u) ds4_gpu_core_mm_same_input(1);
+                        ok = qv && kv && vv && ds4_gpu_begin_commands() &&
+                             ds4_gpu_ergo_project_map(qv, map, map_size, w_off, (uint64_t)5120u * IN_D * 2u,
+                                                      tx, 30u, IN_D, 5120u, B) &&
+                             ds4_gpu_ergo_project_map(kv, map, map_size, w_off + (uint64_t)5120u * IN_D * 2u,
+                                                      (uint64_t)640u * IN_D * 2u, tx, 30u, IN_D, 640u, B) &&
+                             ds4_gpu_ergo_project_map(vv, map, map_size, w_off + (uint64_t)5760u * IN_D * 2u,
+                                                      (uint64_t)640u * IN_D * 2u, tx, 30u, IN_D, 640u, B) &&
+                             ds4_gpu_end_commands() && ds4_gpu_synchronize();
+                        if (B >= 9u) ds4_gpu_core_mm_same_input(0);
+                        ds4_gpu_tensor_free(vv); ds4_gpu_tensor_free(kv); ds4_gpu_tensor_free(qv);
+                    }
+                    if (it >= warmup) acc += now_ms() - t0;
+                }
+                if (mode == 0) ms_new = acc / iters;
+                else ms_old = acc / iters;
+            }
+            const double mb = (double)R * (sl == 1 ? 4096.0 : (double)IN_D) * 2.0 / 1e6;
+            printf("bf16_bench %-9s R=%u B=%u %.1fMB new=%.3fms (%.0fGB/s) old=%.3fms (%.0fGB/s) ratio=%.2fx: %s\n",
+                   cases[ci].name, R, B, mb, ms_new, ms_new > 0.0 ? mb / ms_new : 0.0,
+                   ms_old, ms_old > 0.0 ? mb / ms_old : 0.0,
+                   ms_new > 0.0 ? ms_old / ms_new : 0.0, ok ? "ok" : "FAIL");
+        }
+        ds4_gpu_tensor_free(to); ds4_gpu_tensor_free(tx);
+        free(x); free(map);
+    }
+    restore_env("DS4_ERGO_BF16_STAGED", saved_staged);
+    restore_env("DS4_ERGO_BF16_MV_WIDE", saved_wide);
+    free(saved_staged);
+    free(saved_wide);
+    return ok;
+}
+
+static int check_q8_staged_prefill(void) {
+    const char *orig_q8 = getenv("DS4_ERGO_Q8_STAGED");
+    char *saved_q8 = orig_q8 ? strdup(orig_q8) : NULL;
+    int ok = 1;
+    static const struct {
+        unsigned R, FULL_K, K_OFF, W, B, out_stride, out_col0;
+    } cases[] = {
+        {  64u,  512u,   0u,  512u,   9u,  64u,  0u },
+        {  64u,  512u,   0u,  512u,  17u,  96u, 16u },
+        {  64u,  448u,  64u,  384u,  17u,  96u, 16u },
+        {  64u,  448u,  64u,  384u,  65u, 128u, 32u },
+        {  64u,  320u,  32u,  288u,  17u,  64u,  0u },
+        {  64u,  320u,  32u,  288u,  32u,  96u, 16u },
+        {  64u,  320u,  32u,  288u,  65u, 128u, 32u },
+        {  80u,  512u,  32u,  480u,  17u, 112u, 16u },
+        { 128u, 1536u, 256u, 1024u,  65u, 192u, 32u },
+        { 128u, 2048u,   0u, 2048u, 128u, 128u,  0u },
+    };
+    for (size_t ci = 0; ok && ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const unsigned R = cases[ci].R, FULL_K = cases[ci].FULL_K, K_OFF = cases[ci].K_OFF;
+        const unsigned W = cases[ci].W, B = cases[ci].B;
+        const unsigned out_stride = cases[ci].out_stride, out_col0 = cases[ci].out_col0;
+        const size_t stride = ds4q_row_size(DS4Q_TYPE_Q8_0, FULL_K);
+        const size_t w_bytes = (size_t)R * stride;
+        const size_t map_size = 65536u + w_bytes;
+        const uint64_t w_off = 16384u;
+        uint8_t *map = calloc(1, map_size);
+        float *src = malloc((size_t)R * FULL_K * sizeof(float));
+        float *deq = malloc((size_t)R * FULL_K * sizeof(float));
+        float *x = malloc((size_t)B * W * sizeof(float));
+        float *init_out = malloc((size_t)B * out_stride * sizeof(float));
+        float *out_new = malloc((size_t)B * out_stride * sizeof(float));
+        float *out_ref = malloc((size_t)B * out_stride * sizeof(float));
+        float *importance = malloc((size_t)FULL_K * sizeof(float));
+        if (!map || !src || !deq || !x || !init_out || !out_new || !out_ref || !importance) {
+            free(importance); free(out_ref); free(out_new); free(init_out);
+            free(x); free(deq); free(src); free(map);
+            ok = 0;
+            break;
+        }
+        for (unsigned i = 0; i < R * FULL_K; i++) src[i] = sinf(i * 0.037f) * cosf(i * 0.19f);
+        for (unsigned i = 0; i < FULL_K; i++) importance[i] = 1.0f;
+        ds4q_quantize_init(DS4Q_TYPE_Q8_0);
+        if (ds4q_quantize_chunk(DS4Q_TYPE_Q8_0, src, map + w_off, 0, R, FULL_K, importance) != R * stride) ok = 0;
+        for (unsigned r = 0; ok && r < R; r++) {
+            if (!deq_row_any(DS4Q_TYPE_Q8_0, map + w_off + (size_t)r * stride,
+                             deq + (size_t)r * FULL_K, FULL_K)) {
+                ok = 0;
+            }
+        }
+        for (unsigned i = 0; i < B * W; i++) {
+            float v = sinf(i * 0.043f) * 2.0f;
+            if (i % 257u == 0u) v = 131072.0f;
+            x[i] = ergo_bf(v);
+        }
+        for (unsigned b = 0; b < B; b++) {
+            for (unsigned c = 0; c < out_stride; c++) {
+                init_out[(size_t)b * out_stride + c] = (c < out_col0 || c >= out_col0 + R) ? 9.5f : NAN;
+            }
+        }
+        ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc((uint64_t)B * W * sizeof(float));
+        ds4_gpu_tensor *ot = ds4_gpu_tensor_alloc((uint64_t)B * out_stride * sizeof(float));
+        ok = ok && xt && ot && ds4_gpu_set_model_map(map, map_size) &&
+             ds4_gpu_tensor_write(xt, 0, x, (uint64_t)B * W * sizeof(float));
+        if (ok) {
+            setenv("DS4_ERGO_Q8_STAGED", "1", 1);
+            ok = ds4_gpu_tensor_write(ot, 0, init_out, (uint64_t)B * out_stride * sizeof(float)) &&
+                 ds4_gpu_ergo_project_slice_map(ot, map, map_size, w_off, w_bytes, xt,
+                                                DS4Q_TYPE_Q8_0, FULL_K, K_OFF, W, R, out_stride, out_col0, B) &&
+                 ds4_gpu_tensor_read(ot, 0, out_new, (uint64_t)B * out_stride * sizeof(float));
+        }
+        if (ok) {
+            setenv("DS4_ERGO_Q8_STAGED", "0", 1);
+            ok = ds4_gpu_tensor_write(ot, 0, init_out, (uint64_t)B * out_stride * sizeof(float)) &&
+                 ds4_gpu_ergo_project_slice_map(ot, map, map_size, w_off, w_bytes, xt,
+                                                DS4Q_TYPE_Q8_0, FULL_K, K_OFF, W, R, out_stride, out_col0, B) &&
+                 ds4_gpu_tensor_read(ot, 0, out_ref, (uint64_t)B * out_stride * sizeof(float));
+        }
+        double worst = 0.0, worst_cpu = 0.0;
+        for (unsigned b = 0; ok && b < B; b++) {
+            for (unsigned c = 0; c < out_stride; c++) {
+                const float a = out_new[(size_t)b * out_stride + c];
+                const float r = out_ref[(size_t)b * out_stride + c];
+                if (c < out_col0 || c >= out_col0 + R) {
+                    if (a != 9.5f || r != 9.5f) ok = 0;
+                    continue;
+                }
+                const unsigned row = c - out_col0;
+                double dot = 0.0, abs_sum = 0.0;
+                for (unsigned k = 0; k < W; k++) {
+                    const double term = (double)deq[(size_t)row * FULL_K + K_OFF + k] *
+                                        (double)x[(size_t)b * W + k];
+                    dot += term;
+                    abs_sum += fabs(term);
+                }
+                const double tol = 2e-6 * (1.0 + abs_sum);
+                const double err_cpu = fabs((double)a - dot);
+                const double err_ref = fabs((double)a - (double)r);
+                if (!isfinite(a) || !isfinite(r) || err_cpu > tol || err_ref > 2.0 * tol) ok = 0;
+                if (err_ref > worst) worst = err_ref;
+                if (err_cpu > worst_cpu) worst_cpu = err_cpu;
+            }
+        }
+        printf("q8_staged parity R=%u K=%u+%u/%u B=%u stride=%u col0=%u cpu_err=%.6g ref_diff=%.6g: %s\n",
+               R, K_OFF, W, FULL_K, B, out_stride, out_col0, worst_cpu, worst, ok ? "ok" : "FAIL");
+        ds4_gpu_tensor_free(ot);
+        ds4_gpu_tensor_free(xt);
+        free(importance); free(out_ref); free(out_new); free(init_out);
+        free(x); free(deq); free(src); free(map);
+    }
+    if (ok) {
+        enum { R = 64, W = 256, B = 17 };
+        const size_t stride = ds4q_row_size(DS4Q_TYPE_Q8_0, W);
+        const size_t w_bytes = (size_t)R * stride;
+        const size_t map_size = 65536u + w_bytes;
+        const uint64_t w_off = 16384u;
+        uint8_t *map = calloc(1, map_size);
+        float *src = malloc((size_t)R * W * sizeof(float));
+        float *x = malloc((size_t)B * W * sizeof(float));
+        float *out_fast = malloc((size_t)B * R * sizeof(float));
+        float *out_qual = malloc((size_t)B * R * sizeof(float));
+        float *importance = malloc((size_t)W * sizeof(float));
+        if (!map || !src || !x || !out_fast || !out_qual || !importance) {
+            ok = 0;
+        } else {
+            for (unsigned i = 0; i < R * W; i++) src[i] = 1.0f;
+            for (unsigned i = 0; i < W; i++) importance[i] = 1.0f;
+            ds4q_quantize_init(DS4Q_TYPE_Q8_0);
+            if (ds4q_quantize_chunk(DS4Q_TYPE_Q8_0, src, map + w_off, 0, R, W, importance) != w_bytes) ok = 0;
+            for (unsigned i = 0; i < B * W; i++) x[i] = 1.0f + 1.0f / 1024.0f;
+            ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc((uint64_t)B * W * sizeof(float));
+            ds4_gpu_tensor *ot = ds4_gpu_tensor_alloc((uint64_t)B * R * sizeof(float));
+            ok = ok && xt && ot && ds4_gpu_set_model_map(map, map_size) &&
+                 ds4_gpu_tensor_write(xt, 0, x, (uint64_t)B * W * sizeof(float));
+            const bool saved_qual = ds4_gpu_quality_mode() != 0;
+            setenv("DS4_ERGO_Q8_STAGED", "1", 1);
+            if (ok) {
+                ds4_gpu_set_quality(false);
+                poison_tensor(ot, (size_t)B * R);
+                ok = ds4_gpu_ergo_project_map(ot, map, map_size, w_off, w_bytes,
+                                              xt, DS4Q_TYPE_Q8_0, W, R, B) &&
+                     ds4_gpu_tensor_read(ot, 0, out_fast, (uint64_t)B * R * sizeof(float));
+            }
+            if (ok) {
+                ds4_gpu_set_quality(true);
+                poison_tensor(ot, (size_t)B * R);
+                ok = ds4_gpu_ergo_project_map(ot, map, map_size, w_off, w_bytes,
+                                              xt, DS4Q_TYPE_Q8_0, W, R, B) &&
+                     ds4_gpu_tensor_read(ot, 0, out_qual, (uint64_t)B * R * sizeof(float));
+            }
+            ds4_gpu_set_quality(saved_qual);
+            float deq_row[W];
+            if (!deq_row_any(DS4Q_TYPE_Q8_0, map + w_off, deq_row, W)) ok = 0;
+            const double w_val = (double)deq_row[0];
+            double max_fast_err = 0.0, max_qual_err = 0.0;
+            for (size_t i = 0; ok && i < (size_t)B * R; i++) {
+                const double ef = fabs((double)out_fast[i] - (double)W * w_val);
+                const double eq = fabs((double)out_qual[i] - (double)W * w_val * (1.0 + 1.0 / 1024.0));
+                if (!isfinite(out_fast[i]) || !isfinite(out_qual[i]) || ef > 1e-3 || eq > 1e-3) ok = 0;
+                if (ef > max_fast_err) max_fast_err = ef;
+                if (eq > max_qual_err) max_qual_err = eq;
+            }
+            printf("q8_staged quality_bypass B=%u fast_err=%.6g qual_err=%.6g: %s\n",
+                   B, max_fast_err, max_qual_err, ok ? "ok" : "FAIL");
+            ds4_gpu_tensor_free(ot);
+            ds4_gpu_tensor_free(xt);
+        }
+        free(importance); free(out_qual); free(out_fast); free(x); free(src); free(map);
+    }
+    if (ok) {
+        enum { IN_D = 512, Q_R = 256, KV_R = 128, B = 64 };
+        const size_t stride = ds4q_row_size(DS4Q_TYPE_Q8_0, IN_D);
+        const size_t total_rows = Q_R + 2u * KV_R;
+        const size_t w_bytes = total_rows * stride;
+        const size_t map_size = 65536u + w_bytes;
+        const uint64_t w_off = 16384u;
+        uint8_t *map = calloc(1, map_size);
+        float *src = malloc(total_rows * IN_D * sizeof(float));
+        float *deq = malloc(total_rows * IN_D * sizeof(float));
+        float *x = malloc((size_t)B * IN_D * sizeof(float));
+        float *out_new = malloc((size_t)B * total_rows * sizeof(float));
+        float *out_ref = malloc((size_t)B * total_rows * sizeof(float));
+        float *importance = malloc(IN_D * sizeof(float));
+        if (!map || !src || !deq || !x || !out_new || !out_ref || !importance) {
+            ok = 0;
+        } else {
+            for (size_t i = 0; i < total_rows * IN_D; i++) src[i] = sinf(i * 0.023f) * cosf(i * 0.13f);
+            for (unsigned i = 0; i < IN_D; i++) importance[i] = 1.0f;
+            ds4q_quantize_init(DS4Q_TYPE_Q8_0);
+            if (ds4q_quantize_chunk(DS4Q_TYPE_Q8_0, src, map + w_off, 0, total_rows, IN_D, importance) != w_bytes) ok = 0;
+            for (size_t r = 0; ok && r < total_rows; r++) {
+                if (!deq_row_any(DS4Q_TYPE_Q8_0, map + w_off + r * stride, deq + r * IN_D, IN_D)) ok = 0;
+            }
+            for (unsigned i = 0; i < B * IN_D; i++) x[i] = ergo_bf(sinf(i * 0.031f) + (i % 199u == 0u ? 131072.0f : 0.0f));
+            ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc((uint64_t)B * IN_D * sizeof(float));
+            ds4_gpu_tensor *ot = ds4_gpu_tensor_alloc((uint64_t)B * total_rows * sizeof(float));
+            const uint64_t qb = (uint64_t)B * Q_R * sizeof(float);
+            const uint64_t kb = (uint64_t)B * KV_R * sizeof(float);
+            ds4_gpu_tensor *qv = ot ? ds4_gpu_tensor_view(ot, 0u, qb) : NULL;
+            ds4_gpu_tensor *kv = ot ? ds4_gpu_tensor_view(ot, qb, kb) : NULL;
+            ds4_gpu_tensor *vv = ot ? ds4_gpu_tensor_view(ot, qb + kb, kb) : NULL;
+            const uint64_t q_off = w_off;
+            const uint64_t k_off = w_off + (uint64_t)Q_R * stride;
+            const uint64_t v_off = k_off + (uint64_t)KV_R * stride;
+            ok = ok && xt && ot && qv && kv && vv &&
+                 ds4_gpu_set_model_map(map, map_size) &&
+                 ds4_gpu_tensor_write(xt, 0, x, (uint64_t)B * IN_D * sizeof(float));
+            for (int mode = 0; ok && mode < 2; mode++) {
+                setenv("DS4_ERGO_Q8_STAGED", mode == 0 ? "1" : "0", 1);
+                poison_tensor(ot, (size_t)B * total_rows);
+                ds4_gpu_core_mm_same_input(1);
+                if (ds4_gpu_begin_commands()) {
+                    const int b_ok =
+                        ds4_gpu_ergo_project_map(qv, map, map_size, q_off, (uint64_t)Q_R * stride,
+                                                 xt, DS4Q_TYPE_Q8_0, IN_D, Q_R, B) &&
+                        ds4_gpu_ergo_project_map(kv, map, map_size, k_off, (uint64_t)KV_R * stride,
+                                                 xt, DS4Q_TYPE_Q8_0, IN_D, KV_R, B) &&
+                        ds4_gpu_ergo_project_map(vv, map, map_size, v_off, (uint64_t)KV_R * stride,
+                                                 xt, DS4Q_TYPE_Q8_0, IN_D, KV_R, B);
+                    ok = ds4_gpu_end_commands() && b_ok && ds4_gpu_synchronize() &&
+                         ds4_gpu_tensor_read(ot, 0, mode == 0 ? out_new : out_ref,
+                                             (uint64_t)B * total_rows * sizeof(float));
+                } else {
+                    ok = 0;
+                }
+                ds4_gpu_core_mm_same_input(0);
+            }
+            const size_t seg_out[3] = { 0u, (size_t)B * Q_R, (size_t)B * (Q_R + KV_R) };
+            const size_t seg_row0[3] = { 0u, Q_R, Q_R + KV_R };
+            const size_t seg_rows[3] = { Q_R, KV_R, KV_R };
+            double worst = 0.0, worst_cpu = 0.0;
+            for (int s = 0; ok && s < 3; s++) {
+                for (unsigned b = 0; ok && b < B; b++) {
+                    for (size_t r = 0; r < seg_rows[s]; r++) {
+                        const size_t idx = seg_out[s] + (size_t)b * seg_rows[s] + r;
+                        const float a = out_new[idx];
+                        const float rf = out_ref[idx];
+                        double dot = 0.0, abs_sum = 0.0;
+                        for (unsigned k = 0; k < IN_D; k++) {
+                            const double term = (double)deq[(seg_row0[s] + r) * IN_D + k] *
+                                                (double)x[(size_t)b * IN_D + k];
+                            dot += term;
+                            abs_sum += fabs(term);
+                        }
+                        const double tol = 2e-6 * (1.0 + abs_sum);
+                        const double err_cpu = fabs((double)a - dot);
+                        const double err_ref = fabs((double)a - (double)rf);
+                        if (!isfinite(a) || !isfinite(rf) || err_cpu > tol || err_ref > 2.0 * tol) ok = 0;
+                        if (err_ref > worst) worst = err_ref;
+                        if (err_cpu > worst_cpu) worst_cpu = err_cpu;
+                    }
+                }
+            }
+            printf("q8_staged qkv same_input B=%u cpu_err=%.6g ref_diff=%.6g: %s\n",
+                   B, worst_cpu, worst, ok ? "ok" : "FAIL");
+            ds4_gpu_tensor_free(vv); ds4_gpu_tensor_free(kv); ds4_gpu_tensor_free(qv);
+            ds4_gpu_tensor_free(ot); ds4_gpu_tensor_free(xt);
+        }
+        free(importance); free(out_ref); free(out_new); free(x); free(deq); free(src); free(map);
+    }
+    if (ok && getenv("DS4_ERGO_Q8_PREFILL_BENCH")) {
+        enum { MAX_K = 8192, MAX_R = 16384, MAX_B = 2048 };
+        const size_t q8_stride = ds4q_row_size(DS4Q_TYPE_Q8_0, MAX_K);
+        const size_t bf_stride = (size_t)MAX_K * 2u;
+        const size_t w_q8_bytes = (size_t)MAX_R * q8_stride;
+        const size_t w_bf_bytes = (size_t)MAX_R * bf_stride;
+        const size_t map_size = 65536u + w_q8_bytes + w_bf_bytes;
+        const uint64_t q8_off = 16384u;
+        const uint64_t bf_off = 32768u + w_q8_bytes;
+        uint8_t *map = calloc(1, map_size);
+        float *x = malloc((size_t)MAX_B * MAX_K * sizeof(float));
+        if (!map || !x) {
+            ok = 0;
+        } else {
+            for (size_t i = 0; i < (size_t)MAX_B * MAX_K; i++) x[i] = ergo_bf(sinf((float)(i & 1023u) * 0.01f));
+            for (size_t i = 0; i < w_q8_bytes; i += 34u) {
+                map[q8_off + i] = 0x00u;
+                map[q8_off + i + 1u] = 0x3cu;
+                for (size_t j = 2u; j < 34u; j++) map[q8_off + i + j] = (uint8_t)((i + j) & 0x3fu);
+            }
+            for (size_t i = 0; i < w_bf_bytes; i += 2u) {
+                map[bf_off + i] = 0x80u;
+                map[bf_off + i + 1u] = 0x3fu;
+            }
+            ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)MAX_B * MAX_K * sizeof(float));
+            ds4_gpu_tensor *to = ds4_gpu_tensor_alloc((uint64_t)MAX_B * MAX_R * sizeof(float));
+            ok = tx && to && ds4_gpu_set_model_map(map, map_size) &&
+                 ds4_gpu_tensor_write(tx, 0, x, (uint64_t)MAX_B * MAX_K * sizeof(float));
+            static const struct { const char *name; unsigned K, R, B; } bcases[] = {
+                { "qkv_5120",  5120u, 10240u,  512u },
+                { "qkv_5120",  5120u, 10240u, 2048u },
+                { "out_8192",  8192u,  5120u,  512u },
+                { "out_8192",  8192u,  5120u, 2048u },
+                { "ffn_16k",   5120u, 16384u,  512u },
+                { "ffn_16k",   5120u, 16384u, 2048u },
+                { "b16_5120",  5120u,  5120u,   16u },
+                { "b64_5120",  5120u,  5120u,   64u },
+            };
+            const int warmup = 4, iters = 8;
+            for (size_t ci = 0; ok && ci < sizeof(bcases) / sizeof(bcases[0]); ci++) {
+                const unsigned K = bcases[ci].K, R = bcases[ci].R, B = bcases[ci].B;
+                double ms[3] = { 0.0, 0.0, 0.0 };
+                for (int mode = 0; mode < 3 && ok; mode++) {
+                    if (mode == 0) setenv("DS4_ERGO_Q8_STAGED", "1", 1);
+                    else if (mode == 1) setenv("DS4_ERGO_Q8_STAGED", "0", 1);
+                    else restore_env("DS4_ERGO_Q8_STAGED", saved_q8);
+                    double acc = 0.0;
+                    for (int it = 0; it < warmup + iters && ok; it++) {
+                        const double t0 = now_ms();
+                        if (ds4_gpu_begin_commands()) {
+                            const int b_ok = mode < 2
+                                ? ds4_gpu_ergo_project_map(to, map, map_size, q8_off,
+                                                           (uint64_t)R * ds4q_row_size(DS4Q_TYPE_Q8_0, K),
+                                                           tx, DS4Q_TYPE_Q8_0, K, R, B)
+                                : ds4_gpu_ergo_project_map(to, map, map_size, bf_off,
+                                                           (uint64_t)R * K * 2u,
+                                                           tx, DS4Q_TYPE_BF16, K, R, B);
+                            ok = ds4_gpu_end_commands() && b_ok && ds4_gpu_synchronize();
+                        } else {
+                            ok = 0;
+                        }
+                        if (it >= warmup) acc += now_ms() - t0;
+                    }
+                    ms[mode] = acc / iters;
+                }
+                printf("q8_prefill_bench %-9s K=%u R=%u B=%u q8_new=%.3fms q8_old=%.3fms bf16=%.3fms speedup=%.2fx vs_bf16=%.2fx\n",
+                       bcases[ci].name, K, R, B, ms[0], ms[1], ms[2],
+                       ms[0] > 0.0 ? ms[1] / ms[0] : 0.0,
+                       ms[0] > 0.0 ? ms[2] / ms[0] : 0.0);
+            }
+            ds4_gpu_tensor_free(to);
+            ds4_gpu_tensor_free(tx);
+        }
+        free(x);
+        free(map);
+    }
+    restore_env("DS4_ERGO_Q8_STAGED", saved_q8);
+    free(saved_q8);
+    return ok;
+}
+
 int main(void) {
     if (!ds4_gpu_init()) return 1;
     int ok = check_project(30, 7, 1, 768) && check_project(30, 64, 1, 768) &&
@@ -1610,16 +2786,32 @@ int main(void) {
              check_project(16, 64, 16, 768) && check_project(10, 64, 16, 768) && check_project(39, 64, 16, 768) &&
              check_project(16, 128, 33, 768) && check_project(10, 128, 33, 768) && check_project(39, 128, 33, 768) &&
              check_project(16, 128, 65, 768) && check_project(10, 128, 65, 768) && check_project(39, 128, 65, 768) &&
+             check_project(8, 7, 1, 768) && check_project(8, 12, 1, 768) && check_project(8, 64, 1, 768) &&
+             check_project(8, 7, 3, 768) && check_project(8, 64, 4, 768) && check_project(8, 64, 8, 768) &&
+             check_project(8, 64, 9, 768) && check_project(8, 64, 13, 768) && check_project(8, 20, 13, 768) &&
+             check_project(8, 64, 17, 384) && check_project(8, 64, 32, 1024) && check_project(8, 128, 65, 768) &&
+             check_slice_map_type(8, 1, 512, 128u, 32u) && check_slice_map_type(8, 4, 512, 128u, 32u) &&
+             check_slice_map_type(8, 8, 256, 64u, 0u) && check_slice_map_type(8, 9, 512, 128u, 32u) &&
+             check_slice_map_type(8, 17, 256, 64u, 0u) && check_slice_map_type(8, 65, 512, 64u, 0u) &&
+             check_q8_rows_exact(64, 768, 0, 768) && check_q8_rows_exact(64, 768, 256, 512) &&
+             check_q8_rows_exact(128, 8192, 0, 8192) && check_q8_rows_exact(256, 8192, 3072, 2048) &&
+             check_q8_rows_exact(10, 1024, 64, 96) &&
+             check_q8_rows_exact(4096, 8192, 2048, 4096) && check_q8_rows_exact(1024, 8192, 4096, 4096) &&
+             check_q8_rows_exact(8192, 8192, 0, 8192) && check_q8_rows_exact(4096, 4096, 0, 4096) &&
+             check_q8_rows_exact(64, 32768, 16384, 16384) && check_q8_rows_exact(64, 1024, 96, 160) &&
+             check_project(8, 64, 1, 32768) && check_project(8, 64, 9, 32768) &&
+             check_q8_staged_prefill() &&
              check_slice_map(1, 512) && check_slice_map(4, 512) && check_slice_map(9, 512) &&
              check_slice_map(13, 512) && check_slice_map(17, 256) && check_slice_map(17, 512) &&
              check_slice_map(32, 256) && check_slice_map(32, 512) &&
              check_slice_map(64, 256) && check_slice_map(64, 512) && check_slice_map(65, 512) &&
              check_moe_id_map(16, 1, 1, 1, 0, 8) && check_moe_id_map(16, 1, 4, 2, 0, 5) &&
              check_moe_id_map(16, 1, 8, 3, 4, 2) &&
+             check_moe_id_map(16, 1, 12, 2, 0, 5) && check_moe_id_map(16, 1, 16, 1, 0, 8) &&
              check_moe_id_map(10, 2, 1, 1, 0, 8) && check_moe_id_map(10, 2, 4, 2, 5, 3) &&
-             check_moe_id_map(10, 2, 8, 3, 6, 2) &&
+             check_moe_id_map(10, 2, 8, 3, 6, 2) && check_moe_id_map(10, 2, 16, 2, 5, 3) &&
              check_moe_id_map(39, 1, 1, 1, 0, 8) && check_moe_id_map(39, 1, 4, 2, 0, 5) &&
-             check_moe_id_map(39, 2, 8, 3, 4, 2);
+             check_moe_id_map(39, 2, 8, 3, 4, 2) && check_moe_id_map(39, 2, 16, 3, 4, 2);
     ok = ok && ds4_gpu_core_moe_mm_relu2_bf16_available() &&
          check_moe_relu2_bf16(16, 10, 9, 0, 8, 1) &&
          check_moe_relu2_bf16(16, 10, 17, 0, 5, 1) &&
@@ -1677,6 +2869,8 @@ int main(void) {
              check_ergo_fast_attn_case(4, 16, 2, 128, 1020, 2048, 0, 1, 4) &&
              check_ergo_fast_attn_case(5, 24, 3, 128, 700, 512, 512, 1, 5) &&
              check_ergo_fast_attn_case(7, 40, 5, 128, 1020, 2048, 0, 0, 5) &&
+             check_ergo_fast_attn_case(8, 8, 4, 64, 0, 24, 4, 0, 4) &&
+             check_ergo_fast_attn_case(8, 8, 4, 64, 0, 32, 0, 0, 4) &&
              check_ergo_fast_attn_case(8, 8, 2, 64, 190, 128, 128, 0, 2) &&
              check_ergo_fast_attn_case(8, 12, 1, 64, 250, 256, 0, 0, 1) &&
              check_ergo_fast_attn_case(8, 40, 5, 128, 700, 512, 512, 1, 8) &&
@@ -1709,7 +2903,35 @@ int main(void) {
              check_dflash_flash_attn_case(8, 128, 16, 64, 2048, 3000, 953, 2047, 2048, false, false) &&
              check_dflash_flash_attn_case(8, 64, 8, 128, 32768, 65536, 32769, 32767, 32768, true, false) &&
              check_dflash_flash_attn_case(8, 64, 8, 128, 32768, 65536, 32769, 32767, 32768, true, true) &&
-             check_dspark_markov_bias();
+             check_dspark_markov_bias() &&
+             check_ergo_moe_tiled_case(16u, 10u, 512u, 256u, 64u, 8u, 2u, 2u, 0u, 8u, 0) &&
+             check_ergo_moe_tiled_case(16u, 10u, 512u, 256u, 70u, 8u, 2u, 8u, 0u, 8u, 1) &&
+             check_ergo_moe_tiled_case(16u, 10u, 512u, 256u, 64u, 8u, 2u, 12u, 2u, 4u, 1) &&
+             check_ergo_moe_tiled_case(16u, 10u, 512u, 256u, 64u, 8u, 2u, 16u, 0u, 8u, 1) &&
+             check_ergo_moe_tiled_case(16u, 10u, 512u, 256u, 64u, 8u, 2u, 4u, 4u, 4u, 2) &&
+             check_ergo_moe_tiled_case(16u, 16u, 512u, 256u, 64u, 8u, 2u, 8u, 1u, 5u, 1) &&
+             check_ergo_moe_tiled_case(10u, 10u, 512u, 256u, 64u, 8u, 2u, 8u, 0u, 8u, 1) &&
+             check_ergo_moe_tiled_case(39u, 39u, 512u, 256u, 70u, 8u, 2u, 8u, 2u, 4u, 1) &&
+             check_ergo_moe_tiled_case(39u, 39u, 512u, 256u, 70u, 8u, 2u, 16u, 2u, 4u, 1) &&
+             check_ergo_moe_b8_bench_case(16u, 10u, 4u, 0) &&
+             check_ergo_moe_b8_bench_case(16u, 10u, 8u, 0) &&
+             check_ergo_moe_b8_bench_case(16u, 10u, 8u, 1) &&
+             check_ergo_moe_b8_bench_case(16u, 10u, 12u, 0) &&
+             check_ergo_moe_b8_bench_case(16u, 10u, 16u, 0) &&
+             check_ergo_moe_b8_bench_case(39u, 39u, 8u, 1) &&
+             check_ergo_moe_b8_bench_case(39u, 39u, 12u, 0) &&
+             check_ergo_moe_b8_bench_case(39u, 39u, 16u, 0) &&
+             check_ergo_attn_batch_case(2u, 8u, 4u, 64u, 0u, false, 0u, 4u, 0) &&
+             check_ergo_attn_batch_case(8u, 16u, 2u, 128u, 512u, false, 0u, 2u, 0) &&
+             check_ergo_attn_batch_case(8u, 24u, 3u, 128u, 512u, true, 2u, 8u, 0) &&
+             check_ergo_attn_batch_case(8u, 24u, 3u, 128u, 0u, true, 0u, 3u, 0) &&
+             check_ergo_attn_batch_case(16u, 16u, 2u, 128u, 0u, false, 0u, 2u, 0) &&
+             check_ergo_attn_batch_case(16u, 32u, 4u, 128u, 512u, true, 0u, 4u, 0) &&
+             check_ergo_attn_batch_case(8u, 64u, 8u, 128u, 512u, false, 0u, 8u, 1) &&
+             check_ergo_attn_batch_case(8u, 64u, 8u, 128u, 0u, false, 0u, 8u, 1) &&
+             check_ergo_attn_batch_case(16u, 64u, 8u, 128u, 512u, false, 0u, 8u, 1) &&
+             check_ergo_attn_batch_case(16u, 64u, 8u, 128u, 0u, false, 0u, 8u, 1) &&
+             check_ergo_bf16_qkv_and_wide_bench();
     if (ok) {
         const char *orig_df_nax = getenv("DS4_DFLASH_ATTN_NAX");
         char *saved_df_nax = orig_df_nax ? strdup(orig_df_nax) : NULL;

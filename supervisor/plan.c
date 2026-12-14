@@ -163,6 +163,60 @@ bool plan_launch_stage_budget(const char *model_id, const char *layers, const ch
     return ok;
 }
 
+bool plan_launch_memory_guard(const char *model_id, const char *layers, const char *role,
+                              double ctx, double ceiling_bytes, double live_free_bytes,
+                              bool aggressive, double wired_bytes, planner_launch_guard *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!model_id || !model_id[0]) return false;
+    buf w = {0};
+    plan_local_world_json(&w);
+    jv *world = jv_parse(w.ptr ? w.ptr : "");
+    buf_free(&w);
+    if (!world) return false;
+    const bool refused = planner_launch_memory_guard(world, model_id, layers, role, ctx, ceiling_bytes,
+                                                     live_free_bytes, aggressive, wired_bytes, out);
+    jv_free(world);
+    return refused;
+}
+
+static void plan_refused_world_json(buf *b, double room_bytes) {
+    const uint64_t phys = memory_physical_now();
+    const uint64_t room = room_bytes > 0.0 ? (uint64_t)room_bytes : 0;
+    const uint64_t ws = metal_working_set_bytes();
+    const uint64_t eff_ws = room && (!ws || room < ws) ? room : ws;
+    buf_puts(b, "{\"sup\":{\"role\":\"supervisor\",\"nodeId\":");
+    json_escape(b, g_node.node_id);
+    buf_puts(b, ",\"node\":{\"friendlyName\":");
+    json_escape(b, g_node.friendly_name);
+    buf_printf(b, "},\"host\":{\"memoryPhysicalBytes\":%llu,\"memoryUsableBytes\":%llu,"
+                  "\"memoryAvailableBytes\":%llu,\"gpuBudgetBytes\":%llu,\"workingSetBytes\":%llu,"
+                  "\"memoryCeilingBytes\":%llu,\"memoryGuard\":\"%s\"}},\"peers\":{\"peers\":[]},\"registry\":",
+               (unsigned long long)(phys ? phys : room),
+               (unsigned long long)(phys ? phys : room),
+               (unsigned long long)room,
+               (unsigned long long)room,
+               (unsigned long long)(eff_ws ? eff_ws : room),
+               (unsigned long long)room,
+               memory_guard_aggressive() ? "aggressive" : "balanced");
+    payload_models(b);
+    buf_puts(b, ",\"scan\":");
+    payload_scan(b);
+    buf_puts(b, ",\"catalog\":{},\"state\":null}");
+}
+
+void plan_engine_refused_sentence(const char *model_id, const char *layers, const char *role,
+                                  double ctx, bool tensor, bool streamed,
+                                  double need_gib, double allows_gib, char *out, size_t cap) {
+    buf w = {0};
+    plan_refused_world_json(&w, allows_gib * 1073741824.0);
+    jv *world = jv_parse(w.ptr ? w.ptr : "");
+    buf_free(&w);
+    planner_engine_refused_sentence(world, model_id, layers, role, ctx, tensor, streamed,
+                                    need_gib, allows_gib, out, cap);
+    jv_free(world);
+}
+
 char *plan_for(const char *body, bool *bad) {
     *bad = false;
     jv *req = jv_parse(body ? body : "");

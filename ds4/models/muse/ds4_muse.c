@@ -671,7 +671,8 @@ struct ds4_muse_graph {
     size_t vis_span_count;
     ds4_gpu_tensor *k_cache[DS4_MAX_LAYER], *v_cache[DS4_MAX_LAYER];
     ds4_gpu_tensor *tokens, *x, *x2, *a, *q, *k, *v, *g, *qn, *kn, *heads, *o, *h, *f, *router,
-                   *selected, *weights, *ld, *l, *mid, *part, *lists, *counts, *m, *u, *mask, *xn, *logits, *batch_logits;
+                   *selected, *weights, *ld, *l, *mid, *part, *lists, *counts, *m, *u, *mask, *xn, *logits,
+                   *batch_logits, *batch_argmax, *attn_part;
     ds4_gpu_tensor *win_xn, *win_logits;
     uint32_t win_rows;
     bool verify_head_submit;
@@ -792,8 +793,9 @@ static void muse_graph_free(struct ds4_muse_graph *g) {
         MUSE_SHARED_SCRATCH(MUSE_SCRATCH_FREE)
 #undef MUSE_SCRATCH_FREE
     }
-    ds4_gpu_tensor *own[] = { g->mask, g->xn, g->logits, g->batch_logits, g->tp_bounce_out, g->tp_bounce_in, g->tp_sum,
-        g->steer.dirs, g->win_xn, g->win_logits, g->rows_kv_out, g->rows_mix, g->rows_part_out, g->rows_part_in };
+    ds4_gpu_tensor *own[] = { g->mask, g->xn, g->logits, g->batch_logits, g->batch_argmax, g->attn_part,
+        g->tp_bounce_out, g->tp_bounce_in, g->tp_sum, g->steer.dirs, g->win_xn, g->win_logits, g->rows_kv_out,
+        g->rows_mix, g->rows_part_out, g->rows_part_in };
     for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) ds4_gpu_tensor_free(own[i]);
     free(g->stream_sel);
     free(g->stream_ids);
@@ -1375,22 +1377,246 @@ static bool muse_rows_joined_dims(const ds4_layer_weights *lw, uint32_t QDr, uin
     return muse_qkvg_join_types(lw) && ds4_gpu_matmul_join_decode_takes(items, 4, DS4_N_EMBD);
 }
 
-static bool muse_rows_joined(const ds4_layer_weights *lw) {
-    return muse_rows_joined_dims(lw, (uint32_t)DS4_N_HEAD * DS4_N_HEAD_DIM, (uint32_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM);
-}
-
 static bool muse_rows_dense_at(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *t, uint64_t off, uint64_t in_dim,
                                uint64_t out_dim, const ds4_gpu_tensor *x, uint32_t n, bool joined) {
     if (n > 8u && t->type == DS4_TENSOR_Q8_0)
         return ds4_gpu_matmul_q8_0_batch_rows_tensor(out, m->map, m->size, off, in_dim, out_dim, x, n) != 0;
-    if (n > 8u && t->type == DS4_TENSOR_Q6_K)
+    if (t->type == DS4_TENSOR_Q6_K &&
+        (n > 8u || (n >= 5u && ds4_env_flag("DS4_MUSE_Q6K_BATCH_ROWS", true))))
         return ds4_gpu_matmul_q6_K_batch_rows_tensor(out, m->map, m->size, off, in_dim, out_dim, x, n, joined) != 0;
     return ds4_gpu_matmul_rows_exact_tensor(out, m->map, m->size, off, t->type, in_dim, out_dim, x, n, joined) != 0;
+}
+
+static bool muse_rows_qkvg(ds4_gpu_tensor *q, ds4_gpu_tensor *k, ds4_gpu_tensor *v, ds4_gpu_tensor *g,
+                           const ds4_model *m, const ds4_layer_weights *lw,
+                           uint64_t q_off, uint64_t k_off, uint64_t v_off, uint64_t g_off,
+                           uint32_t E, uint32_t QDr, uint32_t KDr, const ds4_gpu_tensor *a, uint32_t n) {
+    const bool joined = muse_rows_joined_dims(lw, QDr, KDr);
+    if (n >= 2u && n <= 8u && ds4_env_flag("DS4_MUSE_JOIN_QKVG_ROWS", true)) {
+        const ds4_gpu_matvec_join_item all4[4] = {
+            { q, q_off, lw->attn_q->type, QDr, NULL },
+            { k, k_off, lw->attn_k->type, KDr, NULL },
+            { v, v_off, lw->attn_v->type, KDr, NULL },
+            { g, g_off, lw->attn_gate->type, QDr, NULL },
+        };
+        if (ds4_gpu_matmul_join_rows_takes(all4, 4, E, n))
+            return ds4_gpu_matmul_join_rows_tensor(all4, 4, m->map, m->size, E, a, n) != 0;
+        if (ds4_gpu_matmul_join_rows_takes(all4 + 1, 3, E, n))
+            return muse_rows_dense_at(q, m, lw->attn_q, q_off, E, QDr, a, n, joined) &&
+                   ds4_gpu_matmul_join_rows_tensor(all4 + 1, 3, m->map, m->size, E, a, n) != 0;
+        if (ds4_gpu_matmul_join_rows_takes(all4 + 1, 2, E, n))
+            return muse_rows_dense_at(q, m, lw->attn_q, q_off, E, QDr, a, n, joined) &&
+                   ds4_gpu_matmul_join_rows_tensor(all4 + 1, 2, m->map, m->size, E, a, n) != 0 &&
+                   muse_rows_dense_at(g, m, lw->attn_gate, g_off, E, QDr, a, n, joined);
+    }
+    return muse_rows_dense_at(q, m, lw->attn_q, q_off, E, QDr, a, n, joined) &&
+           muse_rows_dense_at(k, m, lw->attn_k, k_off, E, KDr, a, n, joined) &&
+           muse_rows_dense_at(v, m, lw->attn_v, v_off, E, KDr, a, n, joined) &&
+           muse_rows_dense_at(g, m, lw->attn_gate, g_off, E, QDr, a, n, joined);
+}
+
+static bool muse_attn_fused_enabled(void) {
+    return ds4_env_flag("DS4_MUSE_BATCH_ATTN_FUSE", true) && DS4_N_HEAD_DIM == 64u;
+}
+
+static uint32_t muse_attn_fused_max_k(void) {
+    const char *v = getenv("DS4_MUSE_BATCH_ATTN_FUSE_MAX_K");
+    if (!v || v[0] < '0' || v[0] > '9') return 4096u;
+    char *end = NULL;
+    const unsigned long n = strtoul(v, &end, 10);
+    return end != v && *end == '\0' && n <= UINT32_MAX ? (uint32_t)n : 4096u;
+}
+
+static struct ds4_muse_graph *muse_batch_holder(const ds4_engine *e, struct ds4_muse_graph *o) {
+    return e && e->session_workspace ? (struct ds4_muse_graph *)e->session_workspace : o;
+}
+
+static bool muse_rows_fused_attn_ok(struct ds4_muse_graph *const *g, const uint32_t *pos, uint32_t n,
+                                    const uint32_t *span_row0, uint32_t n_spans, uint32_t il) {
+    if (!muse_attn_fused_enabled() || n < 2u || n > DS4_TP_BATCH_MAX_ROWS || (span_row0 && n_spans < 2u))
+        return false;
+    const uint32_t max_k = muse_attn_fused_max_k();
+    const bool sliding = ds4_muse_layer_is_sliding(il);
+    if (sliding && DS4_N_SWA <= max_k) return true;
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t cap = muse_cache_rows(g[r], il);
+        const uint32_t win = sliding && DS4_N_SWA < cap ? DS4_N_SWA : cap;
+        const uint32_t k_len = pos[r] + 1u > win ? win : pos[r] + 1u;
+        if (k_len > max_k) return false;
+    }
+    return true;
+}
+
+static bool muse_attn_part_ready(struct ds4_muse_graph *h, uint32_t n_rows, uint32_t Hr, uint32_t max_splits) {
+    const uint64_t need = ds4_gpu_muse_attn_part_bytes(n_rows, Hr, max_splits);
+    if (need == 0u) return true;
+    if (h->attn_part && ds4_gpu_tensor_bytes(h->attn_part) >= need) return true;
+    ds4_gpu_tensor_free(h->attn_part);
+    h->attn_part = ds4_gpu_tensor_alloc(need);
+    return h->attn_part != NULL;
+}
+
+static bool muse_fused_attend_rows(struct ds4_muse_graph *o, struct ds4_muse_graph **g, const uint32_t *pos,
+                                   uint32_t n, const uint32_t *span_row0, const uint32_t *span_len, uint32_t n_spans,
+                                   const ds4_engine *e, uint32_t il, uint32_t Hr, uint32_t HKr,
+                                   bool cut, uint32_t kv0) {
+    if (n == 0u || n > DS4_TP_BATCH_MAX_ROWS || DS4_N_HEAD_DIM != 64u) return false;
+    struct ds4_muse_graph *holder = muse_batch_holder(e, o);
+    const ds4_model *mdl = &e->model;
+    const ds4_layer_weights *lw = &e->weights.layer[il];
+    const int sliding = ds4_muse_layer_is_sliding(il) ? 1 : 0;
+    const float eps = DS4_RMS_EPS;
+    ds4_gpu_tensor *kv_views[DS4_TP_BATCH_MAX_ROWS * 2u] = {0};
+    uint32_t n_views = 0u;
+    ds4_muse_attn_row all_rows[DS4_TP_BATCH_MAX_ROWS];
+    bool ok = true;
+    uint32_t max_len = 1u;
+    if (span_row0) {
+        max_len = 0u;
+        for (uint32_t u = 0; u < n_spans; u++)
+            if (span_len[u] > max_len) max_len = span_len[u];
+    }
+    bool batch_prep = true;
+    for (uint32_t r = 0; ok && r < n; r++) {
+        ds4_gpu_tensor *kc = g[r]->k_cache[il], *vc = g[r]->v_cache[il];
+        if (cut && g[r]->cache_whole) {
+            kc = muse_cache_view(g[r]->k_cache[il], g[r], il, kv0, HKr);
+            vc = muse_cache_view(g[r]->v_cache[il], g[r], il, kv0, HKr);
+            if (!kc || !vc) {
+                ds4_gpu_tensor_free(kc);
+                ds4_gpu_tensor_free(vc);
+                ok = false;
+                break;
+            }
+            kv_views[n_views++] = kc;
+            kv_views[n_views++] = vc;
+        }
+        const uint32_t cap = muse_cache_rows(g[r], il);
+        const uint32_t win = sliding ? (DS4_N_SWA < cap ? DS4_N_SWA : cap) : cap;
+        if (sliding && max_len > cap - win + 1u) batch_prep = false;
+        all_rows[r] = (ds4_muse_attn_row){ kc, vc, pos[r], cap, r };
+    }
+    if (ok && batch_prep) {
+        ok = ds4_gpu_muse_attn_prep_rows_tensor(o->qn, o->q, o->k, o->v, mdl->map, mdl->size,
+                                                lw->attn_q_norm->abs_offset, lw->attn_k_norm->abs_offset,
+                                                all_rows, n, Hr, HKr, 64u, sliding, eps, DS4_ROPE_FREQ_BASE) != 0;
+    }
+    for (uint32_t j = 0; ok && j < max_len; j++) {
+        ds4_muse_attn_row step_rows[DS4_TP_BATCH_MAX_ROWS];
+        uint32_t m = 0u;
+        uint32_t max_splits = 1u;
+        if (!span_row0) {
+            for (uint32_t r = 0; r < n; r++) {
+                step_rows[m++] = all_rows[r];
+                const uint32_t rs = ds4_gpu_muse_attn_row_splits(all_rows[r].pos, all_rows[r].cap, DS4_N_SWA, sliding);
+                if (rs > max_splits) max_splits = rs;
+            }
+        } else {
+            for (uint32_t u = 0; u < n_spans; u++) {
+                if (j >= span_len[u]) continue;
+                const uint32_t r = span_row0[u] + j;
+                step_rows[m++] = all_rows[r];
+                const uint32_t rs = ds4_gpu_muse_attn_row_splits(all_rows[r].pos, all_rows[r].cap, DS4_N_SWA, sliding);
+                if (rs > max_splits) max_splits = rs;
+            }
+        }
+        if (m == 0u) continue;
+        if (!batch_prep) {
+            ok = ds4_gpu_muse_attn_prep_rows_tensor(o->qn, o->q, o->k, o->v, mdl->map, mdl->size,
+                                                    lw->attn_q_norm->abs_offset, lw->attn_k_norm->abs_offset,
+                                                    step_rows, m, Hr, HKr, 64u, sliding, eps, DS4_ROPE_FREQ_BASE) != 0;
+        }
+        if (ok) ok = muse_attn_part_ready(holder, m, Hr, max_splits);
+        if (ok) {
+            ok = ds4_gpu_muse_attn_decode_rows_tensor(o->heads, o->qn, o->g, holder->attn_part,
+                                                      step_rows, m, Hr, HKr, 64u, DS4_N_SWA, sliding, eps) != 0;
+        }
+    }
+    for (uint32_t i = 0; i < n_views; i++) ds4_gpu_tensor_free(kv_views[i]);
+    return ok;
+}
+
+static uint32_t muse_moe_mm_min(void) {
+    const char *v = getenv("DS4_MUSE_MOE_MM_MIN");
+    if (!v || !v[0]) return 17u;
+    char *end = NULL;
+    const unsigned long n = strtoul(v, &end, 10);
+    return end != v && *end == '\0' && n <= UINT32_MAX ? (uint32_t)n : 17u;
+}
+
+static bool muse_moe_mm_type_ok(uint32_t t) {
+    return t == DS4_TENSOR_Q8_0 || t == DS4_TENSOR_MXFP4 || t == DS4_TENSOR_Q4_K ||
+           t == DS4_TENSOR_Q2_K || t == DS4_TENSOR_IQ2_XXS || t == DS4_TENSOR_Q4_0;
+}
+
+static bool muse_moe_mm_ok(const ds4_layer_weights *lw, uint32_t n_tokens, uint32_t tp_world, uint32_t tp_count) {
+    const uint32_t min_rows = muse_moe_mm_min();
+    if (min_rows == 0u || n_tokens < min_rows) return false;
+    if (tp_world && tp_count == 0u) return false;
+    if ((DS4_N_MOE_LATENT % 64u) != 0u || (DS4_N_FF_EXP % 64u) != 0u || DS4_N_EXPERT > 512u) return false;
+    if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) return false;
+    if (lw->ffn_gate_exps->type != lw->ffn_up_exps->type) return false;
+    return muse_moe_mm_type_ok(lw->ffn_gate_exps->type) && muse_moe_mm_type_ok(lw->ffn_down_exps->type);
+}
+
+static void muse_tp_kv_split(uint32_t rank, uint32_t world, uint32_t *kv0, uint32_t *nkv) {
+    const uint32_t group_cols = ((uint32_t)DS4_N_HEAD / (uint32_t)DS4_N_HEAD_KV) * (uint32_t)DS4_N_HEAD_DIM;
+    uint32_t align = 1u;
+    if (group_cols > 0u && (group_cols % 256u) != 0u && (256u % group_cols) == 0u) {
+        const uint32_t need = 256u / group_cols;
+        if ((uint32_t)DS4_N_HEAD_KV >= world * need && ((uint32_t)DS4_N_HEAD_KV % need) == 0u)
+            align = need;
+    }
+    ds4_tp_dense_split_by_shares(rank, world, DS4_N_HEAD_KV, align, kv0, nkv);
 }
 
 static bool muse_rows_dense(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *t, uint64_t in_dim,
                             uint64_t out_dim, const ds4_gpu_tensor *x, uint32_t n, bool joined) {
     return muse_rows_dense_at(out, m, t, t->abs_offset, in_dim, out_dim, x, n, joined);
+}
+
+static bool muse_kslice_each(ds4_gpu_tensor *part, const ds4_model *m, const ds4_tensor *t, uint64_t k_off, uint64_t k_cnt,
+                             ds4_gpu_tensor *heads, uint32_t T);
+
+static bool muse_rows_kslice(ds4_gpu_tensor *part, const ds4_model *m, const ds4_tensor *t, uint64_t full_in,
+                             uint64_t k_off, uint64_t k_cnt, uint64_t out_dim, ds4_gpu_tensor *x, uint32_t n) {
+    if (n == 1u)
+        return ds4_gpu_matmul_quant_kslice_rows_tensor(part, m->map, m->size, t->abs_offset, t->type, full_in,
+                                                       k_off, k_cnt, out_dim, x, 1) != 0;
+    if (t->type == DS4_TENSOR_Q8_0 && (full_in & 31u) == 0 && (k_off & 31u) == 0 && (k_cnt & 31u) == 0) {
+        for (uint32_t done = 0; done < n;) {
+            const uint32_t rem = n - done;
+            const uint32_t c = rem <= 8u ? rem : rem <= 16u ? (rem + 1u) / 2u : 8u;
+            ds4_gpu_tensor *pv = done == 0u && c == n ? part
+                : ds4_gpu_tensor_view(part, (uint64_t)done * out_dim * sizeof(float), (uint64_t)c * out_dim * sizeof(float));
+            const bool ok = pv && ds4_gpu_matmul_q8_0_kslice_tok_tensor(pv, m->map, m->size, t->abs_offset,
+                                                                        full_in, k_off, k_cnt, out_dim, x,
+                                                                        (uint64_t)done * k_cnt, k_cnt, c) != 0;
+            if (pv != part) ds4_gpu_tensor_free(pv);
+            if (!ok) return false;
+            done += c;
+        }
+        return true;
+    }
+    if (t->type == DS4_TENSOR_Q6_K && (k_off & 255u) == 0 && (k_cnt & 255u) == 0) {
+        for (uint32_t done = 0; done < n;) {
+            const uint32_t rem = n - done;
+            const uint32_t c = rem <= 4u ? rem : rem <= 8u ? (rem + 1u) / 2u : 4u;
+            ds4_gpu_tensor *pv = done == 0u && c == n ? part
+                : ds4_gpu_tensor_view(part, (uint64_t)done * out_dim * sizeof(float), (uint64_t)c * out_dim * sizeof(float));
+            ds4_gpu_tensor *xv = done == 0u && c == n ? x
+                : ds4_gpu_tensor_view(x, (uint64_t)done * k_cnt * sizeof(float), (uint64_t)c * k_cnt * sizeof(float));
+            const bool ok = pv && xv && ds4_gpu_matmul_quant_kslice_rows_tensor(pv, m->map, m->size, t->abs_offset,
+                                                                                t->type, full_in, k_off, k_cnt,
+                                                                                out_dim, xv, c) != 0;
+            if (pv != part) ds4_gpu_tensor_free(pv);
+            if (xv != x) ds4_gpu_tensor_free(xv);
+            if (!ok) return false;
+            done += c;
+        }
+        return true;
+    }
+    return muse_kslice_each(part, m, t, k_off, k_cnt, x, n);
 }
 
 static bool muse_attend_one(struct ds4_muse_graph *g, uint32_t il, uint32_t pos, ds4_gpu_tensor *qn, ds4_gpu_tensor *kn,
@@ -1471,9 +1697,29 @@ static bool muse_router_rows_exact(ds4_gpu_tensor *router, ds4_gpu_tensor *f, co
                                    uint32_t T) {
     const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT;
     if (ds4_gpu_matmul_narrow_rows_exact_tensor(router, m->map, off, E, NE, f, T)) return true;
-    if (!ds4_gpu_narrow_has(m->map, off) &&
+    const bool has_narrow = ds4_gpu_narrow_has(m->map, off) != 0;
+    if (!has_narrow &&
         ds4_gpu_matmul_f32_rows_exact_tensor(router, m->map, m->size, off, E, NE, f, T))
         return true;
+    if (T > 8u) {
+        bool ok = true;
+        for (uint32_t done = 0u; ok && done < T;) {
+            const uint32_t rem = T - done;
+            const uint32_t c = rem <= 8u ? rem : rem <= 16u ? (rem + 1u) / 2u : 8u;
+            ds4_gpu_tensor *out = ds4_gpu_tensor_view(router, (uint64_t)done * NE * sizeof(float),
+                                                      (uint64_t)c * NE * sizeof(float));
+            ds4_gpu_tensor *in = ds4_gpu_tensor_view(f, (uint64_t)done * E * sizeof(float),
+                                                     (uint64_t)c * E * sizeof(float));
+            ok = out && in &&
+                 (has_narrow
+                     ? ds4_gpu_matmul_narrow_rows_exact_tensor(out, m->map, off, E, NE, in, c) != 0
+                     : ds4_gpu_matmul_f32_rows_exact_tensor(out, m->map, m->size, off, E, NE, in, c) != 0);
+            ds4_gpu_tensor_free(out);
+            ds4_gpu_tensor_free(in);
+            done += c;
+        }
+        if (ok) return true;
+    }
     for (uint32_t r = 0; r < T; r++) {
         ds4_gpu_tensor *out = metal_graph_tensor_row_view(router, r, NE), *in = metal_graph_tensor_row_view(f, r, E);
         const bool ok = out && in && (ds4_gpu_matmul_narrow_tensor(out, m->map, off, E, NE, in) ||
@@ -1528,11 +1774,8 @@ static bool muse_layer(struct ds4_muse_graph *g, ds4_engine *e, uint32_t il, uin
     const uint64_t k_off = lw->attn_k->abs_offset + (uint64_t)kv0 * D * k_row, v_off = lw->attn_v->abs_offset + (uint64_t)kv0 * D * v_row;
     const uint64_t g_off = lw->attn_gate->abs_offset + (uint64_t)h0 * D * g_row;
     if (exact) {
-        const bool joined = muse_rows_joined_dims(lw, QDr, KDr);
-        MUSE_STEP("q projection rows", muse_rows_dense_at(g->q, mdl, lw->attn_q, q_off, E, QDr, g->a, T, joined));
-        MUSE_STEP("k projection rows", muse_rows_dense_at(g->k, mdl, lw->attn_k, k_off, E, KDr, g->a, T, joined));
-        MUSE_STEP("v projection rows", muse_rows_dense_at(g->v, mdl, lw->attn_v, v_off, E, KDr, g->a, T, joined));
-        MUSE_STEP("gate projection rows", muse_rows_dense_at(g->g, mdl, lw->attn_gate, g_off, E, QDr, g->a, T, joined));
+        MUSE_STEP("qkvg projection rows",
+                  muse_rows_qkvg(g->q, g->k, g->v, g->g, mdl, lw, q_off, k_off, v_off, g_off, E, QDr, KDr, g->a, T));
     } else if (!muse_qkvg_one_dispatch(g, lw, map, size, T, q_off, k_off, v_off, g_off, E, KDr, QDr)) {
         MUSE_STEP("q projection", ds4_gpu_matmul_quant_tensor(g->q, map, size, q_off, lw->attn_q->type, E, QDr, g->a, T));
         if (!muse_kvg_one_dispatch(g, lw, map, size, T, k_off, v_off, g_off, E, KDr, QDr)) {
@@ -1611,7 +1854,7 @@ static bool muse_layer(struct ds4_muse_graph *g, ds4_engine *e, uint32_t il, uin
                                                                  lw->ffn_latent_down->type, E, LAT, g->f, T));
     MUSE_STEP("pre-expert norm", ds4_gpu_rms_norm_weight_rows_tensor(g->l, g->ld, map, size, lw->ffn_pre_exp_norm->abs_offset, LAT, T, eps));
     MUSE_STEP("muse_ffn_l dump", muse_debug_row("muse_ffn_l", g->l, LAT, T, il));
-    if (e->ssd_streaming) {
+    if (e->ssd_streaming && weights_streaming_layer_experts_uniform(&e->weights, il)) {
         ds4_gpu_stream_expert_table table;
         MUSE_STEP("experts streamed in", muse_stream_experts(g, e, lw, il, T, &table));
         if (g->stream_n > 0) {
@@ -1620,7 +1863,7 @@ static bool muse_layer(struct ds4_muse_graph *g, ds4_engine *e, uint32_t il, uin
             MUSE_STEP("expert down rows (streamed)", ds4_gpu_core_moe_mv_down_streamed_tensor(g->part, g->mid, g->selected, &table,
                 g->stream_ids, g->stream_n, lw->ffn_down_exps->type, T, K, FF, LAT));
         }
-    } else if (T >= 32u) {
+    } else if (!exact && muse_moe_mm_ok(lw, T, g->tp_world, g->tp_count)) {
         const uint32_t list_cap = T * K;
         MUSE_STEP("expert lists", ds4_gpu_core_moe_build_lists_tensor(g->lists, g->counts, g->selected, T, K, NE, list_cap));
         MUSE_STEP("expert gate/up tiles", ds4_gpu_core_moe_mm_mid_tensor(g->mid, g->l, g->lists, g->counts, map, size,
@@ -2033,6 +2276,54 @@ static bool muse_safe_memory_budget(uint64_t *budget_out, const char **source_ou
     return true;
 }
 
+static bool muse_streaming_has_nonuniform(const ds4_weights *w, uint32_t ls, uint32_t le) {
+    if (!w || ls > le) return false;
+    for (uint32_t il = ls; il <= le && il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) continue;
+        if (!weights_streaming_layer_experts_uniform(w, il)) return true;
+    }
+    return false;
+}
+
+static bool muse_streaming_runtime_spans(const ds4_engine *e, uint32_t ls, ds4_model_map_span_vec *spans) {
+    const bool load_slice = (e->distributed.role != DS4_DISTRIBUTED_NONE && e->distributed.layers.set) ||
+        e->weights.bound_layer_start != 0 || e->weights.bound_layer_end + 1u < DS4_N_LAYER;
+    const bool map_token = !load_slice || ls == 0 || e->weights.map_token_embd;
+    const bool map_output = !load_slice || e->distributed.layers.has_output || weights_have_output_head(&e->weights);
+    return weights_model_map_decode_runtime_spans(&e->weights, map_token, map_output, spans);
+}
+
+static bool muse_streaming_install_runtime_spans(const ds4_engine *e, uint32_t ls, uint32_t le) {
+    if (!e->ssd_streaming || g_muse_sessions > 0 || !e->model.map || !e->model.size ||
+        !muse_streaming_has_nonuniform(&e->weights, ls, le))
+        return true;
+    ds4_model_map_span_vec spans;
+    if (!muse_streaming_runtime_spans(e, ls, &spans)) {
+        fprintf(stderr, "ds4: Muse Spark could not build resident spans for mixed-precision layers\n");
+        return false;
+    }
+    uint64_t *offsets = malloc((size_t)spans.len * sizeof(offsets[0]));
+    uint64_t *sizes = malloc((size_t)spans.len * sizeof(sizes[0]));
+    if (!offsets || !sizes) {
+        free(offsets);
+        free(sizes);
+        free(spans.v);
+        return false;
+    }
+    for (uint32_t i = 0; i < spans.len; i++) {
+        offsets[i] = spans.v[i].off;
+        sizes[i] = spans.v[i].end - spans.v[i].off;
+    }
+    const bool ok = ds4_gpu_set_model_map_spans(e->model.map, e->model.size, offsets, sizes,
+                                                spans.len, spans.max_tensor_bytes) != 0;
+    free(offsets);
+    free(sizes);
+    free(spans.v);
+    if (!ok) fprintf(stderr, "ds4: Muse Spark could not map resident spans for mixed-precision layers\n");
+    return ok;
+}
+
 static bool muse_memory_admit(ds4_engine *e, uint64_t graph_bytes) {
     const uint64_t gib = UINT64_C(1073741824);
     uint64_t budget = 0;
@@ -2046,7 +2337,8 @@ static bool muse_memory_admit(ds4_engine *e, uint64_t graph_bytes) {
         uint64_t exps = 0, one = 0;
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
             const ds4_layer_weights *l = &e->weights.layer[il];
-            if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps) continue;
+            if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps ||
+                !weights_streaming_layer_experts_uniform(&e->weights, il)) continue;
             const uint64_t b = l->ffn_gate_exps->bytes + l->ffn_up_exps->bytes + l->ffn_down_exps->bytes;
             exps += b;
             if (!one) one = b / DS4_N_EXPERT;
@@ -2221,13 +2513,14 @@ static int muse_family_session_create(ds4_session **out, ds4_session *s, ds4_eng
         (shared ? scratch_bytes - muse_session_scratch_bytes(cap, 2u * DS4_N_SWA) : 0u) +
         (rows_cache ? muse_rows_bytes(ds4_tp_world(e->tp.ctx), cap, layer_start, layer_end) : 0u) + draft_bytes +
         (e->ssd_streaming ? muse_streamed_private_bytes(e, cap) : 0u);
-    if (!muse_memory_admit(e, graph_bytes)) {
+    if (!muse_memory_admit(e, graph_bytes) ||
+        !muse_streaming_install_runtime_spans(e, layer_start, layer_end)) {
         free(s);
         return 1;
     }
     uint32_t kv_heads = DS4_N_HEAD_KV, kv0 = 0;
     if (e->tp.active && g_muse_tp_attn_split) {
-        ds4_tp_dense_split((uint32_t)e->tp.rank, ds4_tp_world(e->tp.ctx), DS4_N_HEAD_KV, 1u, &kv0, &kv_heads);
+        muse_tp_kv_split((uint32_t)e->tp.rank, ds4_tp_world(e->tp.ctx), &kv0, &kv_heads);
         if (kv_heads == 0) {
             fprintf(stderr, "ds4: Muse Spark's attention cut leaves rank %d of %u no KV head\n", e->tp.rank, ds4_tp_world(e->tp.ctx));
             free(s);
@@ -2257,7 +2550,7 @@ static int muse_family_session_create(ds4_session **out, ds4_session *s, ds4_eng
             g->tp_kv_first[r] = 0;
             g->tp_kv_count[r] = DS4_N_HEAD_KV;
             if (g_muse_tp_attn_split)
-                ds4_tp_dense_split(r, g->tp_world, DS4_N_HEAD_KV, 1u, &g->tp_kv_first[r], &g->tp_kv_count[r]);
+                muse_tp_kv_split(r, g->tp_world, &g->tp_kv_first[r], &g->tp_kv_count[r]);
         }
         g->tp_vocab_v0 = e->tp.vocab_first[g->tp_rank];
         g->tp_vocab_nv = e->tp.vocab_count[g->tp_rank];
@@ -2382,29 +2675,114 @@ static const char *muse_rows_weights_why(const ds4_engine *e) {
                  "which the session rows' exact forms take)";
 }
 
-static struct ds4_muse_graph *muse_rows_owner(ds4_decode_item *items, int count, const char **why) {
-    struct ds4_muse_graph *o = NULL;
-    for (int i = 0; i < count && !o; i++)
-        if (items[i].session->muse_graph->prefill_cap >= (uint32_t)count) o = items[i].session->muse_graph;
-    const uint32_t rows = (uint32_t)count < DS4_SESSION_BATCH_ROWS ? (uint32_t)count : DS4_SESSION_BATCH_ROWS;
-    const uint64_t bytes = (uint64_t)rows * DS4_N_VOCAB * sizeof(float);
-    if (o && (!o->batch_logits || ds4_gpu_tensor_bytes(o->batch_logits) < bytes)) {
-        ds4_gpu_tensor_free(o->batch_logits);
-        o->batch_logits = ds4_gpu_tensor_alloc(bytes);
+static bool muse_family_can_rewind_to(const ds4_session *s, int pos) {
+    const struct ds4_muse_graph *g = s ? s->muse_graph : NULL;
+    if (!g || !g->valid || pos <= 0 || pos >= s->checkpoint.len || (uint32_t)pos >= g->pos) return false;
+    if (g->ring_cap > (uint32_t)DS4_N_SWA &&
+        g->pos - (uint32_t)pos > g->ring_cap - (uint32_t)DS4_N_SWA)
+        return false;
+    return true;
+}
+
+static bool muse_family_rewind_state(ds4_session *s, int pos) {
+    const struct ds4_muse_graph *cg = s ? s->muse_graph : NULL;
+    if (cg && cg->valid && pos > 0 && (uint32_t)pos == cg->pos) return true;
+    if (!muse_family_can_rewind_to(s, pos)) return false;
+    struct ds4_muse_graph *g = s->muse_graph;
+    if ((uint32_t)pos == g->pos) return true;
+    g->pos = (uint32_t)pos;
+    if (g->full_pos > g->pos) g->full_pos = g->pos;
+    if (g->df.ctx_start <= g->pos && g->df.ctx_end >= g->pos && g->df_behind == 0u) {
+        g->df.ctx_end = g->pos;
+        g->df.held_pos = g->df.held = 0;
+        g->df.capture_row = 0;
+        ds4_spec_window *win = &s->spec_window;
+        win->n = win->block_n = win->block_offered = 0;
+        win->copies = win->draw_drafts = false;
+        ds4_spec_window_shadow_drop(win);
+    } else {
+        muse_discard_draft_context(s);
     }
-    if (!o || !o->batch_logits) {
+    s->mtp_draft_valid = false;
+    s->logits_behind = true;
+    ds4_session_discard_deferred_logits(s);
+    return true;
+}
+
+static bool muse_batch_analyze_spans(const ds4_decode_item *items, int count,
+                                     uint32_t *span_row0, uint32_t *span_len,
+                                     uint32_t *n_spans_out, bool *has_repeats_out) {
+    if (!items || count <= 0) return false;
+    uint32_t n_spans = 0u;
+    bool has_repeats = false;
+    for (int i = 0; i < count; ) {
+        ds4_session *s = items[i].session;
+        for (int k = 0; k < i; k++) {
+            if (items[k].session == s) return false;
+        }
+        int j = i + 1;
+        while (j < count && items[j].session == s) j++;
+        const uint32_t len = (uint32_t)(j - i);
+        if (len > 1u) has_repeats = true;
+        if (n_spans >= DS4_TP_BATCH_MAX_ROWS) return false;
+        if (span_row0) span_row0[n_spans] = (uint32_t)i;
+        if (span_len) span_len[n_spans] = len;
+        n_spans++;
+        i = j;
+    }
+    if (n_spans_out) *n_spans_out = n_spans;
+    if (has_repeats_out) *has_repeats_out = has_repeats;
+    return n_spans > 0u;
+}
+
+static struct ds4_muse_graph *muse_rows_owner_for(ds4_decode_item *items, int count, const ds4_engine *e,
+                                                  uint32_t need_cap, uint32_t logit_rows, bool want_argmax,
+                                                  const char **why) {
+    struct ds4_muse_graph *o = NULL;
+    for (int i = 0; i < count; i++) {
+        struct ds4_muse_graph *g = items[i].session->muse_graph;
+        if (g->prefill_cap < need_cap) continue;
+        if (!o || g->prefill_cap > o->prefill_cap ||
+            (g->prefill_cap == o->prefill_cap &&
+             ds4_gpu_tensor_bytes(g->batch_logits) > ds4_gpu_tensor_bytes(o->batch_logits))) {
+            o = g;
+        }
+    }
+    struct ds4_muse_graph *holder = o ? muse_batch_holder(e, o) : NULL;
+    uint32_t rows = logit_rows < DS4_TP_BATCH_MAX_ROWS ? logit_rows : DS4_TP_BATCH_MAX_ROWS;
+    if (o && o->prefill_cap < rows) rows = o->prefill_cap;
+    const uint64_t bytes = (uint64_t)rows * DS4_N_VOCAB * sizeof(float);
+    if (holder && bytes > 0u && (!holder->batch_logits || ds4_gpu_tensor_bytes(holder->batch_logits) < bytes)) {
+        ds4_gpu_tensor_free(holder->batch_logits);
+        holder->batch_logits = ds4_gpu_tensor_alloc(bytes);
+    }
+    const uint64_t argmax_bytes = (uint64_t)DS4_TP_BATCH_MAX_ROWS * sizeof(int32_t);
+    if (holder && want_argmax && (!holder->batch_argmax || ds4_gpu_tensor_bytes(holder->batch_argmax) < argmax_bytes)) {
+        ds4_gpu_tensor_free(holder->batch_argmax);
+        holder->batch_argmax = ds4_gpu_tensor_alloc(argmax_bytes);
+    }
+    if (!o || !holder || (bytes > 0u && !holder->batch_logits) || (want_argmax && !holder->batch_argmax)) {
         *why = "muse spark: sessions take turns (the session rows' buffers did not fit)";
         return NULL;
     }
     return o;
 }
 
+static struct ds4_muse_graph *muse_rows_owner(ds4_decode_item *items, int count, const ds4_engine *e,
+                                              bool skip_head, const char **why) {
+    const uint32_t n = count > 0 ? (uint32_t)count : 0u;
+    const uint32_t cap = n <= DS4_SESSION_BATCH_ROWS ? n : (e && e->tp.active ? n : DS4_SESSION_BATCH_ROWS);
+    return muse_rows_owner_for(items, count, e, cap, skip_head ? 0u : cap, false, why);
+}
+
 static bool muse_family_batch_supported(ds4_decode_item *items, int count, const ds4_engine *e) {
     const char *why = NULL;
     if (!ds4_env_flag("DS4_METAL_MUSE_BATCH_ROWS", true))
         why = "muse spark: sessions take turns (DS4_METAL_MUSE_BATCH_ROWS=0)";
-    else if (e->tp.active)
-        why = "muse spark: sessions take turns (a tensor world)";
+    else if (e->tp.active && !ds4_env_flag("DS4_MUSE_TP_BATCH", true))
+        why = "muse spark: sessions take turns (DS4_MUSE_TP_BATCH=0)";
+    else if (e->tp.active && (!e->tp.ctx || ds4_tp_world(e->tp.ctx) < 2u))
+        why = "muse spark: sessions take turns (a tensor world is not ready)";
     else if (e->ssd_streaming)
         why = "muse spark: sessions take turns (experts streamed from disk)";
     else if (e->distributed.role != DS4_DISTRIBUTED_NONE)
@@ -2413,16 +2791,43 @@ static bool muse_family_batch_supported(ds4_decode_item *items, int count, const
         why = "muse spark: sessions take turns (a graph debug dump)";
     else
         why = muse_rows_weights_why(e);
+    const uint32_t want_world = e->tp.active && e->tp.ctx ? ds4_tp_world(e->tp.ctx) : 0u;
+    const struct ds4_muse_graph *g0 = count > 0 && items[0].session ? items[0].session->muse_graph : NULL;
     for (int i = 0; !why && i < count; i++) {
         ds4_session *s = items[i].session;
         const struct ds4_muse_graph *g = s ? s->muse_graph : NULL;
         if (!s || s->engine != e || s->distributed || ds4_session_is_cpu(s) || !s->checkpoint_valid)
             why = "a session is distributed, on the CPU or without a valid checkpoint";
-        else if (!g || g->pos != (uint32_t)s->checkpoint.len || g->pos >= g->ctx || g->tp_world ||
+        else if (!g || g->pos != (uint32_t)s->checkpoint.len || g->pos >= g->ctx ||
+                 g->tp_world != want_world ||
+                 (want_world && (!g->tp_out || !g->tp_in || !g->tp_bounce_out || !g->tp_bounce_in || !g->tp_sum ||
+                                 !g0 || g->tp_rank != g0->tp_rank || g->tp_attn != g0->tp_attn ||
+                                 g->tp_kv0 != g0->tp_kv0 || g->tp_nkv != g0->tp_nkv ||
+                                 g->tp_first != g0->tp_first || g->tp_count != g0->tp_count ||
+                                 g->tp_vocab_v0 != g0->tp_vocab_v0 || g->tp_vocab_nv != g0->tp_vocab_nv)) ||
                  g->layer_start != 0 || g->layer_end + 1u != DS4_N_LAYER)
             why = "muse spark: sessions take turns (a session's graph the session rows do not take)";
     }
-    if (!why) (void)muse_rows_owner(items, count, &why);
+    uint32_t span_row0[DS4_TP_BATCH_MAX_ROWS], span_len[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t n_spans = 0u;
+    bool has_repeats = false;
+    if (!why) {
+        if (!muse_batch_analyze_spans(items, count, span_row0, span_len, &n_spans, &has_repeats) ||
+            (has_repeats && (!e->tp.active || e->tp.rank <= 0))) {
+            why = "muse spark: sessions take turns (repeated session in batch)";
+        } else if (has_repeats) {
+            if (count > (int)DS4_TP_BATCH_MAX_ROWS) {
+                why = "muse spark: sessions take turns (verify batch exceeds transport row cap)";
+            } else {
+                for (uint32_t u = 0; !why && u < n_spans; u++) {
+                    const struct ds4_muse_graph *g = items[span_row0[u]].session->muse_graph;
+                    if (g->pos + span_len[u] > g->ctx)
+                        why = "muse spark: sessions take turns (verify span exceeds context)";
+                }
+            }
+        }
+    }
+    if (!why) (void)muse_rows_owner(items, count, e, has_repeats, &why);
     if (why) {
         ds4_session_batch_refused(why);
         return false;
@@ -2449,11 +2854,14 @@ static void muse_row_views_free(muse_row_views *rv) {
 }
 
 static bool muse_row_views_make(muse_row_views *rv, struct ds4_muse_graph *o, uint32_t r) {
-    const uint64_t E = DS4_N_EMBD, QD = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM, KD = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t E = DS4_N_EMBD;
+    const uint32_t HKr = o->tp_attn ? o->tp_nkv : DS4_N_HEAD_KV;
+    const uint32_t Hr = HKr * (DS4_N_HEAD / DS4_N_HEAD_KV);
+    const uint64_t QDr = (uint64_t)Hr * DS4_N_HEAD_DIM, KDr = (uint64_t)HKr * DS4_N_HEAD_DIM;
     const uint64_t K = DS4_N_EXPERT_USED;
     ds4_gpu_tensor *const bases[MUSE_ROW_VIEWS] = {o->qn, o->kn, o->v, o->heads, o->o, o->u, o->f, o->router, o->l,
                                                    o->mid, o->selected, o->x, o->x2};
-    const uint64_t widths[MUSE_ROW_VIEWS] = {QD, KD, KD, QD, E, E, E, DS4_N_EXPERT, DS4_N_MOE_LATENT,
+    const uint64_t widths[MUSE_ROW_VIEWS] = {QDr, KDr, KDr, QDr, E, E, E, DS4_N_EXPERT, DS4_N_MOE_LATENT,
                                              K * DS4_N_FF_EXP, K, E, E};
     ds4_gpu_tensor **slots[MUSE_ROW_VIEWS];
     muse_row_view_slots(rv, slots);
@@ -2461,34 +2869,57 @@ static bool muse_row_views_make(muse_row_views *rv, struct ds4_muse_graph *o, ui
 }
 
 static bool muse_rows_attend(struct ds4_muse_graph *g, uint32_t il, uint32_t pos0, const muse_row_views *rv) {
-    return muse_attend_one(g, il, pos0, rv->qn, rv->kn, rv->v, rv->heads, g->k_cache[il], g->v_cache[il], DS4_N_HEAD,
-                           DS4_N_HEAD_KV);
+    const bool cut = g->tp_attn;
+    const uint32_t HKr = cut ? g->tp_nkv : DS4_N_HEAD_KV;
+    const uint32_t Hr = HKr * (DS4_N_HEAD / DS4_N_HEAD_KV);
+    ds4_gpu_tensor *kc = g->k_cache[il], *vc = g->v_cache[il], *kv_view[2] = {NULL, NULL};
+    if (cut && g->cache_whole) {
+        kc = kv_view[0] = muse_cache_view(g->k_cache[il], g, il, g->tp_kv0, HKr);
+        vc = kv_view[1] = muse_cache_view(g->v_cache[il], g, il, g->tp_kv0, HKr);
+        if (!kc || !vc) {
+            ds4_gpu_tensor_free(kv_view[0]);
+            ds4_gpu_tensor_free(kv_view[1]);
+            return false;
+        }
+    }
+    const bool ok = muse_attend_one(g, il, pos0, rv->qn, rv->kn, rv->v, rv->heads, kc, vc, Hr, HKr);
+    ds4_gpu_tensor_free(kv_view[0]);
+    ds4_gpu_tensor_free(kv_view[1]);
+    return ok;
 }
 
 typedef struct {
     struct ds4_muse_graph **g;
     const uint32_t *pos;
     const muse_row_views *rv;
+    const uint32_t *span_row0;
+    const uint32_t *span_len;
     uint32_t il;
 } muse_rows_attend_ctx;
 
-static bool muse_rows_attend_row(void *ctx, uint32_t r) {
+static bool muse_rows_attend_unit(void *ctx, uint32_t u) {
     const muse_rows_attend_ctx *c = ctx;
-    return muse_rows_attend(c->g[r], c->il, c->pos[r], &c->rv[r]);
+    if (!c->span_row0) return muse_rows_attend(c->g[u], c->il, c->pos[u], &c->rv[u]);
+    const uint32_t r0 = c->span_row0[u], len = c->span_len[u];
+    for (uint32_t j = 0; j < len; j++)
+        if (!muse_rows_attend(c->g[r0 + j], c->il, c->pos[r0 + j], &c->rv[r0 + j])) return false;
+    return true;
 }
 
 static bool muse_rows_attend_all(struct ds4_muse_graph **g, const uint32_t *pos, const muse_row_views *rv, uint32_t n,
-                                 uint32_t il) {
-    muse_rows_attend_ctx c = { g, pos, rv, il };
-    const ds4_rows_taped_result taped = ds4_rows_taped(n, muse_rows_attend_row, &c);
+                                 const uint32_t *span_row0, const uint32_t *span_len, uint32_t n_spans, uint32_t il) {
+    const uint32_t units = span_row0 ? n_spans : n;
+    muse_rows_attend_ctx c = { g, pos, rv, span_row0, span_len, il };
+    const ds4_rows_taped_result taped = ds4_rows_taped(units, muse_rows_attend_unit, &c);
     if (taped != DS4_ROWS_TAPED_UNRECORDED) return taped == DS4_ROWS_TAPED_REPLAYED;
-    for (uint32_t r = 0; r < n; r++)
-        if (!muse_rows_attend_row(&c, r)) return false;
+    for (uint32_t u = 0; u < units; u++)
+        if (!muse_rows_attend_unit(&c, u)) return false;
     return true;
 }
 
 static bool muse_rows_layer(struct ds4_muse_graph *o, struct ds4_muse_graph **g, const uint32_t *pos,
-                            const muse_row_views *rv, uint32_t n, const ds4_engine *e, uint32_t il,
+                            const muse_row_views *rv, uint32_t n, const uint32_t *span_row0, const uint32_t *span_len,
+                            uint32_t n_spans, const ds4_engine *e, uint32_t il,
                             ds4_gpu_tensor *x, ds4_gpu_tensor *x2) {
     const ds4_model *mdl = &e->model;
     const ds4_layer_weights *lw = &e->weights.layer[il];
@@ -2498,20 +2929,40 @@ static bool muse_rows_layer(struct ds4_muse_graph *o, struct ds4_muse_graph **g,
     const uint32_t E = DS4_N_EMBD, H = DS4_N_HEAD, HK = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM, QD = H * D, KD = HK * D;
     const uint32_t LAT = DS4_N_MOE_LATENT, FF = DS4_N_FF_EXP, NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
     const float eps = DS4_RMS_EPS, eps_post = g_ds4_shape.post_norm_eps;
+    const bool cut = o->tp_attn;
+    const uint32_t HKr = cut ? o->tp_nkv : HK, Hr = HKr * (H / HK);
+    const uint32_t kv0 = cut ? o->tp_kv0 : 0u, h0 = kv0 * (H / HK);
+    const uint32_t QDr = Hr * D, KDr = HKr * D;
+    const uint64_t q_row = lw->attn_q->bytes / QD, k_row = lw->attn_k->bytes / KD;
+    const uint64_t v_row = lw->attn_v->bytes / KD, g_row = lw->attn_gate->bytes / QD;
+    const uint64_t q_off = lw->attn_q->abs_offset + (uint64_t)h0 * D * q_row;
+    const uint64_t k_off = lw->attn_k->abs_offset + (uint64_t)kv0 * D * k_row;
+    const uint64_t v_off = lw->attn_v->abs_offset + (uint64_t)kv0 * D * v_row;
+    const uint64_t g_off = lw->attn_gate->abs_offset + (uint64_t)h0 * D * g_row;
     const char *step = NULL;
 #define MUSE_ROWS_STEP(name, call) do { if (!(call)) { step = name; goto failed; } } while (0)
     if (il == 0)
         MUSE_ROWS_STEP("attention norm", ds4_gpu_rms_norm_weight_rows_tensor(o->a, x, map, size, lw->attn_norm->abs_offset, E, n, eps));
-    const bool joined = muse_rows_joined(lw);
-    MUSE_ROWS_STEP("q projection", muse_rows_dense(o->q, mdl, lw->attn_q, E, QD, o->a, n, joined));
-    MUSE_ROWS_STEP("k projection", muse_rows_dense(o->k, mdl, lw->attn_k, E, KD, o->a, n, joined));
-    MUSE_ROWS_STEP("v projection", muse_rows_dense(o->v, mdl, lw->attn_v, E, KD, o->a, n, joined));
-    MUSE_ROWS_STEP("gate projection", muse_rows_dense(o->g, mdl, lw->attn_gate, E, QD, o->a, n, joined));
-    MUSE_ROWS_STEP("q norm", ds4_gpu_rms_norm_weight_rows_tensor(o->qn, o->q, map, size, lw->attn_q_norm->abs_offset, D, n * H, eps));
-    MUSE_ROWS_STEP("k norm", ds4_gpu_rms_norm_weight_rows_tensor(o->kn, o->k, map, size, lw->attn_k_norm->abs_offset, D, n * HK, eps));
-    MUSE_ROWS_STEP("each session's rope, K/V store, window and attention", muse_rows_attend_all(g, pos, rv, n, il));
-    MUSE_ROWS_STEP("head norm and gate", ds4_gpu_core_rms_norm_gate_rows_tensor(o->heads, o->g, n * H, D, eps));
-    MUSE_ROWS_STEP("output projection", muse_rows_dense(o->o, mdl, lw->attn_output, QD, E, o->heads, n, false));
+    MUSE_ROWS_STEP("qkvg projection rows",
+                   muse_rows_qkvg(o->q, o->k, o->v, o->g, mdl, lw, q_off, k_off, v_off, g_off, E, QDr, KDr, o->a, n));
+    if (muse_rows_fused_attn_ok(g, pos, n, span_row0, n_spans, il)) {
+        MUSE_ROWS_STEP("fused batched attention",
+                       muse_fused_attend_rows(o, g, pos, n, span_row0, span_len, n_spans, e, il, Hr, HKr, cut, kv0));
+    } else {
+        MUSE_ROWS_STEP("q norm", ds4_gpu_rms_norm_weight_rows_tensor(o->qn, o->q, map, size, lw->attn_q_norm->abs_offset, D, n * Hr, eps));
+        MUSE_ROWS_STEP("k norm", ds4_gpu_rms_norm_weight_rows_tensor(o->kn, o->k, map, size, lw->attn_k_norm->abs_offset, D, n * HKr, eps));
+        MUSE_ROWS_STEP("each session's rope, K/V store, window and attention",
+                       muse_rows_attend_all(g, pos, rv, n, span_row0, span_len, n_spans, il));
+        MUSE_ROWS_STEP("head norm and gate", ds4_gpu_core_rms_norm_gate_rows_tensor(o->heads, o->g, n * Hr, D, eps));
+    }
+    if (!cut) {
+        MUSE_ROWS_STEP("output projection", muse_rows_dense(o->o, mdl, lw->attn_output, QD, E, o->heads, n, false));
+    } else {
+        ds4_gpu_tensor *part = muse_tp_partial(o, il, DS4_TP_GATE_ATTN, n);
+        MUSE_ROWS_STEP("output projection",
+                       muse_rows_kslice(part, mdl, lw->attn_output, QD, (uint64_t)h0 * D, QDr, E, o->heads, n));
+        MUSE_ROWS_STEP("attention gate", muse_tp_attn_gate(o, il, n, o->o));
+    }
     for (uint32_t r = 0; r < n; r++) MUSE_ROWS_STEP("attention steering", muse_steer(g[r], rv[r].o, il, 1, true));
     MUSE_ROWS_STEP("attention residual and ffn norm",
                    ds4_gpu_core_rms_norm_residual_norm_tensor(o->h, o->f, x, o->o, map, size, UINT64_MAX,
@@ -2520,14 +2971,25 @@ static bool muse_rows_layer(struct ds4_muse_graph *o, struct ds4_muse_graph **g,
     MUSE_ROWS_STEP("router projection", muse_router_rows_exact(o->router, o->f, mdl, lw->ffn_gate_inp->abs_offset, n));
     MUSE_ROWS_STEP("router", ds4_gpu_core_moe_router_sigmoid_topk_tensor(o->selected, o->weights, o->router, map, size,
                                                                          lw->ffn_exp_probs_b->abs_offset, n, NE, K, 6.103515625e-5f));
+    if (o->tp_world)
+        MUSE_ROWS_STEP("tp owner mask", ds4_gpu_core_moe_tp_owner_mask_tensor(o->selected, n * K, o->tp_first, o->tp_count));
     MUSE_ROWS_STEP("latent down", muse_rows_dense(o->ld, mdl, lw->ffn_latent_down, E, LAT, o->f, n, false));
     MUSE_ROWS_STEP("pre-expert norm", ds4_gpu_rms_norm_weight_rows_tensor(o->l, o->ld, map, size, lw->ffn_pre_exp_norm->abs_offset, LAT, n, eps));
-    const bool moe_tiled = n >= 2u && ds4_gpu_core_moe_mv_tiled_enabled() &&
+    const bool moe_mm = muse_attn_fused_enabled() && muse_moe_mm_ok(lw, n, o->tp_world, o->tp_count);
+    const bool moe_tiled = !moe_mm && n >= 2u && ds4_gpu_core_moe_mv_tiled_enabled() &&
         lw->ffn_gate_exps->type == lw->ffn_up_exps->type &&
         ds4_gpu_core_moe_mv_tiled_supported(lw->ffn_gate_exps->type, lw->ffn_down_exps->type, NE, n, K, LAT, FF);
-    if (moe_tiled) {
+    if (moe_mm) {
+        const uint32_t list_cap = n * K;
+        MUSE_ROWS_STEP("expert lists", ds4_gpu_core_moe_build_lists_tensor(o->lists, o->counts, o->selected, n, K, NE, list_cap));
+        MUSE_ROWS_STEP("expert gate/up tiles", ds4_gpu_core_moe_mm_mid_tensor(o->mid, o->l, o->lists, o->counts, map, size,
+            lw->ffn_gate_exps->abs_offset, lw->ffn_up_exps->abs_offset, lw->ffn_gate_exps->type, NE, n, K, K, LAT, FF, list_cap));
+        MUSE_ROWS_STEP("expert down tiles", ds4_gpu_core_moe_mm_down_tensor(o->part, o->mid, o->lists, o->counts, map, size,
+            lw->ffn_down_exps->abs_offset, lw->ffn_down_exps->type, NE, n, K, K, FF, LAT, list_cap));
+    } else if (moe_tiled) {
         MUSE_ROWS_STEP("expert tile plan", ds4_gpu_core_moe_mv_tiles_plan_tensor(o->selected, NE, n, K,
-            lw->ffn_gate_exps->type, lw->ffn_down_exps->type, FF, LAT, 0u, NE));
+            lw->ffn_gate_exps->type, lw->ffn_down_exps->type, FF, LAT,
+            o->tp_world ? o->tp_first : 0u, o->tp_world ? o->tp_count : NE));
         MUSE_ROWS_STEP("expert gate/up tiled", ds4_gpu_core_moe_mv_mid_tiled_tensor(o->mid, o->l, map, size,
             lw->ffn_gate_exps->abs_offset, lw->ffn_up_exps->abs_offset, lw->ffn_gate_exps->type, NE, n, K, LAT, FF,
             0.0f, 0, 0, UINT32_MAX));
@@ -2545,8 +3007,13 @@ static bool muse_rows_layer(struct ds4_muse_graph *o, struct ds4_muse_graph **g,
         MUSE_ROWS_STEP("expert down rows", ds4_gpu_core_moe_mv_down_tensor(o->part, o->mid, o->selected, map, size,
             lw->ffn_down_exps->abs_offset, lw->ffn_down_exps->type, NE, n, K, FF, LAT, 0, UINT32_MAX));
     }
-    MUSE_ROWS_STEP("expert combine", ds4_gpu_core_moe_reduce_norm_tensor(o->m, o->part, o->weights, NULL, false, map, size,
-                                                                         lw->ffn_post_exp_norm->abs_offset, n, K, K, LAT, eps_post));
+    ds4_gpu_tensor *combined = !o->tp_world ? o->m : muse_tp_partial(o, il, DS4_TP_GATE_FFN, n);
+    MUSE_ROWS_STEP("expert combine", ds4_gpu_core_moe_reduce_norm_tensor(combined, o->part, o->weights,
+                                                                         o->tp_world ? o->selected : NULL,
+                                                                         o->tp_world != 0, map, size,
+                                                                         lw->ffn_post_exp_norm->abs_offset,
+                                                                         n, K, K, LAT, eps_post));
+    if (o->tp_world) MUSE_ROWS_STEP("ffn gate", muse_tp_ffn_gate(o, il, n, o->m, LAT));
     MUSE_ROWS_STEP("latent up", muse_rows_dense(o->u, mdl, lw->ffn_latent_up, LAT, E, o->m, n, false));
     for (uint32_t r = 0; r < n; r++) MUSE_ROWS_STEP("ffn steering", muse_steer(g[r], rv[r].u, il, 1, false));
     if (next)
@@ -2583,27 +3050,43 @@ static uint32_t muse_rows_flush_every(void) {
 }
 
 static bool muse_rows_step(ds4_decode_item *items, uint32_t n, const ds4_engine *e, struct ds4_muse_graph *o,
-                           uint32_t tok_off) {
+                           uint32_t tok_off, const uint32_t *span_row0, const uint32_t *span_len, uint32_t n_spans,
+                           bool skip_head, bool gpu_argmax) {
     const ds4_model *mdl = &e->model;
     const ds4_weights *w = &e->weights;
     const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
-    struct ds4_muse_graph *g[DS4_SESSION_BATCH_ROWS];
-    ds4_gpu_tensor *logits[DS4_SESSION_BATCH_ROWS];
-    uint32_t pos[DS4_SESSION_BATCH_ROWS];
-    muse_row_views rv[DS4_SESSION_BATCH_ROWS];
+    struct ds4_muse_graph *holder = muse_batch_holder(e, o);
+    struct ds4_muse_graph *g[DS4_TP_BATCH_MAX_ROWS];
+    ds4_gpu_tensor *logits[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t pos[DS4_TP_BATCH_MAX_ROWS];
+    muse_row_views rv[DS4_TP_BATCH_MAX_ROWS];
     memset(rv, 0, sizeof(rv));
     ds4_gpu_tensor *tokens = ds4_gpu_tensor_view(o->tokens, (uint64_t)tok_off * sizeof(int32_t), (uint64_t)n * sizeof(int32_t));
-    bool ok = n != 0 && n <= DS4_SESSION_BATCH_ROWS && tokens;
-    for (uint32_t r = 0; ok && r < n; r++) {
-        g[r] = items[r].session->muse_graph;
-        pos[r] = g[r]->pos;
-        logits[r] = g[r]->logits;
-        ok = muse_row_views_make(&rv[r], o, r);
+    bool ok = n != 0 && n <= DS4_TP_BATCH_MAX_ROWS && n <= o->prefill_cap && tokens;
+    if (span_row0) {
+        for (uint32_t u = 0; ok && u < n_spans; u++) {
+            const uint32_t r0 = span_row0[u], len = span_len[u];
+            struct ds4_muse_graph *mg = items[r0].session->muse_graph;
+            for (uint32_t j = 0; ok && j < len; j++) {
+                const uint32_t r = r0 + j;
+                g[r] = mg;
+                pos[r] = mg->pos + j;
+                logits[r] = mg->logits;
+                ok = muse_row_views_make(&rv[r], o, r);
+            }
+        }
+    } else {
+        for (uint32_t r = 0; ok && r < n; r++) {
+            g[r] = items[r].session->muse_graph;
+            pos[r] = g[r]->pos;
+            logits[r] = g[r]->logits;
+            ok = muse_row_views_make(&rv[r], o, r);
+        }
     }
-    uint32_t cap_row[DS4_SESSION_BATCH_ROWS] = {0};
-    bool df_defer[DS4_SESSION_BATCH_ROWS] = {0};
-    for (uint32_t r = 0; ok && r < n; r++) {
-        const bool commits = g[r]->df.dw && !g[r]->df.defer_commit;
+    uint32_t cap_row[DS4_TP_BATCH_MAX_ROWS] = {0};
+    bool df_defer[DS4_TP_BATCH_MAX_ROWS] = {0};
+    for (uint32_t r = 0; ok && !span_row0 && r < n; r++) {
+        const bool commits = g[r]->df.dw && g[r]->tp_rank == 0u && !g[r]->df.defer_commit;
         const muse_ring_plan ring = muse_ring_plan_for(g[r]->df_behind, g[r]->df.feat_cap,
                                                        commits && g[r]->df_lazy, 1u, 0u);
         if (ring.flush) ok = muse_ring_catch_up(g[r]);
@@ -2614,23 +3097,41 @@ static bool muse_rows_step(ds4_decode_item *items, uint32_t n, const ds4_engine 
                                                  w->token_embd->type, V, n, E) &&
          ds4_gpu_rms_norm_plain_rows_tensor(o->x, o->a, E, n, DS4_RMS_EPS);
     ds4_gpu_tensor *x = o->x, *x2 = o->x2;
-    const uint32_t flush_every = muse_rows_flush_every();
+    const uint32_t flush_every = o->tp_world ? 0u : muse_rows_flush_every();
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
-        ok = muse_rows_layer(o, g, pos, rv, n, e, il, x, x2);
+        ok = muse_rows_layer(o, g, pos, rv, n, span_row0, span_len, n_spans, e, il, x, x2);
         ds4_gpu_tensor *t = x;
         x = x2;
         x2 = t;
-        for (uint32_t r = 0; ok && r < n; r++)
-            ok = ds4_dflash_draft_capture(&g[r]->df, il, x == o->x ? rv[r].x : rv[r].x2, 1u, cap_row[r], 1u);
+        for (uint32_t r = 0; ok && !span_row0 && r < n; r++)
+            if (g[r]->df.dw && g[r]->tp_rank == 0u)
+                ok = ds4_dflash_draft_capture(&g[r]->df, il, x == o->x ? rv[r].x : rv[r].x2, 1u, cap_row[r], 1u);
         if (ok && il + 1u < DS4_N_LAYER && ds4_core_commit_after(il, 0u, flush_every))
             ok = ds4_gpu_commit_point() != 0;
     }
-    ok = ok && ds4_gpu_rms_norm_weight_rows_tensor(o->a, x, mdl->map, mdl->size, w->output_norm->abs_offset, E, n, DS4_RMS_EPS) &&
-         muse_rows_dense(o->batch_logits, mdl, w->output, E, V, o->a, n, false) &&
-         ds4_gpu_muse_logit_softcap_tensor(o->batch_logits, (uint64_t)n * V, g_ds4_shape.logit_scale, g_ds4_shape.logit_softcap);
-    ok = ok && ds4_rows_logits_copy(logits, o->batch_logits, n);
-    for (uint32_t r = 0; ok && r < n; r++) {
-        if (!g[r]->df.dw || g[r]->df.defer_commit) continue;
+    const bool vocab_slice = !skip_head && o->tp_world >= 2u && e->tp.vocab_split && o->tp_vocab_nv != 0 &&
+                             o->tp_vocab_v0 <= V && o->tp_vocab_nv <= V - o->tp_vocab_v0;
+    const bool need_head = !skip_head && (!o->tp_world || o->tp_rank == 0u || vocab_slice);
+    const uint32_t v0 = vocab_slice ? o->tp_vocab_v0 : 0u;
+    const uint32_t nv = vocab_slice ? o->tp_vocab_nv : V;
+    const uint64_t out_row = w->output->bytes / V;
+    if (ok && need_head) {
+        ok = ds4_gpu_rms_norm_weight_rows_tensor(o->a, x, mdl->map, mdl->size, w->output_norm->abs_offset, E, n, DS4_RMS_EPS) &&
+             muse_rows_dense_at(holder->batch_logits, mdl, w->output, w->output->abs_offset + (uint64_t)v0 * out_row, E, nv, o->a, n, false) &&
+             ds4_gpu_muse_logit_softcap_tensor(holder->batch_logits, (uint64_t)n * nv, g_ds4_shape.logit_scale, g_ds4_shape.logit_softcap);
+        if (ok && gpu_argmax && !vocab_slice) {
+            ok = ds4_gpu_rows_argmax_tensor(holder->batch_argmax, holder->batch_logits, V, n) != 0;
+        } else if (ok && !vocab_slice) {
+            ok = ds4_rows_logits_copy(logits, holder->batch_logits, n);
+        } else if (ok) {
+            const uint64_t slice_bytes = (uint64_t)nv * sizeof(float);
+            const uint64_t dst_off = (uint64_t)v0 * sizeof(float);
+            for (uint32_t r = 0; ok && r < n; r++)
+                ok = ds4_gpu_tensor_copy(logits[r], dst_off, holder->batch_logits, (uint64_t)r * slice_bytes, slice_bytes) != 0;
+        }
+    }
+    for (uint32_t r = 0; ok && !span_row0 && r < n; r++) {
+        if (!g[r]->df.dw || g[r]->tp_rank != 0u || g[r]->df.defer_commit) continue;
         if (df_defer[r]) g[r]->df_behind += 1u;
         else ok = ds4_dflash_draft_commit(&g[r]->df, pos[r], 0, 1);
     }
@@ -2643,19 +3144,79 @@ static bool muse_family_batch_encode(ds4_decode_item *items, int count, ds4_engi
                                      const ds4_tokens *prefill_prompt, uint32_t prefill_rows, ds4_batch_paths *paths) {
     (void)prefill_prompt; (void)prefill_rows;
     const char *why = NULL;
-    struct ds4_muse_graph *o = prefill ? NULL : muse_rows_owner(items, count, &why);
+    uint32_t span_row0[DS4_TP_BATCH_MAX_ROWS], span_len[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t n_spans = 0u;
+    bool has_repeats = false;
+    const bool spans_ok = !prefill &&
+        muse_batch_analyze_spans(items, count, span_row0, span_len, &n_spans, &has_repeats);
+    const bool worker_verify = spans_ok && has_repeats && e->tp.active && e->tp.rank > 0;
+    struct ds4_muse_graph *o = (!prefill && spans_ok && (!has_repeats || worker_verify))
+        ? muse_rows_owner(items, count, e, worker_verify, &why) : NULL;
+    struct ds4_muse_graph *holder = o ? muse_batch_holder(e, o) : NULL;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    bool gpu_argmax = o && holder && !e->tp.active && !worker_verify &&
+                      count > 0 && count <= (int)DS4_SESSION_BATCH_ROWS &&
+                      ds4_batch_gpu_argmax_wanted(items, count, e);
+    if (gpu_argmax && (!holder->batch_argmax ||
+                       ds4_gpu_tensor_bytes(holder->batch_argmax) < (uint64_t)DS4_TP_BATCH_MAX_ROWS * sizeof(int32_t))) {
+        ds4_gpu_tensor_free(holder->batch_argmax);
+        holder->batch_argmax = ds4_gpu_tensor_alloc((uint64_t)DS4_TP_BATCH_MAX_ROWS * sizeof(int32_t));
+        if (!holder->batch_argmax) gpu_argmax = false;
+    }
+#else
+    const bool gpu_argmax = false;
+#endif
     int32_t *ids = o ? malloc((size_t)count * sizeof(int32_t)) : NULL;
     bool ok = ids != NULL;
     for (int i = 0; ok && i < count; i++) ids[i] = items[i].token;
     ok = ok && ds4_gpu_tensor_write(o->tokens, 0, ids, (uint64_t)count * sizeof(int32_t));
     free(ids);
+    const uint32_t prev_verify_exact = ds4_gpu_verify_rows_exact();
+    if (!muse_attn_fused_enabled() && (uint32_t)count > prev_verify_exact)
+        ds4_gpu_set_verify_rows_exact((uint32_t)count);
     ds4_gpu_set_verify_concurrent(1);
-    for (int off = 0; ok && off < count; off += (int)DS4_SESSION_BATCH_ROWS) {
-        const int m = count - off < (int)DS4_SESSION_BATCH_ROWS ? count - off : (int)DS4_SESSION_BATCH_ROWS;
-        ok = muse_rows_step(items + off, (uint32_t)m, e, o, (uint32_t)off);
+    const bool tp_flag_chunks = o && o->tp_world > 1u && muse_tp_batch_rows(o, 2u);
+    for (int off = 0; ok && off < count; ) {
+        const int rem = count - off;
+        const int m = worker_verify ? rem
+            : tp_flag_chunks
+            ? (rem <= (int)DS4_TP_BATCH_MAX_ROWS ? rem
+               : rem <= 2 * (int)DS4_TP_BATCH_MAX_ROWS ? (rem + 1) / 2
+               : (int)DS4_TP_BATCH_MAX_ROWS)
+            : (rem < (int)DS4_SESSION_BATCH_ROWS ? rem : (int)DS4_SESSION_BATCH_ROWS);
+        const bool tp_window = muse_tp_window_wanted(o, false, (uint32_t)m);
+        if (tp_window && !muse_tp_window_begin(o, (uint32_t)m, 0u)) {
+            ok = false;
+            break;
+        }
+        ok = muse_rows_step(items + off, (uint32_t)m, e, o, (uint32_t)off,
+                            worker_verify ? span_row0 : NULL, worker_verify ? span_len : NULL,
+                            worker_verify ? n_spans : 0u, worker_verify, gpu_argmax);
+        if (tp_window) {
+            if (ok && ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+            if (!ok) (void)ds4_gpu_synchronize();
+            if (!muse_tp_window_end()) ok = false;
+            if (ok && !ds4_gpu_begin_commands()) ok = false;
+        }
+        off += m;
     }
     ds4_gpu_set_verify_concurrent(0);
+    ds4_gpu_set_verify_rows_exact(prev_verify_exact);
     paths->muse_rows = ok;
+    if (ok) {
+        const bool tp_no_head = worker_verify || (o && o->tp_world >= 2u && o->tp_rank != 0u &&
+            !(e->tp.vocab_split && o->tp_vocab_nv != 0 &&
+              o->tp_vocab_v0 <= DS4_N_VOCAB && o->tp_vocab_nv <= DS4_N_VOCAB - o->tp_vocab_v0));
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+        if (gpu_argmax) {
+            paths->decode_gpu_argmax = true;
+            paths->decode_logits = DS4_BATCH_LOGITS_FAMILY;
+        } else
+#endif
+        {
+            paths->decode_logits = tp_no_head ? DS4_BATCH_LOGITS_MISSING : DS4_BATCH_LOGITS_HOST;
+        }
+    }
     static bool said;
     if (ok)
         ds4_session_batch_say_once(&said, "ds4: Muse Spark's session batch runs %d sessions' rows in one step, each row "
@@ -2671,7 +3232,42 @@ static ds4_gpu_tensor *muse_session_logits(const ds4_session *s) {
 
 static bool muse_family_batch_read_logits(ds4_decode_item *items, int count, ds4_engine *e, ds4_session *prefill,
                                           const ds4_batch_paths *paths) {
-    (void)e; (void)prefill; (void)paths;
+    (void)prefill;
+    if (paths && paths->decode_logits == DS4_BATCH_LOGITS_MISSING) return true;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (paths && paths->decode_gpu_argmax) {
+        const char *why = NULL;
+        struct ds4_muse_graph *o = muse_rows_owner(items, count, e, false, &why);
+        struct ds4_muse_graph *holder = o ? muse_batch_holder(e, o) : NULL;
+        if (!holder || !holder->batch_argmax || !holder->batch_logits ||
+            count <= 0 || count > (int)DS4_SESSION_BATCH_ROWS)
+            return false;
+        int32_t ids[DS4_SESSION_BATCH_ROWS];
+        if (!ds4_gpu_tensor_read(holder->batch_argmax, 0, ids, (uint64_t)count * sizeof(int32_t))) return false;
+        const uint64_t v_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            if (ds4_session_publish_batch_argmax(s, ids[i])) continue;
+            if (!ds4_gpu_tensor_read(holder->batch_logits, (uint64_t)i * v_bytes, s->logits, v_bytes)) return false;
+            ds4_session_publish_batch_host_logits(s);
+        }
+        return true;
+    }
+#endif
+    if (e && e->tp.active && e->tp.vocab_split) {
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            const struct ds4_muse_graph *g = s->muse_graph;
+            const bool slice = g->tp_vocab_nv != 0 && g->tp_vocab_v0 <= DS4_N_VOCAB &&
+                               g->tp_vocab_nv <= DS4_N_VOCAB - g->tp_vocab_v0;
+            const uint32_t v0 = slice ? g->tp_vocab_v0 : 0u;
+            const uint32_t nv = slice ? g->tp_vocab_nv : (uint32_t)DS4_N_VOCAB;
+            if (!ds4_gpu_tensor_read(g->logits, (uint64_t)v0 * sizeof(float), s->logits + v0,
+                                     (uint64_t)nv * sizeof(float)))
+                return false;
+        }
+        return true;
+    }
     return ds4_session_batch_read_logits(items, count, muse_session_logits);
 }
 
@@ -2680,11 +3276,16 @@ static bool muse_family_batch_support_ok(const ds4_engine *e) {
 }
 
 static void muse_family_batch_committed(ds4_session *s, uint32_t pos, bool dense_updated, const ds4_batch_paths *paths) {
-    (void)pos; (void)dense_updated; (void)paths;
+    (void)pos; (void)dense_updated;
     struct ds4_muse_graph *g = s->muse_graph;
     if (!g->tp_attn && g->full_pos == g->pos) g->full_pos = g->pos + 1u;
     g->pos += 1u;
-    s->logits_behind = false;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (!paths || !paths->decode_gpu_argmax)
+#else
+    if (!paths || paths->decode_logits != DS4_BATCH_LOGITS_FAMILY)
+#endif
+        s->logits_behind = paths && paths->decode_logits == DS4_BATCH_LOGITS_MISSING;
     s->spec_window.n = 0;
     ds4_spec_window_shadow_drop(&s->spec_window);
 }
@@ -2970,6 +3571,352 @@ static int muse_window_step(ds4_session *s, const ds4_spec_sampling *sp, int fir
     const uint32_t rows = g->df.dw->block_size < g->win_rows ? g->df.dw->block_size : g->win_rows;
     return ds4_spec_window_step(s, &ops, &c, g->pos, g->ctx, rows, sp, first_token, accepted, accepted_cap,
                                 err, errlen);
+}
+
+typedef struct {
+    muse_window_ctx ctx;
+    ds4_spec_greedy_round round;
+    int32_t argmax[DS4_SPEC_WINDOW_MAX];
+    uint32_t done;
+    uint64_t shared_rows;
+    double target_s;
+    bool via_eval_batch;
+} muse_wide_member;
+
+typedef struct {
+    muse_wide_member *member;
+    uint32_t rows;
+} muse_wide_span;
+
+static bool muse_wide_keep(void *vctx, uint32_t pos, uint32_t kept, uint32_t ran, int next) {
+    muse_window_ctx *c = vctx;
+    ds4_session *s = c->s;
+    struct ds4_muse_graph *g = s->muse_graph;
+    (void)next;
+    if (!g || !g->win_logits || kept == 0u || kept > ran || ran > g->win_rows) return false;
+    if (!ds4_gpu_tensor_read(g->win_logits, (uint64_t)(kept - 1u) * DS4_N_VOCAB * sizeof(float),
+                             s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float)))
+        return false;
+    if (!g->tp_attn && g->full_pos == pos) g->full_pos = pos + kept;
+    else if (g->full_pos > pos + kept) g->full_pos = pos + kept;
+    g->pos = pos + kept;
+    s->logits_behind = false;
+    s->checkpoint_valid = true;
+    if (s->engine && s->engine->tp.active && s->engine->tp.rank == 0 && kept < ran &&
+        !ds4_tp_send_rewind(s->engine->tp.ctx, s->tp_session_id, (int)(pos + kept)))
+        return false;
+    if (!g->df.dw) return true;
+    const bool committed = (ds4_gpu_commands_active() || ds4_gpu_begin_commands() != 0) &&
+                           ds4_dflash_draft_commit(&g->df, pos, 0, kept);
+    if (committed) return ds4_gpu_end_commands() != 0;
+    (void)ds4_gpu_synchronize();
+    return false;
+}
+
+static bool muse_wide_group(struct ds4_muse_graph *o, ds4_engine *e, const muse_wide_span *spans,
+                            uint32_t n_spans, uint32_t rows) {
+    const ds4_model *mdl = &e->model;
+    const ds4_weights *w = &e->weights;
+    const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
+    const bool tp = e->tp.active && o->tp_world >= 2u;
+    struct ds4_muse_graph *holder = muse_batch_holder(e, o);
+    struct ds4_muse_graph *g[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t pos[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t cap_row[DS4_TP_BATCH_MAX_ROWS];
+    int32_t ids[DS4_TP_BATCH_MAX_ROWS];
+    ds4_tp_batch_item wire[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t span_row0[DS4_SESSION_BATCH_ROWS];
+    uint32_t span_len[DS4_SESSION_BATCH_ROWS];
+    muse_row_views rv[DS4_TP_BATCH_MAX_ROWS];
+    memset(rv, 0, sizeof(rv));
+    if (n_spans == 0u || n_spans > DS4_SESSION_BATCH_ROWS || rows == 0u ||
+        rows > DS4_TP_BATCH_MAX_ROWS || rows > o->prefill_cap)
+        return false;
+    if (tp && rows <= n_spans) {
+        ds4_decode_item one_items[DS4_SESSION_BATCH_ROWS];
+        for (uint32_t u = 0; u < n_spans; u++) {
+            muse_wide_member *m = spans[u].member;
+            if (spans[u].rows != 1u || m->round.rows != 1u) return false;
+            one_items[u] = (ds4_decode_item){ m->ctx.s, m->round.tokens[0] };
+        }
+        char berr[160] = "";
+        if (ds4_sessions_eval_batch(one_items, (int)n_spans, berr, sizeof(berr)) != 0) return false;
+        const uint64_t v_bytes = (uint64_t)V * sizeof(float);
+        for (uint32_t u = 0; u < n_spans; u++) {
+            muse_wide_member *m = spans[u].member;
+            ds4_session *s = m->ctx.s;
+            m->argmax[0] = ds4_session_argmax(s);
+            if (m->argmax[0] < 0) return false;
+            if (s->batch_argmax_valid) {
+                if (!holder || !holder->batch_logits ||
+                    !ds4_gpu_tensor_read(holder->batch_logits, (uint64_t)u * v_bytes, s->logits, v_bytes))
+                    return false;
+                ds4_session_publish_batch_host_logits(s);
+            }
+        }
+        return true;
+    }
+    uint32_t row = 0;
+    for (uint32_t u = 0; u < n_spans; u++) {
+        muse_wide_member *m = spans[u].member;
+        struct ds4_muse_graph *mg = m->ctx.s->muse_graph;
+        span_row0[u] = row;
+        span_len[u] = spans[u].rows;
+        for (uint32_t j = 0; j < spans[u].rows; j++) {
+            g[row] = mg;
+            pos[row] = m->round.pos + m->done + j;
+            cap_row[row] = m->done + j;
+            ids[row] = m->round.tokens[m->done + j];
+            wire[row] = (ds4_tp_batch_item){ .session_id = m->ctx.s->tp_session_id, .token = ids[row] };
+            row++;
+        }
+    }
+    if (tp && !ds4_tp_send_eval_batch(e->tp.ctx, wire, rows)) return false;
+    ds4_gpu_tensor *tokens = ds4_gpu_tensor_view(o->tokens, 0, (uint64_t)rows * sizeof(int32_t));
+    bool ok = row == rows && tokens && ds4_gpu_tensor_write(o->tokens, 0, ids, (uint64_t)rows * sizeof(int32_t)) != 0;
+    for (uint32_t r = 0; ok && r < rows; r++) ok = muse_row_views_make(&rv[r], o, r);
+    const uint32_t prev_verify_exact = ds4_gpu_verify_rows_exact();
+    if (!muse_attn_fused_enabled() && rows > prev_verify_exact) ds4_gpu_set_verify_rows_exact(rows);
+    ds4_gpu_set_verify_concurrent(1);
+#if defined(__APPLE__)
+    const uint32_t tp_exec = tp ? ds4_tp_batch_rows_descriptor(NULL, (int)rows, e) : 0u;
+    const bool session_batch_mode = tp &&
+        !ds4_tp_batch_coherent_gates_wanted(NULL, (int)rows, e, NULL, tp_exec);
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(1);
+#endif
+    ok = ok && ds4_gpu_wait_committed() != 0 && ds4_gpu_begin_commands() != 0;
+    for (uint32_t u = 0; ok && u < n_spans; u++) {
+        muse_wide_member *m = spans[u].member;
+        struct ds4_muse_graph *mg = m->ctx.s->muse_graph;
+        if (m->done == 0u && mg->df_behind != 0u) ok = muse_ring_catch_up(mg);
+    }
+    const bool tp_window = ok && muse_tp_window_wanted(o, false, rows);
+    if (tp_window && !muse_tp_window_begin(o, rows, 0u)) ok = false;
+    ok = ok && ds4_gpu_embed_tokens_quant_tensor(o->a, tokens, mdl->map, mdl->size, w->token_embd->abs_offset,
+                                                 w->token_embd->type, V, rows, E) &&
+         ds4_gpu_rms_norm_plain_rows_tensor(o->x, o->a, E, rows, DS4_RMS_EPS);
+    ds4_gpu_tensor *x = o->x, *x2 = o->x2;
+    const uint32_t flush_every = o->tp_world ? 0u : muse_rows_flush_every();
+    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        ok = muse_rows_layer(o, g, pos, rv, rows, span_row0, span_len, n_spans, e, il, x, x2);
+        ds4_gpu_tensor *t = x;
+        x = x2;
+        x2 = t;
+        for (uint32_t r = 0; ok && r < rows; r++)
+            if (g[r]->df.dw && g[r]->tp_rank == 0u)
+                ok = ds4_dflash_draft_capture(&g[r]->df, il, x == o->x ? rv[r].x : rv[r].x2, 1u, cap_row[r], 1u);
+        if (ok && il + 1u < DS4_N_LAYER && ds4_core_commit_after(il, 0u, flush_every))
+            ok = ds4_gpu_commit_point() != 0;
+    }
+    ok = ok && ds4_gpu_rms_norm_weight_rows_tensor(o->a, x, mdl->map, mdl->size, w->output_norm->abs_offset,
+                                                   E, rows, DS4_RMS_EPS) &&
+         muse_rows_dense(holder->batch_logits, mdl, w->output, E, V, o->a, rows, false) &&
+         ds4_gpu_muse_logit_softcap_tensor(holder->batch_logits, (uint64_t)rows * V,
+                                           g_ds4_shape.logit_scale, g_ds4_shape.logit_softcap) &&
+         ds4_gpu_rows_argmax_tensor(holder->batch_argmax, holder->batch_logits, V, rows);
+    const uint64_t v_bytes = (uint64_t)V * sizeof(float);
+    for (uint32_t u = 0; ok && u < n_spans; u++) {
+        const muse_wide_member *m = spans[u].member;
+        struct ds4_muse_graph *mg = m->ctx.s->muse_graph;
+        ds4_gpu_tensor *dst = m->round.rows == 1u ? mg->logits : mg->win_logits;
+        ok = ds4_gpu_tensor_copy(dst, (uint64_t)m->done * v_bytes, holder->batch_logits,
+                                 (uint64_t)span_row0[u] * v_bytes, (uint64_t)span_len[u] * v_bytes) != 0;
+        if (ok && m->round.rows == 1u && mg->df.dw && !mg->df.defer_commit)
+            ok = ds4_dflash_draft_commit(&mg->df, m->round.pos, 0, 1);
+    }
+    if (ok) ok = ds4_gpu_end_commands() != 0;
+    else (void)ds4_gpu_synchronize();
+    if (tp_window && !muse_tp_window_end()) ok = false;
+#if defined(__APPLE__)
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(0);
+#endif
+    ds4_gpu_set_verify_concurrent(0);
+    ds4_gpu_set_verify_rows_exact(prev_verify_exact);
+    if (tp) {
+        char ack_err[160] = "";
+        if (!ds4_tp_leader_wait_command_ack(e->tp.ctx, 0, "spec wide batch", ack_err, sizeof(ack_err))) ok = false;
+    }
+    int32_t winners[DS4_TP_BATCH_MAX_ROWS];
+    ok = ok && ds4_gpu_tensor_read(holder->batch_argmax, 0, winners, (uint64_t)rows * sizeof(int32_t)) != 0;
+    for (uint32_t u = 0; ok && u < n_spans; u++) {
+        muse_wide_member *m = spans[u].member;
+        ds4_session *s = m->ctx.s;
+        memcpy(m->argmax + m->done, winners + span_row0[u], (size_t)span_len[u] * sizeof(int32_t));
+        if (m->round.rows == 1u)
+            ok = ds4_gpu_tensor_read(s->muse_graph->logits, 0, s->logits, v_bytes) != 0;
+    }
+    for (uint32_t r = 0; r < rows; r++) muse_row_views_free(&rv[r]);
+    ds4_gpu_tensor_free(tokens);
+    return ok;
+}
+
+static int muse_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                       ds4_engine *e, int *accepted, int stride, int *n_accepted,
+                                       char *err, size_t errlen) {
+    const uint32_t want_world = e && e->tp.active && e->tp.ctx ? ds4_tp_world(e->tp.ctx) : 0u;
+    if (!items || !e || !accepted || !n_accepted || count < 2 || count > (int)DS4_SESSION_BATCH_ROWS || stride < 1 ||
+        e->backend != DS4_BACKEND_METAL || e->ssd_streaming ||
+        (e->tp.active && (e->tp.rank != 0 || want_world < 2u || !ds4_env_flag("DS4_MUSE_TP_BATCH", true))) ||
+        e->distributed.role != DS4_DISTRIBUTED_NONE || metal_graph_debug_any() ||
+        !ds4_env_flag("DS4_MUSE_SPEC_WIDE", true) || !ds4_env_flag("DS4_METAL_MUSE_BATCH_ROWS", true) ||
+        !muse_engine_drafts(e) || muse_rows_weights_why(e) != NULL)
+        return DS4_BATCH_ROWS_REFUSED;
+    const struct ds4_muse_graph *g0 = items[0].session ? items[0].session->muse_graph : NULL;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        const struct ds4_muse_graph *g = s ? s->muse_graph : NULL;
+        if (!s || s->engine != e || s->distributed || ds4_session_is_cpu(s) || !s->checkpoint_valid ||
+            s->spec_sampling || s->spec_next_held || s->spec_held.cb ||
+            !g || !g->valid || g->pos != (uint32_t)s->checkpoint.len || g->pos >= g->ctx ||
+            g->tp_world != want_world ||
+            (want_world && (g->tp_rank != 0u || !g->tp_out || !g->tp_in || !g->tp_bounce_out ||
+                            !g->tp_bounce_in || !g->tp_sum || !g0 || g->tp_attn != g0->tp_attn ||
+                            g->tp_kv0 != g0->tp_kv0 || g->tp_nkv != g0->tp_nkv ||
+                            g->tp_first != g0->tp_first || g->tp_count != g0->tp_count)) ||
+            g->layer_start != 0u || g->layer_end + 1u != DS4_N_LAYER ||
+            !muse_dflash_drafts(s) || !g->win_logits || g->win_rows < 2u || g->df.feat_cap < 2u)
+            return DS4_BATCH_ROWS_REFUSED;
+        for (int k = 0; k < i; k++)
+            if (items[k].session == s) return DS4_BATCH_ROWS_REFUSED;
+    }
+    const char *why = NULL;
+    struct ds4_muse_graph *o = muse_rows_owner_for(items, count, e, 2u, DS4_TP_BATCH_MAX_ROWS, true, &why);
+    if (!o) return DS4_BATCH_ROWS_REFUSED;
+    const uint32_t R = o->prefill_cap < DS4_TP_BATCH_MAX_ROWS ? o->prefill_cap : DS4_TP_BATCH_MAX_ROWS;
+    muse_wide_member members[DS4_SESSION_BATCH_ROWS] = {0};
+    uint32_t max_win_rows = 1u;
+    const uint32_t fair_rows = (uint32_t)count > 0u && R >= 2u * (uint32_t)count
+        ? R / (uint32_t)count : 2u;
+    for (int i = 0; i < count; i++) {
+        muse_wide_member *m = &members[i];
+        ds4_session *s = items[i].session;
+        const struct ds4_muse_graph *g = s->muse_graph;
+        m->ctx.s = s;
+        uint32_t win_rows = g->df.dw->block_size < g->win_rows ? g->df.dw->block_size : g->win_rows;
+        if (g->df.feat_cap < win_rows) win_rows = g->df.feat_cap;
+        if (DS4_SPEC_WINDOW_CHUNK < win_rows) win_rows = DS4_SPEC_WINDOW_CHUNK;
+        if (fair_rows < win_rows) win_rows = fair_rows;
+        if (want_world && R < win_rows) win_rows = R;
+        if (win_rows > max_win_rows) max_win_rows = win_rows;
+        const ds4_spec_window_ops ops = {
+            .chunk = win_rows,
+            .steps_alone = true,
+            .by_cost = true,
+            .block_drafts = true,
+            .guard = true,
+            .keep = muse_wide_keep,
+            .draft = muse_window_draft,
+        };
+        ds4_spec_greedy_prepare(s, &ops, &m->ctx, items[i].token, g->pos, g->ctx, win_rows, stride, &m->round);
+    }
+    bool ok = true;
+    uint32_t native_groups = 0, native_proposals = 0, remaining = 0;
+    for (int i = 0; i < count; i++) remaining += members[i].round.rows;
+    if (want_world && remaining <= (uint32_t)count) return DS4_BATCH_ROWS_REFUSED;
+    for (int first = 0; ok && first < count;) {
+        const uint32_t limit = (remaining == R + 1u && (!want_world || R > max_win_rows)) ? R - 1u : R;
+        muse_wide_span spans[DS4_SESSION_BATCH_ROWS];
+        uint32_t rows = 0, n = 0, proposals = 0;
+        for (int i = first; i < count && rows < limit; i++) {
+            muse_wide_member *m = &members[i];
+            uint32_t take = m->round.rows - m->done;
+            if (!take) continue;
+            if (want_world) {
+                if (rows > 0u && rows + take > limit) break;
+                if (remaining > limit && rows > n && take > 1u) {
+                    const uint32_t rem_after = remaining - rows - take;
+                    uint32_t rem_multi = 0u;
+                    for (int k = i + 1; k < count; k++) {
+                        if (members[k].round.rows - members[k].done > 1u) rem_multi++;
+                    }
+                    const uint32_t min_rem_groups = (rem_after + R - 1u) / R;
+                    if (rem_after > 0u && rem_multi < min_rem_groups) break;
+                }
+            } else {
+                uint32_t room = limit - rows;
+                if (!rows && i + 1 < count && limit > 1u) {
+                    const uint32_t next = members[i + 1].round.rows - members[i + 1].done;
+                    const uint32_t reserve = next < limit / 2u ? next : limit / 2u;
+                    room -= reserve;
+                }
+                if (take > room) take = room;
+            }
+            spans[n++] = (muse_wide_span){ m, take };
+            rows += take;
+            if (m->round.rows > 1u) proposals += take - (m->done == 0u ? 1u : 0u);
+        }
+        if (n == 0u) { ok = false; break; }
+        const bool via_eval_batch = want_world && rows <= n;
+        const double started = now_sec();
+        ok = muse_wide_group(o, e, spans, n, rows);
+        const double elapsed = now_sec() - started;
+        remaining -= rows;
+        if (ok && n > 1u) {
+            native_groups++;
+            native_proposals += proposals;
+        }
+        for (uint32_t u = 0; ok && u < n; u++) {
+            muse_wide_member *m = spans[u].member;
+            if (n > 1u) m->shared_rows |= ((UINT64_C(1) << spans[u].rows) - 1u) << m->done;
+            m->done += spans[u].rows;
+            m->round.forwards++;
+            m->target_s += elapsed;
+            if (via_eval_batch) m->via_eval_batch = true;
+        }
+        while (ok && first < count && members[first].done == members[first].round.rows) first++;
+    }
+    uint32_t kept = 0, native_kept = 0;
+    for (int i = 0; ok && i < count; i++) {
+        muse_wide_member *m = &members[i];
+        ds4_session *s = m->ctx.s;
+        struct ds4_muse_graph *g = s->muse_graph;
+        uint32_t win_rows = g->df.dw->block_size < g->win_rows ? g->df.dw->block_size : g->win_rows;
+        if (g->df.feat_cap < win_rows) win_rows = g->df.feat_cap;
+        if (DS4_SPEC_WINDOW_CHUNK < win_rows) win_rows = DS4_SPEC_WINDOW_CHUNK;
+        const ds4_spec_window_ops ops = {
+            .chunk = win_rows,
+            .steps_alone = true,
+            .by_cost = true,
+            .block_drafts = true,
+            .guard = true,
+            .keep = muse_wide_keep,
+            .draft = muse_window_draft,
+        };
+        if (m->round.rows == 1u && !m->via_eval_batch) {
+            if (!g->tp_attn && g->full_pos == g->pos) g->full_pos = g->pos + 1u;
+            g->pos += 1u;
+            token_vec_push(&s->checkpoint, m->round.tokens[0]);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            s->logits_behind = false;
+            ds4_session_discard_deferred_logits(s);
+        }
+        int *out = accepted + (size_t)i * (size_t)stride;
+        m->round.started = now_sec() - m->target_s;
+        const int got = ds4_spec_greedy_finish(s, &ops, &m->ctx, &m->round, m->argmax,
+                                               masks ? &masks[i] : NULL, out, err, errlen);
+        ok = got > 0;
+        if (ok) {
+            n_accepted[i] = got;
+            kept += (uint32_t)(got - 1);
+            if (got > 1)
+                native_kept += (uint32_t)__builtin_popcountll(m->shared_rows & ((UINT64_C(1) << got) - 2u));
+            for (int j = got; j < stride; j++) out[j] = -1;
+        }
+    }
+    if (!ok) {
+        (void)ds4_gpu_synchronize();
+        for (int i = 0; i < count; i++) {
+            muse_discard_draft_context(items[i].session);
+            items[i].session->checkpoint_valid = false;
+        }
+        if (err && errlen && !err[0]) snprintf(err, errlen, "Muse Spark DFlash packed verify failed");
+        return 1;
+    }
+    if (getenv("DS4_METAL_SESSION_BATCH_LOG"))
+        fprintf(stderr, "ds4: Muse Spark DFlash packed verify members=%d native_groups=%u native_proposals=%u "
+                        "kept=%u native_kept=%u\n", count, native_groups, native_proposals, kept, native_kept);
+    return 0;
 }
 
 static int muse_family_draft_tokens(ds4_engine *e) {
@@ -3616,7 +4563,7 @@ static bool muse_family_tp_open(ds4_engine *e, const ds4_engine_options *opt, bo
         : ds4_tp_world_size(&opt->tp);
     g_muse_tp_attn_split = ds4_env_flag("DS4_MUSE_TP_ATTN_SPLIT", true) &&
         g_muse_tp_plan_world >= 2u && g_muse_tp_plan_world <= (uint32_t)DS4_N_HEAD_KV;
-    g_muse_tp_vocab_split = ds4_env_flag("DS4_MUSE_TP_VOCAB_SPLIT", false);
+    g_muse_tp_vocab_split = ds4_env_flag("DS4_MUSE_TP_VOCAB_SPLIT", true);
     g_muse_tp_rows = !e->ssd_streaming && ds4_env_flag("DS4_MUSE_TP_ROW_SPLIT", false) &&
         g_muse_tp_plan_world >= 2u && g_muse_tp_plan_world <= (uint32_t)DS4_ROWS_MAX_WORLD;
     return true;
@@ -3645,7 +4592,7 @@ static bool muse_family_tp_attention_cut(const ds4_engine *e, uint32_t rank, uin
     (void)e;
     if (!g_muse_tp_attn_split || world < 2u || rank >= world) return false;
     uint32_t kv0 = 0, nkv = 0;
-    ds4_tp_dense_split(rank, world, DS4_N_HEAD_KV, 1u, &kv0, &nkv);
+    muse_tp_kv_split(rank, world, &kv0, &nkv);
     const uint32_t group = (uint32_t)DS4_N_HEAD / (uint32_t)DS4_N_HEAD_KV;
     *head0 = kv0 * group;
     *n_heads = nkv * group;
@@ -3810,6 +4757,11 @@ static bool muse_family_gpu_admit(ds4_engine *e, const ds4_engine_options *opt) 
     uint64_t budget = 0;
     const char *source = NULL;
     if (!muse_safe_memory_budget(&budget, &source)) return false;
+    const uint64_t stream_cap = ds4_gpu_streaming_memory_limit();
+    if (stream_cap != 0 && stream_cap < budget) {
+        budget = stream_cap;
+        source = "streaming memory ceiling";
+    }
     const uint64_t gib = UINT64_C(1073741824);
     const uint64_t room = budget > 2u * gib + 1u ? budget - 2u * gib - 1u : 0u;
     const uint32_t ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096u;
@@ -3836,8 +4788,16 @@ static bool muse_family_gpu_admit(ds4_engine *e, const ds4_engine_options *opt) 
     const uint64_t first = ds4_add_sat_u64(slice, extra);
     const uint64_t more = sessions > 1u ? ds4_mul_sat_u64(first - shared, sessions - 1u) : 0u;
     const uint64_t session_bytes = ds4_add_sat_u64(first, more);
+    uint64_t static_bytes = e->ssd_drafter_static_bytes;
+    if (muse_streaming_has_nonuniform(&e->weights, ls, le)) {
+        ds4_model_map_span_vec spans;
+        if (!muse_streaming_runtime_spans(e, ls, &spans)) return false;
+        const uint64_t runtime_static = model_map_span_vec_page_bytes(&spans);
+        free(spans.v);
+        if (runtime_static > static_bytes) static_bytes = runtime_static;
+    }
     uint64_t fixed = ds4_add_sat_u64(
-        ds4_add_sat_u64(e->ssd_drafter_static_bytes, e->ssd_drafter_weight_bytes),
+        ds4_add_sat_u64(static_bytes, e->ssd_drafter_weight_bytes),
         e->ssd_streaming_prefill_headroom_bytes);
     if (e->tp.planned_world > 1u) {
         const bool mesh_or_leader = !e->tp.planned_worker ||
@@ -3864,6 +4824,7 @@ static bool muse_family_gpu_admit(ds4_engine *e, const ds4_engine_options *opt) 
                 ds4_bytes_to_gib(budget), source);
         return false;
     }
+    e->ssd_drafter_static_bytes = static_bytes;
     if (experts < before) {
         fprintf(stderr, "ds4: Muse Spark SSD expert cache fitted from %u to %u experts for safe budget (%s)\n",
                 before, experts, source);
@@ -3918,6 +4879,9 @@ const ds4_family_ops ds4_family_muse = {
     .session.payload_bytes = muse_family_payload_bytes,
     .session.save_payload = muse_family_save_payload,
     .session.load_payload = muse_family_load_payload,
+    .session.rewinds = true,
+    .session.can_rewind_to = muse_family_can_rewind_to,
+    .session.rewind_state = muse_family_rewind_state,
     .session.tp_local_state = muse_family_tp_local_state,
     .session.tp_alone_load_payload = muse_family_tp_alone_load_payload,
     .session.tp_state_split = muse_family_tp_state_split,
@@ -3988,6 +4952,7 @@ const ds4_family_ops ds4_family_muse = {
     .batch.encode = muse_family_batch_encode,
     .batch.read_logits = muse_family_batch_read_logits,
     .batch.committed = muse_family_batch_committed,
+    .batch.spec_wide = muse_family_batch_spec_wide,
 #endif
     .batch.log_family = "muse",
 };

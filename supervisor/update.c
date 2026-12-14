@@ -91,11 +91,19 @@ static pthread_mutex_t g_update_hold_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static time_t g_update_hold_until;
 
+static void split_handoff_clear(void);
+static bool split_handoff_is_live(bool probe, char *live_id, size_t id_cap, char *live_name, size_t name_cap);
+static void split_pending_clear(const char *dest);
+
 char g_app_version[64];
 
 static char g_app_path[MAX_PATH_LEN];
 
 static char g_release_repo[256];
+
+static char g_release_info_base[512];
+
+static char g_release_fallback[512];
 
 char g_app_token[65];
 
@@ -171,7 +179,7 @@ void adopt_running_download(void);
 static int download_chain(const char *id, char chain[3][128]);
 static bool download_step_refused(const char *step, char *said, size_t said_cap);
 static int download_refusal(const char *id, char *why, size_t why_cap);
-static int start_download_locked(const char *id, bool override, char *why, size_t why_cap);
+static int start_download_locked(const char *id, const char *req_body, bool override, char *why, size_t why_cap);
 int start_download(const char *id, bool override, char *why, size_t why_cap);
 void cancel_download(void);
 void stop_transfer(void);
@@ -210,6 +218,7 @@ void serve_app_bundle(int cfd);
 static void release_unstage(void);
 static bool release_word_ok(const char *s, size_t max);
 static bool release_repo_ok(const char *repo);
+static bool release_base_ok(const char *url);
 static int release_run(char *const argv[], double seconds);
 static int release_fetch(const char *url, const char *dest, const char *max_size, int seconds);
 static void release_remove(const char *path);
@@ -314,6 +323,16 @@ void read_app_version(void) {
     if (repo && CFGetTypeID(repo) == CFStringGetTypeID())
         CFStringGetCString((CFStringRef)repo, g_release_repo, sizeof(g_release_repo),
                            kCFStringEncodingUTF8);
+    CFTypeRef base = CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("JuceeReleaseBase"));
+    if (base && CFGetTypeID(base) == CFStringGetTypeID()) {
+        if (CFStringGetCString((CFStringRef)base, g_release_info_base, sizeof(g_release_info_base),
+                               kCFStringEncodingUTF8)) {
+            size_t n = strlen(g_release_info_base);
+            while (n > 0 && g_release_info_base[n - 1] == '/') g_release_info_base[--n] = '\0';
+        } else {
+            g_release_info_base[0] = '\0';
+        }
+    }
     CFRelease(bundle);
 }
 
@@ -574,13 +593,21 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
             const catalog_item *side = catalog_find(items, count, beside_id[p]);
             if (side) snprintf(beside[p], 512, "%s", side->model);
         }
-        bool complete = false;
+        bool found = it != NULL;
+        bool runnable = it && it->runnable;
+        char item_id[128] = "", model_name[512] = "", extras[8192] = "";
         if (it) {
+            snprintf(item_id, sizeof(item_id), "%s", it->id);
+            snprintf(model_name, sizeof(model_name), "%s", it->model);
+            snprintf(extras, sizeof(extras), "%s", it->extras);
+        }
+        catalog_unlock();
+        bool complete = false;
+        if (found) {
             char path[MAX_PATH_LEN];
-            path_join(path, sizeof(path), g_cfg.models_dir, it->model);
+            path_join(path, sizeof(path), g_cfg.models_dir, model_name);
             struct stat st;
             complete = stat(path, &st) == 0;
-            char extras[8192]; snprintf(extras, sizeof(extras), "%s", it->extras);
             char *save = NULL;
             for (char *f = strtok_r(extras, " ", &save); f; f = strtok_r(NULL, " ", &save)) {
                 char extra[MAX_PATH_LEN]; path_join(extra, sizeof(extra), g_cfg.models_dir, f);
@@ -592,41 +619,87 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
                 path_join(extra, sizeof(extra), g_cfg.models_dir, beside[p]);
                 if (stat(extra, &st) != 0) complete = false;
             }
-            if (complete && it->runnable) {
+            if (complete && runnable) {
                 gguf_header g; gguf_read(path, &g);
                 int context = meta && meta->context ? meta->context : default_context_for_gguf(&g);
                 if (context <= 0) context = SUP_DEFAULT_CONTEXT;
                 char ctx[32]; snprintf(ctx, sizeof(ctx), "%d", context);
+                if (vision[0] && !header_admits_vision(path)) vision[0] = '\0';
+                const bool support_dflash = meta && support[0] && engine_names_dflash_file(support);
+                const bool meta_dspark = meta && meta->dspark;
+                const bool meta_mtp = meta && meta->mtp;
+                pthread_mutex_lock(&g_sync_mu);
                 registry reg; registry_load(&reg, g_cfg.registry);
-                bool exists = registry_get(&reg, it->id) != NULL;
-                registry_free(&reg);
-                if (exists) registered = true;
-                else {
+                const reg_entry *was = registry_get(&reg, item_id);
+                if (!was) {
                     char rev[96];
                     rev_now(rev, sizeof(rev));
                     reg_pair stamp = {"rev", rev, NULL};
                     reg_pair args = {"extra_args", (char *)(meta ? meta->args : ""), &stamp};
                     reg_pair support_model = {"mtp_model", support, &args};
-                    const bool support_dflash = meta && support[0] && engine_names_dflash_file(support);
                     reg_pair dflash = {"dflash",
                         support_dflash ? (char *)"true" : (char *)"", &support_model};
                     reg_pair dspark = {"dspark",
-                        meta && meta->dspark && support[0] ? (char *)"true" : (char *)"",
+                        meta_dspark && support[0] ? (char *)"true" : (char *)"",
                         &dflash};
                     reg_pair mtp = {"mtp",
-                        meta && meta->mtp ? (char *)"true" : (char *)"", &dspark};
-                    if (vision[0] && !header_admits_vision(path)) vision[0] = '\0';
+                        meta_mtp ? (char *)"true" : (char *)"", &dspark};
                     reg_pair vis = {"vision", vision, &mtp};
                     reg_pair context_pair = {"ctx", ctx, &vis};
                     reg_pair model = {"model", path, &context_pair};
-                    pthread_mutex_lock(&g_sync_mu);
-                    registered = registry_put(g_cfg.registry, it->id, &model);
-                    if (registered) registry_stamped(it->id);
-                    pthread_mutex_unlock(&g_sync_mu);
+                    registered = registry_put(g_cfg.registry, item_id, &model);
+                    if (registered) registry_stamped(item_id);
+                } else if (strcmp(kv(was, "model"), path) == 0) {
+                    registered = true;
+                } else {
+                    char rev[96];
+                    rev_now(rev, sizeof(rev));
+                    reg_pair head = {NULL, NULL, NULL};
+                    reg_pair *tail = &head;
+                    bool has_model = false, has_rev = false, has_vis = false;
+                    bool has_sup = false, has_df = false, has_ds = false, has_mtp = false;
+                    for (const reg_pair *p = was->pairs; p; p = p->next) {
+                        if (!p->key || !p->key[0]) continue;
+                        reg_pair *np = calloc(1, sizeof(*np));
+                        if (!np) continue;
+                        np->key = (char *)p->key;
+                        if (strcmp(p->key, "model") == 0) { np->value = path; has_model = true; }
+                        else if (strcmp(p->key, "rev") == 0) { np->value = rev; has_rev = true; }
+                        else np->value = p->value;
+                        if (strcmp(p->key, "vision") == 0 && p->value && p->value[0]) has_vis = true;
+                        if (strcmp(p->key, "mtp_model") == 0 && p->value && p->value[0]) has_sup = true;
+                        if (strcmp(p->key, "dflash") == 0 && p->value && p->value[0]) has_df = true;
+                        if (strcmp(p->key, "dspark") == 0 && p->value && p->value[0]) has_ds = true;
+                        if (strcmp(p->key, "mtp") == 0 && p->value && p->value[0]) has_mtp = true;
+                        tail->next = np;
+                        tail = np;
+                    }
+                    const char *ak[7];
+                    const char *av[7];
+                    int na = 0;
+                    if (!has_model) { ak[na] = "model"; av[na++] = path; }
+                    if (!has_rev) { ak[na] = "rev"; av[na++] = rev; }
+                    if (!has_vis && vision[0]) { ak[na] = "vision"; av[na++] = vision; }
+                    if (!has_sup && support[0]) { ak[na] = "mtp_model"; av[na++] = support; }
+                    if (!has_df && support_dflash) { ak[na] = "dflash"; av[na++] = "true"; }
+                    if (!has_ds && meta_dspark && support[0]) { ak[na] = "dspark"; av[na++] = "true"; }
+                    if (!has_mtp && meta_mtp) { ak[na] = "mtp"; av[na++] = "true"; }
+                    for (int k = 0; k < na; k++) {
+                        reg_pair *added = calloc(1, sizeof(*added));
+                        if (!added) continue;
+                        added->key = (char *)ak[k];
+                        added->value = (char *)av[k];
+                        tail->next = added;
+                        tail = added;
+                    }
+                    registered = registry_put(g_cfg.registry, item_id, head.next);
+                    if (registered) registry_stamped(item_id);
+                    for (reg_pair *p = head.next; p;) { reg_pair *nxt = p->next; free(p); p = nxt; }
                 }
+                registry_free(&reg);
+                pthread_mutex_unlock(&g_sync_mu);
             }
         }
-        catalog_unlock();
         if (!complete) code = -2;
     }
     pthread_mutex_lock(&g_dl.mu);
@@ -664,8 +737,43 @@ static bool download_is_large(const char *id) {
     return bytes <= 0 || bytes >= 8LL * 1024 * 1024 * 1024;
 }
 
+static void dl_queue_remove_at_locked(int idx) {
+    for (int q = idx; q + 1 < g_dl.queue_n; q++) {
+        snprintf(g_dl.queue[q], sizeof(g_dl.queue[0]), "%s", g_dl.queue[q + 1]);
+        snprintf(g_dl.queue_body[q], sizeof(g_dl.queue_body[0]), "%s", g_dl.queue_body[q + 1]);
+    }
+    if (g_dl.queue_n > 0) {
+        g_dl.queue_n--;
+        g_dl.queue[g_dl.queue_n][0] = '\0';
+        g_dl.queue_body[g_dl.queue_n][0] = '\0';
+    }
+}
+
+static void dl_record_refused_locked(const char *id, const char *why) {
+    const package_meta *meta = package_for(id);
+    snprintf(g_dl.id, sizeof(g_dl.id), "%s", id);
+    snprintf(g_dl.label, sizeof(g_dl.label), "%s", meta && meta->name && meta->name[0] ? meta->name : id);
+    snprintf(g_dl.state, sizeof(g_dl.state), "failed");
+    snprintf(g_dl.stage, sizeof(g_dl.stage), "refused");
+    snprintf(g_dl.error, sizeof(g_dl.error), "%s", why ? why : "");
+    g_dl.exit_code = DOWNLOAD_CANNOT_FETCH;
+    g_dl.registered = false;
+    g_dl.percent = 0;
+    g_dl.have_percent = false;
+    g_dl.started_at = 0;
+    g_dl.split = false;
+    g_dl.paused = false;
+    g_dl.cancel = false;
+    g_dl.waiting_for[0] = '\0';
+    g_dl.split_summary[0] = '\0';
+    g_dl.split_have = 0;
+    g_dl.split_total = 0;
+    g_dl.generation++;
+}
+
 static void fire_queue(void) {
-    char next[128] = "";
+    if (split_handoff_is_live(true, NULL, 0, NULL, 0)) return;
+    char next[128] = "", next_body[4096] = "";
     pthread_mutex_lock(&g_dl.mu);
     if (!g_dl.active && g_dl.queue_n > 0)
         snprintf(next, sizeof(next), "%s", g_dl.queue[0]);
@@ -679,29 +787,53 @@ static void fire_queue(void) {
     pthread_mutex_lock(&g_dl.mu);
     const bool still = !g_dl.active && g_dl.queue_n > 0 && !strcmp(next, g_dl.queue[0]);
     if (still) {
-        for (int q = 0; q + 1 < g_dl.queue_n; q++)
-            snprintf(g_dl.queue[q], sizeof(g_dl.queue[0]), "%s", g_dl.queue[q + 1]);
-        g_dl.queue_n--;
+        snprintf(next_body, sizeof(next_body), "%s", g_dl.queue_body[0]);
+        dl_queue_remove_at_locked(0);
     }
-    if (still && refused) {
-        const package_meta *meta = package_for(next);
-        snprintf(g_dl.id, sizeof(g_dl.id), "%s", next);
-        snprintf(g_dl.label, sizeof(g_dl.label), "%s", meta && meta->name && meta->name[0] ? meta->name : next);
-        snprintf(g_dl.state, sizeof(g_dl.state), "failed");
-        snprintf(g_dl.stage, sizeof(g_dl.stage), "refused");
-        snprintf(g_dl.error, sizeof(g_dl.error), "%s", why);
-        g_dl.exit_code = DOWNLOAD_CANNOT_FETCH;
-        g_dl.registered = false;
-        g_dl.percent = 0;
-        g_dl.have_percent = false;
-        g_dl.started_at = 0;
-        g_dl.generation++;
-    }
+    if (still && refused) dl_record_refused_locked(next, why);
     pthread_mutex_unlock(&g_dl.mu);
-    const int status = still && !refused ? start_download_locked(next, true, why, sizeof(why)) : 202;
     pthread_mutex_unlock(&g_download_start_mu);
-    if (still && !refused && status != 202)
-        log_line("fetch %s could not start: %s", next, why[0] ? why : "refused");
+    if (still && !refused) {
+        buf body_buf = {0};
+        const char *b = next_body;
+        while (*b == ' ' || *b == '\t' || *b == '\n' || *b == '\r') b++;
+        if (b[0] == '{') {
+            const char *inner = b + 1;
+            while (*inner == ' ' || *inner == '\t' || *inner == '\n' || *inner == '\r') inner++;
+            if (*inner == '}') {
+                buf_puts(&body_buf, "{\"id\":");
+                json_escape(&body_buf, next);
+                buf_puts(&body_buf, ",\"allowDuringInference\":true}");
+            } else {
+                buf_puts(&body_buf, "{\"allowDuringInference\":true,");
+                buf_puts(&body_buf, inner);
+            }
+            b = body_buf.ptr ? body_buf.ptr : "";
+        } else {
+            buf_puts(&body_buf, "{\"id\":");
+            json_escape(&body_buf, next);
+            buf_puts(&body_buf, ",\"allowDuringInference\":true}");
+            b = body_buf.ptr ? body_buf.ptr : "";
+        }
+        const int status = start_download_body(next, b, why, sizeof(why));
+        buf_free(&body_buf);
+        if (status != 202) {
+            pthread_mutex_lock(&g_dl.mu);
+            if (status == 409 && g_dl.active && g_dl.queue_n < (int)(sizeof(g_dl.queue) / sizeof(g_dl.queue[0]))) {
+                for (int q = g_dl.queue_n; q > 0; q--) {
+                    snprintf(g_dl.queue[q], sizeof(g_dl.queue[0]), "%s", g_dl.queue[q - 1]);
+                    snprintf(g_dl.queue_body[q], sizeof(g_dl.queue_body[0]), "%s", g_dl.queue_body[q - 1]);
+                }
+                snprintf(g_dl.queue[0], sizeof(g_dl.queue[0]), "%s", next);
+                snprintf(g_dl.queue_body[0], sizeof(g_dl.queue_body[0]), "%s", next_body);
+                g_dl.queue_n++;
+            } else if (!g_dl.active) {
+                dl_record_refused_locked(next, why[0] ? why : "The download could not start.");
+            }
+            pthread_mutex_unlock(&g_dl.mu);
+            log_line("fetch %s could not start: %s", next, why[0] ? why : "refused");
+        }
+    }
 }
 
 void *download_queue_worker(void *unused) {
@@ -951,7 +1083,7 @@ static int download_refusal(const char *id, char *why, size_t why_cap) {
     return 0;
 }
 
-static int start_download_locked(const char *id, bool override, char *why, size_t why_cap) {
+static int start_download_locked(const char *id, const char *req_body, bool override, char *why, size_t why_cap) {
     if (!g_cfg.downloader[0]) { snprintf(why, why_cap, "This machine has no download program."); return 503; }
     if (!id || !id[0] || strchr(id, '/') != NULL) {
         snprintf(why, why_cap, "A download target is a name, not a path.");
@@ -966,6 +1098,16 @@ static int start_download_locked(const char *id, bool override, char *why, size_
         snprintf(why, why_cap, "%s", invalid == 404 ? "No target by that id." : "That target is not a model.");
         return invalid;
     }
+    char live_id[128] = "", live_name[128] = "";
+    if (split_handoff_is_live(true, live_id, sizeof(live_id), live_name, sizeof(live_name))) {
+        if (strcmp(live_id, id) == 0)
+            snprintf(why, why_cap, "That download is already running on %s.",
+                     live_name[0] ? live_name : "another Mac");
+        else
+            snprintf(why, why_cap, "Another download is already running on %s. Wait for it to finish.",
+                     live_name[0] ? live_name : "another Mac");
+        return 409;
+    }
     bool held = !override && download_model_loaded() && download_is_large(id);
     pthread_mutex_lock(&g_dl.mu);
     bool active = g_dl.active;
@@ -979,9 +1121,7 @@ static int start_download_locked(const char *id, bool override, char *why, size_
     if (override) {
         for (int q = 0; q < g_dl.queue_n; q++) {
             if (strcmp(id, g_dl.queue[q])) continue;
-            for (int j = q; j + 1 < g_dl.queue_n; j++)
-                snprintf(g_dl.queue[j], sizeof(g_dl.queue[0]), "%s", g_dl.queue[j + 1]);
-            g_dl.queue_n--;
+            dl_queue_remove_at_locked(q);
             break;
         }
     }
@@ -999,11 +1139,13 @@ static int start_download_locked(const char *id, bool override, char *why, size_
             snprintf(why, why_cap, "The download queue is full.");
         } else {
             snprintf(g_dl.queue[g_dl.queue_n], sizeof(g_dl.queue[0]), "%s", id);
+            snprintf(g_dl.queue_body[g_dl.queue_n], sizeof(g_dl.queue_body[0]), "%s", req_body ? req_body : "");
             g_dl.queue_n++;
             snprintf(why, why_cap, "%s", active ? "Queued behind the running download." : "Waiting for the model to unload.");
             taken = true;
         }
         pthread_mutex_unlock(&g_dl.mu);
+        if (taken) split_handoff_clear();
         return taken ? 202 : 409;
     }
     pthread_mutex_unlock(&g_dl.mu);
@@ -1062,6 +1204,7 @@ static int start_download_locked(const char *id, bool override, char *why, size_
         _exit(0);
     }
     close(fds[1]); job->pid = pid;
+    split_handoff_clear();
     pthread_mutex_lock(&g_dl.mu);
     snprintf(g_dl.id, sizeof(g_dl.id), "%s", id);
     snprintf(g_dl.label, sizeof(g_dl.label), "%s", job->meta ? job->meta->name : id);
@@ -1071,6 +1214,9 @@ static int start_download_locked(const char *id, bool override, char *why, size_
     g_dl.started_at = now_sec(); g_dl.pid = pid;
     g_dl.generation++;
     g_dl.rate = 0; g_dl.sample_at = 0; g_dl.sample_bytes = 0; g_dl.have_seen = 0;
+    g_dl.split = false; g_dl.paused = false; g_dl.cancel = false;
+    g_dl.waiting_for[0] = '\0'; g_dl.split_summary[0] = '\0';
+    g_dl.split_have = 0; g_dl.split_total = 0;
     snprintf(g_dl.stage, sizeof(g_dl.stage), "starting");
     pthread_mutex_unlock(&g_dl.mu);
     int *out = malloc(sizeof(*out));
@@ -1097,16 +1243,24 @@ int start_download(const char *id, bool override, char *why, size_t why_cap) {
     const bool occupancy __attribute__((cleanup(engine_activity_end))) = engine_activity_begin();
     if (!occupancy) { snprintf(why, why_cap, "A private engine has reserved this machine."); return 409; }
     pthread_mutex_lock(&g_download_start_mu);
-    int result = start_download_locked(id, override, why, why_cap);
+    int result = start_download_locked(id, NULL, override, why, why_cap);
     pthread_mutex_unlock(&g_download_start_mu);
     return result;
 }
 
 void cancel_download(void) {
     pthread_mutex_lock(&g_dl.mu);
+    const bool active = g_dl.active;
+    const bool is_split = active && g_dl.split;
     pid_t pid = g_dl.pid;
-    if (g_dl.active) snprintf(g_dl.state, sizeof(g_dl.state), "cancelling");
+    if (active) snprintf(g_dl.state, sizeof(g_dl.state), "cancelling");
+    if (is_split) g_dl.cancel = true;
     pthread_mutex_unlock(&g_dl.mu);
+    if (!active) {
+        (void)split_handoff_cancel();
+        return;
+    }
+    if (is_split) { log_line("split fetch cancelled"); return; }
     if (pid > 0) { kill(-pid, SIGTERM); kill(pid, SIGTERM); log_line("fetch cancelled"); }
 }
 
@@ -1287,6 +1441,7 @@ void *pull_worker(void *arg) {
         if (rc == 0) unlink(mp);
         snprintf(mp, sizeof(mp), "%s.sent", dest);
         if (rc == 0) unlink(mp);
+        if (rc == 0) split_pending_clear(dest);
     }
     bool registered = false;
     char binding_error[512] = "";
@@ -1826,13 +1981,14 @@ int start_pull(const char *host, int port, const char *file, const char *id,
     return start_pull_bound(host, port, file, id, settings, slice, NULL, NULL, why, why_cap);
 }
 
-static int slice_delete_path(const char *path, const char *model, const char *layers, char *why, size_t why_cap) {
+static int slice_delete_path(const char *path, const char *model, const char *layers,
+                             const char *identity, char *why, size_t why_cap) {
     slice_manifest *m = calloc(1, sizeof(*m));
     if (!m) { snprintf(why, why_cap, "This machine could not read the list of parts: out of memory."); return 500; }
     char sent[MAX_PATH_LEN];
     snprintf(sent, sizeof(sent), "%s.sent", path);
     struct stat sent_st;
-    if (!slice_present(path) && stat(sent, &sent_st) == 0 && (!layers || !layers[0])) {
+    if (!slice_present(path) && stat(sent, &sent_st) == 0 && (!layers || !layers[0]) && (!identity || !identity[0])) {
         free(m);
         if (slice_in_use(path)) {
             snprintf(why, why_cap, "A model is running on this copy of %s.", model);
@@ -1848,6 +2004,16 @@ static int slice_delete_path(const char *path, const char *model, const char *la
         snprintf(why, why_cap, "This machine holds no part of %s.", model);
         return 404;
     }
+    if (identity && identity[0] && strcmp(m->identity, identity) != 0) {
+        free(m);
+        snprintf(why, why_cap, "The copy on this machine does not match that download.");
+        return 412;
+    }
+    if (split_slice_incomplete(path) && (!identity || !identity[0])) {
+        free(m);
+        snprintf(why, why_cap, "This model has an unfinished download. Remove it from unfinished downloads instead.");
+        return 409;
+    }
     if (slice_in_use(path)) {
         free(m);
         snprintf(why, why_cap, "A model is running on this part of %s.", model);
@@ -1856,6 +2022,7 @@ static int slice_delete_path(const char *path, const char *model, const char *la
     if (!layers || !layers[0]) {
         free(m);
         slice_remove_whole(path);
+        split_pending_clear(path);
         log_line("slices: the slice of %s was removed", model);
         return 200;
     }
@@ -1890,7 +2057,7 @@ static int slice_delete_path(const char *path, const char *model, const char *la
     bool only_header = true;
     for (int i = 0; i < m->count; i++)
         if (strcmp(m->r[i].label, "header") != 0) only_header = false;
-    if (only_header) slice_remove_whole(path);
+    if (only_header) { slice_remove_whole(path); split_pending_clear(path); }
     else slice_save(path, m);
     free(m);
     log_line("slices: layers %s of %s given back (%.2f GiB)", layers, model,
@@ -1898,7 +2065,7 @@ static int slice_delete_path(const char *path, const char *model, const char *la
     return 200;
 }
 
-int slices_delete(const char *model, const char *layers, char *why, size_t why_cap) {
+int slices_delete_identity(const char *model, const char *layers, const char *identity, char *why, size_t why_cap) {
     const char *dot = model ? strrchr(model, '.') : NULL;
     if (!model || !model[0] || strchr(model, '/') || strchr(model, '%') || strstr(model, "..") ||
         !dot || strcasecmp(dot, ".gguf") != 0) {
@@ -1915,9 +2082,13 @@ int slices_delete(const char *model, const char *layers, char *why, size_t why_c
     if (model_transfer_pending(path))
         snprintf(why, why_cap, "A download is preparing this model.");
     else
-        status = slice_delete_path(path, model, layers, why, why_cap);
+        status = slice_delete_path(path, model, layers, identity, why, why_cap);
     model_mutation_unlock();
     return status;
+}
+
+int slices_delete(const char *model, const char *layers, char *why, size_t why_cap) {
+    return slices_delete_identity(model, layers, NULL, why, why_cap);
 }
 
 void app_archive_path(char *path, size_t cap) {
@@ -2016,6 +2187,22 @@ static bool release_repo_ok(const char *repo) {
     return release_word_ok(owner, 100) && release_word_ok(slash + 1, 100);
 }
 
+static bool release_base_ok(const char *url) {
+    if (strncmp(url, "https://", 8) != 0 || !url[8]) return false;
+    const size_t len = strlen(url);
+    if (len >= 500) return false;
+    for (size_t i = 0; i < len; i++) {
+        const unsigned char c = (unsigned char)url[i];
+        if (c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == ',') return false;
+    }
+    return true;
+}
+
+static void trim_trailing_slashes(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && s[n - 1] == '/') s[--n] = '\0';
+}
+
 static int release_run(char *const argv[], double seconds) {
     buf out = {0};
     const int rc = wizard_run(argv, NULL, NULL, &out, seconds);
@@ -2029,10 +2216,14 @@ static int release_run(char *const argv[], double seconds) {
 static int release_fetch(const char *url, const char *dest, const char *max_size, int seconds) {
     char limit[16];
     snprintf(limit, sizeof(limit), "%d", seconds);
-    char *argv[16];
+    char ua[96];
+    snprintf(ua, sizeof(ua), "Jucee/%s", g_app_version[0] ? g_app_version : "dev");
+    char *argv[20];
     int n = 0;
     argv[n++] = "/usr/bin/curl";
     argv[n++] = "-fsSL";
+    argv[n++] = "-A";
+    argv[n++] = ua;
     argv[n++] = "--max-time";
     argv[n++] = limit;
     argv[n++] = "--max-filesize";
@@ -2186,13 +2377,46 @@ static void release_forget(const char *zip) {
     unlink(zip);
 }
 
+static bool release_fetch_manifest(const char *base, const char *manifest,
+                                   char *tag, size_t tag_cap, char *sha, size_t sha_cap,
+                                   long long *bytes_out, long long *epoch_out,
+                                   char *code, size_t code_cap, char *why, size_t why_cap) {
+    char url[1200], text[65536], bytes_text[32] = "", epoch_text[32] = "";
+    tag[0] = '\0';
+    sha[0] = '\0';
+    code[0] = '\0';
+    why[0] = '\0';
+    *bytes_out = 0;
+    *epoch_out = 0;
+    snprintf(url, sizeof(url), "%s/latest/download/%s", base, RELEASE_MANIFEST);
+    unlink(manifest);
+    if (release_fetch(url, manifest, "65536", 30) != 0 || !release_read_small(manifest, text, sizeof(text))) {
+        snprintf(code, code_cap, "manifest_unreadable");
+        snprintf(why, why_cap, "The newest build's details could not be read from the update server.");
+        return false;
+    }
+    json_field(text, "tag", tag, tag_cap);
+    json_field(text, "sha256", sha, sha_cap);
+    json_field(text, "bytes", bytes_text, sizeof(bytes_text));
+    json_field(text, "epoch", epoch_text, sizeof(epoch_text));
+    *bytes_out = atoll(bytes_text);
+    *epoch_out = atoll(epoch_text);
+    if (!release_word_ok(tag, 60) || strlen(sha) != 64 || *bytes_out <= 0 || *epoch_out <= 0) {
+        snprintf(code, code_cap, "manifest_incomplete");
+        snprintf(why, why_cap, "The newest build's details are incomplete.");
+        return false;
+    }
+    return true;
+}
+
 static void release_check(void) {
-    char base[512], requirement[512];
+    char base[512], fallback[512], requirement[512];
     bool gatekeeper;
     pthread_mutex_lock(&g_release.mu);
     const bool busy = g_release.checking || strcmp(g_release.state, "staged") == 0 || !g_release.base[0];
     if (!busy) g_release.checking = true;
     snprintf(base, sizeof(base), "%s", g_release.base);
+    snprintf(fallback, sizeof(fallback), "%s", g_release_fallback);
     snprintf(requirement, sizeof(requirement), "%s", g_release.requirement);
     gatekeeper = g_release.gatekeeper;
     pthread_mutex_unlock(&g_release.mu);
@@ -2212,24 +2436,16 @@ static void release_check(void) {
 
     char why[400] = "";
     char code[32] = "";
-    char text[65536], tag[64] = "", sha[80] = "", bytes_text[32] = "", epoch_text[32] = "";
+    char tag[64] = "", sha[80] = "";
     long long bytes = 0, epoch = 0;
-    snprintf(url, sizeof(url), "%s/latest/download/%s", base, RELEASE_MANIFEST);
-    unlink(manifest);
-    if (release_fetch(url, manifest, "65536", 30) != 0 || !release_read_small(manifest, text, sizeof(text))) {
-        snprintf(code, sizeof(code), "manifest_unreadable");
-        snprintf(why, sizeof(why), "The newest build's details could not be read from the update server.");
-    } else {
-        json_field(text, "tag", tag, sizeof(tag));
-        json_field(text, "sha256", sha, sizeof(sha));
-        json_field(text, "bytes", bytes_text, sizeof(bytes_text));
-        json_field(text, "epoch", epoch_text, sizeof(epoch_text));
-        bytes = atoll(bytes_text);
-        epoch = atoll(epoch_text);
-        if (!release_word_ok(tag, 60) || strlen(sha) != 64 || bytes <= 0 || epoch <= 0) {
-            snprintf(code, sizeof(code), "manifest_incomplete");
-            snprintf(why, sizeof(why), "The newest build's details are incomplete.");
-        }
+    const char *active_base = base;
+    if (!release_fetch_manifest(base, manifest, tag, sizeof(tag), sha, sizeof(sha),
+                                &bytes, &epoch, code, sizeof(code), why, sizeof(why))
+        && fallback[0]) {
+        log_line("app release: %s failed (%s); falling back to %s", base, code, fallback);
+        active_base = fallback;
+        release_fetch_manifest(fallback, manifest, tag, sizeof(tag), sha, sizeof(sha),
+                               &bytes, &epoch, code, sizeof(code), why, sizeof(why));
     }
     if (!why[0] && epoch <= (long long)SUP_BUILD_EPOCH) {
         release_forget(zip);
@@ -2252,11 +2468,19 @@ static void release_check(void) {
             return;
         }
         release_forget(zip);
-        snprintf(url, sizeof(url), "%s/download/%s/%s", base, tag, RELEASE_ZIP);
+        snprintf(url, sizeof(url), "%s/download/%s/%s", active_base, tag, RELEASE_ZIP);
         log_line("app release: %s is newer than this build; fetching %s", tag, url);
         char got[80] = "";
         unlink(part);
-        if (release_fetch(url, part, RELEASE_ZIP_MAX, 3600) != 0) {
+        int dl_rc = release_fetch(url, part, RELEASE_ZIP_MAX, 3600);
+        if (dl_rc != 0 && active_base == base && fallback[0]) {
+            log_line("app release: %s download failed; falling back to %s", base, fallback);
+            unlink(part);
+            active_base = fallback;
+            snprintf(url, sizeof(url), "%s/download/%s/%s", active_base, tag, RELEASE_ZIP);
+            dl_rc = release_fetch(url, part, RELEASE_ZIP_MAX, 3600);
+        }
+        if (dl_rc != 0) {
             snprintf(code, sizeof(code), "download_failed");
             snprintf(why, sizeof(why), "The newest build could not be downloaded.");
         } else if (!file_sha256(part, got, sizeof(got)) || strcmp(got, sha) != 0
@@ -2317,12 +2541,28 @@ static void *release_check_once(void *arg) {
 
 void *release_loop(void *arg) {
     (void)arg;
-    char base[512] = "", requirement[512] = "", off[200] = "";
+    char base[512] = "", fallback[512] = "", requirement[512] = "", off[200] = "";
     bool gatekeeper = false;
-    if (g_cfg.release_base[0])
-        snprintf(base, sizeof(base), "%s", g_cfg.release_base);
-    else if (g_release_repo[0] && release_repo_ok(g_release_repo))
+    if (g_cfg.release_base[0]) {
+        const char *comma = strchr(g_cfg.release_base, ',');
+        if (comma) {
+            const size_t n = (size_t)(comma - g_cfg.release_base);
+            snprintf(base, sizeof(base), "%.*s", (int)n, g_cfg.release_base);
+            snprintf(fallback, sizeof(fallback), "%s", comma + 1);
+            trim_trailing_slashes(fallback);
+        } else {
+            snprintf(base, sizeof(base), "%s", g_cfg.release_base);
+        }
+        trim_trailing_slashes(base);
+    } else if (g_release_info_base[0] && release_base_ok(g_release_info_base)) {
+        snprintf(base, sizeof(base), "%s", g_release_info_base);
+        trim_trailing_slashes(base);
+        if (g_release_repo[0] && release_repo_ok(g_release_repo))
+            snprintf(fallback, sizeof(fallback), "https://github.com/%s/releases", g_release_repo);
+    } else if (g_release_repo[0] && release_repo_ok(g_release_repo)) {
         snprintf(base, sizeof(base), "https://github.com/%s/releases", g_release_repo);
+    }
+    if (strcmp(base, fallback) == 0) fallback[0] = '\0';
     if (g_cfg.release_requirement[0]) {
         snprintf(requirement, sizeof(requirement), "%s", g_cfg.release_requirement);
     } else {
@@ -2340,6 +2580,7 @@ void *release_loop(void *arg) {
     snprintf(g_release.off, sizeof(g_release.off), "%s", off);
     if (!off[0]) {
         snprintf(g_release.base, sizeof(g_release.base), "%s", base);
+        snprintf(g_release_fallback, sizeof(g_release_fallback), "%s", fallback);
         snprintf(g_release.requirement, sizeof(g_release.requirement), "%s", requirement);
         g_release.gatekeeper = gatekeeper;
     }
@@ -2348,7 +2589,8 @@ void *release_loop(void *arg) {
         log_line("app release: not checked: %s", off);
         return NULL;
     }
-    log_line("app release: checking %s", base);
+    if (fallback[0]) log_line("app release: checking %s (fallback %s)", base, fallback);
+    else log_line("app release: checking %s", base);
     sleep(RELEASE_FIRST_CHECK);
     for (;;) {
         release_check();
@@ -2447,4 +2689,4489 @@ static void app_update_rejected_load(void) {
     snprintf(g_auto_rejected, sizeof(g_auto_rejected), "%s", build);
     if (zip[0]) unlink(zip);
     buf_free(&text);
+}
+
+#define SPLIT_ART_MAX 32
+#define SPLIT_PEERS_MAX 16
+
+typedef struct {
+    char remote[256];
+    unsigned long long bytes;
+    char sha256[65];
+    char (*blocks)[65];
+    int n_blocks;
+} split_artifact;
+
+typedef struct {
+    char id[128];
+    char repo[256];
+    char revision[64];
+    char output[256];
+    unsigned long long block_bytes;
+    unsigned long long joined_bytes;
+    split_artifact arts[SPLIT_ART_MAX];
+    int n_arts;
+} split_target;
+
+typedef struct {
+    unsigned long long data_start;
+    unsigned long long payload_bytes;
+    unsigned long long base;
+    unsigned long long dst_off;
+    unsigned long long aligned_end;
+    char header_sha256[65];
+} split_shard_layout;
+
+typedef struct {
+    unsigned char *header;
+    size_t header_len;
+    unsigned long long joined_bytes;
+    unsigned long long alignment;
+    char identity[SLICE_IDENTITY_SIZE];
+    split_shard_layout shards[SPLIT_ART_MAX];
+    int n_shards;
+} split_layout;
+
+static sup_g_handoff g_handoff = { PTHREAD_MUTEX_INITIALIZER, false, "", "", "", "", "", 0, "", false };
+static int g_handoff_fails = 0;
+static bool g_handoff_terminal = false;
+static unsigned long g_handoff_gen = 0;
+static buf g_handoff_last = {0};
+
+static void split_handoff_clear_locked(void) {
+    g_handoff.active = false;
+    g_handoff.id[0] = '\0';
+    g_handoff.label[0] = '\0';
+    g_handoff.node_id[0] = '\0';
+    g_handoff.name[0] = '\0';
+    g_handoff.host[0] = '\0';
+    g_handoff.port = 0;
+    g_handoff.reason[0] = '\0';
+    g_handoff.split = false;
+    g_handoff_fails = 0;
+    g_handoff_terminal = false;
+    g_handoff_gen++;
+    buf_clear(&g_handoff_last);
+}
+
+static void split_handoff_clear(void) {
+    pthread_mutex_lock(&g_handoff.mu);
+    split_handoff_clear_locked();
+    pthread_mutex_unlock(&g_handoff.mu);
+}
+
+static void split_handoff_set(const char *id, const char *label, const char *node_id, const char *name,
+                              const char *host, int port, const char *reason, bool split) {
+    pthread_mutex_lock(&g_handoff.mu);
+    split_handoff_clear_locked();
+    g_handoff.active = true;
+    snprintf(g_handoff.id, sizeof(g_handoff.id), "%s", id ? id : "");
+    snprintf(g_handoff.label, sizeof(g_handoff.label), "%s", label ? label : "");
+    snprintf(g_handoff.node_id, sizeof(g_handoff.node_id), "%s", node_id ? node_id : "");
+    snprintf(g_handoff.name, sizeof(g_handoff.name), "%s", name ? name : "");
+    snprintf(g_handoff.host, sizeof(g_handoff.host), "%s", host ? host : "");
+    g_handoff.port = port;
+    snprintf(g_handoff.reason, sizeof(g_handoff.reason), "%s", reason ? reason : "");
+    g_handoff.split = split;
+    pthread_mutex_unlock(&g_handoff.mu);
+}
+
+static void split_handoff_synth_running(buf *b, const sup_g_handoff *h) {
+    buf_puts(b, "{\"state\":\"running\",\"active\":true,\"id\":");
+    json_escape(b, h->id);
+    buf_puts(b, ",\"label\":");
+    json_escape(b, h->label[0] ? h->label : h->id);
+    buf_puts(b, ",\"stage\":\"reconnecting\",\"error\":null,\"percent\":null,"
+                "\"exitCode\":null,\"registered\":false,\"seconds\":0,\"paused\":false,"
+                "\"bytesPerSecond\":null,\"have\":0,\"total\":0,\"interrupted\":false,\"queue\":[]");
+    if (h->split) buf_puts(b, ",\"split\":true");
+    buf_puts(b, ",\"delegatedTo\":");
+    json_escape(b, h->node_id);
+    buf_puts(b, ",\"delegatedName\":");
+    json_escape(b, h->name);
+    buf_puts(b, ",\"delegatedReason\":");
+    json_escape(b, h->reason);
+    buf_putc_write(b, '}');
+}
+
+bool split_handoff_payload(buf *b) {
+    sup_g_handoff h;
+    unsigned long gen = 0;
+    pthread_mutex_lock(&g_handoff.mu);
+    if (!g_handoff.active) {
+        pthread_mutex_unlock(&g_handoff.mu);
+        return false;
+    }
+    if (g_handoff_terminal && g_handoff_last.len > 0) {
+        buf_append(b, g_handoff_last.ptr, g_handoff_last.len);
+        pthread_mutex_unlock(&g_handoff.mu);
+        return true;
+    }
+    h = g_handoff;
+    gen = g_handoff_gen;
+    pthread_mutex_unlock(&g_handoff.mu);
+    if (!h.host[0] || h.port <= 0) return false;
+    buf pr = {0};
+    const int st = peer_get_whole(h.host, h.port, "/models/download", &pr, 65536);
+    jv *doc = (st == 200 && pr.ptr) ? jv_parse(pr.ptr) : NULL;
+    if (!doc) {
+        buf_free(&pr);
+        pthread_mutex_lock(&g_handoff.mu);
+        if (!g_handoff.active || g_handoff_gen != gen) {
+            pthread_mutex_unlock(&g_handoff.mu);
+            return false;
+        }
+        g_handoff_fails++;
+        if (g_handoff_fails >= 3) {
+            split_handoff_clear_locked();
+            pthread_mutex_unlock(&g_handoff.mu);
+            return false;
+        }
+        if (g_handoff_last.len > 0) buf_append(b, g_handoff_last.ptr, g_handoff_last.len);
+        else split_handoff_synth_running(b, &h);
+        pthread_mutex_unlock(&g_handoff.mu);
+        return true;
+    }
+    const char *pstate = jv_s(jv_get(doc, "state"));
+    const bool pactive = jv_is_true(jv_get(doc, "active"));
+    const bool still_live = pactive || strcmp(pstate, "queued") == 0 || strcmp(pstate, "running") == 0;
+    if (!still_live && strcmp(pstate, "idle") == 0) {
+        pthread_mutex_lock(&g_handoff.mu);
+        if (g_handoff.active && g_handoff_gen == gen) split_handoff_clear_locked();
+        pthread_mutex_unlock(&g_handoff.mu);
+        jv_free(doc);
+        buf_free(&pr);
+        return false;
+    }
+    size_t trim = pr.len;
+    while (trim > 0 && isspace((unsigned char)pr.ptr[trim - 1])) trim--;
+    if (trim > 1 && pr.ptr[trim - 1] == '}') {
+        buf aug = {0};
+        buf_append(&aug, pr.ptr, trim - 1);
+        buf_puts(&aug, ",\"delegatedTo\":");
+        json_escape(&aug, h.node_id);
+        buf_puts(&aug, ",\"delegatedName\":");
+        json_escape(&aug, h.name);
+        buf_puts(&aug, ",\"delegatedReason\":");
+        json_escape(&aug, h.reason);
+        buf_putc_write(&aug, '}');
+        pthread_mutex_lock(&g_handoff.mu);
+        if (g_handoff.active && g_handoff_gen == gen) {
+            g_handoff_fails = 0;
+            buf_clear(&g_handoff_last);
+            buf_append(&g_handoff_last, aug.ptr, aug.len);
+            if (!still_live) g_handoff_terminal = true;
+        }
+        pthread_mutex_unlock(&g_handoff.mu);
+        buf_append(b, aug.ptr, aug.len);
+        buf_free(&aug);
+        jv_free(doc);
+        buf_free(&pr);
+        return true;
+    }
+    jv_free(doc);
+    buf_free(&pr);
+    return false;
+}
+
+static bool split_handoff_is_live(bool probe, char *live_id, size_t id_cap, char *live_name, size_t name_cap) {
+    if (live_id && id_cap) live_id[0] = '\0';
+    if (live_name && name_cap) live_name[0] = '\0';
+    pthread_mutex_lock(&g_handoff.mu);
+    bool active = g_handoff.active && !g_handoff_terminal;
+    pthread_mutex_unlock(&g_handoff.mu);
+    if (!active) return false;
+    if (probe) {
+        buf scratch = {0};
+        (void)split_handoff_payload(&scratch);
+        buf_free(&scratch);
+    }
+    pthread_mutex_lock(&g_handoff.mu);
+    active = g_handoff.active && !g_handoff_terminal;
+    if (active) {
+        if (live_id && id_cap) snprintf(live_id, id_cap, "%s", g_handoff.id);
+        if (live_name && name_cap) snprintf(live_name, name_cap, "%s", g_handoff.name);
+    }
+    pthread_mutex_unlock(&g_handoff.mu);
+    return active;
+}
+
+static bool split_handoff_clear_if_not_live(char *live_id, size_t id_cap, char *live_name, size_t name_cap) {
+    if (live_id && id_cap) live_id[0] = '\0';
+    if (live_name && name_cap) live_name[0] = '\0';
+    pthread_mutex_lock(&g_handoff.mu);
+    if (g_handoff.active && !g_handoff_terminal) {
+        if (live_id && id_cap) snprintf(live_id, id_cap, "%s", g_handoff.id);
+        if (live_name && name_cap) snprintf(live_name, name_cap, "%s", g_handoff.name);
+        pthread_mutex_unlock(&g_handoff.mu);
+        return false;
+    }
+    split_handoff_clear_locked();
+    pthread_mutex_unlock(&g_handoff.mu);
+    return true;
+}
+
+int split_handoff_pause(bool pause, char *why, size_t why_cap) {
+    sup_g_handoff h;
+    bool terminal = false;
+    pthread_mutex_lock(&g_handoff.mu);
+    h = g_handoff;
+    terminal = g_handoff_terminal;
+    pthread_mutex_unlock(&g_handoff.mu);
+    if (!h.active || terminal || !h.host[0] || h.port <= 0) {
+        snprintf(why, why_cap, "No download is running.");
+        return 409;
+    }
+    buf reply = {0};
+    const int st = peer_post(h.host, h.port, "/models/download/pause",
+                             pause ? "{\"paused\":true}" : "{\"paused\":false}", &reply);
+    buf_free(&reply);
+    if (st == 200) return 200;
+    if (st == 409) split_handoff_clear();
+    snprintf(why, why_cap, "Could not pause the download on %s.", h.name[0] ? h.name : "that Mac");
+    return st > 0 ? st : 502;
+}
+
+bool split_handoff_cancel(void) {
+    sup_g_handoff h;
+    bool terminal = false;
+    pthread_mutex_lock(&g_handoff.mu);
+    h = g_handoff;
+    terminal = g_handoff_terminal;
+    if (h.active && terminal) {
+        split_handoff_clear_locked();
+        pthread_mutex_unlock(&g_handoff.mu);
+        return true;
+    }
+    pthread_mutex_unlock(&g_handoff.mu);
+    if (!h.active || !h.host[0] || h.port <= 0) return false;
+    buf reply = {0};
+    (void)peer_send("DELETE", h.host, h.port, "/models/download", "", &reply);
+    buf_free(&reply);
+    split_handoff_clear();
+    return true;
+}
+
+typedef struct {
+    char node_id[64];
+    char name[128];
+    char host[256];
+    int port;
+    bool self;
+    unsigned long long disk_free;
+    unsigned long long mem_total;
+    unsigned long long mem_ceiling;
+    char layers[64];
+    slice_range *ranges;
+    int n_ranges;
+    slice_range *missing;
+    int n_missing;
+} split_node;
+
+typedef struct {
+    split_target target;
+    split_node nodes[SPLIT_PEERS_MAX];
+    int n_nodes;
+    int self_idx;
+    char mode[16];
+    char tp_shares[128];
+} split_job;
+
+static void split_target_free(split_target *t) {
+    if (!t) return;
+    for (int i = 0; i < t->n_arts; i++) {
+        free(t->arts[i].blocks);
+        t->arts[i].blocks = NULL;
+        t->arts[i].n_blocks = 0;
+    }
+    t->n_arts = 0;
+}
+
+static void split_layout_free(split_layout *l) {
+    if (!l) return;
+    free(l->header);
+    l->header = NULL;
+    l->header_len = 0;
+}
+
+static void split_job_free(split_job *j) {
+    if (!j) return;
+    split_target_free(&j->target);
+    for (int i = 0; i < j->n_nodes; i++) {
+        free(j->nodes[i].ranges);
+        free(j->nodes[i].missing);
+    }
+    free(j);
+}
+
+static bool split_hex_ok(const char *s, size_t want) {
+    if (!s || strlen(s) != want) return false;
+    for (size_t i = 0; i < want; i++) {
+        const char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+static void split_sha256_bytes(const void *data, size_t len, char out[65]) {
+    unsigned char d[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const unsigned char *p = (const unsigned char *)data;
+    size_t left = len;
+    while (left > 0) {
+        const CC_LONG step = left > (1u << 30) ? (1u << 30) : (CC_LONG)left;
+        CC_SHA256_Update(&ctx, p, step);
+        p += step;
+        left -= step;
+    }
+    CC_SHA256_Final(d, &ctx);
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(out + 2 * i, 3, "%02x", d[i]);
+    out[64] = '\0';
+}
+
+static bool split_align_up_checked(unsigned long long x, unsigned long long a, unsigned long long *out) {
+    if (a == 0) return false;
+    if (a == 1) { *out = x; return true; }
+    if (x > ULLONG_MAX - (a - 1)) return false;
+    *out = ((x + a - 1) / a) * a;
+    return true;
+}
+
+static unsigned long long split_disk_free_here(bool *synthetic) {
+    if (synthetic) *synthetic = false;
+    const char *env = getenv("JUCEE_TEST_DISK_FREE");
+    if (env && env[0]) {
+        char *end = NULL;
+        const unsigned long long v = strtoull(env, &end, 10);
+        if (end && *end == '\0') {
+            if (synthetic) *synthetic = true;
+            return v;
+        }
+    }
+    struct statfs fs;
+    if (statfs(g_cfg.models_dir, &fs) != 0) return 0;
+    return (unsigned long long)fs.f_bavail * (unsigned long long)fs.f_bsize;
+}
+
+static unsigned long long split_disk_floor_here(bool synthetic) {
+    if (synthetic) return 0;
+    struct statfs fs;
+    if (statfs(g_cfg.models_dir, &fs) != 0) return 0;
+    return slice_disk_floor(&fs);
+}
+
+static unsigned long long split_peer_disk_free(const peer *p, unsigned long long *mem_out,
+                                               unsigned long long *ceiling_out) {
+    if (mem_out) *mem_out = 0;
+    if (ceiling_out) *ceiling_out = 0;
+    if (!p || !p->supervisor[0]) return 0;
+    jv *doc = jv_parse(p->supervisor);
+    if (!doc) return 0;
+    const jv *host = jv_get(doc, "host");
+    unsigned long long df = (unsigned long long)jv_num(jv_get(host, "modelsDiskFreeBytes"), 0);
+    if (df == 0) df = (unsigned long long)jv_num(jv_get(host, "diskFreeBytes"), 0);
+    if (mem_out) *mem_out = (unsigned long long)jv_num(jv_get(host, "memoryPhysicalBytes"), 0);
+    if (ceiling_out) *ceiling_out = (unsigned long long)jv_num(jv_get(host, "memoryCeilingBytes"), 0);
+    jv_free(doc);
+    return df;
+}
+
+static bool split_manifest_path(char *out, size_t cap) {
+    const char *env = getenv("JUCEE_BLOCK_HASHES");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s", env);
+        return true;
+    }
+    if (!g_cfg.downloader[0]) return false;
+    const char *slash = strrchr(g_cfg.downloader, '/');
+    if (slash) {
+        const size_t dlen = (size_t)(slash - g_cfg.downloader);
+        snprintf(out, cap, "%.*s/block_hashes.json", (int)dlen, g_cfg.downloader);
+    } else {
+        snprintf(out, cap, "block_hashes.json");
+    }
+    return true;
+}
+
+static bool split_manifest_load(const char *key, bool by_output, split_target *out, bool *blocks_complete) {
+    memset(out, 0, sizeof(*out));
+    if (blocks_complete) *blocks_complete = false;
+    char path[MAX_PATH_LEN];
+    if (!split_manifest_path(path, sizeof(path))) return false;
+    buf raw = {0};
+    if (!read_file(path, &raw) || !raw.ptr) { buf_free(&raw); return false; }
+    jv *doc = jv_parse(raw.ptr);
+    buf_free(&raw);
+    if (!doc) return false;
+    if ((int)jv_num(jv_get(doc, "version"), 0) != 1) { jv_free(doc); return false; }
+    const unsigned long long block_bytes = (unsigned long long)jv_num(jv_get(doc, "blockBytes"), 0);
+    const jv *targets = jv_get(doc, "targets");
+    if (!block_bytes || !targets || !jv_is_obj(targets)) { jv_free(doc); return false; }
+    const jv *entry = NULL;
+    const char *found_id = NULL;
+    if (!by_output) {
+        entry = jv_get(targets, key);
+        found_id = key;
+    } else {
+        for (int i = 0; i < targets->len; i++) {
+            const jv *cand = &targets->kids[i];
+            if (strcmp(jv_s(jv_get(cand, "output")), key) == 0) {
+                entry = cand;
+                found_id = targets->keys[i];
+                break;
+            }
+        }
+    }
+    if (!entry || !jv_is_obj(entry)) { jv_free(doc); return false; }
+    snprintf(out->id, sizeof(out->id), "%s", found_id ? found_id : "");
+    snprintf(out->repo, sizeof(out->repo), "%s", jv_s(jv_get(entry, "repo")));
+    snprintf(out->revision, sizeof(out->revision), "%s", jv_s(jv_get(entry, "revision")));
+    snprintf(out->output, sizeof(out->output), "%s", jv_s(jv_get(entry, "output")));
+    out->block_bytes = block_bytes;
+    out->joined_bytes = (unsigned long long)jv_num(jv_get(entry, "joinedBytes"), 0);
+    const jv *arts = jv_get(entry, "artifacts");
+    if (!out->repo[0] || !split_hex_ok(out->revision, 40) || !out->output[0] ||
+        !jv_is_arr(arts) || jv_len(arts) <= 0 || jv_len(arts) > SPLIT_ART_MAX) {
+        jv_free(doc);
+        split_target_free(out);
+        return false;
+    }
+    bool all_ok = true;
+    out->n_arts = jv_len(arts);
+    for (int i = 0; i < out->n_arts; i++) {
+        const jv *a = jv_at(arts, i);
+        split_artifact *sa = &out->arts[i];
+        snprintf(sa->remote, sizeof(sa->remote), "%s", jv_s(jv_get(a, "remote")));
+        sa->bytes = (unsigned long long)jv_num(jv_get(a, "bytes"), 0);
+        snprintf(sa->sha256, sizeof(sa->sha256), "%s", jv_s(jv_get(a, "sha256")));
+        if (!sa->remote[0] || !sa->bytes || !split_hex_ok(sa->sha256, 64)) {
+            jv_free(doc);
+            split_target_free(out);
+            return false;
+        }
+        const jv *blks = jv_get(a, "blocks");
+        const unsigned long long want_n = (sa->bytes + block_bytes - 1) / block_bytes;
+        if (!jv_is_arr(blks) || (unsigned long long)jv_len(blks) != want_n) {
+            all_ok = false;
+            continue;
+        }
+        sa->blocks = calloc((size_t)want_n, sizeof(*sa->blocks));
+        if (!sa->blocks) {
+            jv_free(doc);
+            split_target_free(out);
+            return false;
+        }
+        sa->n_blocks = (int)want_n;
+        for (int b = 0; b < sa->n_blocks; b++) {
+            const char *h = jv_s(jv_at(blks, b));
+            if (!split_hex_ok(h, 64)) { all_ok = false; break; }
+            memcpy(sa->blocks[b], h, 65);
+        }
+    }
+    jv_free(doc);
+    if (blocks_complete) *blocks_complete = all_ok;
+    return true;
+}
+
+static bool split_hf_fetch_range_ex(const char *repo, const char *rev, const char *remote,
+                                    unsigned long long from, unsigned long long to, bool check_cancel,
+                                    unsigned char **data_out, size_t *len_out, char *err, size_t err_cap) {
+    *data_out = NULL;
+    *len_out = 0;
+    if (to < from) { snprintf(err, err_cap, "Could not prepare the download."); return false; }
+    const unsigned long long want = to - from + 1;
+    const char *base = getenv("JUCEE_HF_BASE_URL");
+    if (!base || !base[0]) base = "https://huggingface.co";
+    char url[1024];
+    snprintf(url, sizeof(url), "%s/%s/resolve/%s/%s", base, repo, rev, remote);
+    char range_arg[64];
+    snprintf(range_arg, sizeof(range_arg), "%llu-%llu", from, to);
+    char hf_token[512] = "";
+    const bool have_token = hf_token_read(hf_token, sizeof(hf_token));
+    int out_pipe[2] = {-1, -1};
+    int in_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) { snprintf(err, err_cap, "Could not start the download."); return false; }
+    if (have_token && pipe(in_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        snprintf(err, err_cap, "Could not start the download.");
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (have_token) { close(in_pipe[0]); close(in_pipe[1]); }
+        snprintf(err, err_cap, "Could not start the download.");
+        return false;
+    }
+    if (pid == 0) {
+        if (have_token) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+        } else {
+            const int q = open("/dev/null", O_RDONLY);
+            if (q >= 0) { dup2(q, STDIN_FILENO); if (q != STDIN_FILENO) close(q); }
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        const int errnull = open("/dev/null", O_WRONLY);
+        if (errnull >= 0) { dup2(errnull, STDERR_FILENO); if (errnull != STDERR_FILENO) close(errnull); }
+        close(out_pipe[0]); close(out_pipe[1]);
+        close_extra_fds();
+        char *argv[28];
+        int n = 0;
+        argv[n++] = "/usr/bin/curl";
+        argv[n++] = "-fsSL";
+        argv[n++] = "--retry";
+        argv[n++] = "2";
+        argv[n++] = "--speed-limit";
+        argv[n++] = "10240";
+        argv[n++] = "--speed-time";
+        argv[n++] = "60";
+        if (check_cancel) {
+            argv[n++] = "--connect-timeout";
+            argv[n++] = "30";
+        } else {
+            argv[n++] = "--max-time";
+            argv[n++] = "580";
+        }
+        argv[n++] = "-r";
+        argv[n++] = range_arg;
+        if (strncmp(url, "https://", 8) == 0) {
+            argv[n++] = "--proto";
+            argv[n++] = "=https";
+            argv[n++] = "--proto-redir";
+            argv[n++] = "=https";
+        }
+        if (have_token) {
+            argv[n++] = "-K";
+            argv[n++] = "-";
+        }
+        argv[n++] = url;
+        argv[n] = NULL;
+        execv("/usr/bin/curl", argv);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    if (have_token) {
+        close(in_pipe[0]);
+        char cfg[640];
+        const int n = snprintf(cfg, sizeof(cfg), "header = \"Authorization: Bearer %s\"\n", hf_token);
+        if (n > 0) (void)send_all(in_pipe[1], cfg, (size_t)n);
+        close(in_pipe[1]);
+    }
+    unsigned char *mem = malloc((size_t)want);
+    if (!mem) {
+        close(out_pipe[0]);
+        kill(pid, SIGTERM);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        snprintf(err, err_cap, "Out of memory while downloading.");
+        return false;
+    }
+    size_t got_total = 0;
+    bool overflow = false;
+    bool aborted = false;
+    for (;;) {
+        if (check_cancel) {
+            pthread_mutex_lock(&g_dl.mu);
+            const bool c = g_dl.cancel;
+            pthread_mutex_unlock(&g_dl.mu);
+            if (c) {
+                aborted = true;
+                kill(pid, SIGTERM);
+                break;
+            }
+        }
+        struct pollfd pfd = { out_pipe[0], POLLIN, 0 };
+        const int pr = poll(&pfd, 1, 100);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) continue;
+        if (pr < 0) break;
+        unsigned char extra[4096];
+        ssize_t r;
+        if (got_total < (size_t)want) {
+            r = read(out_pipe[0], mem + got_total, (size_t)want - got_total);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got_total += (size_t)r;
+        } else {
+            r = read(out_pipe[0], extra, sizeof(extra));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            overflow = true;
+            kill(pid, SIGTERM);
+            break;
+        }
+    }
+    close(out_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (aborted || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || overflow || got_total != (size_t)want) {
+        free(mem);
+        snprintf(err, err_cap, aborted ? "The download was cancelled." : "Could not download part of the model.");
+        return false;
+    }
+    *data_out = mem;
+    *len_out = got_total;
+    return true;
+}
+
+typedef struct {
+    const unsigned char *p;
+    size_t len;
+    size_t pos;
+    bool truncated;
+} split_reader;
+
+static bool split_read_bytes(split_reader *r, void *out, size_t n) {
+    if (n > r->len - r->pos) { r->truncated = true; return false; }
+    if (out) memcpy(out, r->p + r->pos, n);
+    r->pos += n;
+    return true;
+}
+
+static bool split_read_u32(split_reader *r, uint32_t *v) { return split_read_bytes(r, v, 4); }
+static bool split_read_u64(split_reader *r, uint64_t *v) { return split_read_bytes(r, v, 8); }
+
+static size_t split_gguf_scalar_size(uint32_t t) {
+    switch (t) {
+        case 0: case 1: case 7: return 1;
+        case 2: case 3: return 2;
+        case 4: case 5: case 6: return 4;
+        case 10: case 11: case 12: return 8;
+        default: return 0;
+    }
+}
+
+static bool split_skip_gguf_val(split_reader *r, uint32_t t, int depth) {
+    if (depth > 8) return false;
+    if (t == 8) {
+        uint64_t slen = 0;
+        if (!split_read_u64(r, &slen)) return false;
+        if (slen > (uint64_t)(r->len - r->pos)) { r->truncated = true; return false; }
+        return split_read_bytes(r, NULL, (size_t)slen);
+    }
+    if (t == 9) {
+        uint32_t et = 0;
+        uint64_t cnt = 0;
+        if (!split_read_u32(r, &et) || !split_read_u64(r, &cnt)) return false;
+        const size_t ss = split_gguf_scalar_size(et);
+        if (ss) {
+            if (cnt > (uint64_t)((r->len - r->pos) / ss)) { r->truncated = true; return false; }
+            return split_read_bytes(r, NULL, (size_t)cnt * ss);
+        }
+        if (cnt > (uint64_t)(r->len - r->pos)) { r->truncated = true; return false; }
+        for (uint64_t i = 0; i < cnt; i++)
+            if (!split_skip_gguf_val(r, et, depth + 1)) return false;
+        return true;
+    }
+    const size_t ss = split_gguf_scalar_size(t);
+    return ss ? split_read_bytes(r, NULL, ss) : false;
+}
+
+static bool split_read_gguf_int(split_reader *r, uint32_t t, long long *out, bool *is_int) {
+    *is_int = true;
+    switch (t) {
+        case 0: { uint8_t v = 0; if (!split_read_bytes(r, &v, 1)) return false; *out = v; return true; }
+        case 1: { int8_t v = 0; if (!split_read_bytes(r, &v, 1)) return false; *out = v; return true; }
+        case 2: { uint16_t v = 0; if (!split_read_bytes(r, &v, 2)) return false; *out = v; return true; }
+        case 3: { int16_t v = 0; if (!split_read_bytes(r, &v, 2)) return false; *out = v; return true; }
+        case 4: { uint32_t v = 0; if (!split_read_bytes(r, &v, 4)) return false; *out = v; return true; }
+        case 5: { int32_t v = 0; if (!split_read_bytes(r, &v, 4)) return false; *out = v; return true; }
+        case 10: { uint64_t v = 0; if (!split_read_bytes(r, &v, 8)) return false; *out = (long long)v; return true; }
+        case 11: { int64_t v = 0; if (!split_read_bytes(r, &v, 8)) return false; *out = (long long)v; return true; }
+        default: *is_int = false; return split_skip_gguf_val(r, t, 0);
+    }
+}
+
+typedef struct {
+    char *name;
+    uint32_t ndims;
+    uint64_t dims[4];
+    uint32_t type;
+    uint64_t offset;
+} split_tensor_info;
+
+typedef struct {
+    uint32_t version;
+    uint64_t alignment;
+    int split_no;
+    int split_count;
+    long long split_tensors;
+    bool has_split_no;
+    bool has_split_count;
+    bool has_split_tensors;
+    buf kept_kv;
+    uint64_t kept_kv_count;
+    split_tensor_info *tensors;
+    uint64_t n_tensors;
+    unsigned long long data_start;
+    unsigned long long info_end;
+} split_parsed_shard;
+
+static void split_parsed_shard_free(split_parsed_shard *s) {
+    if (!s) return;
+    buf_free(&s->kept_kv);
+    for (uint64_t i = 0; i < s->n_tensors; i++) free(s->tensors[i].name);
+    free(s->tensors);
+    memset(s, 0, sizeof(*s));
+}
+
+static bool split_is_split_key(const char *k, size_t n) {
+    return (n == 8 && memcmp(k, "split.no", 8) == 0) ||
+           (n == 11 && memcmp(k, "split.count", 11) == 0) ||
+           (n == 19 && memcmp(k, "split.tensors.count", 19) == 0);
+}
+
+static int split_parse_shard_buf(const unsigned char *data, size_t len, unsigned long long file_size,
+                                 bool capture_kv, split_parsed_shard *out) {
+    memset(out, 0, sizeof(*out));
+    out->alignment = 32;
+    split_reader r = { data, len, 0, false };
+    char magic[4];
+    if (!split_read_bytes(&r, magic, 4)) return r.truncated ? 1 : -1;
+    if (memcmp(magic, "GGUF", 4) != 0) return -1;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!split_read_u32(&r, &out->version) || !split_read_u64(&r, &n_tensors) || !split_read_u64(&r, &n_kv))
+        return r.truncated ? 1 : -1;
+    if (n_tensors > 200000 || n_kv > 200000) return -1;
+    for (uint64_t i = 0; i < n_kv; i++) {
+        const size_t kv_start = r.pos;
+        uint64_t klen = 0;
+        if (!split_read_u64(&r, &klen)) { split_parsed_shard_free(out); return r.truncated ? 1 : -1; }
+        if (klen > 65535) { split_parsed_shard_free(out); return -1; }
+        if (klen > (uint64_t)(r.len - r.pos)) { split_parsed_shard_free(out); return 1; }
+        const char *kptr = (const char *)(r.p + r.pos);
+        r.pos += (size_t)klen;
+        uint32_t vtype = 0;
+        if (!split_read_u32(&r, &vtype)) { split_parsed_shard_free(out); return r.truncated ? 1 : -1; }
+        long long iv = 0;
+        bool is_int = false;
+        if (!split_read_gguf_int(&r, vtype, &iv, &is_int)) {
+            split_parsed_shard_free(out);
+            return r.truncated ? 1 : -1;
+        }
+        if (is_int) {
+            if (klen == 17 && memcmp(kptr, "general.alignment", 17) == 0) {
+                const uint64_t al = (uint64_t)iv;
+                if (iv <= 0 || al > (64ull << 20) || (al & (al - 1)) != 0) {
+                    split_parsed_shard_free(out);
+                    return -1;
+                }
+                out->alignment = al;
+            } else if (klen == 8 && memcmp(kptr, "split.no", 8) == 0) {
+                out->has_split_no = true; out->split_no = (int)iv;
+            } else if (klen == 11 && memcmp(kptr, "split.count", 11) == 0) {
+                out->has_split_count = true; out->split_count = (int)iv;
+            } else if (klen == 19 && memcmp(kptr, "split.tensors.count", 19) == 0) {
+                out->has_split_tensors = true; out->split_tensors = iv;
+            }
+        }
+        if (capture_kv && !split_is_split_key(kptr, (size_t)klen)) {
+            buf_append(&out->kept_kv, (const char *)(data + kv_start), r.pos - kv_start);
+            out->kept_kv_count++;
+        }
+    }
+    if (n_tensors > 0) {
+        out->tensors = calloc((size_t)n_tensors, sizeof(*out->tensors));
+        if (!out->tensors) { split_parsed_shard_free(out); return -1; }
+    }
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        uint64_t tlen = 0;
+        if (!split_read_u64(&r, &tlen)) { split_parsed_shard_free(out); return r.truncated ? 1 : -1; }
+        if (tlen > 65535) { split_parsed_shard_free(out); return -1; }
+        if (tlen > (uint64_t)(r.len - r.pos)) { split_parsed_shard_free(out); return 1; }
+        split_tensor_info *ti = &out->tensors[i];
+        ti->name = malloc((size_t)tlen + 1);
+        if (!ti->name) { split_parsed_shard_free(out); return -1; }
+        memcpy(ti->name, r.p + r.pos, (size_t)tlen);
+        ti->name[tlen] = '\0';
+        r.pos += (size_t)tlen;
+        if (!split_read_u32(&r, &ti->ndims) || ti->ndims > 4) {
+            split_parsed_shard_free(out);
+            return r.truncated ? 1 : -1;
+        }
+        for (uint32_t d = 0; d < ti->ndims; d++) {
+            if (!split_read_u64(&r, &ti->dims[d])) {
+                split_parsed_shard_free(out);
+                return r.truncated ? 1 : -1;
+            }
+        }
+        if (!split_read_u32(&r, &ti->type) || !split_read_u64(&r, &ti->offset)) {
+            split_parsed_shard_free(out);
+            return r.truncated ? 1 : -1;
+        }
+        out->n_tensors = i + 1;
+    }
+    out->info_end = r.pos;
+    unsigned long long ds = 0;
+    if (!split_align_up_checked(out->info_end, out->alignment, &ds)) {
+        split_parsed_shard_free(out);
+        return -1;
+    }
+    if (file_size < ds) {
+        if (n_tensors > 0 || file_size < out->info_end) {
+            split_parsed_shard_free(out);
+            return -1;
+        }
+        ds = file_size;
+    }
+    out->data_start = ds;
+    return 0;
+}
+
+static void split_buf_u32(buf *b, uint32_t v) { buf_append(b, (const char *)&v, 4); }
+static void split_buf_u64(buf *b, uint64_t v) { buf_append(b, (const char *)&v, 8); }
+
+static bool split_gguf_preflight(const split_target *t, split_layout *lay, bool check_cancel, char *err, size_t err_cap) {
+    memset(lay, 0, sizeof(*lay));
+    const char *shas[SPLIT_ART_MAX];
+    for (int i = 0; i < t->n_arts; i++) shas[i] = t->arts[i].sha256;
+    if (t->n_arts == 1) {
+        const split_artifact *a = &t->arts[0];
+        unsigned long long probe = 4ull << 20;
+        unsigned char *hdr_buf = NULL;
+        size_t hdr_got = 0;
+        split_parsed_shard ps;
+        memset(&ps, 0, sizeof(ps));
+        int prc = 1;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            const unsigned long long end = probe < a->bytes ? probe - 1 : a->bytes - 1;
+            free(hdr_buf);
+            hdr_buf = NULL;
+            split_parsed_shard_free(&ps);
+            if (!split_hf_fetch_range_ex(t->repo, t->revision, a->remote, 0, end, check_cancel, &hdr_buf, &hdr_got, err, err_cap))
+                return false;
+            prc = split_parse_shard_buf(hdr_buf, hdr_got, a->bytes, false, &ps);
+            if (prc == 0 && hdr_got >= ps.data_start) break;
+            if (prc < 0 || end + 1 >= a->bytes || probe >= (64ull << 20)) break;
+            probe *= 4;
+            if (probe > (64ull << 20)) probe = 64ull << 20;
+        }
+        if (prc != 0 || hdr_got < ps.data_start) {
+            split_parsed_shard_free(&ps);
+            free(hdr_buf);
+            snprintf(err, err_cap, "Could not read the model details.");
+            return false;
+        }
+        lay->header = malloc((size_t)ps.data_start);
+        if (!lay->header) {
+            split_parsed_shard_free(&ps);
+            free(hdr_buf);
+            snprintf(err, err_cap, "Not enough memory to prepare this download.");
+            return false;
+        }
+        memcpy(lay->header, hdr_buf, (size_t)ps.data_start);
+        lay->header_len = (size_t)ps.data_start;
+        lay->joined_bytes = a->bytes;
+        lay->alignment = ps.alignment;
+        lay->n_shards = 1;
+        lay->shards[0].data_start = 0;
+        lay->shards[0].payload_bytes = a->bytes;
+        lay->shards[0].base = 0;
+        lay->shards[0].dst_off = 0;
+        lay->shards[0].aligned_end = a->bytes;
+        split_sha256_bytes(hdr_buf, (size_t)ps.data_start, lay->shards[0].header_sha256);
+        split_parsed_shard_free(&ps);
+        free(hdr_buf);
+        if (!slice_content_identity(shas, 1, lay->joined_bytes, lay->identity)) {
+            split_layout_free(lay);
+            return false;
+        }
+        return true;
+    }
+
+    split_parsed_shard *shards = calloc((size_t)t->n_arts, sizeof(*shards));
+    if (!shards) { snprintf(err, err_cap, "Not enough memory to prepare this download."); return false; }
+    for (int i = 0; i < t->n_arts; i++) {
+        const split_artifact *a = &t->arts[i];
+        unsigned long long probe = 4ull << 20;
+        unsigned char *hdr_buf = NULL;
+        size_t hdr_got = 0;
+        int prc = 1;
+        for (int attempt = 0; attempt < 5; attempt++) {
+            const unsigned long long end = probe < a->bytes ? probe - 1 : a->bytes - 1;
+            free(hdr_buf);
+            hdr_buf = NULL;
+            split_parsed_shard_free(&shards[i]);
+            if (!split_hf_fetch_range_ex(t->repo, t->revision, a->remote, 0, end, check_cancel, &hdr_buf, &hdr_got, err, err_cap)) {
+                for (int k = 0; k <= i; k++) split_parsed_shard_free(&shards[k]);
+                free(shards);
+                return false;
+            }
+            prc = split_parse_shard_buf(hdr_buf, hdr_got, a->bytes, i == 0, &shards[i]);
+            if (prc == 0 && hdr_got >= shards[i].data_start) break;
+            if (prc < 0 || end + 1 >= a->bytes || probe >= (64ull << 20)) break;
+            probe *= 4;
+            if (probe > (64ull << 20)) probe = 64ull << 20;
+        }
+        if (prc != 0 || hdr_got < shards[i].data_start ||
+            !shards[i].has_split_no || !shards[i].has_split_count ||
+            shards[i].split_no != i || shards[i].split_count != t->n_arts ||
+            shards[i].alignment != shards[0].alignment || shards[i].version != shards[0].version) {
+            free(hdr_buf);
+            for (int k = 0; k <= i; k++) split_parsed_shard_free(&shards[k]);
+            free(shards);
+            snprintf(err, err_cap, "Part %d of this model did not pass verification.", i + 1);
+            return false;
+        }
+        split_sha256_bytes(hdr_buf, (size_t)shards[i].data_start, lay->shards[i].header_sha256);
+        free(hdr_buf);
+    }
+    uint64_t total_tensors = 0;
+    for (int i = 0; i < t->n_arts; i++) total_tensors += shards[i].n_tensors;
+    if (shards[0].has_split_tensors && (uint64_t)shards[0].split_tensors != total_tensors) {
+        for (int i = 0; i < t->n_arts; i++) split_parsed_shard_free(&shards[i]);
+        free(shards);
+        snprintf(err, err_cap, "The model files did not match the expected layout.");
+        return false;
+    }
+    const unsigned long long alignment = shards[0].alignment;
+    buf jh = {0};
+    buf_append(&jh, "GGUF", 4);
+    split_buf_u32(&jh, shards[0].version);
+    split_buf_u64(&jh, total_tensors);
+    split_buf_u64(&jh, shards[0].kept_kv_count);
+    if (shards[0].kept_kv.len) buf_append(&jh, shards[0].kept_kv.ptr, shards[0].kept_kv.len);
+    unsigned long long base = 0;
+    for (int i = 0; i < t->n_arts; i++) {
+        const unsigned long long payload_bytes = t->arts[i].bytes - shards[i].data_start;
+        for (uint64_t ti = 0; ti < shards[i].n_tensors; ti++) {
+            const split_tensor_info *tinfo = &shards[i].tensors[ti];
+            if (tinfo->offset > payload_bytes || tinfo->offset > ULLONG_MAX - base) {
+                buf_free(&jh);
+                for (int k = 0; k < t->n_arts; k++) split_parsed_shard_free(&shards[k]);
+                free(shards);
+                snprintf(err, err_cap, "The model files did not match the expected layout.");
+                return false;
+            }
+            const uint64_t nlen = (uint64_t)strlen(tinfo->name);
+            split_buf_u64(&jh, nlen);
+            buf_append(&jh, tinfo->name, (size_t)nlen);
+            split_buf_u32(&jh, tinfo->ndims);
+            for (uint32_t d = 0; d < tinfo->ndims; d++) split_buf_u64(&jh, tinfo->dims[d]);
+            split_buf_u32(&jh, tinfo->type);
+            split_buf_u64(&jh, base + tinfo->offset);
+        }
+        lay->shards[i].data_start = shards[i].data_start;
+        lay->shards[i].payload_bytes = payload_bytes;
+        lay->shards[i].base = base;
+        unsigned long long next_base = 0;
+        if (payload_bytes > ULLONG_MAX - base || !split_align_up_checked(base + payload_bytes, alignment, &next_base)) {
+            buf_free(&jh);
+            for (int k = 0; k < t->n_arts; k++) split_parsed_shard_free(&shards[k]);
+            free(shards);
+            snprintf(err, err_cap, "The model files did not match the expected layout.");
+            return false;
+        }
+        base = next_base;
+    }
+    unsigned long long joined_ds = 0;
+    if (!split_align_up_checked(jh.len, alignment, &joined_ds) || joined_ds > (256ull << 20) ||
+        base > ULLONG_MAX - joined_ds) {
+        buf_free(&jh);
+        for (int i = 0; i < t->n_arts; i++) split_parsed_shard_free(&shards[i]);
+        free(shards);
+        snprintf(err, err_cap, "The model files did not match the expected layout.");
+        return false;
+    }
+    while (jh.len < joined_ds) buf_putc_write(&jh, '\0');
+    lay->header = malloc(jh.len);
+    if (!lay->header) {
+        buf_free(&jh);
+        for (int i = 0; i < t->n_arts; i++) split_parsed_shard_free(&shards[i]);
+        free(shards);
+        snprintf(err, err_cap, "Not enough memory to prepare this download.");
+        return false;
+    }
+    memcpy(lay->header, jh.ptr, jh.len);
+    lay->header_len = jh.len;
+    lay->alignment = alignment;
+    lay->joined_bytes = joined_ds + base;
+    lay->n_shards = t->n_arts;
+    for (int i = 0; i < t->n_arts; i++) {
+        unsigned long long al_end = 0;
+        if (!split_align_up_checked(lay->shards[i].base + lay->shards[i].payload_bytes, alignment, &al_end) ||
+            al_end > ULLONG_MAX - joined_ds) {
+            buf_free(&jh);
+            split_layout_free(lay);
+            for (int k = 0; k < t->n_arts; k++) split_parsed_shard_free(&shards[k]);
+            free(shards);
+            snprintf(err, err_cap, "The model files did not match the expected layout.");
+            return false;
+        }
+        lay->shards[i].dst_off = joined_ds + lay->shards[i].base;
+        lay->shards[i].aligned_end = joined_ds + al_end;
+    }
+    buf_free(&jh);
+    for (int i = 0; i < t->n_arts; i++) split_parsed_shard_free(&shards[i]);
+    free(shards);
+    if (!t->joined_bytes || lay->joined_bytes != t->joined_bytes) {
+        split_layout_free(lay);
+        snprintf(err, err_cap, "The model file size did not match what was expected.");
+        return false;
+    }
+    if (!slice_content_identity(shas, t->n_arts, lay->joined_bytes, lay->identity)) {
+        split_layout_free(lay);
+        return false;
+    }
+    return true;
+}
+
+static bool split_write_all_at(int fd, const void *data, size_t len, unsigned long long off) {
+    const unsigned char *p = (const unsigned char *)data;
+    size_t left = len;
+    unsigned long long at = off;
+    while (left > 0) {
+        const ssize_t w = pwrite(fd, p, left, (off_t)at);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        p += (size_t)w;
+        left -= (size_t)w;
+        at += (unsigned long long)w;
+    }
+    return true;
+}
+
+static bool split_ranges_overlap(const slice_range *rs, int n, unsigned long long a, unsigned long long b) {
+    for (int i = 0; i < n; i++) {
+        if (rs[i].off < b && a < rs[i].end) return true;
+    }
+    return false;
+}
+
+static bool split_manifest_remove_range(slice_manifest *m, unsigned long long off, unsigned long long end) {
+    slice_range *out = calloc(SLICE_RANGES_MAX, sizeof(*out));
+    if (!out) return false;
+    int n = 0;
+    for (int i = 0; i < m->count; i++) {
+        const slice_range r = m->r[i];
+        if (r.end <= off || r.off >= end) {
+            if (n >= SLICE_RANGES_MAX) { free(out); return false; }
+            out[n++] = r;
+            continue;
+        }
+        if (r.off < off) {
+            if (n >= SLICE_RANGES_MAX) { free(out); return false; }
+            slice_range left = r;
+            left.end = off;
+            out[n++] = left;
+        }
+        if (r.end > end) {
+            if (n >= SLICE_RANGES_MAX) { free(out); return false; }
+            slice_range right = r;
+            right.off = end;
+            out[n++] = right;
+        }
+    }
+    memcpy(m->r, out, (size_t)n * sizeof(out[0]));
+    m->count = n;
+    free(out);
+    return true;
+}
+
+static bool split_manifest_remove_staging(slice_manifest *m, unsigned long long off, unsigned long long end) {
+    slice_range *out = calloc(SLICE_RANGES_MAX, sizeof(*out));
+    if (!out) return false;
+    int n = 0;
+    for (int i = 0; i < m->count; i++) {
+        const slice_range r = m->r[i];
+        if (strcmp(r.label, "staging") != 0 || r.end <= off || r.off >= end) {
+            if (n >= SLICE_RANGES_MAX) { free(out); return false; }
+            out[n++] = r;
+            continue;
+        }
+        if (r.off < off) {
+            if (n >= SLICE_RANGES_MAX) { free(out); return false; }
+            slice_range left = r;
+            left.end = off;
+            out[n++] = left;
+        }
+        if (r.end > end) {
+            if (n >= SLICE_RANGES_MAX) { free(out); return false; }
+            slice_range right = r;
+            right.off = end;
+            out[n++] = right;
+        }
+    }
+    memcpy(m->r, out, (size_t)n * sizeof(out[0]));
+    m->count = n;
+    free(out);
+    return true;
+}
+
+enum { SPLIT_FILE_LOCK_SLOTS = 32, SPLIT_TOPUP_LEASES = 8 };
+static pthread_mutex_t g_split_file_locks[SPLIT_FILE_LOCK_SLOTS];
+static pthread_once_t g_split_file_locks_once = PTHREAD_ONCE_INIT;
+
+static void split_file_locks_init(void) {
+    for (int i = 0; i < SPLIT_FILE_LOCK_SLOTS; i++)
+        pthread_mutex_init(&g_split_file_locks[i], NULL);
+}
+
+static pthread_mutex_t *split_file_mutex(const char *path) {
+    pthread_once(&g_split_file_locks_once, split_file_locks_init);
+    const char *bn = base_name(path);
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)bn; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return &g_split_file_locks[h % SPLIT_FILE_LOCK_SLOTS];
+}
+
+typedef struct {
+    char file[256];
+    char identity[SLICE_IDENTITY_SIZE];
+    unsigned long stop_epoch;
+    long long expires_at;
+} split_topup_lease;
+
+static pthread_mutex_t g_split_topup_mu = PTHREAD_MUTEX_INITIALIZER;
+static split_topup_lease g_split_topup_leases[SPLIT_TOPUP_LEASES];
+static int g_split_topup_busy = 0;
+
+void split_topup_authorize(const char *file, const char *identity, int ttl_sec) {
+    if (!file || !file[0] || !identity || !slice_identity_is_content(identity)) return;
+    const char *bn = base_name(file);
+    const unsigned long ep = transfer_epoch();
+    const long long now = now_sec();
+    const long long exp = now + (ttl_sec > 0 ? ttl_sec : 1800);
+    pthread_mutex_lock(&g_split_topup_mu);
+    int slot = -1;
+    for (int i = 0; i < SPLIT_TOPUP_LEASES; i++) {
+        if (strcmp(g_split_topup_leases[i].file, bn) == 0 &&
+            strcmp(g_split_topup_leases[i].identity, identity) == 0) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && (!g_split_topup_leases[i].file[0] ||
+                         g_split_topup_leases[i].stop_epoch != ep ||
+                         g_split_topup_leases[i].expires_at < now))
+            slot = i;
+    }
+    if (slot < 0) slot = 0;
+    snprintf(g_split_topup_leases[slot].file, sizeof(g_split_topup_leases[slot].file), "%s", bn);
+    snprintf(g_split_topup_leases[slot].identity, sizeof(g_split_topup_leases[slot].identity), "%s", identity);
+    g_split_topup_leases[slot].stop_epoch = ep;
+    g_split_topup_leases[slot].expires_at = exp;
+    pthread_mutex_unlock(&g_split_topup_mu);
+}
+
+static bool split_topup_authorized(const char *file, const char *identity, unsigned long *epoch_out) {
+    const char *bn = base_name(file);
+    const unsigned long ep = transfer_epoch();
+    const long long now = now_sec();
+    bool ok = false;
+    pthread_mutex_lock(&g_split_topup_mu);
+    for (int i = 0; i < SPLIT_TOPUP_LEASES; i++) {
+        if (strcmp(g_split_topup_leases[i].file, bn) == 0 &&
+            strcmp(g_split_topup_leases[i].identity, identity) == 0 &&
+            g_split_topup_leases[i].stop_epoch == ep &&
+            g_split_topup_leases[i].expires_at >= now) {
+            ok = true;
+            if (epoch_out) *epoch_out = ep;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_split_topup_mu);
+    return ok;
+}
+
+static bool split_topup_try_enter(void) {
+    pthread_mutex_lock(&g_split_topup_mu);
+    const bool ok = g_split_topup_busy == 0;
+    if (ok) g_split_topup_busy = 1;
+    pthread_mutex_unlock(&g_split_topup_mu);
+    return ok;
+}
+
+static void split_topup_leave(void) {
+    pthread_mutex_lock(&g_split_topup_mu);
+    g_split_topup_busy = 0;
+    pthread_mutex_unlock(&g_split_topup_mu);
+}
+
+static int split_peer_post_long(const char *host, int port, const char *path,
+                                const char *body, buf *reply, int timeout_sec) {
+    const int sfd = connect_within(host, port, 10000);
+    if (sfd < 0) return 0;
+    const int lim = timeout_sec > 0 ? timeout_sec : 600;
+    struct timeval tv = { .tv_sec = lim, .tv_usec = 0 };
+    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    const size_t blen = body ? strlen(body) : 0;
+    buf req = {0};
+    buf_printf(&req, "POST %s HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n",
+               path, host, port, blen);
+    cluster_sign(&req, "POST", path, body ? body : "", blen);
+    buf_puts(&req, "Connection: close\r\n\r\n");
+    if (blen) buf_append(&req, body, blen);
+    const bool sent = send_all(sfd, req.ptr, req.len) == req.len;
+    buf_free(&req);
+    if (!sent) { close(sfd); return 0; }
+    buf raw = {0};
+    char chunk[8192];
+    const long long deadline = now_sec() + lim;
+    for (;;) {
+        pthread_mutex_lock(&g_dl.mu);
+        const bool is_cancel = g_dl.cancel;
+        pthread_mutex_unlock(&g_dl.mu);
+        if (is_cancel) { close(sfd); buf_free(&raw); return -4; }
+        struct pollfd pfd = { sfd, POLLIN, 0 };
+        const int pr = poll(&pfd, 1, 100);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) {
+            if (now_sec() >= deadline) break;
+            continue;
+        }
+        if (pr < 0) break;
+        const ssize_t r = read(sfd, chunk, sizeof(chunk));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        if (raw.len < 4194304) buf_append(&raw, chunk, (size_t)r);
+    }
+    close(sfd);
+    if (!raw.ptr) return 0;
+    int status = 0;
+    sscanf(raw.ptr, "HTTP/%*d.%*d %d", &status);
+    const char *sep = strstr(raw.ptr, "\r\n\r\n");
+    if (sep && reply) buf_append(reply, sep + 4, raw.len - (size_t)(sep + 4 - raw.ptr));
+    buf_free(&raw);
+    return status;
+}
+
+static bool split_wait_slice_reads_clear(const char *dest, long long deadline, bool *cancelled_out) {
+    while (slice_reads_in_flight_for(dest) > 0) {
+        if (cancelled_out) {
+            pthread_mutex_lock(&g_dl.mu);
+            const bool is_cancel = g_dl.cancel;
+            pthread_mutex_unlock(&g_dl.mu);
+            if (is_cancel) {
+                *cancelled_out = true;
+                return false;
+            }
+        }
+        if (now_sec() >= deadline) return false;
+        usleep(25000);
+    }
+    return true;
+}
+
+static bool split_punch_unowned(const char *dest, slice_manifest *m,
+                                const slice_range *own, int n_own,
+                                unsigned long long off, unsigned long long end,
+                                bool *cancelled_out) {
+    if (cancelled_out) *cancelled_out = false;
+    const long long deadline = now_sec() + (cancelled_out ? 60 : 10);
+    if (!split_wait_slice_reads_clear(dest, deadline, cancelled_out)) return false;
+    if (!model_mutation_lock(dest)) return false;
+    slice_manifest *backup = malloc(sizeof(*backup));
+    if (!backup) {
+        model_mutation_unlock();
+        return false;
+    }
+    *backup = *m;
+    bool manifest_ok = split_manifest_remove_staging(m, off, end);
+    bool has_unowned = false;
+    unsigned long long cur = off;
+    while (manifest_ok && cur < end) {
+        unsigned long long next_own_start = end;
+        unsigned long long own_end = cur;
+        for (int i = 0; i < n_own; i++) {
+            if (own[i].end <= cur || own[i].off >= end) continue;
+            if (own[i].off <= cur) {
+                if (own[i].end > own_end) own_end = own[i].end;
+            } else if (own[i].off < next_own_start) {
+                next_own_start = own[i].off;
+            }
+        }
+        if (own_end > cur) {
+            cur = own_end < end ? own_end : end;
+        } else {
+            has_unowned = true;
+            if (!split_manifest_remove_range(m, cur, next_own_start)) manifest_ok = false;
+            cur = next_own_start;
+        }
+    }
+    const long long now_ts = (long long)time(NULL);
+    for (int r = 0; manifest_ok && r < n_own; r++) {
+        unsigned long long lo = own[r].off > off ? own[r].off : off;
+        unsigned long long hi = own[r].end < end ? own[r].end : end;
+        if (hi <= lo) continue;
+        if (m->count >= SLICE_RANGES_MAX) { manifest_ok = false; break; }
+        slice_range sr = { lo, hi, "", now_ts };
+        snprintf(sr.label, sizeof(sr.label), "%s", own[r].label);
+        m->r[m->count++] = sr;
+    }
+    if (!manifest_ok || !slice_save(dest, m)) {
+        *m = *backup;
+        free(backup);
+        model_mutation_unlock();
+        return false;
+    }
+    free(backup);
+    model_mutation_unlock();
+    if (!has_unowned) return true;
+    if (!split_wait_slice_reads_clear(dest, deadline, cancelled_out)) return false;
+    if (!model_mutation_lock(dest)) return false;
+    cur = off;
+    while (cur < end) {
+        unsigned long long next_own_start = end;
+        unsigned long long own_end = cur;
+        for (int i = 0; i < n_own; i++) {
+            if (own[i].end <= cur || own[i].off >= end) continue;
+            if (own[i].off <= cur) {
+                if (own[i].end > own_end) own_end = own[i].end;
+            } else if (own[i].off < next_own_start) {
+                next_own_start = own[i].off;
+            }
+        }
+        if (own_end > cur) {
+            cur = own_end < end ? own_end : end;
+        } else {
+            slice_punch(dest, cur, next_own_start);
+            cur = next_own_start;
+        }
+    }
+    model_mutation_unlock();
+    return true;
+}
+
+static void split_pending_path(const char *dest, char *out, size_t cap) {
+    snprintf(out, cap, "%s.split.pending", dest);
+}
+
+static void split_pending_mark(const char *dest, const char *id, const char *identity) {
+    if (!dest || !dest[0]) return;
+    char ppath[MAX_PATH_LEN];
+    split_pending_path(dest, ppath, sizeof(ppath));
+    buf b = {0};
+    buf_puts(&b, "{\"id\":");
+    json_escape(&b, id ? id : "");
+    buf_puts(&b, ",\"identity\":");
+    json_escape(&b, identity ? identity : "");
+    buf_putc_write(&b, '}');
+    write_file_atomic(ppath, b.ptr, b.len);
+    buf_free(&b);
+}
+
+static void split_pending_clear(const char *dest) {
+    if (!dest || !dest[0]) return;
+    char ppath[MAX_PATH_LEN];
+    split_pending_path(dest, ppath, sizeof(ppath));
+    unlink(ppath);
+}
+
+bool split_slice_incomplete(const char *path) {
+    if (!path || !path[0]) return false;
+    char spath[MAX_PATH_LEN];
+    struct stat st;
+    snprintf(spath, sizeof(spath), "%s.split.json", path);
+    if (stat(spath, &st) == 0) return true;
+    split_pending_path(path, spath, sizeof(spath));
+    if (stat(spath, &st) == 0) return true;
+    const char *bn = base_name(path);
+    bool active = false;
+    pthread_mutex_lock(&g_dl.mu);
+    if (g_dl.active && g_dl.split && bn[0] && strcmp(g_dl.label, bn) == 0) active = true;
+    pthread_mutex_unlock(&g_dl.mu);
+    return active;
+}
+
+static int split_collect_missing_ranges(const slice_manifest *m, const slice_range *need, int nneed,
+                                        slice_range *out, int cap, unsigned long long *miss_bytes_out) {
+    unsigned long long total = 0;
+    int n = 0;
+    for (int i = 0; i < nneed; i++) {
+        unsigned long long cur = need[i].off;
+        const unsigned long long end = need[i].end;
+        while (cur < end) {
+            unsigned long long best_cov = cur;
+            unsigned long long next_start = end;
+            for (int k = 0; m && k < m->count; k++) {
+                if (strcmp(m->r[k].label, "staging") == 0) continue;
+                if (m->r[k].end <= cur || m->r[k].off >= end) continue;
+                if (m->r[k].off <= cur) {
+                    if (m->r[k].end > best_cov) best_cov = m->r[k].end;
+                } else if (m->r[k].off < next_start) {
+                    next_start = m->r[k].off;
+                }
+            }
+            if (best_cov > cur) {
+                cur = best_cov < end ? best_cov : end;
+            } else {
+                const unsigned long long hi = next_start < end ? next_start : end;
+                total += hi - cur;
+                if (out && n < cap) {
+                    out[n].off = cur;
+                    out[n].end = hi;
+                    snprintf(out[n].label, sizeof(out[n].label), "%s", need[i].label);
+                    out[n].used = 0;
+                    n++;
+                }
+                cur = hi;
+            }
+        }
+    }
+    if (miss_bytes_out) *miss_bytes_out = total;
+    return n;
+}
+
+static bool split_register_model(const char *id, const char *dest) {
+    char vision[512] = "", support[512] = "", extra_args[512] = "";
+    int meta_ctx = 0;
+    bool meta_mtp = false, meta_dspark = false, has_meta = false;
+    int count = 0;
+    const catalog_item *items = catalog_lock(&count);
+    const catalog_item *it = catalog_find(items, count, id);
+    const package_meta *meta = package_for(id);
+    if (meta) {
+        has_meta = true;
+        meta_ctx = meta->context;
+        meta_mtp = meta->mtp != 0;
+        meta_dspark = meta->dspark != 0;
+        if (meta->args && meta->args[0]) snprintf(extra_args, sizeof(extra_args), "%s", meta->args);
+        if (it && meta->companion[0]) {
+            const catalog_item *side = catalog_find(items, count, meta->companion);
+            if (side && side->model[0]) snprintf(vision, sizeof(vision), "%s", side->model);
+        }
+        if (it && meta->support[0]) {
+            const catalog_item *side = catalog_find(items, count, meta->support);
+            if (side && side->model[0]) snprintf(support, sizeof(support), "%s", side->model);
+        }
+    }
+    catalog_unlock();
+    if (vision[0]) {
+        char vp[MAX_PATH_LEN];
+        struct stat st;
+        path_join(vp, sizeof(vp), g_cfg.models_dir, vision);
+        if (stat(vp, &st) != 0 || !header_admits_vision(dest)) vision[0] = '\0';
+    }
+    if (support[0]) {
+        char sp[MAX_PATH_LEN];
+        struct stat st;
+        path_join(sp, sizeof(sp), g_cfg.models_dir, support);
+        if (stat(sp, &st) != 0) support[0] = '\0';
+    }
+    if (!has_meta) return register_model(id, dest, "");
+    gguf_header *g = calloc(1, sizeof(*g));
+    int context = meta_ctx;
+    if (g) {
+        gguf_read(dest, g);
+        if (!context) context = default_context_for_gguf(g);
+        free(g);
+    }
+    if (context <= 0) context = SUP_DEFAULT_CONTEXT;
+    char ctx[32];
+    snprintf(ctx, sizeof(ctx), "%d", context);
+    const bool support_dflash = support[0] && engine_names_dflash_file(support);
+    pthread_mutex_lock(&g_sync_mu);
+    registry reg;
+    registry_load(&reg, g_cfg.registry);
+    const reg_entry *was = registry_get(&reg, id);
+    bool registered = false;
+    if (!was) {
+        char rev[96];
+        rev_now(rev, sizeof(rev));
+        reg_pair stamp = {"rev", rev, NULL};
+        reg_pair args = {"extra_args", extra_args, &stamp};
+        reg_pair support_model = {"mtp_model", support, &args};
+        reg_pair dflash = {"dflash", support_dflash ? (char *)"true" : (char *)"", &support_model};
+        reg_pair dspark = {"dspark", meta_dspark && support[0] ? (char *)"true" : (char *)"", &dflash};
+        reg_pair mtp = {"mtp", meta_mtp ? (char *)"true" : (char *)"", &dspark};
+        reg_pair vis = {"vision", vision, &mtp};
+        reg_pair context_pair = {"ctx", ctx, &vis};
+        reg_pair model = {"model", (char *)dest, &context_pair};
+        registered = registry_put(g_cfg.registry, id, &model);
+        if (registered) registry_stamped(id);
+    } else {
+        char rev[96];
+        rev_now(rev, sizeof(rev));
+        reg_pair head = {NULL, NULL, NULL};
+        reg_pair *tail = &head;
+        bool has_model = false, has_rev = false, has_vis = false, has_sup = false, has_df = false, has_ds = false, has_mtp = false;
+        for (const reg_pair *p = was->pairs; p; p = p->next) {
+            if (!p->key || !p->key[0]) continue;
+            reg_pair *np = calloc(1, sizeof(*np));
+            if (!np) continue;
+            np->key = (char *)p->key;
+            if (strcmp(p->key, "model") == 0) { np->value = (char *)dest; has_model = true; }
+            else if (strcmp(p->key, "rev") == 0) { np->value = rev; has_rev = true; }
+            else np->value = p->value;
+            if (strcmp(p->key, "vision") == 0 && p->value && p->value[0]) has_vis = true;
+            if (strcmp(p->key, "mtp_model") == 0 && p->value && p->value[0]) has_sup = true;
+            if (strcmp(p->key, "dflash") == 0 && p->value && p->value[0]) has_df = true;
+            if (strcmp(p->key, "dspark") == 0 && p->value && p->value[0]) has_ds = true;
+            if (strcmp(p->key, "mtp") == 0 && p->value && p->value[0]) has_mtp = true;
+            tail->next = np;
+            tail = np;
+        }
+        const char *ak[7];
+        const char *av[7];
+        int na = 0;
+        if (!has_model) { ak[na] = "model"; av[na++] = dest; }
+        if (!has_rev) { ak[na] = "rev"; av[na++] = rev; }
+        if (!has_vis && vision[0]) { ak[na] = "vision"; av[na++] = vision; }
+        if (!has_sup && support[0]) { ak[na] = "mtp_model"; av[na++] = support; }
+        if (!has_df && support_dflash) { ak[na] = "dflash"; av[na++] = "true"; }
+        if (!has_ds && meta_dspark && support[0]) { ak[na] = "dspark"; av[na++] = "true"; }
+        if (!has_mtp && meta_mtp) { ak[na] = "mtp"; av[na++] = "true"; }
+        for (int k = 0; k < na; k++) {
+            reg_pair *added = calloc(1, sizeof(*added));
+            if (!added) continue;
+            added->key = (char *)ak[k];
+            added->value = (char *)av[k];
+            tail->next = added;
+            tail = added;
+        }
+        registered = registry_put(g_cfg.registry, id, head.next);
+        if (registered) registry_stamped(id);
+        for (reg_pair *p = head.next; p;) { reg_pair *nxt = p->next; free(p); p = nxt; }
+    }
+    registry_free(&reg);
+    pthread_mutex_unlock(&g_sync_mu);
+    return registered;
+}
+
+void serve_split_spans(int fd, const char *body) {
+    char file[256] = "", id[128] = "", host[256] = "", identity[SLICE_IDENTITY_SIZE] = "";
+    char num[32] = "";
+    json_top_field(body, "file", file, sizeof(file));
+    json_top_field(body, "id", id, sizeof(id));
+    json_top_field(body, "host", host, sizeof(host));
+    json_top_field(body, "identity", identity, sizeof(identity));
+    json_top_field(body, "port", num, sizeof(num));
+    const int port = atoi(num);
+    json_top_field(body, "fileBytes", num, sizeof(num));
+    const unsigned long long size = strtoull(num, NULL, 10);
+    json_top_field(body, "headerBytes", num, sizeof(num));
+    const unsigned long long header = strtoull(num, NULL, 10);
+    char *launch_body = calloc(1, 65536);
+    if (launch_body) json_top_field(body, "slice", launch_body, 65536);
+    if (!file[0] || strchr(file, '/') || strstr(file, "..") || !host[0] || port <= 0 ||
+        !size || !header || header >= size || !slice_identity_is_content(identity) || !launch_body || !launch_body[0]) {
+        free(launch_body);
+        respond_error(fd, 400, "bad_split_spans", "Could not prepare the download plan.");
+        return;
+    }
+    char dest[MAX_PATH_LEN];
+    snprintf(dest, sizeof(dest), "%s/%s", g_cfg.models_dir, file);
+    pthread_mutex_t *fmu = split_file_mutex(dest);
+    pthread_mutex_lock(fmu);
+    if (!model_mutation_lock(dest)) {
+        pthread_mutex_unlock(fmu);
+        free(launch_body);
+        respond_error(fd, 409, "busy", "Another operation is already using this model.");
+        return;
+    }
+    struct stat existing_st;
+    if (stat(dest, &existing_st) == 0 && !slice_present(dest)) {
+        model_mutation_unlock();
+        pthread_mutex_unlock(fmu);
+        free(launch_body);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%s already holds the full copy of this model.",
+                 g_node.friendly_name[0] ? g_node.friendly_name : "This Mac");
+        respond_error(fd, 409, "whole_file_present", msg);
+        return;
+    }
+    slice_manifest *m = calloc(1, sizeof(*m));
+    slice_range *need = calloc(SLICE_RANGES_MAX, sizeof(*need));
+    if (!m || !need) {
+        model_mutation_unlock();
+        pthread_mutex_unlock(fmu);
+        free(m); free(need); free(launch_body);
+        respond_error(fd, 500, "no_memory", "Out of memory.");
+        return;
+    }
+    const bool loaded = slice_load(dest, m);
+    bool created_here = !loaded;
+    if (loaded && (m->size != size || strcmp(m->identity, identity) != 0)) {
+        if (slice_in_use(dest)) {
+            model_mutation_unlock();
+            pthread_mutex_unlock(fmu);
+            free(m); free(need); free(launch_body);
+            respond_error(fd, 409, "in_use", "A different copy of this model is currently running.");
+            return;
+        }
+        slice_remove_whole(dest);
+        memset(m, 0, sizeof(*m));
+        created_here = true;
+    }
+    snprintf(m->model, sizeof(m->model), "%s", file);
+    snprintf(m->identity, sizeof(m->identity), "%s", identity);
+    m->size = size;
+    if (created_here && !slice_save(dest, m)) {
+        model_mutation_unlock();
+        pthread_mutex_unlock(fmu);
+        free(m); free(need); free(launch_body);
+        respond_error(fd, 500, "disk_error", "Could not save download progress to disk.");
+        return;
+    }
+    const int out_fd = open(dest, O_RDWR | O_CREAT, 0644);
+    if (out_fd < 0 || ftruncate(out_fd, (off_t)size) != 0) {
+        if (out_fd >= 0) close(out_fd);
+        if (created_here) slice_remove_whole(dest);
+        model_mutation_unlock();
+        pthread_mutex_unlock(fmu);
+        free(m); free(need); free(launch_body);
+        respond_error(fd, 500, "disk_error", "Could not prepare the model file on disk.");
+        return;
+    }
+    const bool need_hdr = !slice_range_covered(m, 0, header);
+    model_mutation_unlock();
+    if (need_hdr) {
+        buf url_path = {0};
+        buf_puts(&url_path, "/models/file?name=");
+        url_escape_name(&url_path, file);
+        model_file_pin(&url_path, id, file, "model", identity);
+        long long have = 0;
+        const int frc = slice_fetch_range_ex(host, port, 0, url_path.ptr, out_fd, 0, header, size, &have, false, false);
+        buf_free(&url_path);
+        close(out_fd);
+        if (frc != 0) {
+            if (created_here && model_mutation_lock(dest)) {
+                if (!slice_in_use(dest)) slice_remove_whole(dest);
+                model_mutation_unlock();
+            }
+            pthread_mutex_unlock(fmu);
+            free(m); free(need); free(launch_body);
+            respond_error(fd, 502, "header_fetch", "Could not reach the downloading Mac.");
+            return;
+        }
+        if (!model_mutation_lock(dest)) {
+            pthread_mutex_unlock(fmu);
+            free(m); free(need); free(launch_body);
+            respond_error(fd, 409, "busy", "Another operation is already using this model.");
+            return;
+        }
+        memset(m, 0, sizeof(*m));
+        const bool still_ok = slice_load(dest, m) && m->size == size && strcmp(m->identity, identity) == 0;
+        bool saved_hdr = false;
+        if (still_ok && m->count < SLICE_RANGES_MAX) {
+            if (!slice_range_covered(m, 0, header))
+                m->r[m->count++] = (slice_range){0, header, "header", (long long)time(NULL)};
+            saved_hdr = slice_save(dest, m);
+        }
+        if (!saved_hdr && created_here && still_ok && !slice_in_use(dest)) slice_remove_whole(dest);
+        model_mutation_unlock();
+        if (!saved_hdr) {
+            pthread_mutex_unlock(fmu);
+            free(m); free(need); free(launch_body);
+            respond_error(fd, still_ok ? 500 : 409, still_ok ? "disk_error" : "identity_mismatch",
+                          still_ok ? "Could not save download progress to disk." : "Local download state changed.");
+            return;
+        }
+    } else {
+        close(out_fd);
+    }
+    placement pl;
+    placement_read(launch_body, &pl);
+    char why[256] = "";
+    const int nneed = slice_placement_spans(id, dest, &pl, need, SLICE_RANGES_MAX, why, sizeof(why));
+    if (nneed <= 0) {
+        if (created_here && model_mutation_lock(dest)) {
+            if (!slice_in_use(dest)) slice_remove_whole(dest);
+            model_mutation_unlock();
+        }
+        pthread_mutex_unlock(fmu);
+        free(m); free(need); free(launch_body);
+        respond_error(fd, 422, "spans_failed", why[0] ? why : "Could not plan the download for this Mac.");
+        return;
+    }
+    unsigned long long miss_bytes = 0;
+    slice_range *miss = calloc(SLICE_RANGES_MAX, sizeof(*miss));
+    const int nmiss = miss ? split_collect_missing_ranges(m, need, nneed, miss, SLICE_RANGES_MAX, &miss_bytes) : 0;
+    if (!miss) {
+        if (created_here && model_mutation_lock(dest)) {
+            if (!slice_in_use(dest)) slice_remove_whole(dest);
+            model_mutation_unlock();
+        }
+        pthread_mutex_unlock(fmu);
+        free(m); free(need); free(launch_body);
+        respond_error(fd, 500, "no_memory", "Out of memory.");
+        return;
+    }
+    bool synthetic = false;
+    const unsigned long long free_b = split_disk_free_here(&synthetic);
+    const unsigned long long floor_b = split_disk_floor_here(synthetic);
+    if (miss_bytes + floor_b > free_b) {
+        if (created_here && model_mutation_lock(dest)) {
+            if (!slice_in_use(dest)) slice_remove_whole(dest);
+            model_mutation_unlock();
+        }
+        pthread_mutex_unlock(fmu);
+        free(miss); free(m); free(need); free(launch_body);
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "%s does not have enough free disk space for its share (needs %.1f GiB).",
+                 g_node.friendly_name[0] ? g_node.friendly_name : "This Mac",
+                 (double)miss_bytes / (double)(1024.0 * 1024.0 * 1024.0));
+        respond_error(fd, 422, "no_disk", msg);
+        return;
+    }
+    if (created_here) split_pending_mark(dest, id, identity);
+    pthread_mutex_unlock(fmu);
+    buf out = {0};
+    buf_printf(&out, "{\"ok\":true,\"created\":%s,\"missingBytes\":%llu,\"ranges\":[",
+               created_here ? "true" : "false", miss_bytes);
+    for (int i = 0; i < nneed; i++) {
+        if (i) buf_putc_write(&out, ',');
+        buf_printf(&out, "[%llu,%llu,", need[i].off, need[i].end);
+        json_escape(&out, need[i].label);
+        buf_putc_write(&out, ']');
+    }
+    buf_puts(&out, "],\"missing\":[");
+    for (int i = 0; i < nmiss; i++) {
+        if (i) buf_putc_write(&out, ',');
+        buf_printf(&out, "[%llu,%llu]", miss[i].off, miss[i].end);
+    }
+    buf_puts(&out, "]}");
+    respond_json(fd, 200, &out);
+    buf_free(&out);
+    free(miss);
+    free(m);
+    free(need);
+    free(launch_body);
+}
+
+void serve_split_fetch(int fd, const char *body) {
+    char file[256] = "", id[128] = "", host[256] = "", identity[SLICE_IDENTITY_SIZE] = "";
+    char num[32] = "";
+    json_top_field(body, "file", file, sizeof(file));
+    json_top_field(body, "id", id, sizeof(id));
+    json_top_field(body, "host", host, sizeof(host));
+    json_top_field(body, "identity", identity, sizeof(identity));
+    json_top_field(body, "port", num, sizeof(num));
+    const int port = atoi(num);
+    json_top_field(body, "fileBytes", num, sizeof(num));
+    const unsigned long long size = strtoull(num, NULL, 10);
+    if (!file[0] || strchr(file, '/') || strstr(file, "..") || !host[0] || port <= 0 ||
+        !size || !slice_identity_is_content(identity)) {
+        respond_error(fd, 400, "bad_split_fetch", "Download transfer request is incomplete.");
+        return;
+    }
+    jv *doc = jv_parse(body);
+    const jv *ranges = jv_get(doc, "ranges");
+    if (!doc || !jv_is_arr(ranges)) {
+        jv_free(doc);
+        respond_error(fd, 400, "bad_ranges", "Download transfer details are missing.");
+        return;
+    }
+    char dest[MAX_PATH_LEN];
+    snprintf(dest, sizeof(dest), "%s/%s", g_cfg.models_dir, file);
+    pthread_mutex_t *fmu = split_file_mutex(dest);
+    pthread_mutex_lock(fmu);
+    if (!model_mutation_lock(dest)) {
+        pthread_mutex_unlock(fmu);
+        jv_free(doc);
+        respond_error(fd, 409, "busy", "Another transfer is already writing this model.");
+        return;
+    }
+    slice_manifest *m = calloc(1, sizeof(*m));
+    slice_range *fetched = calloc(SLICE_RANGES_MAX, sizeof(*fetched));
+    if (!m || !fetched || !slice_load(dest, m) || m->size != size || strcmp(m->identity, identity) != 0) {
+        model_mutation_unlock();
+        pthread_mutex_unlock(fmu);
+        free(m);
+        free(fetched);
+        jv_free(doc);
+        respond_error(fd, 409, "identity_mismatch", "Local download state does not match.");
+        return;
+    }
+    const int out_fd = open(dest, O_RDWR);
+    model_mutation_unlock();
+    if (out_fd < 0) {
+        pthread_mutex_unlock(fmu);
+        free(m);
+        free(fetched);
+        jv_free(doc);
+        respond_error(fd, 500, "disk_error", "Could not open model file on disk.");
+        return;
+    }
+    buf url_path = {0};
+    buf_puts(&url_path, "/models/file?name=");
+    url_escape_name(&url_path, file);
+    model_file_pin(&url_path, id, file, "model", identity);
+    int rc = 0;
+    int n_fetched = 0;
+    bool marked_pending = false;
+    for (int i = 0; i < jv_len(ranges) && rc == 0; i++) {
+        const jv *r = jv_at(ranges, i);
+        if (!jv_is_arr(r) || jv_len(r) < 2) continue;
+        const unsigned long long off = (unsigned long long)jv_num(jv_at(r, 0), 0);
+        const unsigned long long end = (unsigned long long)jv_num(jv_at(r, 1), 0);
+        const char *lbl = jv_len(r) > 2 ? jv_s(jv_at(r, 2)) : "split";
+        if (end <= off || end > size) continue;
+        if (slice_range_covered(m, off, end)) continue;
+        if (!marked_pending) {
+            split_pending_mark(dest, id, identity);
+            marked_pending = true;
+        }
+        long long have = 0;
+        rc = slice_fetch_range_ex(host, port, 0, url_path.ptr, out_fd, off, end, size, &have, false, false);
+        if (rc == 0) {
+            if (n_fetched >= SLICE_RANGES_MAX) { rc = -5; break; }
+            slice_range sr = { off, end, "", (long long)time(NULL) };
+            snprintf(sr.label, sizeof(sr.label), "%s", lbl[0] ? lbl : "split");
+            fetched[n_fetched++] = sr;
+            if (m->count < SLICE_RANGES_MAX) m->r[m->count++] = sr;
+        }
+    }
+    close(out_fd);
+    bool saved = true;
+    if (n_fetched > 0) {
+        if (!model_mutation_lock(dest)) {
+            saved = false;
+        } else {
+            memset(m, 0, sizeof(*m));
+            if (!slice_load(dest, m) || m->size != size || strcmp(m->identity, identity) != 0) {
+                saved = false;
+            } else {
+                for (int k = 0; k < n_fetched; k++) {
+                    if (!slice_range_covered(m, fetched[k].off, fetched[k].end)) {
+                        if (m->count >= SLICE_RANGES_MAX) { saved = false; break; }
+                        m->r[m->count++] = fetched[k];
+                    }
+                }
+                if (saved) saved = slice_save(dest, m);
+            }
+            model_mutation_unlock();
+        }
+    }
+    pthread_mutex_unlock(fmu);
+    buf_free(&url_path);
+    free(fetched);
+    free(m);
+    jv_free(doc);
+    if (rc != 0) {
+        respond_error(fd, 502, "pull_failed", "Could not transfer part from the downloading Mac.");
+        return;
+    }
+    if (!saved) {
+        respond_error(fd, 500, "disk_error", "Could not save download progress to disk.");
+        return;
+    }
+    buf ok = {0};
+    buf_puts(&ok, "{\"ok\":true}");
+    respond_json(fd, 200, &ok);
+    buf_free(&ok);
+}
+
+void serve_split_finish(int fd, const char *body) {
+    char file[256] = "", id[128] = "";
+    json_top_field(body, "file", file, sizeof(file));
+    json_top_field(body, "id", id, sizeof(id));
+    if (!file[0] || strchr(file, '/') || strstr(file, "..") || !id[0]) {
+        respond_error(fd, 400, "bad_split_finish", "Missing model file.");
+        return;
+    }
+    char dest[MAX_PATH_LEN];
+    snprintf(dest, sizeof(dest), "%s/%s", g_cfg.models_dir, file);
+    if (!slice_present(dest)) {
+        respond_error(fd, 404, "missing_slice", "No model files found on this Mac.");
+        return;
+    }
+    if (!split_register_model(id, dest)) {
+        respond_error(fd, 500, "register_failed", "Could not add this model to the library.");
+        return;
+    }
+    split_pending_clear(dest);
+    buf ok = {0};
+    buf_puts(&ok, "{\"ok\":true,\"registered\":true}");
+    respond_json(fd, 200, &ok);
+    buf_free(&ok);
+}
+
+static bool split_fetch_and_verify_block(const split_target *t, const split_layout *lay, int ai, int bi,
+                                         bool check_cancel, unsigned char **buf_out, size_t *len_out,
+                                         char *err, size_t err_cap) {
+    const split_artifact *a = &t->arts[ai];
+    if (bi < 0 || bi >= a->n_blocks || !a->blocks) {
+        snprintf(err, err_cap, "Verification details are missing for this model.");
+        return false;
+    }
+    const unsigned long long b_start = (unsigned long long)bi * t->block_bytes;
+    unsigned long long b_end = b_start + t->block_bytes;
+    if (b_end > a->bytes) b_end = a->bytes;
+    unsigned char *raw = NULL;
+    size_t got = 0;
+    if (!split_hf_fetch_range_ex(t->repo, t->revision, a->remote, b_start, b_end - 1, check_cancel,
+                                 &raw, &got, err, err_cap))
+        return false;
+    char actual[65];
+    split_sha256_bytes(raw, got, actual);
+    if (strcmp(actual, a->blocks[bi]) != 0) {
+        free(raw);
+        snprintf(err, err_cap, "Part %d of this model did not pass verification.", bi + 1);
+        return false;
+    }
+    if (bi == 0 && lay) {
+        const unsigned long long hdr_n = t->n_arts == 1 ? lay->header_len : lay->shards[ai].data_start;
+        if (hdr_n > 0 && got >= hdr_n) {
+            char hsha[65];
+            split_sha256_bytes(raw, (size_t)hdr_n, hsha);
+            if (strcmp(hsha, lay->shards[ai].header_sha256) != 0) {
+                free(raw);
+                snprintf(err, err_cap, "The start of this model did not pass verification.");
+                return false;
+            }
+        }
+    }
+    *buf_out = raw;
+    *len_out = got;
+    return true;
+}
+
+static bool split_verify_all_headers_block0(const split_target *t, const split_layout *lay,
+                                            bool check_cancel, char *err, size_t err_cap) {
+    for (int ai = 0; ai < t->n_arts; ai++) {
+        unsigned char *blk = NULL;
+        size_t blen = 0;
+        if (!split_fetch_and_verify_block(t, lay, ai, 0, check_cancel, &blk, &blen, err, err_cap))
+            return false;
+        free(blk);
+    }
+    return true;
+}
+
+static bool split_client_gone(int fd) {
+    if (fd < 0) return false;
+    struct pollfd pfd = { fd, POLLIN | POLLHUP | POLLERR, 0 };
+    const int pr = poll(&pfd, 1, 0);
+    if (pr <= 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b;
+        const ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+            return true;
+    }
+    return false;
+}
+
+static bool split_verify_block_streaming(const split_target *t, const split_layout *lay, int ai, int bi,
+                                         unsigned long lease_epoch, int client_fd, int max_secs,
+                                         int *tfd_out, unsigned long long *len_out, char *err, size_t err_cap) {
+    if (tfd_out) *tfd_out = -1;
+    if (len_out) *len_out = 0;
+    const split_artifact *a = &t->arts[ai];
+    if (bi < 0 || bi >= a->n_blocks || !a->blocks) {
+        snprintf(err, err_cap, "Verification details are missing for this model.");
+        return false;
+    }
+    const unsigned long long b_start = (unsigned long long)bi * t->block_bytes;
+    unsigned long long b_end = b_start + t->block_bytes;
+    if (b_end > a->bytes) b_end = a->bytes;
+    const unsigned long long want = b_end - b_start;
+    const unsigned long long hdr_n = (bi == 0 && lay)
+        ? (t->n_arts == 1 ? lay->header_len : lay->shards[ai].data_start) : 0;
+
+    int tfd = -1;
+    if (tfd_out) {
+        char tmp_path[MAX_PATH_LEN];
+        snprintf(tmp_path, sizeof(tmp_path), "%s/.jucee-topup-XXXXXX", g_cfg.models_dir);
+        tfd = mkstemp(tmp_path);
+        if (tfd < 0) {
+            snprintf(err, err_cap, "Could not prepare temporary storage for download.");
+            return false;
+        }
+        unlink(tmp_path);
+    }
+
+    const char *base = getenv("JUCEE_HF_BASE_URL");
+    if (!base || !base[0]) base = "https://huggingface.co";
+    char url[1024];
+    snprintf(url, sizeof(url), "%s/%s/resolve/%s/%s", base, t->repo, t->revision, a->remote);
+    char range_arg[64];
+    snprintf(range_arg, sizeof(range_arg), "%llu-%llu", b_start, b_end - 1);
+    char hf_token[512] = "";
+    const bool have_token = hf_token_read(hf_token, sizeof(hf_token));
+    int out_pipe[2] = {-1, -1};
+    int in_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        if (tfd >= 0) close(tfd);
+        snprintf(err, err_cap, "Could not start the download.");
+        return false;
+    }
+    if (have_token && pipe(in_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (tfd >= 0) close(tfd);
+        snprintf(err, err_cap, "Could not start the download.");
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (have_token) { close(in_pipe[0]); close(in_pipe[1]); }
+        if (tfd >= 0) close(tfd);
+        snprintf(err, err_cap, "Could not start the download.");
+        return false;
+    }
+    if (pid == 0) {
+        if (have_token) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+        } else {
+            const int q = open("/dev/null", O_RDONLY);
+            if (q >= 0) { dup2(q, STDIN_FILENO); if (q != STDIN_FILENO) close(q); }
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        const int errnull = open("/dev/null", O_WRONLY);
+        if (errnull >= 0) { dup2(errnull, STDERR_FILENO); if (errnull != STDERR_FILENO) close(errnull); }
+        close(out_pipe[0]); close(out_pipe[1]);
+        close_extra_fds();
+        char *argv[32];
+        int n = 0;
+        argv[n++] = "/usr/bin/curl";
+        argv[n++] = "-fsSL";
+        argv[n++] = "--retry";
+        argv[n++] = "2";
+        char max_time_arg[16];
+        snprintf(max_time_arg, sizeof(max_time_arg), "%d", max_secs > 0 ? max_secs : 580);
+        argv[n++] = "--retry-max-time";
+        argv[n++] = max_time_arg;
+        argv[n++] = "--speed-limit";
+        argv[n++] = "10240";
+        argv[n++] = "--speed-time";
+        argv[n++] = "60";
+        argv[n++] = "--max-time";
+        argv[n++] = max_time_arg;
+        argv[n++] = "-r";
+        argv[n++] = range_arg;
+        if (strncmp(url, "https://", 8) == 0) {
+            argv[n++] = "--proto";
+            argv[n++] = "=https";
+            argv[n++] = "--proto-redir";
+            argv[n++] = "=https";
+        }
+        if (have_token) {
+            argv[n++] = "-K";
+            argv[n++] = "-";
+        }
+        argv[n++] = url;
+        argv[n] = NULL;
+        execv("/usr/bin/curl", argv);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    if (have_token) {
+        close(in_pipe[0]);
+        char cfg[640];
+        const int n = snprintf(cfg, sizeof(cfg), "header = \"Authorization: Bearer %s\"\n", hf_token);
+        if (n > 0) (void)send_all(in_pipe[1], cfg, (size_t)n);
+        close(in_pipe[1]);
+    }
+    CC_SHA256_CTX full_ctx, hdr_ctx;
+    CC_SHA256_Init(&full_ctx);
+    if (hdr_n > 0) CC_SHA256_Init(&hdr_ctx);
+    unsigned char chunk[65536];
+    unsigned long long got_total = 0;
+    bool overflow = false;
+    bool aborted = false;
+    bool timed_out = false;
+    bool write_err = false;
+    const long long dl = now_sec() + (max_secs > 0 ? max_secs : 580);
+    for (;;) {
+        if (transfer_epoch() != lease_epoch || split_client_gone(client_fd)) {
+            aborted = true;
+            kill(pid, SIGTERM);
+            break;
+        }
+        if (now_sec() >= dl) {
+            timed_out = true;
+            kill(pid, SIGTERM);
+            break;
+        }
+        struct pollfd pfd = { out_pipe[0], POLLIN, 0 };
+        const int pr = poll(&pfd, 1, 100);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) continue;
+        if (pr < 0) break;
+        const ssize_t r = read(out_pipe[0], chunk, sizeof(chunk));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        if (got_total + (unsigned long long)r > want) {
+            overflow = true;
+            kill(pid, SIGTERM);
+            break;
+        }
+        CC_SHA256_Update(&full_ctx, chunk, (CC_LONG)r);
+        if (hdr_n > 0 && got_total < hdr_n) {
+            const unsigned long long rem_h = hdr_n - got_total;
+            const size_t htake = rem_h < (unsigned long long)r ? (size_t)rem_h : (size_t)r;
+            CC_SHA256_Update(&hdr_ctx, chunk, (CC_LONG)htake);
+        }
+        if (tfd >= 0 && !split_write_all_at(tfd, chunk, (size_t)r, got_total)) {
+            write_err = true;
+            kill(pid, SIGTERM);
+            break;
+        }
+        got_total += (unsigned long long)r;
+    }
+    close(out_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (aborted || timed_out || write_err || overflow || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || got_total != want) {
+        if (tfd >= 0) close(tfd);
+        snprintf(err, err_cap, aborted ? "The download was stopped."
+                 : timed_out ? "Downloading missing model parts timed out."
+                 : "Could not download part of the model.");
+        return false;
+    }
+    unsigned char dig[CC_SHA256_DIGEST_LENGTH];
+    char actual[65];
+    CC_SHA256_Final(dig, &full_ctx);
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(actual + 2 * i, 3, "%02x", dig[i]);
+    actual[64] = '\0';
+    if (strcmp(actual, a->blocks[bi]) != 0) {
+        if (tfd >= 0) close(tfd);
+        snprintf(err, err_cap, "Part %d of this model did not pass verification.", bi + 1);
+        return false;
+    }
+    if (hdr_n > 0 && got_total >= hdr_n) {
+        unsigned char hdig[CC_SHA256_DIGEST_LENGTH];
+        char hsha[65];
+        CC_SHA256_Final(hdig, &hdr_ctx);
+        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hsha + 2 * i, 3, "%02x", hdig[i]);
+        hsha[64] = '\0';
+        if (strcmp(hsha, lay->shards[ai].header_sha256) != 0) {
+            if (tfd >= 0) close(tfd);
+            snprintf(err, err_cap, "The start of this model did not pass verification.");
+            return false;
+        }
+    }
+    if (tfd_out) *tfd_out = tfd;
+    if (len_out) *len_out = got_total;
+    return true;
+}
+
+static void serve_split_topup_inner(int fd, const char *file, const char *identity,
+                                    unsigned long long from, unsigned long long to,
+                                    unsigned long lease_epoch) {
+    split_target t;
+    bool complete = false;
+    if (!split_manifest_load(file, true, &t, &complete) || !complete || (t.n_arts > 1 && !t.joined_bytes)) {
+        split_target_free(&t);
+        respond_error(fd, 422, "no_block_hashes", "Missing parts cannot be downloaded for this model.");
+        return;
+    }
+    split_layout lay;
+    char err[512] = "";
+    if (!split_gguf_preflight(&t, &lay, false, err, sizeof(err))) {
+        split_target_free(&t);
+        respond_error(fd, 502, "preflight_failed", err);
+        return;
+    }
+    if (transfer_epoch() != lease_epoch) {
+        split_layout_free(&lay);
+        split_target_free(&t);
+        respond_error(fd, 409, "stopped", "The launch was stopped.");
+        return;
+    }
+    if (strcmp(lay.identity, identity) != 0 || to > lay.joined_bytes) {
+        split_layout_free(&lay);
+        split_target_free(&t);
+        respond_error(fd, 409, "identity_mismatch", "This model does not match the expected version.");
+        return;
+    }
+    if (from < lay.header_len) {
+        int hdr_secs = t.n_arts * 120;
+        if (hdr_secs < 600) hdr_secs = 600;
+        if (hdr_secs > 1800) hdr_secs = 1800;
+        if (getenv("JUCEE_HF_BASE_URL")) {
+            const char *th = getenv("JUCEE_TEST_TOPUP_HDR_SECS");
+            if (th && atoi(th) > 0) hdr_secs = atoi(th);
+        }
+        const long long hdr_deadline = now_sec() + hdr_secs;
+        for (int ai = 0; ai < t.n_arts; ai++) {
+            const long long rem = hdr_deadline - now_sec();
+            if (rem <= 0) {
+                split_layout_free(&lay);
+                split_target_free(&t);
+                if (!split_client_gone(fd)) respond_error(fd, 504, "topup_timeout", "Downloading missing model parts timed out.");
+                return;
+            }
+            if (!split_verify_block_streaming(&t, &lay, ai, 0, lease_epoch, fd, (int)rem, NULL, NULL, err, sizeof(err))) {
+                split_layout_free(&lay);
+                split_target_free(&t);
+                if (!split_client_gone(fd)) respond_error(fd, 502, "topup_failed", err);
+                return;
+            }
+        }
+        const unsigned long long cov_end = to < lay.header_len ? to : lay.header_len;
+        const size_t send_n = (size_t)(cov_end - from);
+        char extra[96];
+        snprintf(extra, sizeof(extra), "X-Jucee-Range-End: %llu\r\n", cov_end);
+        respond_with(fd, 200, "application/octet-stream", lay.header + from, send_n, extra);
+        split_layout_free(&lay);
+        split_target_free(&t);
+        return;
+    }
+    int ai = -1;
+    for (int i = 0; i < lay.n_shards; i++) {
+        if (from >= lay.shards[i].dst_off && from < lay.shards[i].aligned_end) { ai = i; break; }
+    }
+    if (ai < 0) {
+        split_layout_free(&lay);
+        split_target_free(&t);
+        respond_error(fd, 404, "range_not_found", "Requested model part was not found.");
+        return;
+    }
+    const split_shard_layout *sl = &lay.shards[ai];
+    const unsigned long long data_end = sl->dst_off + sl->payload_bytes;
+    if (from >= data_end) {
+        const unsigned long long cov_end = to < sl->aligned_end ? to : sl->aligned_end;
+        const size_t send_n = (size_t)(cov_end - from);
+        unsigned char *zeros = calloc(1, send_n);
+        char extra[96];
+        snprintf(extra, sizeof(extra), "X-Jucee-Range-End: %llu\r\n", cov_end);
+        if (zeros) respond_with(fd, 200, "application/octet-stream", zeros, send_n, extra);
+        else respond_error(fd, 500, "no_memory", "Out of memory.");
+        free(zeros);
+        split_layout_free(&lay);
+        split_target_free(&t);
+        return;
+    }
+    const unsigned long long shard_off = sl->data_start + (from - sl->dst_off);
+    const int bi = (int)(shard_off / t.block_bytes);
+    int tfd = -1;
+    unsigned long long blk_len = 0;
+    if (!split_verify_block_streaming(&t, &lay, ai, bi, lease_epoch, fd, 580, &tfd, &blk_len, err, sizeof(err))) {
+        split_layout_free(&lay);
+        split_target_free(&t);
+        if (!split_client_gone(fd)) respond_error(fd, 502, "topup_failed", err);
+        return;
+    }
+    const unsigned long long b_start = (unsigned long long)bi * t.block_bytes;
+    const unsigned long long b_end = b_start + blk_len;
+    const unsigned long long in_blk = shard_off - b_start;
+    unsigned long long avail = b_end - shard_off;
+    if (from + avail > data_end) avail = data_end - from;
+    const unsigned long long cov_end = (from + avail) < to ? (from + avail) : to;
+    const unsigned long long send_n = cov_end - from;
+    char head[512];
+    const int hn = snprintf(head, sizeof(head),
+                            "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                            "Content-Length: %llu\r\nX-Jucee-Range-End: %llu\r\n"
+                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                            send_n, cov_end);
+    if (send_all(fd, head, (size_t)hn) == (size_t)hn) {
+        unsigned char chunk[65536];
+        unsigned long long sent = 0;
+        while (sent < send_n && transfer_epoch() == lease_epoch) {
+            const size_t want_r = (send_n - sent) < sizeof(chunk) ? (size_t)(send_n - sent) : sizeof(chunk);
+            const ssize_t r = pread(tfd, chunk, want_r, (off_t)(in_blk + sent));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            if (send_all(fd, chunk, (size_t)r) != (size_t)r) break;
+            sent += (unsigned long long)r;
+        }
+    }
+    close(tfd);
+    split_layout_free(&lay);
+    split_target_free(&t);
+}
+
+void serve_split_topup(int fd, const char *body) {
+    char file[256] = "", identity[SLICE_IDENTITY_SIZE] = "", num[32] = "";
+    json_top_field(body, "file", file, sizeof(file));
+    json_top_field(body, "identity", identity, sizeof(identity));
+    json_top_field(body, "from", num, sizeof(num));
+    const unsigned long long from = strtoull(num, NULL, 10);
+    json_top_field(body, "to", num, sizeof(num));
+    const unsigned long long to = strtoull(num, NULL, 10);
+    if (!file[0] || !slice_identity_is_content(identity) || to <= from) {
+        respond_error(fd, 400, "bad_topup", "Invalid download request.");
+        return;
+    }
+    unsigned long lease_epoch = 0;
+    if (!split_topup_authorized(file, identity, &lease_epoch)) {
+        respond_error(fd, 403, "no_pending_launch", "No active launch is waiting for missing parts of this model.");
+        return;
+    }
+    int wait_secs = 580;
+    if (getenv("JUCEE_HF_BASE_URL")) {
+        const char *tw = getenv("JUCEE_TEST_TOPUP_WAIT_SECS");
+        if (tw && atoi(tw) > 0) wait_secs = atoi(tw);
+    }
+    const long long wait_deadline = now_sec() + wait_secs;
+    while (!split_topup_try_enter()) {
+        if (transfer_epoch() != lease_epoch) {
+            respond_error(fd, 409, "stopped", "The launch was stopped.");
+            return;
+        }
+        if (split_client_gone(fd)) return;
+        if (now_sec() >= wait_deadline) {
+            respond_error(fd, 503, "topup_busy", "Another download for missing model parts is already in progress.");
+            return;
+        }
+        usleep(100000);
+    }
+    serve_split_topup_inner(fd, file, identity, from, to, lease_epoch);
+    split_topup_leave();
+}
+
+int split_topup_range(const char *host, int port, const char *file, const char *identity,
+                      int out_fd, unsigned long long off, unsigned long long want_end,
+                      unsigned long long *covered_end, long long *have, char *err, size_t err_cap) {
+    if (!host || !host[0] || port <= 0 || want_end <= off) return -13;
+    int work_lim = off < (64ULL << 20) ? 1800 : 600;
+    int slot_wait = 580;
+    if (getenv("JUCEE_HF_BASE_URL")) {
+        const char *twk = getenv("JUCEE_TEST_TOPUP_WORK_SECS");
+        if (twk && atoi(twk) > 0) work_lim = atoi(twk);
+        const char *tws = getenv("JUCEE_TEST_TOPUP_WAIT_SECS");
+        if (tws && atoi(tws) > 0) slot_wait = atoi(tws);
+    }
+    const int lim = work_lim + slot_wait;
+    long long deadline = now_sec() + lim;
+    const long long max_deadline = now_sec() + (long long)lim * 2;
+    int busy_backoff_ms = 500;
+    for (;;) {
+        pthread_mutex_lock(&g_pull.mu);
+        const bool pre_cancel = g_pull.cancel;
+        pthread_mutex_unlock(&g_pull.mu);
+        if (pre_cancel) return -4;
+        const int sfd = connect_within(host, port, 10000);
+        if (sfd < 0) {
+            snprintf(err, err_cap, "Could not reach the downloading Mac for missing model parts.");
+            return -1;
+        }
+        const long long rem_sec = deadline - now_sec();
+        const int wait_s = rem_sec > 1 ? (int)rem_sec : 1;
+        struct timeval tv = { .tv_sec = wait_s, .tv_usec = 0 };
+        setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        buf body = {0};
+        buf_puts(&body, "{\"file\":");
+        json_escape(&body, file);
+        buf_puts(&body, ",\"identity\":");
+        json_escape(&body, identity);
+        buf_printf(&body, ",\"from\":%llu,\"to\":%llu}", off, want_end);
+        buf req = {0};
+        buf_printf(&req, "POST /models/split/topup HTTP/1.0\r\nHost: %s:%d\r\n"
+                         "Content-Type: application/json\r\nContent-Length: %zu\r\n",
+                   host, port, body.len);
+        cluster_sign(&req, "POST", "/models/split/topup", body.ptr, body.len);
+        buf_puts(&req, "Connection: close\r\n\r\n");
+        buf_append(&req, body.ptr, body.len);
+        buf_free(&body);
+        const bool sent = send_all(sfd, req.ptr, req.len) == req.len;
+        buf_free(&req);
+        if (!sent) { close(sfd); return -1; }
+        char hdr[4096];
+        size_t hlen = 0;
+        char *sep = NULL;
+        while (hlen + 1 < sizeof(hdr)) {
+            pthread_mutex_lock(&g_pull.mu);
+            const bool is_cancel = g_pull.cancel;
+            pthread_mutex_unlock(&g_pull.mu);
+            if (is_cancel) { close(sfd); return -4; }
+            struct pollfd pfd = { sfd, POLLIN, 0 };
+            const int pr = poll(&pfd, 1, 100);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0) {
+                if (now_sec() >= deadline) { close(sfd); return -1; }
+                continue;
+            }
+            if (pr < 0) break;
+            const ssize_t r = read(sfd, hdr + hlen, sizeof(hdr) - 1 - hlen);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            hlen += (size_t)r;
+            hdr[hlen] = '\0';
+            sep = strstr(hdr, "\r\n\r\n");
+            if (sep) break;
+        }
+        if (!sep) { close(sfd); return -1; }
+        int status = 0;
+        sscanf(hdr, "HTTP/%*d.%*d %d", &status);
+        if (status == 503 && now_sec() < max_deadline) {
+            close(sfd);
+            int slept = 0;
+            while (slept < busy_backoff_ms) {
+                pthread_mutex_lock(&g_pull.mu);
+                const bool is_cancel = g_pull.cancel;
+                pthread_mutex_unlock(&g_pull.mu);
+                if (is_cancel) return -4;
+                if (now_sec() >= max_deadline) break;
+                usleep(100000);
+                slept += 100;
+            }
+            const long long next_dl = now_sec() + lim;
+            deadline = next_dl < max_deadline ? next_dl : max_deadline;
+            if (busy_backoff_ms < 2000) busy_backoff_ms *= 2;
+            continue;
+        }
+        if (status != 200) {
+            close(sfd);
+            snprintf(err, err_cap, "Could not download the missing parts of this model.");
+            return -13;
+        }
+        unsigned long long range_end = 0;
+        const char *re_hdr = strcasestr(hdr, "X-Jucee-Range-End:");
+        if (re_hdr && re_hdr < sep) range_end = strtoull(re_hdr + 18, NULL, 10);
+        if (range_end <= off || range_end > want_end) { close(sfd); return -2; }
+        const unsigned long long expect = range_end - off;
+        const char *body_start = sep + 4;
+        const size_t in_hdr = hlen - (size_t)(body_start - hdr);
+        unsigned long long written = 0;
+        if (in_hdr > 0) {
+            const size_t n = in_hdr < expect ? in_hdr : (size_t)expect;
+            if (!split_write_all_at(out_fd, body_start, n, off)) { close(sfd); return -3; }
+            written += n;
+        }
+        unsigned char chunk[65536];
+        while (written < expect) {
+            pthread_mutex_lock(&g_pull.mu);
+            const bool is_cancel = g_pull.cancel;
+            pthread_mutex_unlock(&g_pull.mu);
+            if (is_cancel) { close(sfd); return -4; }
+            struct pollfd pfd = { sfd, POLLIN, 0 };
+            const int pr = poll(&pfd, 1, 100);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr == 0) {
+                if (now_sec() >= deadline) { close(sfd); return -1; }
+                continue;
+            }
+            if (pr < 0) break;
+            const size_t want_r = (expect - written) < sizeof(chunk) ? (size_t)(expect - written) : sizeof(chunk);
+            const ssize_t r = read(sfd, chunk, want_r);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            if (!split_write_all_at(out_fd, chunk, (size_t)r, off + written)) { close(sfd); return -3; }
+            written += (unsigned long long)r;
+        }
+        close(sfd);
+        if (written != expect) return -1;
+        if (have) *have += (long long)written;
+        pthread_mutex_lock(&g_pull.mu);
+        g_pull.have += (long long)written;
+        pthread_mutex_unlock(&g_pull.mu);
+        if (covered_end) *covered_end = range_end;
+        return 0;
+    }
+}
+
+static void split_state_path(const char *output, char *out, size_t cap) {
+    snprintf(out, cap, "%s/%s.split.json", g_cfg.models_dir, output);
+}
+
+static void split_placement_key(const split_job *job, char out[65]) {
+    buf b = {0};
+    buf_printf(&b, "%s|", job->mode);
+    for (int i = 0; i < job->n_nodes; i++) {
+        buf_printf(&b, "%s:", job->nodes[i].node_id);
+        for (int r = 0; r < job->nodes[i].n_ranges; r++)
+            buf_printf(&b, "%llu-%llu,", job->nodes[i].ranges[r].off, job->nodes[i].ranges[r].end);
+        buf_putc_write(&b, ';');
+    }
+    split_sha256_bytes(b.ptr ? b.ptr : "", b.len, out);
+    buf_free(&b);
+}
+
+static void split_state_save(const split_job *job, const split_layout *lay, const char *placement_key,
+                             const bool *done_bits, int total_blocks,
+                             unsigned long long bytes_done, unsigned long long bytes_total) {
+    char path[MAX_PATH_LEN];
+    split_state_path(job->target.output, path, sizeof(path));
+    buf b = {0};
+    buf_puts(&b, "{\"id\":");
+    json_escape(&b, job->target.id);
+    buf_puts(&b, ",\"output\":");
+    json_escape(&b, job->target.output);
+    buf_puts(&b, ",\"identity\":");
+    json_escape(&b, lay->identity);
+    buf_puts(&b, ",\"placementKey\":");
+    json_escape(&b, placement_key ? placement_key : "");
+    buf_puts(&b, ",\"mode\":");
+    json_escape(&b, job->mode);
+    buf_puts(&b, ",\"memberIds\":[");
+    for (int i = 0; i < job->n_nodes; i++) {
+        if (i) buf_putc_write(&b, ',');
+        json_escape(&b, job->nodes[i].node_id);
+    }
+    buf_printf(&b, "],\"bytes\":%llu,\"totalBytes\":%llu,\"modifiedAt\":%lld,\"nodes\":[",
+               bytes_done, bytes_total, (long long)time(NULL));
+    for (int i = 0; i < job->n_nodes; i++) {
+        if (i) buf_putc_write(&b, ',');
+        json_escape(&b, job->nodes[i].name);
+    }
+    buf_puts(&b, "],\"peers\":[");
+    bool first_p = true;
+    for (int i = 0; i < job->n_nodes; i++) {
+        if (job->nodes[i].self) continue;
+        if (!first_p) buf_putc_write(&b, ',');
+        first_p = false;
+        buf_puts(&b, "{\"host\":");
+        json_escape(&b, job->nodes[i].host);
+        buf_printf(&b, ",\"port\":%d,\"name\":", job->nodes[i].port);
+        json_escape(&b, job->nodes[i].name);
+        buf_putc_write(&b, '}');
+    }
+    buf_puts(&b, "],\"completed\":[");
+    bool first_c = true;
+    for (int k = 0; k < total_blocks; k++) {
+        if (!done_bits[k]) continue;
+        if (!first_c) buf_putc_write(&b, ',');
+        first_c = false;
+        buf_printf(&b, "%d", k);
+    }
+    buf_puts(&b, "]}");
+    write_file_atomic(path, b.ptr, b.len);
+    buf_free(&b);
+}
+
+static void split_state_load_done(const char *output, const char *identity, const char *placement_key,
+                                  bool *done_bits, int total_blocks) {
+    char path[MAX_PATH_LEN];
+    split_state_path(output, path, sizeof(path));
+    buf raw = {0};
+    if (!read_file(path, &raw) || !raw.ptr) { buf_free(&raw); return; }
+    jv *doc = jv_parse(raw.ptr);
+    buf_free(&raw);
+    if (!doc) return;
+    if (strcmp(jv_s(jv_get(doc, "identity")), identity) == 0 &&
+        placement_key && placement_key[0] &&
+        strcmp(jv_s(jv_get(doc, "placementKey")), placement_key) == 0) {
+        const jv *comp = jv_get(doc, "completed");
+        if (jv_is_arr(comp)) {
+            for (int i = 0; i < jv_len(comp); i++) {
+                const int idx = (int)jv_num(jv_at(comp, i), -1);
+                if (idx >= 0 && idx < total_blocks) done_bits[idx] = true;
+            }
+        }
+    }
+    jv_free(doc);
+}
+
+static void split_lookup_saved_member_name(const char *output, const char *node_id, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!output || !output[0] || !node_id || !node_id[0]) return;
+    char spath[MAX_PATH_LEN];
+    split_state_path(output, spath, sizeof(spath));
+    buf raw = {0};
+    if (!read_file(spath, &raw) || !raw.ptr) { buf_free(&raw); return; }
+    jv *doc = jv_parse(raw.ptr);
+    buf_free(&raw);
+    if (!doc) return;
+    const jv *mids = jv_get(doc, "memberIds");
+    const jv *nodes = jv_get(doc, "nodes");
+    if (jv_is_arr(mids) && jv_is_arr(nodes) && jv_len(mids) == jv_len(nodes)) {
+        for (int i = 0; i < jv_len(mids); i++) {
+            if (strcmp(jv_s(jv_at(mids, i)), node_id) == 0) {
+                const char *nm = jv_s(jv_at(nodes, i));
+                if (nm[0]) snprintf(out, cap, "%s", nm);
+                break;
+            }
+        }
+    }
+    jv_free(doc);
+}
+
+int split_partial_remove(const char *name, char *why, size_t why_cap) {
+    const size_t nlen = strlen(name);
+    char base[512];
+    if (nlen <= 6 || nlen - 6 >= sizeof(base)) {
+        snprintf(why, why_cap, "That is not an unfinished split download.");
+        return 400;
+    }
+    memcpy(base, name, nlen - 6);
+    base[nlen - 6] = '\0';
+    char spath[MAX_PATH_LEN];
+    split_state_path(base, spath, sizeof(spath));
+    buf raw = {0};
+    if (!read_file(spath, &raw) || !raw.ptr) {
+        buf_free(&raw);
+        snprintf(why, why_cap, "%s is not in the models folder.", base);
+        return 404;
+    }
+    jv *doc = jv_parse(raw.ptr);
+    buf_free(&raw);
+    const char *sid = doc ? jv_s(jv_get(doc, "id")) : "";
+    const char *ident = doc ? jv_s(jv_get(doc, "identity")) : "";
+    const char *pkey = doc ? jv_s(jv_get(doc, "placementKey")) : "";
+    const char *smode = doc ? jv_s(jv_get(doc, "mode")) : "";
+    if (!doc || !ident[0]) {
+        jv_free(doc);
+        snprintf(why, why_cap, "The unfinished download record could not be read.");
+        return 422;
+    }
+    bool busy = false;
+    pthread_mutex_lock(&g_dl.mu);
+    if (g_dl.active && g_dl.split && sid[0] && strcmp(g_dl.id, sid) == 0) busy = true;
+    pthread_mutex_unlock(&g_dl.mu);
+    if (busy) {
+        jv_free(doc);
+        snprintf(why, why_cap, "This model is still downloading.");
+        return 409;
+    }
+    char dest[MAX_PATH_LEN];
+    snprintf(dest, sizeof(dest), "%s/%s", g_cfg.models_dir, base);
+    bool local_match = false;
+    if (slice_present(dest)) {
+        slice_manifest *lm = calloc(1, sizeof(*lm));
+        local_match = lm && slice_load(dest, lm) && strcmp(lm->identity, ident) == 0;
+        free(lm);
+        if (local_match && slice_in_use(dest)) {
+            jv_free(doc);
+            snprintf(why, why_cap, "This model is currently running. Stop it before deleting.");
+            return 409;
+        }
+        if (local_match) {
+            if (!model_mutation_lock(dest)) {
+                jv_free(doc);
+                snprintf(why, why_cap, "Another operation is already using this model.");
+                return 409;
+            }
+            if (slice_in_use(dest)) {
+                model_mutation_unlock();
+                jv_free(doc);
+                snprintf(why, why_cap, "This model is currently running. Stop it before deleting.");
+                return 409;
+            }
+            slice_remove_whole(dest);
+            split_pending_clear(dest);
+            model_mutation_unlock();
+        }
+    }
+    buf rem_peers = {0}, rem_nodes = {0}, off_names = {0}, busy_names = {0};
+    int rem_count = 0, off_count = 0, busy_count = 0;
+    const jv *peers_a = jv_get(doc, "peers");
+    if (jv_is_arr(peers_a)) {
+        buf target = {0};
+        buf_puts(&target, "/models/slices?model=");
+        url_escape_name(&target, base);
+        buf_puts(&target, "&identity=");
+        url_escape_name(&target, ident);
+        for (int i = 0; i < jv_len(peers_a); i++) {
+            const jv *pe = jv_at(peers_a, i);
+            const char *ph = jv_s(jv_get(pe, "host"));
+            const char *pn = jv_s(jv_get(pe, "name"));
+            const int pp = (int)jv_num(jv_get(pe, "port"), 0);
+            if (!ph[0] || pp <= 0) continue;
+            buf reply = {0};
+            const int st = peer_send("DELETE", ph, pp, target.ptr, "", &reply);
+            buf_free(&reply);
+            if (st != 200 && st != 404 && st != 412) {
+                const char *label = pn[0] ? pn : ph;
+                if (rem_count) {
+                    buf_putc_write(&rem_peers, ',');
+                    buf_putc_write(&rem_nodes, ',');
+                }
+                rem_count++;
+                buf_puts(&rem_peers, "{\"host\":");
+                json_escape(&rem_peers, ph);
+                buf_printf(&rem_peers, ",\"port\":%d,\"name\":", pp);
+                json_escape(&rem_peers, label);
+                buf_putc_write(&rem_peers, '}');
+                json_escape(&rem_nodes, label);
+                if (st == 409) {
+                    if (busy_count) buf_puts(&busy_names, ", ");
+                    busy_count++;
+                    buf_puts(&busy_names, label);
+                } else {
+                    if (off_count) buf_puts(&off_names, ", ");
+                    off_count++;
+                    buf_puts(&off_names, label);
+                }
+            }
+        }
+        buf_free(&target);
+    }
+    if (rem_count > 0) {
+        buf kept = {0};
+        buf_puts(&kept, "{\"id\":");
+        json_escape(&kept, sid);
+        buf_puts(&kept, ",\"output\":");
+        json_escape(&kept, base);
+        buf_puts(&kept, ",\"identity\":");
+        json_escape(&kept, ident);
+        buf_puts(&kept, ",\"placementKey\":");
+        json_escape(&kept, pkey);
+        if (smode[0]) {
+            buf_puts(&kept, ",\"mode\":");
+            json_escape(&kept, smode);
+        }
+        const jv *mids = jv_get(doc, "memberIds");
+        if (jv_is_arr(mids) && jv_len(mids) > 0) {
+            buf_puts(&kept, ",\"memberIds\":[");
+            for (int i = 0; i < jv_len(mids); i++) {
+                if (i) buf_putc_write(&kept, ',');
+                json_escape(&kept, jv_s(jv_at(mids, i)));
+            }
+            buf_putc_write(&kept, ']');
+        }
+        buf_printf(&kept, ",\"bytes\":%lld,\"totalBytes\":%lld,\"modifiedAt\":%lld,\"nodes\":[",
+                   (long long)jv_num(jv_get(doc, "bytes"), 0),
+                   (long long)jv_num(jv_get(doc, "totalBytes"), 0),
+                   (long long)time(NULL));
+        if (rem_nodes.ptr) buf_puts(&kept, rem_nodes.ptr);
+        buf_puts(&kept, "],\"peers\":[");
+        if (rem_peers.ptr) buf_puts(&kept, rem_peers.ptr);
+        buf_puts(&kept, "],\"completed\":[]}");
+        write_file_atomic(spath, kept.ptr, kept.len);
+        buf_free(&kept);
+        if (why && why_cap > 0) {
+            if (busy_count > 0 && off_count == 0) {
+                snprintf(why, why_cap, "%s is currently using this model; stop it and delete again.",
+                         busy_names.ptr ? busy_names.ptr : "Another Mac");
+            } else if (off_count > 0 && busy_count == 0) {
+                snprintf(why, why_cap, "Could not reach %s; delete again when back online.",
+                         off_names.ptr ? off_names.ptr : "another Mac");
+            } else {
+                snprintf(why, why_cap, "%s is currently using this model, and %s could not be reached; stop the model and delete again when back online.",
+                         busy_names.ptr ? busy_names.ptr : "Another Mac",
+                         off_names.ptr ? off_names.ptr : "another Mac");
+            }
+        }
+    } else {
+        unlink(spath);
+    }
+    buf_free(&busy_names);
+    buf_free(&off_names);
+    buf_free(&rem_peers);
+    buf_free(&rem_nodes);
+    jv_free(doc);
+    log_line("split download: removed grouped unfinished download %s (%d peer(s) still remaining)", base, rem_count);
+    return 200;
+}
+
+static bool split_peer_alive(const split_node *n) {
+    char out[256] = "";
+    return http_get_within(n->host, n->port, "/health", out, sizeof(out), 1500);
+}
+
+static bool split_wait_for_peer(const split_node *n) {
+    if (split_peer_alive(n)) return true;
+    pthread_mutex_lock(&g_dl.mu);
+    snprintf(g_dl.waiting_for, sizeof(g_dl.waiting_for), "%s", n->name);
+    g_dl.stage[0] = '\0';
+    pthread_mutex_unlock(&g_dl.mu);
+    for (;;) {
+        pthread_mutex_lock(&g_dl.mu);
+        const bool cancelled = g_dl.cancel;
+        pthread_mutex_unlock(&g_dl.mu);
+        if (cancelled) return false;
+        if (split_peer_alive(n)) {
+            pthread_mutex_lock(&g_dl.mu);
+            g_dl.waiting_for[0] = '\0';
+            pthread_mutex_unlock(&g_dl.mu);
+            return true;
+        }
+        usleep(250000);
+    }
+}
+
+static void split_build_placement(const split_job *job, int idx, buf *out) {
+    if (strcmp(job->mode, "pipeline") == 0) {
+        buf_printf(out, "{\"modelId\":");
+        json_escape(out, job->target.id);
+        if (idx == 0)
+            buf_puts(out, ",\"role\":\"coordinator\",\"listen\":\"0.0.0.0 9911\",\"layers\":");
+        else
+            buf_puts(out, ",\"role\":\"worker\",\"coordinator\":\"127.0.0.1 9911\",\"listen\":\"0.0.0.0 9913\",\"layers\":");
+        json_escape(out, job->nodes[idx].layers);
+        buf_putc_write(out, '}');
+    } else {
+        buf_printf(out, "{\"modelId\":");
+        json_escape(out, job->target.id);
+        if (idx == 0)
+            buf_printf(out, ",\"role\":\"coordinator\",\"listen\":\"0.0.0.0 9911\",\"tensorParallel\":true,\"tpWorkers\":%d,\"tpRank\":0",
+                       job->n_nodes);
+        else
+            buf_printf(out, ",\"role\":\"worker\",\"coordinator\":\"127.0.0.1 9911\",\"tensorParallel\":true,\"tpWorkers\":%d,\"tpRank\":%d",
+                       job->n_nodes, idx);
+        if (job->tp_shares[0]) {
+            buf_puts(out, ",\"tpShares\":");
+            json_escape(out, job->tp_shares);
+        }
+        buf_putc_write(out, '}');
+    }
+}
+
+static unsigned long long split_self_mem_bytes(unsigned long long *ceiling_out) {
+    if (ceiling_out) *ceiling_out = 0;
+    host_metrics hm;
+    host_read_cached(&hm);
+    if (ceiling_out) *ceiling_out = (unsigned long long)memory_ceiling_bytes(&hm);
+    if (hm.physical > 0) return (unsigned long long)hm.physical;
+    uint64_t v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("hw.memsize", &v, &sz, NULL, 0) != 0) return 0;
+    return (unsigned long long)v;
+}
+
+static int split_dfly_tail_limit(const char *id, const char *arch, uint32_t block_count) {
+    const bool is_hy4 = gguf_arch_is_hy4(arch);
+    const bool is_glm53 = arch && strcmp(arch, "glm5-next") == 0;
+    if (!is_hy4 && !is_glm53) return -1;
+    const package_meta *meta = package_for(id);
+    if (!meta || !meta->support[0]) return -1;
+    char support_file[512] = "";
+    int count = 0;
+    const catalog_item *items = catalog_lock(&count);
+    const catalog_item *side = catalog_find(items, count, meta->support);
+    if (side && side->model[0]) snprintf(support_file, sizeof(support_file), "%s", side->model);
+    catalog_unlock();
+    if (support_file[0]) {
+        char dpath[MAX_PATH_LEN];
+        path_join(dpath, sizeof(dpath), g_cfg.models_dir, support_file);
+        struct stat st;
+        if (stat(dpath, &st) == 0 && S_ISREG(st.st_mode)) {
+            gguf_header *dg = calloc(1, sizeof(*dg));
+            if (dg) {
+                gguf_read(dpath, dg);
+                if (dg->readable && strcmp(dg->arch, "dfly2") == 0) {
+                    int idx_i = -1, kv_i = -1;
+                    for (uint32_t i = 0; i < dg->shape_array_count; i++) {
+                        if (strcmp(dg->shape_array[i].key, "dfly2.target_index_layers") == 0) idx_i = (int)i;
+                        if (strcmp(dg->shape_array[i].key, "dfly2.target_kv_layers") == 0) kv_i = (int)i;
+                    }
+                    if (idx_i >= 0 && kv_i >= 0 && dg->shape_array[idx_i].count > 0 && dg->shape_array[kv_i].count > 0) {
+                        int first = (int)block_count;
+                        bool valid = true;
+                        for (uint32_t j = 0; j < dg->shape_array[idx_i].count; j++) {
+                            const int64_t v = dg->shape_array[idx_i].value[j];
+                            if (v < 0 || (uint64_t)v >= block_count) { valid = false; break; }
+                            if ((int)v < first) first = (int)v;
+                        }
+                        for (uint32_t j = 0; valid && j < dg->shape_array[kv_i].count; j++) {
+                            const int64_t v = dg->shape_array[kv_i].value[j];
+                            if (v < 0 || (uint64_t)v >= block_count) { valid = false; break; }
+                            if ((int)v < first) first = (int)v;
+                        }
+                        free(dg);
+                        if (valid && first < (int)block_count) return first;
+                        dg = NULL;
+                    }
+                }
+                free(dg);
+            }
+        }
+    }
+    if (strstr(meta->support, "dfly2") != NULL) {
+        if (is_hy4 && block_count == 42) return 25;
+        if (is_glm53 && block_count == 45) return 35;
+    }
+    return -1;
+}
+
+static bool split_fill_default_shares(split_job *job, const char *dest, char *err, size_t err_cap) {
+    if (!job || job->n_nodes < 2) return true;
+    gguf_header *gh = calloc(1, sizeof(*gh));
+    if (!gh) { snprintf(err, err_cap, "Out of memory."); return false; }
+    gguf_read(dest, gh);
+    bool all_mem = true;
+    unsigned long long total_mem = 0;
+    bool unequal_mem = false;
+    for (int i = 0; i < job->n_nodes; i++) {
+        if (job->nodes[i].mem_total == 0) all_mem = false;
+        total_mem += job->nodes[i].mem_total;
+        if (i > 0 && job->nodes[i].mem_total != job->nodes[0].mem_total) unequal_mem = true;
+    }
+    if (strcmp(job->mode, "pipeline") == 0) {
+        int n_set = 0;
+        for (int i = 0; i < job->n_nodes; i++)
+            if (job->nodes[i].layers[0]) n_set++;
+        if (n_set > 0 && n_set < job->n_nodes) {
+            free(gh);
+            snprintf(err, err_cap, "Pipeline layers must be set for every participating Mac.");
+            return false;
+        }
+        if (n_set == 0) {
+            if (!gh->readable || gh->block_count < (uint32_t)job->n_nodes) {
+                free(gh);
+                snprintf(err, err_cap, "Could not plan pipeline layers for this model.");
+                return false;
+            }
+            int *cuts = calloc((size_t)gh->block_count, sizeof(*cuts));
+            if (!cuts) {
+                free(gh);
+                snprintf(err, err_cap, "Out of memory.");
+                return false;
+            }
+            int ncuts = 0;
+            if (strcmp(gh->arch, "deepseek41") == 0) {
+                static const int v41[] = { 1, 2, 8, 14, 20 };
+                for (size_t i = 0; i < sizeof(v41) / sizeof(v41[0]); i++)
+                    if (v41[i] > 0 && (uint32_t)v41[i] < gh->block_count) cuts[ncuts++] = v41[i];
+            } else if (strcmp(gh->arch, "glm-dsa") == 0) {
+                static const int gdsa[] = { 1, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46,
+                                            50, 54, 58, 62, 66, 70, 74, 78, 82, 86, 90, 94, 98 };
+                for (size_t i = 0; i < sizeof(gdsa) / sizeof(gdsa[0]); i++)
+                    if (gdsa[i] > 0 && (uint32_t)gdsa[i] < gh->block_count) cuts[ncuts++] = gdsa[i];
+            } else {
+                int max_cut = (int)gh->block_count - 1;
+                const int tail_lim = split_dfly_tail_limit(job->target.id, gh->arch, gh->block_count);
+                if (tail_lim >= 0 && tail_lim < max_cut) max_cut = tail_lim;
+                for (int c = 1; c <= max_cut; c++) cuts[ncuts++] = c;
+            }
+            const int k = job->n_nodes - 1;
+            if (ncuts < k) {
+                free(cuts);
+                free(gh);
+                snprintf(err, err_cap, "Could not plan pipeline layers for this model.");
+                return false;
+            }
+            int chosen[SPLIT_PEERS_MAX];
+            int prev_idx = -1;
+            unsigned long long cum_mem = 0;
+            for (int i = 0; i < k; i++) {
+                cum_mem += job->nodes[i].mem_total;
+                const double target = (all_mem && total_mem > 0)
+                    ? ((double)cum_mem / (double)total_mem) * (double)gh->block_count
+                    : ((double)(i + 1) / (double)job->n_nodes) * (double)gh->block_count;
+                const int lo = prev_idx + 1;
+                const int hi = ncuts - (k - i);
+                int best_idx = lo;
+                double best_dist = (double)cuts[lo] - target;
+                if (best_dist < 0.0) best_dist = -best_dist;
+                for (int j = lo + 1; j <= hi; j++) {
+                    double d = (double)cuts[j] - target;
+                    if (d < 0.0) d = -d;
+                    if (d < best_dist) {
+                        best_dist = d;
+                        best_idx = j;
+                    }
+                }
+                chosen[i] = cuts[best_idx];
+                prev_idx = best_idx;
+            }
+            free(cuts);
+            int cur = 0;
+            for (int i = 0; i < job->n_nodes; i++) {
+                if (i == job->n_nodes - 1) {
+                    snprintf(job->nodes[i].layers, sizeof(job->nodes[i].layers), "%d:output", cur);
+                } else {
+                    snprintf(job->nodes[i].layers, sizeof(job->nodes[i].layers), "%d:%d", cur, chosen[i] - 1);
+                    cur = chosen[i];
+                }
+            }
+        }
+        free(gh);
+        return true;
+    }
+    if (!gh->readable) { free(gh); return true; }
+    if (strcmp(job->mode, "tensor") == 0 && !job->tp_shares[0] &&
+        all_mem && unequal_mem && total_mem > 0 &&
+        gh->expert_count >= (uint32_t)job->n_nodes) {
+        buf sb = {0};
+        unsigned long long rem = gh->expert_count;
+        for (int i = 0; i < job->n_nodes; i++) {
+            unsigned long long cnt = 0;
+            if (i == job->n_nodes - 1) {
+                cnt = rem;
+            } else {
+                const double frac = (double)job->nodes[i].mem_total / (double)total_mem;
+                cnt = (unsigned long long)(frac * (double)gh->expert_count + 0.5);
+                if (cnt < 1) cnt = 1;
+                if (cnt > rem - (unsigned long long)(job->n_nodes - 1 - i))
+                    cnt = rem - (unsigned long long)(job->n_nodes - 1 - i);
+            }
+            if (i) buf_putc_write(&sb, ',');
+            buf_printf(&sb, "%llu", cnt);
+            rem -= cnt;
+        }
+        if (sb.ptr) snprintf(job->tp_shares, sizeof(job->tp_shares), "%s", sb.ptr);
+        buf_free(&sb);
+    }
+    free(gh);
+    return true;
+}
+
+static bool split_run_downloader_step(const char *step, const char *comp_file,
+                                      bool *cancelled_out, char *err, size_t err_cap) {
+    char comp_path[MAX_PATH_LEN] = "";
+    if (comp_file && comp_file[0]) {
+        path_join(comp_path, sizeof(comp_path), g_cfg.models_dir, comp_file);
+        struct stat st;
+        if (stat(comp_path, &st) == 0 && S_ISREG(st.st_mode) && !slice_present(comp_path) &&
+            file_has_gguf(comp_path))
+            return true;
+    }
+    if (!g_cfg.downloader[0]) {
+        snprintf(err, err_cap, "This machine has no download program.");
+        return false;
+    }
+    char hf_token[512] = "";
+    const bool have_token = hf_token_read(hf_token, sizeof(hf_token));
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(err, err_cap, "Could not start downloading supporting files.");
+        return false;
+    }
+    if (pid == 0) {
+        setsid();
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        const int qin = open("/dev/null", O_RDONLY);
+        if (qin >= 0) { dup2(qin, STDIN_FILENO); if (qin != STDIN_FILENO) close(qin); }
+        const int qout = open("/dev/null", O_WRONLY);
+        if (qout >= 0) {
+            dup2(qout, STDOUT_FILENO);
+            dup2(qout, STDERR_FILENO);
+            if (qout != STDOUT_FILENO && qout != STDERR_FILENO) close(qout);
+        }
+        close_extra_fds();
+        setenv("NO_COLOR", "1", 1);
+        if (have_token) setenv("HF_TOKEN", hf_token, 1);
+        char *args[] = { "/bin/sh", g_cfg.downloader, (char *)step, "--dir", g_cfg.models_dir, NULL };
+        execv("/bin/sh", args);
+        _exit(127);
+    }
+    bool child_paused = false;
+    int status = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_dl.mu);
+        const bool is_cancel = g_dl.cancel;
+        const bool is_pause = g_dl.paused;
+        pthread_mutex_unlock(&g_dl.mu);
+        if (is_cancel) {
+            if (child_paused) { kill(-pid, SIGCONT); kill(pid, SIGCONT); }
+            kill(-pid, SIGTERM);
+            kill(pid, SIGTERM);
+            const double until = now_sec() + 2.0;
+            for (;;) {
+                const pid_t w = waitpid(pid, &status, WNOHANG);
+                if (w == pid || (w < 0 && errno != EINTR)) break;
+                if (now_sec() >= until) {
+                    kill(-pid, SIGKILL);
+                    kill(pid, SIGKILL);
+                    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                    break;
+                }
+                usleep(50000);
+            }
+            if (cancelled_out) *cancelled_out = true;
+            return false;
+        }
+        if (is_pause != child_paused) {
+            const int sig = is_pause ? SIGSTOP : SIGCONT;
+            kill(-pid, sig);
+            kill(pid, sig);
+            child_paused = is_pause;
+        }
+        const pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0) {
+            snprintf(err, err_cap, "Could not finish downloading supporting files.");
+            return false;
+        }
+        usleep(50000);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        snprintf(err, err_cap, "Could not download supporting files for this model.");
+        return false;
+    }
+    if (comp_path[0]) {
+        struct stat st;
+        if (stat(comp_path, &st) != 0) {
+            snprintf(err, err_cap, "Supporting files did not arrive on disk.");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool split_transfer_companion_to_peer(const split_node *pn, const char *comp_file,
+                                             bool *cancelled_out, char *err, size_t err_cap) {
+    char me[64] = "";
+    if (!local_addr_for(pn->host, pn->port, me, sizeof(me))) snprintf(me, sizeof(me), "127.0.0.1");
+    buf req = {0};
+    buf_puts(&req, "{\"host\":");
+    json_escape(&req, me);
+    buf_printf(&req, ",\"port\":%d,\"file\":", g_cfg.port);
+    json_escape(&req, comp_file);
+    buf_puts(&req, ",\"fileOnly\":true}");
+    int live_failures = 0;
+    int backoff_ms = 500;
+    for (;;) {
+        for (;;) {
+            pthread_mutex_lock(&g_dl.mu);
+            const bool is_cancel = g_dl.cancel;
+            const bool is_pause = g_dl.paused;
+            pthread_mutex_unlock(&g_dl.mu);
+            if (is_cancel) { buf_free(&req); if (cancelled_out) *cancelled_out = true; return false; }
+            if (!is_pause) break;
+            usleep(200000);
+        }
+        buf reply = {0};
+        const int st = peer_post(pn->host, pn->port, "/models/pull", req.ptr, &reply);
+        if (st == 200) { buf_free(&reply); buf_free(&req); return true; }
+        if (st == 202) {
+            buf_free(&reply);
+            for (;;) {
+                pthread_mutex_lock(&g_dl.mu);
+                const bool is_cancel = g_dl.cancel;
+                pthread_mutex_unlock(&g_dl.mu);
+                if (is_cancel) {
+                    buf reply_del = {0};
+                    (void)peer_send("DELETE", pn->host, pn->port, "/models/pull", "", &reply_del);
+                    buf_free(&reply_del);
+                    buf_free(&req);
+                    if (cancelled_out) *cancelled_out = true;
+                    return false;
+                }
+                buf pr = {0};
+                const int gst = peer_get_whole(pn->host, pn->port, "/models/pull", &pr, 65536);
+                if (gst != 200 || !pr.ptr) {
+                    buf_free(&pr);
+                    if (!split_peer_alive(pn)) {
+                        if (!split_wait_for_peer(pn)) { buf_free(&req); if (cancelled_out) *cancelled_out = true; return false; }
+                        break;
+                    }
+                    usleep(200000);
+                    continue;
+                }
+                const int active = json_top_bool(pr.ptr, "active");
+                char pfile[256] = "", pstage[64] = "", perr[256] = "";
+                json_top_field(pr.ptr, "file", pfile, sizeof(pfile));
+                json_top_field(pr.ptr, "stage", pstage, sizeof(pstage));
+                json_top_field(pr.ptr, "error", perr, sizeof(perr));
+                buf_free(&pr);
+                if (active == 1) { usleep(200000); continue; }
+                if (strcmp(pfile, comp_file) == 0 && strcmp(pstage, "complete") == 0) {
+                    buf_free(&req);
+                    return true;
+                }
+                if (strcmp(pfile, comp_file) == 0 && strcmp(pstage, "failed") == 0) {
+                    if (perr[0] && strstr(perr, "disk")) {
+                        buf_free(&req);
+                        snprintf(err, err_cap, "%s", perr);
+                        return false;
+                    }
+                    live_failures++;
+                    if (live_failures >= 5) {
+                        buf_free(&req);
+                        snprintf(err, err_cap, "%s", perr[0] ? perr : "Could not send supporting files to another Mac.");
+                        return false;
+                    }
+                }
+                break;
+            }
+            continue;
+        }
+        if (st >= 400 && st < 500 && st != 409) {
+            char msg[256] = "";
+            if (reply.ptr) json_field(reply.ptr, "message", msg, sizeof(msg));
+            buf_free(&reply);
+            buf_free(&req);
+            snprintf(err, err_cap, "%s", msg[0] ? msg : "Could not send supporting files to another Mac.");
+            return false;
+        }
+        buf_free(&reply);
+        if (!split_peer_alive(pn)) {
+            live_failures = 0;
+            backoff_ms = 500;
+            if (!split_wait_for_peer(pn)) { buf_free(&req); if (cancelled_out) *cancelled_out = true; return false; }
+        } else {
+            live_failures++;
+            if (live_failures >= 5) {
+                buf_free(&req);
+                snprintf(err, err_cap, "%s could not save supporting files for this model.", pn->name);
+                return false;
+            }
+            usleep((useconds_t)backoff_ms * 1000u);
+            if (backoff_ms < 8000) backoff_ms *= 2;
+        }
+    }
+}
+
+typedef struct {
+    unsigned long long off;
+    unsigned long long end;
+} split_cov_span;
+
+static int split_cov_cmp(const void *a, const void *b) {
+    const split_cov_span *sa = (const split_cov_span *)a;
+    const split_cov_span *sb = (const split_cov_span *)b;
+    if (sa->off != sb->off) return sa->off < sb->off ? -1 : 1;
+    if (sa->end != sb->end) return sa->end < sb->end ? -1 : 1;
+    return 0;
+}
+
+static bool split_ranges_cover_model(const split_job *job, const split_layout *lay) {
+    size_t total = 0;
+    for (int i = 0; i < job->n_nodes; i++) total += (size_t)(job->nodes[i].n_ranges > 0 ? job->nodes[i].n_ranges : 0);
+    if (!total || !lay || !lay->joined_bytes) return false;
+    split_cov_span *all = malloc(total * sizeof(*all));
+    if (!all) return false;
+    size_t n = 0;
+    for (int i = 0; i < job->n_nodes; i++) {
+        for (int r = 0; r < job->nodes[i].n_ranges; r++) {
+            unsigned long long a = job->nodes[i].ranges[r].off;
+            unsigned long long b = job->nodes[i].ranges[r].end;
+            if (b > lay->joined_bytes) b = lay->joined_bytes;
+            if (b > a) all[n++] = (split_cov_span){ a, b };
+        }
+    }
+    if (!n) { free(all); return false; }
+    qsort(all, n, sizeof(*all), split_cov_cmp);
+    const unsigned long long gap_tol = lay->alignment > 4096 ? lay->alignment : 4096;
+    unsigned long long cov = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (all[i].off > cov + gap_tol) { free(all); return false; }
+        if (all[i].end > cov) cov = all[i].end;
+    }
+    free(all);
+    return cov + gap_tol >= lay->joined_bytes;
+}
+
+static void *split_download_worker(void *arg) {
+    split_job *job = (split_job *)arg;
+    split_layout lay;
+    memset(&lay, 0, sizeof(lay));
+    char err[512] = "";
+    bool ok = false;
+    bool cancelled = false;
+    bool state_saved = false;
+    bool local_created = false;
+    bool peer_prepped[SPLIT_PEERS_MAX];
+    memset(peer_prepped, 0, sizeof(peer_prepped));
+    bool *done_bits = NULL;
+    int total_blocks = 0;
+    bool staging_active = false;
+    unsigned long long staging_start = 0, staging_end = 0;
+    slice_manifest *m = calloc(1, sizeof(*m));
+    char dest[MAX_PATH_LEN];
+    snprintf(dest, sizeof(dest), "%s/%s", g_cfg.models_dir, job->target.output);
+    int out_fd = -1;
+    char comp_files[2][512];
+    bool comp_existed[2] = { false, false };
+    int n_comp_files = 0;
+    memset(comp_files, 0, sizeof(comp_files));
+
+    pthread_mutex_lock(&g_dl.mu);
+    snprintf(g_dl.stage, sizeof(g_dl.stage), "checking model details");
+    pthread_mutex_unlock(&g_dl.mu);
+
+    struct stat existing_st;
+    if (stat(dest, &existing_st) == 0 && !slice_present(dest)) {
+        snprintf(err, sizeof(err), "This Mac already holds the full copy of this model.");
+        goto finish;
+    }
+
+    if (!m || !split_gguf_preflight(&job->target, &lay, true, err, sizeof(err))) {
+        pthread_mutex_lock(&g_dl.mu);
+        if (g_dl.cancel) cancelled = true;
+        pthread_mutex_unlock(&g_dl.mu);
+        goto finish;
+    }
+    if (!split_verify_all_headers_block0(&job->target, &lay, true, err, sizeof(err))) {
+        pthread_mutex_lock(&g_dl.mu);
+        if (g_dl.cancel) cancelled = true;
+        pthread_mutex_unlock(&g_dl.mu);
+        goto finish;
+    }
+
+    for (int i = 0; i < job->target.n_arts; i++) total_blocks += job->target.arts[i].n_blocks;
+    done_bits = calloc((size_t)(total_blocks > 0 ? total_blocks : 1), sizeof(bool));
+    if (!done_bits) { snprintf(err, sizeof(err), "Out of memory."); goto finish; }
+
+    if (!model_mutation_lock(dest)) {
+        snprintf(err, sizeof(err), "Another operation is already using this model.");
+        goto finish;
+    }
+    if (stat(dest, &existing_st) == 0 && !slice_present(dest)) {
+        model_mutation_unlock();
+        snprintf(err, sizeof(err), "This Mac already holds the full copy of this model.");
+        goto finish;
+    }
+    const bool loaded_local = slice_load(dest, m);
+    local_created = !loaded_local;
+    if (loaded_local) {
+        if (m->size != lay.joined_bytes || strcmp(m->identity, lay.identity) != 0) {
+            if (slice_in_use(dest)) {
+                model_mutation_unlock();
+                snprintf(err, sizeof(err), "A different copy of this model is currently running.");
+                goto finish;
+            }
+            slice_remove_whole(dest);
+            memset(m, 0, sizeof(*m));
+            local_created = true;
+        }
+    }
+    snprintf(m->model, sizeof(m->model), "%s", job->target.output);
+    snprintf(m->identity, sizeof(m->identity), "%s", lay.identity);
+    m->size = lay.joined_bytes;
+    if (local_created && !slice_save(dest, m)) {
+        model_mutation_unlock();
+        snprintf(err, sizeof(err), "Could not save download progress to disk.");
+        goto finish;
+    }
+    out_fd = open(dest, O_RDWR | O_CREAT, 0644);
+    if (out_fd < 0 || ftruncate(out_fd, (off_t)lay.joined_bytes) != 0 ||
+        !split_write_all_at(out_fd, lay.header, lay.header_len, 0)) {
+        if (out_fd >= 0) { close(out_fd); out_fd = -1; }
+        if (local_created) { slice_remove_whole(dest); local_created = false; }
+        model_mutation_unlock();
+        snprintf(err, sizeof(err), "Could not write the model to disk.");
+        goto finish;
+    }
+    bool hdr_saved = true;
+    if (!slice_range_covered(m, 0, lay.header_len)) {
+        if (m->count >= SLICE_RANGES_MAX) hdr_saved = false;
+        else m->r[m->count++] = (slice_range){0, lay.header_len, "header", (long long)time(NULL)};
+    }
+    if (hdr_saved) hdr_saved = slice_save(dest, m);
+    if (!hdr_saved && local_created) {
+        close(out_fd);
+        out_fd = -1;
+        slice_remove_whole(dest);
+        local_created = false;
+    }
+    model_mutation_unlock();
+    if (!hdr_saved) {
+        snprintf(err, sizeof(err), "Could not save download progress to disk.");
+        goto finish;
+    }
+    if (!split_fill_default_shares(job, dest, err, sizeof(err))) goto finish;
+
+    for (int i = 0; i < job->n_nodes; i++) {
+        buf pl_json = {0};
+        split_build_placement(job, i, &pl_json);
+        if (job->nodes[i].self) {
+            placement pl;
+            placement_read(pl_json.ptr, &pl);
+            job->nodes[i].ranges = calloc(SLICE_RANGES_MAX, sizeof(slice_range));
+            if (!job->nodes[i].ranges) { buf_free(&pl_json); snprintf(err, sizeof(err), "Out of memory."); goto finish; }
+            char swhy[256] = "";
+            job->nodes[i].n_ranges = slice_placement_spans(job->target.id, dest, &pl, job->nodes[i].ranges,
+                                                           SLICE_RANGES_MAX, swhy, sizeof(swhy));
+            if (job->nodes[i].n_ranges <= 0) {
+                buf_free(&pl_json);
+                snprintf(err, sizeof(err), "%s", swhy[0] ? swhy : "Could not plan parts for this Mac.");
+                goto finish;
+            }
+        } else {
+            char me[64] = "";
+            if (!local_addr_for(job->nodes[i].host, job->nodes[i].port, me, sizeof(me)))
+                snprintf(me, sizeof(me), "127.0.0.1");
+            buf req = {0};
+            buf_puts(&req, "{\"file\":");
+            json_escape(&req, job->target.output);
+            buf_puts(&req, ",\"id\":");
+            json_escape(&req, job->target.id);
+            buf_puts(&req, ",\"host\":");
+            json_escape(&req, me);
+            buf_printf(&req, ",\"port\":%d,\"fileBytes\":%llu,\"headerBytes\":%zu,\"identity\":",
+                       g_cfg.port, lay.joined_bytes, lay.header_len);
+            json_escape(&req, lay.identity);
+            buf_puts(&req, ",\"slice\":");
+            json_escape(&req, pl_json.ptr);
+            buf_putc_write(&req, '}');
+            buf reply = {0};
+            const int st = split_peer_post_long(job->nodes[i].host, job->nodes[i].port, "/models/split/spans", req.ptr, &reply, 60);
+            buf_free(&req);
+            if (st == -4) {
+                buf_free(&reply);
+                buf_free(&pl_json);
+                cancelled = true;
+                goto finish;
+            }
+            if (st != 200) {
+                char msg[256] = "";
+                if (reply.ptr) json_field(reply.ptr, "message", msg, sizeof(msg));
+                if (msg[0] && strncmp(msg, "This Mac", 8) == 0)
+                    snprintf(err, sizeof(err), "%s%s", job->nodes[i].name, msg + 8);
+                else
+                    snprintf(err, sizeof(err), "%s", msg[0] ? msg : "A participating Mac could not plan its part.");
+                buf_free(&reply);
+                buf_free(&pl_json);
+                goto finish;
+            }
+            jv *doc = jv_parse(reply.ptr);
+            buf_free(&reply);
+            const jv *rarr = jv_get(doc, "ranges");
+            if (!doc || !jv_is_arr(rarr) || jv_len(rarr) <= 0) {
+                jv_free(doc);
+                buf_free(&pl_json);
+                snprintf(err, sizeof(err), "Could not plan the download for %s.", job->nodes[i].name);
+                goto finish;
+            }
+            const int nr = jv_len(rarr) < SLICE_RANGES_MAX ? jv_len(rarr) : SLICE_RANGES_MAX;
+            job->nodes[i].ranges = calloc((size_t)nr, sizeof(slice_range));
+            if (!job->nodes[i].ranges) {
+                jv_free(doc);
+                buf_free(&pl_json);
+                snprintf(err, sizeof(err), "Out of memory.");
+                goto finish;
+            }
+            for (int r = 0; r < nr; r++) {
+                const jv *item = jv_at(rarr, r);
+                job->nodes[i].ranges[r].off = (unsigned long long)jv_num(jv_at(item, 0), 0);
+                job->nodes[i].ranges[r].end = (unsigned long long)jv_num(jv_at(item, 1), 0);
+                snprintf(job->nodes[i].ranges[r].label, sizeof(job->nodes[i].ranges[r].label), "%s",
+                         jv_len(item) > 2 ? jv_s(jv_at(item, 2)) : "split");
+            }
+            job->nodes[i].n_ranges = nr;
+            const jv *marr = jv_get(doc, "missing");
+            if (jv_is_arr(marr)) {
+                const int nm = jv_len(marr) < SLICE_RANGES_MAX ? jv_len(marr) : SLICE_RANGES_MAX;
+                if (nm > 0) {
+                    job->nodes[i].missing = calloc((size_t)nm, sizeof(slice_range));
+                    if (!job->nodes[i].missing) {
+                        jv_free(doc);
+                        buf_free(&pl_json);
+                        snprintf(err, sizeof(err), "Out of memory.");
+                        goto finish;
+                    }
+                    int mn = 0;
+                    for (int r = 0; r < nm; r++) {
+                        const jv *item = jv_at(marr, r);
+                        const unsigned long long mo = (unsigned long long)jv_num(jv_at(item, 0), 0);
+                        const unsigned long long me2 = (unsigned long long)jv_num(jv_at(item, 1), 0);
+                        if (me2 > mo) {
+                            job->nodes[i].missing[mn].off = mo;
+                            job->nodes[i].missing[mn].end = me2;
+                            mn++;
+                        }
+                    }
+                    job->nodes[i].n_missing = mn;
+                }
+            } else if ((unsigned long long)jv_num(jv_get(doc, "missingBytes"), 0) > 0) {
+                job->nodes[i].missing = calloc((size_t)nr, sizeof(slice_range));
+                if (job->nodes[i].missing) {
+                    memcpy(job->nodes[i].missing, job->nodes[i].ranges, (size_t)nr * sizeof(slice_range));
+                    job->nodes[i].n_missing = nr;
+                }
+            }
+            if (jv_is_true(jv_get(doc, "created"))) peer_prepped[i] = true;
+            jv_free(doc);
+        }
+        buf_free(&pl_json);
+    }
+
+    if (!split_ranges_cover_model(job, &lay)) {
+        snprintf(err, sizeof(err), "The planned parts do not cover the full model.");
+        goto finish;
+    }
+
+    {
+        bool synthetic = false;
+        const unsigned long long free_b = split_disk_free_here(&synthetic);
+        const unsigned long long floor_b = split_disk_floor_here(synthetic);
+        unsigned long long self_miss = 0;
+        if (job->self_idx >= 0) {
+            split_node *sn = &job->nodes[job->self_idx];
+            sn->missing = calloc(SLICE_RANGES_MAX, sizeof(slice_range));
+            if (!sn->missing) { snprintf(err, sizeof(err), "Out of memory."); goto finish; }
+            sn->n_missing = split_collect_missing_ranges(m, sn->ranges, sn->n_ranges,
+                                                         sn->missing, SLICE_RANGES_MAX, &self_miss);
+        }
+        if (self_miss + job->target.block_bytes + floor_b > free_b) {
+            snprintf(err, sizeof(err), "This Mac does not have enough free disk space for this model.");
+            goto finish;
+        }
+    }
+
+    char placement_key[65] = "";
+    split_placement_key(job, placement_key);
+    split_state_load_done(job->target.output, lay.identity, placement_key, done_bits, total_blocks);
+    {
+        int chk = 0;
+        for (int ai = 0; ai < job->target.n_arts; ai++) {
+            const split_artifact *art = &job->target.arts[ai];
+            const split_shard_layout *sl = &lay.shards[ai];
+            for (int bi = 0; bi < art->n_blocks; bi++, chk++) {
+                if (!done_bits[chk]) continue;
+                const unsigned long long b_start = (unsigned long long)bi * job->target.block_bytes;
+                unsigned long long b_end = b_start + job->target.block_bytes;
+                if (b_end > art->bytes) b_end = art->bytes;
+                const unsigned long long pay_s = b_start > sl->data_start ? b_start : sl->data_start;
+                if (b_end <= pay_s) continue;
+                const unsigned long long dst_start = sl->dst_off + (pay_s - sl->data_start);
+                unsigned long long dst_end = sl->dst_off + (b_end - sl->data_start);
+                if (bi + 1 == art->n_blocks && sl->aligned_end > dst_end) dst_end = sl->aligned_end;
+                for (int ni = 0; ni < job->n_nodes; ni++) {
+                    if (split_ranges_overlap(job->nodes[ni].missing, job->nodes[ni].n_missing, dst_start, dst_end)) {
+                        done_bits[chk] = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    unsigned long long bytes_total = 0, bytes_done = 0;
+    int flat = 0;
+    for (int ai = 0; ai < job->target.n_arts; ai++) {
+        for (int bi = 0; bi < job->target.arts[ai].n_blocks; bi++, flat++) {
+            const unsigned long long b_start = (unsigned long long)bi * job->target.block_bytes;
+            unsigned long long b_end = b_start + job->target.block_bytes;
+            if (b_end > job->target.arts[ai].bytes) b_end = job->target.arts[ai].bytes;
+            bytes_total += b_end - b_start;
+            if (done_bits[flat]) bytes_done += b_end - b_start;
+        }
+    }
+    pthread_mutex_lock(&g_dl.mu);
+    g_dl.split_total = (long long)bytes_total;
+    g_dl.split_have = (long long)bytes_done;
+    g_dl.have_percent = true;
+    g_dl.percent = bytes_total ? (int)((bytes_done * 100) / bytes_total) : 0;
+    pthread_mutex_unlock(&g_dl.mu);
+    split_state_save(job, &lay, placement_key, done_bits, total_blocks, bytes_done, bytes_total);
+    state_saved = true;
+
+    flat = 0;
+    for (int ai = 0; ai < job->target.n_arts; ai++) {
+        const split_artifact *art = &job->target.arts[ai];
+        const split_shard_layout *sl = &lay.shards[ai];
+        for (int bi = 0; bi < art->n_blocks; bi++, flat++) {
+            if (done_bits[flat]) continue;
+            for (;;) {
+                pthread_mutex_lock(&g_dl.mu);
+                const bool is_cancel = g_dl.cancel;
+                const bool is_pause = g_dl.paused;
+                pthread_mutex_unlock(&g_dl.mu);
+                if (is_cancel) { cancelled = true; goto finish; }
+                if (!is_pause) break;
+                usleep(200000);
+            }
+            const unsigned long long b_start = (unsigned long long)bi * job->target.block_bytes;
+            unsigned long long b_end = b_start + job->target.block_bytes;
+            if (b_end > art->bytes) b_end = art->bytes;
+            const unsigned long long pay_s = b_start > sl->data_start ? b_start : sl->data_start;
+            const bool has_payload = b_end > pay_s;
+            const unsigned long long dst_start = has_payload ? sl->dst_off + (pay_s - sl->data_start) : 0;
+            unsigned long long dst_end = has_payload ? sl->dst_off + (b_end - sl->data_start) : 0;
+            if (has_payload && bi + 1 == art->n_blocks && sl->aligned_end > dst_end)
+                dst_end = sl->aligned_end;
+
+            bool any_need = false;
+            if (has_payload) {
+                for (int ni = 0; ni < job->n_nodes; ni++) {
+                    if (split_ranges_overlap(job->nodes[ni].ranges, job->nodes[ni].n_ranges, dst_start, dst_end)) {
+                        any_need = true;
+                        break;
+                    }
+                }
+            }
+            if (!any_need) {
+                done_bits[flat] = true;
+                bytes_done += b_end - b_start;
+                continue;
+            }
+            for (int ni = 0; ni < job->n_nodes; ni++) {
+                if (job->nodes[ni].self || !has_payload) continue;
+                if (!split_ranges_overlap(job->nodes[ni].ranges, job->nodes[ni].n_ranges, dst_start, dst_end)) continue;
+                if (!split_wait_for_peer(&job->nodes[ni])) { cancelled = true; goto finish; }
+            }
+            pthread_mutex_lock(&g_dl.mu);
+            snprintf(g_dl.stage, sizeof(g_dl.stage), "downloading part %d of %d", flat + 1, total_blocks);
+            pthread_mutex_unlock(&g_dl.mu);
+
+            unsigned char *blk = NULL;
+            size_t blk_len = 0;
+            if (!split_fetch_and_verify_block(&job->target, &lay, ai, bi, true, &blk, &blk_len, err, sizeof(err))) {
+                pthread_mutex_lock(&g_dl.mu);
+                if (g_dl.cancel) cancelled = true;
+                pthread_mutex_unlock(&g_dl.mu);
+                goto finish;
+            }
+
+            if (has_payload) {
+                const size_t skip = (size_t)(pay_s - b_start);
+                const size_t plen = blk_len - skip;
+                const unsigned long long write_off = sl->dst_off + (pay_s - sl->data_start);
+                if (!split_write_all_at(out_fd, blk + skip, plen, write_off)) {
+                    free(blk);
+                    snprintf(err, sizeof(err), "Failed writing downloaded data to disk.");
+                    goto finish;
+                }
+                if (dst_end > write_off + plen) {
+                    const size_t zlen = (size_t)(dst_end - (write_off + plen));
+                    unsigned char *z = calloc(1, zlen);
+                    if (z) { (void)split_write_all_at(out_fd, z, zlen, write_off + plen); free(z); }
+                }
+                if (!model_mutation_lock(dest)) {
+                    free(blk);
+                    snprintf(err, sizeof(err), "Could not update download progress for this model.");
+                    goto finish;
+                }
+                bool stage_ok = false;
+                if (m->count < SLICE_RANGES_MAX) {
+                    m->r[m->count++] = (slice_range){dst_start, dst_end, "staging", (long long)time(NULL)};
+                    stage_ok = slice_save(dest, m);
+                }
+                model_mutation_unlock();
+                if (!stage_ok) {
+                    free(blk);
+                    snprintf(err, sizeof(err), "Could not save download progress to disk.");
+                    goto finish;
+                }
+                staging_active = true;
+                staging_start = dst_start;
+                staging_end = dst_end;
+            }
+            free(blk);
+
+            if (has_payload) {
+                for (int ni = 0; ni < job->n_nodes; ni++) {
+                    if (job->nodes[ni].self) continue;
+                    const split_node *pn = &job->nodes[ni];
+                    if (!split_ranges_overlap(pn->ranges, pn->n_ranges, dst_start, dst_end)) continue;
+                    char me[64] = "";
+                    if (!local_addr_for(pn->host, pn->port, me, sizeof(me))) snprintf(me, sizeof(me), "127.0.0.1");
+                    buf req = {0};
+                    buf_puts(&req, "{\"file\":");
+                    json_escape(&req, job->target.output);
+                    buf_puts(&req, ",\"id\":");
+                    json_escape(&req, job->target.id);
+                    buf_puts(&req, ",\"host\":");
+                    json_escape(&req, me);
+                    buf_printf(&req, ",\"port\":%d,\"fileBytes\":%llu,\"identity\":", g_cfg.port, lay.joined_bytes);
+                    json_escape(&req, lay.identity);
+                    buf_puts(&req, ",\"ranges\":[");
+                    bool first_r = true;
+                    for (int r = 0; r < pn->n_ranges; r++) {
+                        unsigned long long lo = pn->ranges[r].off > dst_start ? pn->ranges[r].off : dst_start;
+                        unsigned long long hi = pn->ranges[r].end < dst_end ? pn->ranges[r].end : dst_end;
+                        if (hi <= lo) continue;
+                        if (!first_r) buf_putc_write(&req, ',');
+                        first_r = false;
+                        buf_printf(&req, "[%llu,%llu,", lo, hi);
+                        json_escape(&req, pn->ranges[r].label);
+                        buf_putc_write(&req, ']');
+                    }
+                    buf_puts(&req, "]}");
+                    int live_failures = 0;
+                    int backoff_ms = 500;
+                    for (;;) {
+                        for (;;) {
+                            pthread_mutex_lock(&g_dl.mu);
+                            const bool is_cancel = g_dl.cancel;
+                            const bool is_pause = g_dl.paused;
+                            pthread_mutex_unlock(&g_dl.mu);
+                            if (is_cancel) { buf_free(&req); cancelled = true; goto finish; }
+                            if (!is_pause) break;
+                            usleep(200000);
+                        }
+                        buf reply = {0};
+                        const int st = split_peer_post_long(pn->host, pn->port, "/models/split/fetch", req.ptr, &reply, 600);
+                        if (st == -4) { buf_free(&reply); buf_free(&req); cancelled = true; goto finish; }
+                        if (st == 200) { buf_free(&reply); break; }
+                        if (st >= 400 && st < 500 && st != 409) {
+                            char msg[256] = "";
+                            if (reply.ptr) json_field(reply.ptr, "message", msg, sizeof(msg));
+                            buf_free(&reply);
+                            buf_free(&req);
+                            snprintf(err, sizeof(err), "%s", msg[0] ? msg : "Could not send a model part to another Mac.");
+                            goto finish;
+                        }
+                        buf_free(&reply);
+                        if (!split_peer_alive(pn)) {
+                            live_failures = 0;
+                            backoff_ms = 500;
+                            if (!split_wait_for_peer(pn)) { buf_free(&req); cancelled = true; goto finish; }
+                        } else {
+                            live_failures++;
+                            if (live_failures >= 5) {
+                                buf_free(&req);
+                                snprintf(err, sizeof(err), "%s could not save its part of the model.", pn->name);
+                                goto finish;
+                            }
+                            usleep((useconds_t)backoff_ms * 1000u);
+                            if (backoff_ms < 10000) backoff_ms *= 2;
+                        }
+                    }
+                    buf_free(&req);
+                }
+                bool punched = false;
+                bool punch_cancelled = false;
+                for (int attempt = 0; attempt < 3 && !punched && !punch_cancelled; attempt++) {
+                    if (attempt > 0) usleep(200000);
+                    if (job->self_idx >= 0) {
+                        const split_node *sn = &job->nodes[job->self_idx];
+                        punched = split_punch_unowned(dest, m, sn->ranges, sn->n_ranges, dst_start, dst_end,
+                                                      &punch_cancelled);
+                    } else {
+                        punched = split_punch_unowned(dest, m, NULL, 0, dst_start, dst_end, &punch_cancelled);
+                    }
+                }
+                if (punch_cancelled) { cancelled = true; goto finish; }
+                if (!punched) {
+                    snprintf(err, sizeof(err), "Could not free temporary space while downloading this model.");
+                    goto finish;
+                }
+                staging_active = false;
+            }
+            done_bits[flat] = true;
+            bytes_done += b_end - b_start;
+            split_state_save(job, &lay, placement_key, done_bits, total_blocks, bytes_done, bytes_total);
+            pthread_mutex_lock(&g_dl.mu);
+            g_dl.split_have = (long long)bytes_done;
+            g_dl.percent = bytes_total ? (int)((bytes_done * 100) / bytes_total) : 100;
+            pthread_mutex_unlock(&g_dl.mu);
+        }
+    }
+
+    {
+        char chain[3][128];
+        const int chain_count = download_chain(job->target.id, chain);
+        if (chain_count > 1) {
+            int ccount = 0;
+            const catalog_item *citems = catalog_lock(&ccount);
+            for (int s = 1; s < chain_count && s - 1 < 2; s++) {
+                const catalog_item *ci = catalog_find(citems, ccount, chain[s]);
+                if (ci && ci->model[0]) {
+                    snprintf(comp_files[s - 1], sizeof(comp_files[s - 1]), "%s", ci->model);
+                    char cp[MAX_PATH_LEN];
+                    struct stat cst;
+                    path_join(cp, sizeof(cp), g_cfg.models_dir, ci->model);
+                    comp_existed[s - 1] = stat(cp, &cst) == 0;
+                }
+            }
+            n_comp_files = (chain_count - 1) < 2 ? (chain_count - 1) : 2;
+            catalog_unlock();
+            for (int s = 1; s < chain_count; s++) {
+                for (;;) {
+                    pthread_mutex_lock(&g_dl.mu);
+                    const bool is_cancel = g_dl.cancel;
+                    const bool is_pause = g_dl.paused;
+                    pthread_mutex_unlock(&g_dl.mu);
+                    if (is_cancel) { cancelled = true; goto finish; }
+                    if (!is_pause) break;
+                    usleep(200000);
+                }
+                pthread_mutex_lock(&g_dl.mu);
+                snprintf(g_dl.stage, sizeof(g_dl.stage), "downloading supporting files");
+                pthread_mutex_unlock(&g_dl.mu);
+                const char *cf = (s - 1 < 2) ? comp_files[s - 1] : "";
+                if (!split_run_downloader_step(chain[s], cf, &cancelled, err, sizeof(err))) goto finish;
+            }
+            for (int k = 0; k < n_comp_files; k++) {
+                if (!comp_files[k][0]) continue;
+                pthread_mutex_lock(&g_dl.mu);
+                snprintf(g_dl.stage, sizeof(g_dl.stage), "sending supporting files");
+                pthread_mutex_unlock(&g_dl.mu);
+                for (int ni = 0; ni < job->n_nodes; ni++) {
+                    if (job->nodes[ni].self) continue;
+                    if (!split_transfer_companion_to_peer(&job->nodes[ni], comp_files[k], &cancelled, err, sizeof(err)))
+                        goto finish;
+                }
+            }
+        }
+    }
+
+    if (job->self_idx >= 0) {
+        if (!split_register_model(job->target.id, dest)) {
+            snprintf(err, sizeof(err), "Could not add this model to the library.");
+            goto finish;
+        }
+    } else {
+        if (out_fd >= 0) { close(out_fd); out_fd = -1; }
+        if (slice_present(dest) && !slice_in_use(dest) && model_mutation_lock(dest)) {
+            if (!slice_in_use(dest)) { slice_remove_whole(dest); split_pending_clear(dest); }
+            model_mutation_unlock();
+        }
+    }
+    for (int ni = 0; ni < job->n_nodes; ni++) {
+        if (job->nodes[ni].self) continue;
+        const split_node *pn = &job->nodes[ni];
+        buf req = {0};
+        buf_puts(&req, "{\"file\":");
+        json_escape(&req, job->target.output);
+        buf_puts(&req, ",\"id\":");
+        json_escape(&req, job->target.id);
+        buf_putc_write(&req, '}');
+        int live_failures = 0;
+        int backoff_ms = 500;
+        for (;;) {
+            for (;;) {
+                pthread_mutex_lock(&g_dl.mu);
+                const bool is_cancel = g_dl.cancel;
+                const bool is_pause = g_dl.paused;
+                pthread_mutex_unlock(&g_dl.mu);
+                if (is_cancel) { buf_free(&req); cancelled = true; goto finish; }
+                if (!is_pause) break;
+                usleep(200000);
+            }
+            buf reply = {0};
+            const int st = peer_post(pn->host, pn->port, "/models/split/finish", req.ptr, &reply);
+            if (st == 200) {
+                const bool reg_ok = !reply.ptr || json_top_bool(reply.ptr, "registered") != 0;
+                buf_free(&reply);
+                if (reg_ok) break;
+                buf_free(&req);
+                snprintf(err, sizeof(err), "%s could not finish adding this model to its library.", pn->name);
+                goto finish;
+            }
+            if (st >= 400 && st < 500 && st != 409) {
+                char msg[256] = "";
+                if (reply.ptr) json_field(reply.ptr, "message", msg, sizeof(msg));
+                buf_free(&reply);
+                buf_free(&req);
+                snprintf(err, sizeof(err), "%s", msg[0] ? msg : "A participating Mac could not finish adding this model.");
+                goto finish;
+            }
+            buf_free(&reply);
+            if (!split_peer_alive(pn)) {
+                live_failures = 0;
+                backoff_ms = 500;
+                if (!split_wait_for_peer(pn)) { buf_free(&req); cancelled = true; goto finish; }
+            } else {
+                live_failures++;
+                if (live_failures >= 5) {
+                    buf_free(&req);
+                    snprintf(err, sizeof(err), "%s could not finish adding this model to its library.", pn->name);
+                    goto finish;
+                }
+                usleep((useconds_t)backoff_ms * 1000u);
+                if (backoff_ms < 8000) backoff_ms *= 2;
+            }
+        }
+        buf_free(&req);
+    }
+    split_pending_clear(dest);
+    {
+        char spath[MAX_PATH_LEN];
+        split_state_path(job->target.output, spath, sizeof(spath));
+        unlink(spath);
+    }
+    ok = true;
+
+finish:
+    if (out_fd >= 0) { close(out_fd); out_fd = -1; }
+    if (job->self_idx < 0) {
+        for (int k = 0; k < n_comp_files; k++) {
+            if (comp_files[k][0] && !comp_existed[k]) {
+                char cp[MAX_PATH_LEN];
+                path_join(cp, sizeof(cp), g_cfg.models_dir, comp_files[k]);
+                unlink(cp);
+            }
+        }
+    }
+    if (staging_active && m && slice_present(dest)) {
+        if (job->self_idx >= 0) {
+            const split_node *sn = &job->nodes[job->self_idx];
+            (void)split_punch_unowned(dest, m, sn->ranges, sn->n_ranges, staging_start, staging_end, NULL);
+        } else {
+            (void)split_punch_unowned(dest, m, NULL, 0, staging_start, staging_end, NULL);
+        }
+        staging_active = false;
+    }
+    if (!ok && !state_saved) {
+        if (local_created && slice_present(dest) && !slice_in_use(dest) && model_mutation_lock(dest)) {
+            if (!slice_in_use(dest)) { slice_remove_whole(dest); split_pending_clear(dest); }
+            model_mutation_unlock();
+        }
+        if (lay.identity[0]) {
+            buf target_q = {0};
+            buf_puts(&target_q, "/models/slices?model=");
+            url_escape_name(&target_q, job->target.output);
+            buf_puts(&target_q, "&identity=");
+            url_escape_name(&target_q, lay.identity);
+            for (int ni = 0; ni < job->n_nodes; ni++) {
+                if (job->nodes[ni].self || !peer_prepped[ni]) continue;
+                buf reply = {0};
+                (void)peer_send("DELETE", job->nodes[ni].host, job->nodes[ni].port, target_q.ptr, "", &reply);
+                buf_free(&reply);
+            }
+            buf_free(&target_q);
+        }
+    }
+    pthread_mutex_lock(&g_dl.mu);
+    g_dl.active = false;
+    g_dl.paused = false;
+    g_dl.cancel = false;
+    g_dl.waiting_for[0] = '\0';
+    if (ok) {
+        snprintf(g_dl.state, sizeof(g_dl.state), "complete");
+        g_dl.percent = 100;
+        g_dl.have_percent = true;
+        g_dl.registered = job->self_idx >= 0;
+        g_dl.exit_code = 0;
+        g_dl.stage[0] = '\0';
+        g_dl.error[0] = '\0';
+    } else if (cancelled) {
+        snprintf(g_dl.state, sizeof(g_dl.state), "idle");
+        g_dl.split = false;
+        g_dl.split_summary[0] = '\0';
+        g_dl.split_have = 0;
+        g_dl.split_total = 0;
+        g_dl.exit_code = 0;
+        g_dl.stage[0] = '\0';
+        g_dl.error[0] = '\0';
+    } else {
+        snprintf(g_dl.state, sizeof(g_dl.state), "failed");
+        g_dl.split = false;
+        g_dl.split_summary[0] = '\0';
+        g_dl.split_have = 0;
+        g_dl.split_total = 0;
+        g_dl.exit_code = 1;
+        snprintf(g_dl.error, sizeof(g_dl.error), "%s", err[0] ? err : "The download could not finish.");
+    }
+    g_dl.started_at = g_dl.started_at > 0 ? now_sec() - g_dl.started_at : 0;
+    pthread_mutex_unlock(&g_dl.mu);
+    free(done_bits);
+    free(m);
+    split_layout_free(&lay);
+    split_job_free(job);
+    fire_queue();
+    return NULL;
+}
+
+static bool split_member_allowed(const char (*members)[64], int n_members, const char *node_id) {
+    if (n_members <= 0) return true;
+    for (int i = 0; i < n_members; i++) {
+        if (strcmp(members[i], node_id) == 0) return true;
+    }
+    return false;
+}
+
+static unsigned long long split_whole_need_bytes(const char *id, const split_target *t) {
+    const package_meta *meta = package_for(id);
+    if (meta && meta->file_gib > 0.0) {
+        unsigned long long need = (unsigned long long)((meta->file_gib + meta->join_gib) * 1073741824.0);
+        int count = 0;
+        const catalog_item *items = catalog_lock(&count);
+        const catalog_item *comp = meta->companion[0] ? catalog_find(items, count, meta->companion) : NULL;
+        const catalog_item *supp = meta->support[0] ? catalog_find(items, count, meta->support) : NULL;
+        const catalog_item *beside[] = { comp, supp };
+        for (int p = 0; p < 2; p++) {
+            if (!beside[p] || !beside[p]->model[0]) continue;
+            char extra[MAX_PATH_LEN];
+            path_join(extra, sizeof(extra), g_cfg.models_dir, beside[p]->model);
+            struct stat st;
+            if (stat(extra, &st) != 0) need += (unsigned long long)human_bytes(beside[p]->size);
+        }
+        catalog_unlock();
+        return need;
+    }
+    if (!t || t->n_arts <= 0) return 0;
+    unsigned long long sum = 0, max_art = 0;
+    for (int i = 0; i < t->n_arts; i++) {
+        sum += t->arts[i].bytes;
+        if (t->arts[i].bytes > max_art) max_art = t->arts[i].bytes;
+    }
+    return t->n_arts > 1 ? (sum + max_art) : sum;
+}
+
+bool split_target_can_split(const char *id, unsigned long long *whole_need_out) {
+    split_target target;
+    bool complete = false;
+    if (!split_manifest_load(id, false, &target, &complete)) {
+        if (whole_need_out) *whole_need_out = 0;
+        return false;
+    }
+    if (whole_need_out) *whole_need_out = split_whole_need_bytes(id, &target);
+    const bool ok = complete && (target.n_arts == 1 || target.joined_bytes > 0);
+    split_target_free(&target);
+    return ok;
+}
+
+static bool split_has_local_download_files(const split_target *t) {
+    if (!t || !t->output[0]) return false;
+    char p[MAX_PATH_LEN];
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/%s", g_cfg.models_dir, t->output);
+    if (stat(p, &st) == 0 && !slice_present(p)) return true;
+    static const char *const exts[] = { ".part", ".part1", ".part2", ".partial", ".assembling", NULL };
+    for (int i = 0; exts[i]; i++) {
+        snprintf(p, sizeof(p), "%s/%s%s", g_cfg.models_dir, t->output, exts[i]);
+        if (stat(p, &st) == 0) return true;
+    }
+    for (int i = 0; i < t->n_arts; i++) {
+        const char *bn = base_name(t->arts[i].remote);
+        snprintf(p, sizeof(p), "%s/%s", g_cfg.models_dir, bn);
+        if (stat(p, &st) == 0 && !slice_present(p)) return true;
+        snprintf(p, sizeof(p), "%s/%s.part", g_cfg.models_dir, bn);
+        if (stat(p, &st) == 0) return true;
+    }
+    return false;
+}
+
+static void split_forward_fields(buf *fwd, const char *id, bool override, bool force_split,
+                                 const char *mode, const char *tp_shares, const char *shares_json,
+                                 const char (*members)[64], int n_members) {
+    buf_puts(fwd, "{\"id\":");
+    json_escape(fwd, id);
+    if (override) buf_puts(fwd, ",\"allowDuringInference\":true");
+    buf_puts(fwd, ",\"delegated\":true");
+    if (force_split) buf_puts(fwd, ",\"forceSplit\":true");
+    if (mode && mode[0]) {
+        buf_puts(fwd, ",\"mode\":");
+        json_escape(fwd, mode);
+    }
+    if (tp_shares && tp_shares[0]) {
+        buf_puts(fwd, ",\"tpShares\":");
+        json_escape(fwd, tp_shares);
+    }
+    if (shares_json && shares_json[0]) {
+        buf_puts(fwd, ",\"shares\":");
+        buf_puts(fwd, shares_json);
+    }
+    if (n_members > 0) {
+        buf_puts(fwd, ",\"members\":[");
+        for (int k = 0; k < n_members; k++) {
+            if (k) buf_putc_write(fwd, ',');
+            json_escape(fwd, members[k]);
+        }
+        buf_putc_write(fwd, ']');
+    }
+    buf_putc_write(fwd, '}');
+}
+
+static unsigned long long split_base_bytes(const char *id, const split_target *t) {
+    const package_meta *meta = package_for(id);
+    if (meta && meta->file_gib > 0.0)
+        return (unsigned long long)(meta->file_gib * 1073741824.0);
+    if (!t || t->n_arts <= 0) return 0;
+    if (t->joined_bytes > 0) return t->joined_bytes;
+    unsigned long long sum = 0;
+    for (int i = 0; i < t->n_arts; i++) sum += t->arts[i].bytes;
+    return sum;
+}
+
+static unsigned long long split_est_share_bytes(const char *id, const split_target *t,
+                                                const char *mode, double frac) {
+    const package_meta *meta = package_for(id);
+    if (meta && meta->file_gib > 0.0) {
+        if (mode && strcmp(mode, "tensor") == 0 && meta->resident_gib > 0.0 &&
+            meta->file_gib > meta->resident_gib) {
+            const double disk_only = (meta->file_gib - meta->resident_gib) * 1073741824.0;
+            const double resident = meta->resident_gib * 1073741824.0;
+            return (unsigned long long)(disk_only + resident * frac);
+        }
+        return (unsigned long long)(meta->file_gib * 1073741824.0 * frac);
+    }
+    return (unsigned long long)((double)split_base_bytes(id, t) * frac);
+}
+
+static bool split_refused_for_stream_only(const char *id, const split_job *job, char *why, size_t why_cap) {
+    const char *arch = planner_catalog_arch_for_id(id);
+    if (!arch[0] || planner_pipeline_streams_offered(arch)) return false;
+    const package_meta *meta = package_for(id);
+    if (!meta || meta->resident_gib <= 0.0) return false;
+    double sum_room = 0.0;
+    for (int i = 0; i < job->n_nodes; i++) {
+        if (job->nodes[i].mem_total == 0) return false;
+        const double room = job->nodes[i].mem_ceiling > 0
+            ? (double)job->nodes[i].mem_ceiling * 0.90
+            : (double)job->nodes[i].mem_total * 0.85;
+        sum_room += room;
+    }
+    const double resident = meta->resident_gib * 1073741824.0;
+    if (sum_room >= resident) return false;
+    if (meta->memory[0] && strstr(meta->memory, "SSD streaming")) {
+        snprintf(why, why_cap,
+                 "This model needs the whole file on one Mac to stream from SSD and cannot fit in memory across these Macs.");
+    } else {
+        snprintf(why, why_cap,
+                 "This model does not fit in memory across these Macs and cannot stream from SSD when split across Macs.");
+    }
+    return true;
+}
+
+int start_download_body(const char *id, const char *req_body, char *why, size_t why_cap) {
+    const int refused = download_refusal(id, why, why_cap);
+    if (refused) return refused;
+    const bool occupancy __attribute__((cleanup(engine_activity_end))) = engine_activity_begin();
+    if (!occupancy) { snprintf(why, why_cap, "A private engine has reserved this machine."); return 409; }
+
+    const bool override = req_body ? json_download_override(req_body) : false;
+    char saved_body[4096] = "";
+    if (override) {
+        pthread_mutex_lock(&g_dl.mu);
+        if (!g_dl.active) {
+            for (int q = 0; q < g_dl.queue_n; q++) {
+                if (strcmp(id, g_dl.queue[q]) != 0) continue;
+                snprintf(saved_body, sizeof(saved_body), "%s", g_dl.queue_body[q]);
+                dl_queue_remove_at_locked(q);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_dl.mu);
+    }
+    const char *eff_body = (saved_body[0] && (!req_body || (!strstr(req_body, "\"members\"") &&
+                            !strstr(req_body, "\"mode\"") && !strstr(req_body, "\"forceSplit\"") &&
+                            !strstr(req_body, "\"tpShares\"") && !strstr(req_body, "\"shares\""))))
+        ? saved_body : req_body;
+    const bool delegated = eff_body && json_top_bool(eff_body, "delegated") == 1;
+    const bool force_split = eff_body && json_top_bool(eff_body, "forceSplit") == 1;
+    char mode_req[16] = "", tp_shares_req[128] = "";
+    if (eff_body) {
+        json_top_field(eff_body, "mode", mode_req, sizeof(mode_req));
+        json_top_field(eff_body, "tpShares", tp_shares_req, sizeof(tp_shares_req));
+    }
+    char members[SPLIT_PEERS_MAX][64];
+    const int n_members = eff_body ? json_strings(eff_body, "members", members, SPLIT_PEERS_MAX) : 0;
+    buf shares_raw = {0};
+    if (eff_body) {
+        jv *sdoc = jv_parse(eff_body);
+        const jv *sh = jv_get(sdoc, "shares");
+        if (jv_is_obj(sh) && sh->len > 0) {
+            buf_putc_write(&shares_raw, '{');
+            for (int k = 0; k < sh->len; k++) {
+                if (k) buf_putc_write(&shares_raw, ',');
+                json_escape(&shares_raw, sh->keys[k]);
+                buf_putc_write(&shares_raw, ':');
+                json_escape(&shares_raw, jv_s(&sh->kids[k]));
+            }
+            buf_putc_write(&shares_raw, '}');
+        }
+        jv_free(sdoc);
+    }
+
+    {
+        char live_id[128] = "", live_name[128] = "";
+        if (split_handoff_is_live(true, live_id, sizeof(live_id), live_name, sizeof(live_name))) {
+            buf_free(&shares_raw);
+            if (strcmp(live_id, id) == 0)
+                snprintf(why, why_cap, "That download is already running on %s.",
+                         live_name[0] ? live_name : "another Mac");
+            else
+                snprintf(why, why_cap, "Another download is already running on %s. Wait for it to finish.",
+                         live_name[0] ? live_name : "another Mac");
+            return 409;
+        }
+    }
+
+    bool must_queue = false;
+    const bool held = !override && download_model_loaded() && download_is_large(id);
+    pthread_mutex_lock(&g_dl.mu);
+    if (g_dl.active || held || (!override && g_dl.queue_n > 0)) must_queue = true;
+    pthread_mutex_unlock(&g_dl.mu);
+    if (must_queue) {
+        buf_free(&shares_raw);
+        pthread_mutex_lock(&g_download_start_mu);
+        const int qr = start_download_locked(id, eff_body, override, why, why_cap);
+        pthread_mutex_unlock(&g_download_start_mu);
+        return qr;
+    }
+
+    split_target target;
+    bool blocks_complete = false;
+    const bool have_manifest = split_manifest_load(id, false, &target, &blocks_complete);
+    const bool can_split = have_manifest && blocks_complete && (target.n_arts == 1 || target.joined_bytes > 0);
+    const unsigned long long whole_need = have_manifest ? split_whole_need_bytes(id, &target) : 0;
+
+    if (!force_split && have_manifest && split_has_local_download_files(&target)) {
+        buf_free(&shares_raw);
+        split_target_free(&target);
+        pthread_mutex_lock(&g_download_start_mu);
+        const int lr = start_download_locked(id, eff_body, override, why, why_cap);
+        pthread_mutex_unlock(&g_download_start_mu);
+        return lr;
+    }
+
+    bool synthetic = false;
+    const unsigned long long self_free = split_disk_free_here(&synthetic);
+    if (!force_split && (!have_manifest || whole_need == 0 || self_free >= whole_need)) {
+        buf_free(&shares_raw);
+        split_target_free(&target);
+        pthread_mutex_lock(&g_download_start_mu);
+        const int lr = start_download_locked(id, eff_body, override, why, why_cap);
+        pthread_mutex_unlock(&g_download_start_mu);
+        return lr;
+    }
+
+    int pcount = 0;
+    peer *snap = peers_snapshot(&pcount);
+    if (!delegated && !force_split && whole_need > 0) {
+        int best_whole = -1;
+        unsigned long long best_df = 0;
+        for (int i = 0; i < pcount; i++) {
+            const peer *p = &snap[i];
+            if (!p->answered || p->offline || !p->member || !p->host[0] || p->port <= 0) continue;
+            if (!split_member_allowed(members, n_members, p->node_id)) continue;
+            const unsigned long long df = split_peer_disk_free(p, NULL, NULL);
+            if (df >= whole_need && df > best_df) {
+                best_df = df;
+                best_whole = i;
+            }
+        }
+        if (best_whole >= 0) {
+            const peer *p = &snap[best_whole];
+            buf fwd = {0}, reply = {0};
+            split_forward_fields(&fwd, id, override, false, mode_req, tp_shares_req, shares_raw.ptr, members, n_members);
+            const int st = peer_post(p->host, p->port, "/models/download", fwd.ptr, &reply);
+            buf_free(&fwd);
+            if (st == 202) {
+                const char *pname = p->name[0] ? p->name : p->host;
+                char reason[256];
+                snprintf(reason, sizeof(reason),
+                         "Downloading on %s because this Mac does not have enough free disk.", pname);
+                split_handoff_set(id, target.output, p->node_id, pname, p->host, p->port, reason, false);
+                buf_free(&reply);
+                buf_free(&shares_raw);
+                free(snap);
+                split_target_free(&target);
+                return 202;
+            }
+            buf_free(&reply);
+        }
+    }
+
+    if (!can_split) {
+        int online_peers = 0;
+        for (int i = 0; i < pcount; i++) {
+            const peer *p = &snap[i];
+            if (p->answered && !p->offline && p->member && p->host[0] && p->port > 0) online_peers++;
+        }
+        buf_free(&shares_raw);
+        free(snap);
+        split_target_free(&target);
+        if (online_peers == 0 && whole_need > 0) {
+            snprintf(why, why_cap, "This Mac needs %.1f GiB of free disk space for this model (%.1f GiB free).",
+                     (double)whole_need / 1073741824.0, (double)self_free / 1073741824.0);
+        } else if (whole_need > 0) {
+            snprintf(why, why_cap, "No single Mac has %.1f GiB of free disk space for this model.",
+                     (double)whole_need / 1073741824.0);
+        } else {
+            snprintf(why, why_cap, "No single Mac has enough free disk space for this model.");
+        }
+        return 422;
+    }
+
+    split_job *job = calloc(1, sizeof(*job));
+    if (!job) {
+        buf_free(&shares_raw);
+        free(snap);
+        split_target_free(&target);
+        snprintf(why, why_cap, "Out of memory.");
+        return 500;
+    }
+    job->self_idx = -1;
+    job->target = target;
+    snprintf(job->mode, sizeof(job->mode), "%s", strcmp(mode_req, "pipeline") == 0 ? "pipeline" : "tensor");
+    snprintf(job->tp_shares, sizeof(job->tp_shares), "%s", tp_shares_req);
+
+    if (n_members > 0) {
+        for (int mi = 0; mi < n_members && job->n_nodes < SPLIT_PEERS_MAX; mi++) {
+            bool dup = false;
+            for (int j = 0; j < job->n_nodes; j++)
+                if (strcmp(job->nodes[j].node_id, members[mi]) == 0) dup = true;
+            if (dup) continue;
+            if (strcmp(members[mi], g_node.node_id) == 0) {
+                split_node *sn = &job->nodes[job->n_nodes++];
+                snprintf(sn->node_id, sizeof(sn->node_id), "%s", g_node.node_id);
+                snprintf(sn->name, sizeof(sn->name), "%s", g_node.friendly_name[0] ? g_node.friendly_name : "This Mac");
+                snprintf(sn->host, sizeof(sn->host), "127.0.0.1");
+                sn->port = g_cfg.port;
+                sn->self = true;
+                sn->disk_free = self_free;
+                sn->mem_total = split_self_mem_bytes(&sn->mem_ceiling);
+                job->self_idx = job->n_nodes - 1;
+                continue;
+            }
+            bool found_online = false;
+            for (int i = 0; i < pcount; i++) {
+                const peer *p = &snap[i];
+                if (!p->answered || p->offline || !p->member || !p->host[0] || p->port <= 0) continue;
+                if (strcmp(p->node_id, members[mi]) != 0) continue;
+                split_node *pn = &job->nodes[job->n_nodes++];
+                snprintf(pn->node_id, sizeof(pn->node_id), "%s", p->node_id);
+                snprintf(pn->name, sizeof(pn->name), "%s", p->name[0] ? p->name : p->host);
+                snprintf(pn->host, sizeof(pn->host), "%s", p->host);
+                pn->port = p->port;
+                pn->self = false;
+                pn->disk_free = split_peer_disk_free(p, &pn->mem_total, &pn->mem_ceiling);
+                found_online = true;
+                break;
+            }
+            if (!found_online && force_split) {
+                char mname[128] = "";
+                for (int i = 0; i < pcount; i++) {
+                    if (strcmp(snap[i].node_id, members[mi]) == 0) {
+                        snprintf(mname, sizeof(mname), "%s", snap[i].name[0] ? snap[i].name : snap[i].host);
+                        break;
+                    }
+                }
+                if (!mname[0]) split_lookup_saved_member_name(job->target.output, members[mi], mname, sizeof(mname));
+                if (!mname[0]) snprintf(mname, sizeof(mname), "A required Mac");
+                buf_free(&shares_raw);
+                free(snap);
+                split_job_free(job);
+                snprintf(why, why_cap, "%s is offline. Resume when it's back.", mname);
+                return 422;
+            }
+        }
+    } else {
+        split_node *sn = &job->nodes[job->n_nodes++];
+        snprintf(sn->node_id, sizeof(sn->node_id), "%s", g_node.node_id);
+        snprintf(sn->name, sizeof(sn->name), "%s", g_node.friendly_name[0] ? g_node.friendly_name : "This Mac");
+        snprintf(sn->host, sizeof(sn->host), "127.0.0.1");
+        sn->port = g_cfg.port;
+        sn->self = true;
+        sn->disk_free = self_free;
+        sn->mem_total = split_self_mem_bytes(&sn->mem_ceiling);
+        job->self_idx = job->n_nodes - 1;
+        for (int i = 0; i < pcount && job->n_nodes < SPLIT_PEERS_MAX; i++) {
+            const peer *p = &snap[i];
+            if (!p->answered || p->offline || !p->member || !p->host[0] || p->port <= 0) continue;
+            split_node *pn = &job->nodes[job->n_nodes++];
+            snprintf(pn->node_id, sizeof(pn->node_id), "%s", p->node_id);
+            snprintf(pn->name, sizeof(pn->name), "%s", p->name[0] ? p->name : p->host);
+            snprintf(pn->host, sizeof(pn->host), "%s", p->host);
+            pn->port = p->port;
+            pn->self = false;
+            pn->disk_free = split_peer_disk_free(p, &pn->mem_total, &pn->mem_ceiling);
+        }
+    }
+    free(snap);
+
+    if (eff_body) {
+        jv *rdoc = jv_parse(eff_body);
+        const jv *shares = jv_get(rdoc, "shares");
+        if (jv_is_obj(shares)) {
+            for (int i = 0; i < job->n_nodes; i++) {
+                const char *l = jv_s(jv_get(shares, job->nodes[i].node_id));
+                if (l[0]) snprintf(job->nodes[i].layers, sizeof(job->nodes[i].layers), "%s", l);
+            }
+        }
+        jv_free(rdoc);
+    }
+
+    if (job->n_nodes < 2) {
+        buf_free(&shares_raw);
+        split_job_free(job);
+        if (whole_need > 0) {
+            snprintf(why, why_cap, "This Mac needs %.1f GiB of free disk space for this model (%.1f GiB free).",
+                     (double)whole_need / 1073741824.0, (double)self_free / 1073741824.0);
+        } else {
+            snprintf(why, why_cap, "This Mac does not have enough free disk space for this model.");
+        }
+        return 422;
+    }
+
+    if (split_refused_for_stream_only(id, job, why, why_cap)) {
+        buf_free(&shares_raw);
+        split_job_free(job);
+        return 422;
+    }
+
+    if (!delegated && !force_split) {
+        bool all_mem = true;
+        unsigned long long total_mem = 0;
+        for (int i = 0; i < job->n_nodes; i++) {
+            if (job->nodes[i].mem_total == 0) all_mem = false;
+            total_mem += job->nodes[i].mem_total;
+        }
+        const double frac = (job->self_idx >= 0 && all_mem && total_mem > 0)
+            ? (double)job->nodes[job->self_idx].mem_total / (double)total_mem
+            : 1.0 / (double)job->n_nodes;
+        const unsigned long long est_share = split_est_share_bytes(id, &job->target, job->mode, frac);
+        const unsigned long long floor_b = split_disk_floor_here(synthetic);
+        const unsigned long long need_here = (job->self_idx >= 0 ? est_share : 0) + job->target.block_bytes + floor_b;
+        if (self_free < need_here) {
+            int best_relay = -1;
+            unsigned long long best_df = self_free;
+            for (int i = 0; i < job->n_nodes; i++) {
+                if (job->nodes[i].self) continue;
+                if (job->nodes[i].disk_free > best_df) {
+                    best_df = job->nodes[i].disk_free;
+                    best_relay = i;
+                }
+            }
+            if (best_relay >= 0) {
+                const split_node *rn = &job->nodes[best_relay];
+                buf fwd = {0}, reply = {0};
+                split_forward_fields(&fwd, id, override, true, job->mode, job->tp_shares, shares_raw.ptr, members, n_members);
+                const int st = peer_post(rn->host, rn->port, "/models/download", fwd.ptr, &reply);
+                buf_free(&fwd);
+                if (st == 202) {
+                    char reason[256];
+                    snprintf(reason, sizeof(reason),
+                             "%s is downloading and sharing parts across your Macs.", rn->name);
+                    split_handoff_set(id, job->target.output, rn->node_id, rn->name, rn->host, rn->port, reason, true);
+                    buf_free(&reply);
+                    buf_free(&shares_raw);
+                    split_job_free(job);
+                    return 202;
+                }
+                buf_free(&reply);
+            }
+        }
+    }
+    buf_free(&shares_raw);
+
+    pthread_mutex_lock(&g_download_start_mu);
+    pthread_mutex_lock(&g_dl.mu);
+    if (g_dl.active) {
+        pthread_mutex_unlock(&g_dl.mu);
+        split_job_free(job);
+        const int qr = start_download_locked(id, eff_body, override, why, why_cap);
+        pthread_mutex_unlock(&g_download_start_mu);
+        return qr;
+    }
+    {
+        char live_id[128] = "", live_name[128] = "";
+        if (!split_handoff_clear_if_not_live(live_id, sizeof(live_id), live_name, sizeof(live_name))) {
+            pthread_mutex_unlock(&g_dl.mu);
+            pthread_mutex_unlock(&g_download_start_mu);
+            split_job_free(job);
+            if (strcmp(live_id, id) == 0)
+                snprintf(why, why_cap, "That download is already running on %s.",
+                         live_name[0] ? live_name : "another Mac");
+            else
+                snprintf(why, why_cap, "Another download is already running on %s. Wait for it to finish.",
+                         live_name[0] ? live_name : "another Mac");
+            return 409;
+        }
+    }
+    snprintf(g_dl.state, sizeof(g_dl.state), "running");
+    g_dl.active = true;
+    g_dl.split = true;
+    g_dl.paused = false;
+    g_dl.cancel = false;
+    g_dl.waiting_for[0] = '\0';
+    snprintf(g_dl.id, sizeof(g_dl.id), "%s", id);
+    snprintf(g_dl.label, sizeof(g_dl.label), "%s", job->target.output);
+    snprintf(g_dl.stage, sizeof(g_dl.stage), "preparing download");
+    g_dl.error[0] = '\0';
+    g_dl.percent = 0;
+    g_dl.have_percent = false;
+    g_dl.registered = false;
+    g_dl.exit_code = -1;
+    g_dl.pid = 0;
+    g_dl.started_at = now_sec();
+    g_dl.generation++;
+    g_dl.rate = 0;
+    g_dl.sample_at = 0;
+    g_dl.sample_bytes = 0;
+    g_dl.have_seen = 0;
+    g_dl.split_have = 0;
+    const unsigned long long init_split_total = split_base_bytes(id, &job->target);
+    g_dl.split_total = (long long)(init_split_total ? init_split_total : whole_need);
+    buf sum = {0};
+    buf_puts(&sum, "Splits across ");
+    for (int i = 0; i < job->n_nodes; i++) {
+        if (i) buf_puts(&sum, ", ");
+        buf_puts(&sum, job->nodes[i].name);
+    }
+    snprintf(g_dl.split_summary, sizeof(g_dl.split_summary), "%s", sum.ptr ? sum.ptr : "");
+    buf_free(&sum);
+    pthread_mutex_unlock(&g_dl.mu);
+    pthread_mutex_unlock(&g_download_start_mu);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2u << 20);
+    const int pc = pthread_create(&th, &attr, split_download_worker, job);
+    pthread_attr_destroy(&attr);
+    if (pc != 0) {
+        pthread_mutex_lock(&g_dl.mu);
+        g_dl.active = false;
+        g_dl.split = false;
+        g_dl.split_summary[0] = '\0';
+        g_dl.split_have = 0;
+        g_dl.split_total = 0;
+        g_dl.stage[0] = '\0';
+        snprintf(g_dl.state, sizeof(g_dl.state), "failed");
+        snprintf(g_dl.error, sizeof(g_dl.error), "Could not start the download.");
+        pthread_mutex_unlock(&g_dl.mu);
+        split_job_free(job);
+        snprintf(why, why_cap, "Could not start the download.");
+        return 500;
+    }
+    pthread_detach(th);
+    return 202;
 }

@@ -255,6 +255,8 @@ static int ds41_family_draft_tokens(ds4_engine *e);
 static int ds41_tp_draft_tokens(const ds4_engine *e);
 static bool ds41_tp_verifier(const ds4_engine *e);
 static int ds41_alone_draft_tokens(const ds4_engine *e);
+static void ds41_engram_gpu_prepare_admitted(const ds4_model *m, const ds41_gpu_graph *g);
+static void ds41_engram_gpu_prepare_model(const ds4_engine *e);
 #if defined(__APPLE__)
 static int ds41_stage_verify(ds4_session *s, const int *tokens, uint32_t n, uint32_t pos0, uint32_t layer_start,
                              uint32_t layer_end, const float *input_hc, float *output_hc, bool output_logits,
@@ -535,10 +537,15 @@ static bool ds41_read_array(const ds4_model *m, const char *key, uint32_t type,
     return cursor_read(&c, out, bytes);
 }
 
+enum { DS41_SESSION_MAX_ROWS = 48 };
+_Static_assert(DS4_TP_BATCH_MAX_ROWS <= DS41_SESSION_MAX_ROWS,
+               "V4.1 session batch limit must cover DS4_TP_BATCH_MAX_ROWS");
+
 static uint64_t ds41_dspark_state_bytes(bool verify_rows) {
     const uint64_t D = DS4_N_HEAD_DIM, V = DS4_N_VOCAB;
     const uint64_t R = DS41_DSPARK_VERIFY_MAX;
-    const uint64_t verify = verify_rows ? R * (46u * D + V + 1u) * sizeof(float) : 0u;
+    const uint64_t A = DS41_SESSION_MAX_ROWS > R ? DS41_SESSION_MAX_ROWS : R;
+    const uint64_t verify = verify_rows ? (R * (46u * D + V) + A) * sizeof(float) : 0u;
     return sizeof(ds41_dspark_state) + verify;
 }
 
@@ -785,10 +792,11 @@ static ds41_dspark_state *ds41_dspark_alloc(bool verify_rows) {
     if (!ds) return NULL;
     if (!verify_rows) return ds;
     const uint64_t R = DS41_DSPARK_VERIFY_MAX, D = DS4_N_HEAD_DIM, V = DS4_N_VOCAB, F = sizeof(float);
+    const uint64_t A = DS41_SESSION_MAX_ROWS > R ? DS41_SESSION_MAX_ROWS : R;
     if ((ds->win_save = ds4_gpu_tensor_alloc(40u * R * D * F)) &&
         (ds->pair_save = ds4_gpu_tensor_alloc(R * 3u * 2u * D * F)) &&
         (ds->verify_logits = ds4_gpu_tensor_alloc(R * V * F)) &&
-        (ds->verify_argmax = ds4_gpu_tensor_alloc(R * sizeof(int32_t)))) return ds;
+        (ds->verify_argmax = ds4_gpu_tensor_alloc(A * sizeof(int32_t)))) return ds;
     ds41_dspark_free(ds);
     return NULL;
 }
@@ -1224,6 +1232,9 @@ static bool ds41_graph_make(ds41_gpu_graph *g, const ds4_model *m, const ds4_wei
         fprintf(stderr, "ds4: V4.1 reads a step's Engram rows on a thread while its layers encode\n");
     }
     ds41_graph_reset(g);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    ds41_engram_gpu_prepare_admitted(m, g);
+#endif
     if (layer_start || layer_end + 1u != DS4_N_LAYER)
         fprintf(stderr, "ds4: V4.1 stage %u:%u static context buffers %.2f MiB (ctx=%u)%s, Engram disk-only\n",
                 layer_start, layer_end, (double)g->allocation_bytes / 1048576.0, ctx,
@@ -1561,9 +1572,213 @@ static bool ds41_engram_project_class(ds4_gpu_tensor *out, const ds4_model *m, c
         ds4_gpu_core_quantize(out, (uint32_t)weight->dim[1], rows, DS4_GPU_ACT_BF16) != 0;
 }
 
-enum { DS41_SESSION_MAX_ROWS = 16 };
+enum { DS41_ENGRAM_IDS_SLOT_BYTES = DS41_SESSION_MAX_ROWS * DS4_ENGRAM_COLS * 4 };
+_Static_assert(DS41_DSPARK_VERIFY_MAX <= DS41_SESSION_MAX_ROWS,
+               "V4.1 verify rows must fit inside the Engram GPU id scratch slot");
+_Static_assert(DS41_ENGRAM_IDS_SLOT_BYTES == DS41_SESSION_MAX_ROWS * DS4_ENGRAM_COLS * sizeof(uint32_t),
+               "V4.1 Engram GPU id scratch slot size must match uint32_t ids");
+
+typedef struct {
+    bool tried;
+    bool resident;
+    const void *model_map;
+    uint64_t offset;
+    uint32_t rows;
+    void *map;
+    uint64_t map_bytes;
+    uint32_t delta;
+} ds41_engram_gpu_table;
+
+static int g_ds41_engram_gpu_switch = -1;
+static ds41_engram_gpu_table g_ds41_engram_gpu[2];
+static uint64_t g_ds41_engram_gpu_calls[2];
+static const ds4_engine *g_ds41_admit_engine;
+static uint32_t g_ds41_admit_ctx;
+static uint64_t g_ds41_admit_ceiling;
+
+static bool ds41_engram_gpu_on(void) {
+    if (g_ds41_engram_gpu_switch < 0) {
+        const char *v = getenv("DS4_V41_ENGRAM_GPU");
+        g_ds41_engram_gpu_switch = !(v && strcmp(v, "0") == 0);
+    }
+    return g_ds41_engram_gpu_switch != 0;
+}
+
+static uint64_t ds41_engram_map_bytes(uint64_t offset, uint32_t rows) {
+    const uint64_t page = (uint64_t)getpagesize();
+    if (!page || !rows) return 0;
+    const uint64_t bytes = (uint64_t)rows * DS4_ENGRAM_ROW_BYTES;
+    const uint64_t delta = offset % page;
+    if (bytes > UINT64_MAX - delta || bytes + delta > UINT64_MAX - (page - 1u)) return 0;
+    return (bytes + delta + page - 1u) / page * page;
+}
+
+static uint32_t ds41_engram_gpu_admit_tables(const uint64_t table_bytes[2], uint64_t base_bytes,
+                                             uint64_t limit_bytes, uint64_t *budget_bytes_out) {
+    uint32_t mask = 0;
+    uint64_t used = base_bytes, added = 0;
+    if (limit_bytes != 0 && used <= limit_bytes) {
+        for (uint32_t i = 0; i < 2u; i++) {
+            if (!table_bytes[i]) continue;
+            if (table_bytes[i] <= limit_bytes - used) {
+                mask |= 1u << i;
+                used += table_bytes[i];
+                added += table_bytes[i];
+            }
+        }
+    }
+    if (budget_bytes_out) *budget_bytes_out = added;
+    return mask;
+}
+
+static void ds41_engram_gpu_reset(void) {
+    for (uint32_t i = 0; i < 2u; i++) {
+        if (g_ds41_engram_gpu[i].map && g_ds41_engram_gpu[i].map_bytes)
+            munmap(g_ds41_engram_gpu[i].map, (size_t)g_ds41_engram_gpu[i].map_bytes);
+        memset(&g_ds41_engram_gpu[i], 0, sizeof(g_ds41_engram_gpu[i]));
+    }
+    g_ds41_admit_engine = NULL;
+    g_ds41_admit_ctx = 0;
+    g_ds41_admit_ceiling = 0;
+}
+
+static bool ds41_engram_gpu_scratch_ok(const ds41_gpu_graph *g) {
+    return g && g->engram_kv && g->engram_inv &&
+        ds4_gpu_tensor_bytes(g->engram_kv) >= 2u * (uint64_t)DS41_ENGRAM_IDS_SLOT_BYTES &&
+        ds4_gpu_tensor_bytes(g->engram_inv) >= sizeof(uint32_t);
+}
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static void ds41_engram_gpu_mark_refused(const ds4_model *m, const ds4_engram_table *t, uint32_t table) {
+    if (!m || !m->map || !t || table > 1u || t->fd < 0 || t->remote || !t->rows) return;
+    ds41_engram_gpu_table *slot = &g_ds41_engram_gpu[table];
+    if (slot->resident && slot->map) return;
+    *slot = (ds41_engram_gpu_table){
+        .tried = true, .resident = false, .model_map = m->map, .offset = t->offset, .rows = t->rows,
+    };
+}
+
+static const ds41_engram_gpu_table *ds41_engram_gpu_for(const ds4_model *m, const ds4_engram_table *t,
+                                                        uint32_t table, uint64_t reserve_bytes, bool allow_pin) {
+    if (!ds41_engram_gpu_on() || !m || !m->map || !t || table > 1u || t->fd < 0 || t->remote || !t->rows)
+        return NULL;
+    ds41_engram_gpu_table *slot = &g_ds41_engram_gpu[table];
+    if (slot->tried && slot->model_map == m->map && slot->offset == t->offset && slot->rows == t->rows)
+        return slot->resident ? slot : NULL;
+    if (!allow_pin || !ds4_gpu_model_residency_planned()) return NULL;
+    if (slot->resident && slot->map) return NULL;
+    struct stat st;
+    const uint64_t table_bytes = (uint64_t)t->rows * DS4_ENGRAM_ROW_BYTES;
+    const uint64_t map_bytes = ds41_engram_map_bytes(t->offset, t->rows);
+    const uint64_t page = (uint64_t)getpagesize();
+    if (!page || !map_bytes || fstat(t->fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        t->offset > (uint64_t)st.st_size || table_bytes > (uint64_t)st.st_size - t->offset) {
+        *slot = (ds41_engram_gpu_table){
+            .tried = true, .resident = false, .model_map = m->map, .offset = t->offset, .rows = t->rows,
+        };
+        return NULL;
+    }
+    const uint64_t floor = t->offset & ~(page - 1u);
+    const uint32_t delta = (uint32_t)(t->offset - floor);
+    void *map = mmap(NULL, (size_t)map_bytes, PROT_READ, MAP_SHARED, t->fd, (off_t)floor);
+    if (map == MAP_FAILED) {
+        fprintf(stderr, "ds4: V4.1 Engram table %u not mapped (%s); its rows are read on the host\n",
+                table, strerror(errno));
+        *slot = (ds41_engram_gpu_table){
+            .tried = true, .resident = false, .model_map = m->map, .offset = t->offset, .rows = t->rows,
+        };
+        return NULL;
+    }
+    const double t0 = now_sec();
+    uint64_t resident = 0, limit = 0;
+    const int kept = ds4_gpu_keep_weight_map_resident(map, map_bytes, reserve_bytes, &resident, &limit);
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    fprintf(stderr, "ds4: V4.1 Engram table %u: %.1f GiB %s, %.1f GiB resident with it and the launch's sessions "
+            "against %.1f GiB the GPU may hold (the working set less 2 GiB, or the memory ceiling) (%.1f ms)\n",
+            table, (double)table_bytes / gib,
+            kept == DS4_GPU_KEEP_RESIDENT ? "mapped for the GPU and kept resident"
+            : kept == DS4_GPU_KEEP_TOO_BIG ? "not mapped for the GPU: it would pass what the GPU may hold"
+            : kept == DS4_GPU_KEEP_NO_SET ? "not mapped for the GPU: this process keeps no weights residency set"
+                                          : "not mapped for the GPU: Metal made no view of it",
+            (double)resident / gib, (double)limit / gib, 1e3 * (now_sec() - t0));
+    if (kept != DS4_GPU_KEEP_RESIDENT) {
+        munmap(map, (size_t)map_bytes);
+        *slot = (ds41_engram_gpu_table){
+            .tried = true, .resident = false, .model_map = m->map, .offset = t->offset, .rows = t->rows,
+        };
+        return NULL;
+    }
+    *slot = (ds41_engram_gpu_table){
+        .tried = true, .resident = true, .model_map = m->map, .offset = t->offset, .rows = t->rows,
+        .map = map, .map_bytes = map_bytes, .delta = delta,
+    };
+    return slot;
+}
+
+static bool ds41_engram_gpu_ready_for(const ds4_model *m, const ds4_engram_table *t, uint32_t table) {
+    return ds41_engram_gpu_for(m, t, table, 0u, false) != NULL;
+}
+
+static bool ds41_engram_gpu_dispatch(ds4_gpu_tensor *out, ds4_gpu_tensor *bad_tensor,
+                                     ds4_gpu_tensor *ids_scratch, uint32_t table,
+                                     const ds41_engram_gpu_table *slot, uint32_t n_rows) {
+    if (!out || !bad_tensor || !ids_scratch || !slot || !slot->resident || !slot->map ||
+        table > 1u || !n_rows || n_rows > DS41_SESSION_MAX_ROWS) return false;
+    const uint64_t ids_off = (uint64_t)table * DS41_ENGRAM_IDS_SLOT_BYTES;
+    const uint64_t ids_bytes = (uint64_t)n_rows * DS4_ENGRAM_COLS * sizeof(uint32_t);
+    ds4_gpu_tensor *ids_view = ds4_gpu_tensor_view(ids_scratch, ids_off, ids_bytes);
+    ds4_gpu_tensor *bad_view = ds4_gpu_tensor_view(bad_tensor, 0, sizeof(uint32_t));
+    const bool ok = ids_view && bad_view &&
+        ds4_gpu_dsv41_engram_gather(out, bad_view, ids_view, slot->map, slot->map_bytes,
+                                    slot->delta, slot->rows, DS4_ENGRAM_COLS, n_rows) != 0;
+    ds4_gpu_tensor_free(bad_view);
+    ds4_gpu_tensor_free(ids_view);
+    if (ok) {
+        g_ds41_engram_gpu_calls[table]++;
+        static bool said[2];
+        if (!said[table]) {
+            said[table] = true;
+            fprintf(stderr, "ds4: V4.1 gathers Engram table %u rows on the GPU from the resident table "
+                            "(DS4_V41_ENGRAM_GPU=0 reads them on the host)\n", table);
+        }
+    }
+    return ok;
+}
+
+static bool ds41_engram_gpu_bad_ok(const ds41_gpu_graph *g) {
+    if (!g || !g->engram_inv || ds4_gpu_tensor_bytes(g->engram_inv) < sizeof(uint32_t)) return true;
+    uint32_t bad = 0u;
+    if (!ds4_gpu_tensor_read(g->engram_inv, 0, &bad, sizeof(bad))) return false;
+    if (bad != 0u) {
+        fprintf(stderr, "ds4: V4.1 Engram GPU gather failed: %s\n", strerror(EDOM));
+        return false;
+    }
+    return true;
+}
+#else
+static const ds41_engram_gpu_table *ds41_engram_gpu_for(const ds4_model *m, const ds4_engram_table *t,
+                                                        uint32_t table, uint64_t reserve_bytes, bool allow_pin) {
+    (void)m; (void)t; (void)table; (void)reserve_bytes; (void)allow_pin;
+    return NULL;
+}
+static bool ds41_engram_gpu_dispatch(ds4_gpu_tensor *out, ds4_gpu_tensor *bad_tensor,
+                                     ds4_gpu_tensor *ids_scratch, uint32_t table,
+                                     const ds41_engram_gpu_table *slot, uint32_t n_rows) {
+    (void)out; (void)bad_tensor; (void)ids_scratch; (void)table; (void)slot; (void)n_rows;
+    return false;
+}
+static bool ds41_engram_gpu_bad_ok(const ds41_gpu_graph *g) {
+    (void)g;
+    return true;
+}
+#endif
 
 static bool g_ds41_session_batch_rows = false;
+
+static bool ds41_q8_exact_rows_on(void) {
+    const char *v = getenv("DS4_V41_Q8_EXACT_ROWS");
+    return !(v && strcmp(v, "0") == 0);
+}
 
 static bool ds41_matmul_batch(ds4_gpu_tensor *out, const ds4_model *m,
                               const ds4_tensor *weight, const ds4_gpu_tensor *in,
@@ -1573,9 +1788,10 @@ static bool ds41_matmul_batch(ds4_gpu_tensor *out, const ds4_model *m,
     bool ok;
     static int rows_grid = -1;
     if (rows_grid < 0) rows_grid = getenv("DS4_METAL_V41_BATCH_ROWS_GRID") != NULL;
+    const bool q8_exact = ds41_q8_exact_rows_on();
     if (count >= 2 && count <= batch_max &&
 #ifdef __APPLE__
-        (outputs != DS4_N_VOCAB || count > 8u) &&
+        (outputs != DS4_N_VOCAB || count > 8u || q8_exact) &&
 #endif
         weight->type == DS4_TENSOR_Q8_0) {
         if (rows_grid)
@@ -1592,20 +1808,42 @@ static bool ds41_matmul_batch(ds4_gpu_tensor *out, const ds4_model *m,
             return DS41_ROUNDED(ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size, weight->abs_offset, width,
                                                            outputs, in, count),
                                 out, outputs * count);
+        else if (q8_exact)
+            ok = ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(out, m->map, m->size, weight->abs_offset, width,
+                                                              outputs, in, count);
         else
             ok = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size, weight->abs_offset, width, outputs, in, count);
     } else if (count >= 2 && count <= batch_max && weight->type == DS4_TENSOR_F16) {
         ok = ds4_gpu_dsv41_projection_rows(out, m->map, m->size,
             weight->abs_offset, width, outputs, count, in);
     } else if (count >= 2 && count <= batch_max && weight->type == DS4_TENSOR_F32) {
-        ok = true;
-        for (uint32_t i = 0; ok && i < count; i++) {
-            ds4_gpu_tensor *x = ds4_gpu_tensor_view((ds4_gpu_tensor *)in,
-                (uint64_t)i * width * sizeof(float), (uint64_t)width * sizeof(float));
-            ds4_gpu_tensor *y = ds4_gpu_tensor_view(out,
-                (uint64_t)i * outputs * sizeof(float), (uint64_t)outputs * sizeof(float));
-            ok = x && y && ds41_matmul(y, m, weight, x, false);
-            ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(y);
+        if (count <= 8u) {
+            ok = ds4_gpu_matmul_f32_rows_exact_tensor(out, m->map, m->size, weight->abs_offset,
+                                                      width, outputs, in, count) != 0;
+        } else {
+            ok = true;
+            for (uint32_t off = 0, n = 0; ok && off < count; off += n) {
+                n = count - off;
+                if (n > 8u) n = n == 9u ? 5u : 8u;
+                ds4_gpu_tensor *xv = ds4_gpu_tensor_view((ds4_gpu_tensor *)in,
+                    (uint64_t)off * width * sizeof(float), (uint64_t)n * width * sizeof(float));
+                ds4_gpu_tensor *yv = ds4_gpu_tensor_view(out,
+                    (uint64_t)off * outputs * sizeof(float), (uint64_t)n * outputs * sizeof(float));
+                ok = xv && yv && ds4_gpu_matmul_f32_rows_exact_tensor(yv, m->map, m->size,
+                    weight->abs_offset, width, outputs, xv, n) != 0;
+                ds4_gpu_tensor_free(xv); ds4_gpu_tensor_free(yv);
+            }
+        }
+        if (!ok) {
+            ok = true;
+            for (uint32_t i = 0; ok && i < count; i++) {
+                ds4_gpu_tensor *x = ds4_gpu_tensor_view((ds4_gpu_tensor *)in,
+                    (uint64_t)i * width * sizeof(float), (uint64_t)width * sizeof(float));
+                ds4_gpu_tensor *y = ds4_gpu_tensor_view(out,
+                    (uint64_t)i * outputs * sizeof(float), (uint64_t)outputs * sizeof(float));
+                ok = x && y && ds41_matmul(y, m, weight, x, false);
+                ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(y);
+            }
         }
     } else if (count == 1 && round) {
         return DS41_ROUNDED(metal_graph_matmul_plain_tensor(out, m, weight, width, outputs, in, 1),
@@ -1744,7 +1982,14 @@ static bool ds41_tp_shared_owner(const ds41_gpu_graph *g) {
 }
 
 static bool ds41_tp_runs_shared(const ds41_gpu_graph *g, uint32_t il) {
-    return !ds41_tp_shared_owner(g) || g->tp_rank == il % g->tp_world;
+    if (!ds41_tp_shared_owner(g)) return true;
+    const uint32_t group_heads = DS4_N_OUT_GROUP ? DS4_N_HEAD / DS4_N_OUT_GROUP : 0u;
+    if (DS4_N_OUT_GROUP == 8u && group_heads > 0u && g->tp_heads < DS4_N_HEAD &&
+        (g->tp_head0 % group_heads) == 0u && (g->tp_heads % group_heads) == 0u) {
+        const uint32_t slot = (((il & 1u) << 2) | (il & 2u) | ((il >> 2) & 1u)) * group_heads;
+        return slot >= g->tp_head0 && slot < g->tp_head0 + g->tp_heads;
+    }
+    return g->tp_rank == il % g->tp_world;
 }
 
 static void ds41_gate_prefetch_plans(const ds41_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -2278,6 +2523,18 @@ static bool ds41_attention_project(ds41_gpu_graph *g, const ds4_model *m,
         ds41_norm(g->kv, g->kv, m, l->attn_kv_a_norm);
 }
 
+static bool ds41_attn_nax_on(const ds41_gpu_graph *g) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (!g || g->quality) return false;
+    const char *v = getenv("DS4_V41_ATTN_NAX");
+    if (v && strcmp(v, "0") == 0) return false;
+    return ds4_gpu_dsv41_tensor_ops_available() != 0;
+#else
+    (void)g;
+    return false;
+#endif
+}
+
 static bool ds41_attention_heads(ds41_gpu_graph *g, const ds4_model *m,
                                  const ds4_layer_weights *l, uint32_t il) {
     const uint32_t pos = g->pos, ratio = ds4_layer_compress_ratio(il);
@@ -2288,24 +2545,55 @@ static bool ds41_attention_heads(ds41_gpu_graph *g, const ds4_model *m,
     const bool compressed = ratio != 0;
     const uint32_t attended = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
     const uint32_t n_raw = pos + 1u < 128u ? pos + 1u : 128u;
-    const bool back_in_reduce = ds41_fuse(g, "reduceback") &&
+    const uint32_t raw_start = (pos + 1u - n_raw) % 128u;
+    bool nax_done = false, back_done = false;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (ds41_attn_nax_on(g) && ds41_fuse(g, "gather")) {
+        const bool nax_back = ds41_fuse(g, "reduceback") && !ds41_fuse_check("back");
+        ds4_gpu_tensor *raw_arr[1] = { g->window[il] };
+        ds4_gpu_tensor *comp_arr[1] = { n_comp ? g->compressed[owner] : NULL };
+        ds4_gpu_tensor *ids_arr[1] = { n_comp ? g->selected_comp : NULL };
+        const uint32_t n_raw_arr[1] = { n_raw }, start_arr[1] = { raw_start };
+        const uint32_t cr_arr[1] = { n_comp }, nc_arr[1] = { attended };
+        const uint32_t brow_arr[1] = { 0u }, pos_arr[1] = { pos };
+        const int nax_rc = ds4_gpu_dsv41_attention_nax_sessions(
+            g->heads, m->map, m->size, l->attn_sinks->abs_offset + (uint64_t)head0 * sizeof(float),
+            g->q, raw_arr, n_raw_arr, 128u, start_arr,
+            comp_arr, ds41_comp_format(), cr_arr, ids_arr, nc_arr,
+            NULL, NULL, brow_arr, pos_arr, heads, 1u, compressed, nax_back);
+        if (nax_rc < 0) return false;
+        if (nax_rc > 0) {
+            static bool said_nax;
+            if (!said_nax) {
+                said_nax = true;
+                fprintf(stderr, "ds4: V4.1 decode attention runs on the Metal 4 tensor units\n");
+            }
+            nax_done = true;
+            back_done = nax_back;
+            if (back_done) return true;
+        }
+    }
+#endif
+    const bool back_in_reduce = !nax_done && ds41_fuse(g, "reduceback") &&
         ds4_gpu_dsv41_reduce_heads_back(DS4_N_HEAD_DIM, heads, pos, compressed);
-    const bool staged_gather = n_comp && ds41_fuse(g, "gather") &&
+    const bool staged_gather = !nax_done && n_comp && ds41_fuse(g, "gather") &&
         ds4_gpu_attention_decode_heads_gather_tensor(g->heads, m->map, m->size,
             l->attn_sinks->abs_offset + (uint64_t)head0 * sizeof(float),
-            g->q, g->window[il], n_raw, 128, (pos + 1u - n_raw) % 128u,
+            g->q, g->window[il], n_raw, 128, raw_start,
             g->compressed[owner], ds41_comp_format(), n_comp, g->selected_comp, attended,
             heads, DS4_N_HEAD_DIM);
-    if (!staged_gather && n_comp && !ds4_gpu_dsv41_gather_kv(g->selected_kv, g->compressed[owner],
+    if (!nax_done && !staged_gather && n_comp && !ds4_gpu_dsv41_gather_kv(g->selected_kv, g->compressed[owner],
                                          ds41_comp_format(), g->selected_comp, n_comp,
                                          attended)) return false;
-    if (!staged_gather && !ds4_gpu_attention_decode_heads_tensor(g->heads, m->map, m->size,
+    if (!nax_done && !staged_gather && !ds4_gpu_attention_decode_heads_tensor(g->heads, m->map, m->size,
             l->attn_sinks->abs_offset + (uint64_t)head0 * sizeof(float),
-            g->q, g->window[il], n_raw, 128, (pos + 1u - n_raw) % 128u,
+            g->q, g->window[il], n_raw, 128, raw_start,
             g->selected_kv, 0, attended, NULL, 0,
             heads, DS4_N_HEAD_DIM)) { ds4_gpu_attention_decode_reduce_epilogue(NULL, NULL, 0); return false; }
-    const bool back_done = back_in_reduce && ds4_gpu_attention_decode_reduce_epilogue_used();
-    ds4_gpu_attention_decode_reduce_epilogue(NULL, NULL, 0);
+    if (!nax_done) {
+        back_done = back_in_reduce && ds4_gpu_attention_decode_reduce_epilogue_used();
+        ds4_gpu_attention_decode_reduce_epilogue(NULL, NULL, 0);
+    }
     static bool said_gather, said_back;
     if (staged_gather && !said_gather) {
         said_gather = true;
@@ -3147,7 +3435,11 @@ static bool ds41_route_batch(ds41_gpu_graph *g, const ds4_model *m,
 
 static bool ds41_tile_experts_requested(void) {
     static int on = -1;
-    if (on < 0) { const char *v = getenv("DS4_METAL_TILE_EXPERTS"); on = !(v && strcmp(v, "0") == 0); }
+    if (on < 0) {
+        const char *v41 = getenv("DS4_V41_TILE_EXPERTS");
+        const char *all = getenv("DS4_METAL_TILE_EXPERTS");
+        on = !(v41 && strcmp(v41, "0") == 0) && !(all && strcmp(all, "0") == 0);
+    }
     return on != 0;
 }
 
@@ -3155,10 +3447,33 @@ static bool ds41_tile_experts_said(void) {
     static bool said;
     if (!said) {
         said = true;
-        fprintf(stderr, "ds4: DeepSeek V4.1's routed prefill experts run the core's expert-grouped tiles\n");
+        fprintf(stderr, "ds4: DeepSeek V4.1's routed experts run the core's expert-grouped NAX tiles\n");
     }
     return true;
 }
+
+static __thread bool g_ds41_wide_exact_sampling;
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static bool ds41_core_moe_mm_try(ds4_gpu_tensor *out, const ds41_prefill_row *b, const ds4_model *m,
+                                 const ds4_layer_weights *l, uint64_t gate_row, uint64_t down_row,
+                                 uint32_t count, bool tp) {
+    if (count < 8u || !ds41_tile_experts_requested()) return false;
+    const ds4_gpu_tensor *sel = b->selected;
+    if (tp && ds4_gpu_tp_expert_slots_on()) {
+        if (count > DS4_TP_BATCH_MAX_ROWS) return false;
+        sel = ds4_gpu_tp_slot_masked_ids(b->selected, count, DS4_N_EXPERT_USED);
+        if (!sel) return false;
+    }
+    return ds4_gpu_core_moe_mm_tensor(out, m->map, m->size, l->ffn_gate_exps->abs_offset,
+               l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,
+               l->ffn_up_exps->type, l->ffn_down_exps->type, gate_row * DS4_N_FF_EXP, gate_row,
+               gate_row * DS4_N_FF_EXP, down_row * DS4_N_EMBD, down_row, DS4_N_EMBD, DS4_N_FF_EXP,
+               DS4_N_EMBD, sel, b->route_weights, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+               DS4_SWIGLU_CLAMP_EXP, b->norm, count) != 0 &&
+           ds41_tile_experts_said();
+}
+#endif
 static bool ds41_router_batch(ds41_gpu_graph *g, const ds4_model *m,
                               const ds4_layer_weights *l, uint32_t count) {
     if (g->plan_rows > count && count > DS4_TP_BATCH_MAX_ROWS && l->ffn_gate_inp->type == DS4_TENSOR_F32)
@@ -3174,6 +3489,10 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
     const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
     const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
     bool mid_f16 = false;
+#ifndef __APPLE__
+    uint32_t own_first = 0, own_count = DS4_N_EXPERT;
+    if (g->tp_world > 1u) ds4_tp_expert_range(g->tp_rank, g->tp_world, DS4_N_EXPERT, &own_first, &own_count);
+#endif
     return ds41_router_batch(g, m, l, count) &&
         ds41_route_batch(g, m, l, count) &&
         ((shared_owner && !ds41_tp_runs_shared(g, il)) ||
@@ -3182,23 +3501,25 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             count * DS4_N_FF_EXP, DS4_SWIGLU_CLAMP_EXP, 1.0f), b->shared_mid, (uint64_t)DS4_N_FF_EXP * count) &&
         ds41_matmul_batch(b->shared, m, l->ffn_down_shexp, b->shared_mid, count, true))) &&
         (
-#ifndef __APPLE__
-        g->tp_world == 2 ?
-        ds4_gpu_routed_moe_batch_owned_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
-            m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
-            l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
-            gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
-            DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
-            DS4_N_EXPERT, DS4_N_EXPERT_USED, g->tp_rank * (DS4_N_EXPERT / 2u),
-            DS4_N_EXPERT / 2u, DS4_SWIGLU_CLAMP_EXP, b->norm, il, count, &mid_f16) :
-#endif
-        (ds41_tile_experts_requested() &&
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        ds41_core_moe_mm_try(b->routed, b, m, l, gate_row, down_row, count, g->tp_world > 1u) ||
+#else
+        (ds41_tile_experts_requested() && g->tp_world <= 1u &&
          ds4_gpu_core_moe_mm_tensor(b->routed, m->map, m->size, l->ffn_gate_exps->abs_offset,
             l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type,
             l->ffn_up_exps->type, l->ffn_down_exps->type, gate_row * DS4_N_FF_EXP, gate_row,
             gate_row * DS4_N_FF_EXP, down_row * DS4_N_EMBD, down_row, DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD,
             b->selected, b->route_weights, DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, b->norm,
             count) && ds41_tile_experts_said()) ||
+        (g->tp_world > 1u &&
+         ds4_gpu_routed_moe_batch_owned_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
+            m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
+            l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
+            gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
+            DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
+            DS4_N_EXPERT, DS4_N_EXPERT_USED, own_first,
+            own_count, DS4_SWIGLU_CLAMP_EXP, b->norm, il, count, &mid_f16)) ||
+#endif
         ds4_gpu_routed_moe_batch_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
             m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
             l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
@@ -3250,9 +3571,19 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_slice(ds41_gpu_graph *g, const ds4_
     const bool reads_engram = !ds4_vision_span_at(g->images, g->image_count, g->pos);
     const bool owned[2] = {reads_engram && ds41_first_owns_engram(g, first_layer, 0),
                            reads_engram && ds41_first_owns_engram(g, first_layer, 1)};
-    const bool overlap_engram = g->engram_reader && (owned[0] || owned[1]);
+    const ds41_engram_gpu_table *gpu_slot[2] = {NULL, NULL};
+    bool gpu_ok[2] = {false, false};
+    if (!g->streaming && ds41_engram_gpu_scratch_ok(g)) {
+        for (uint32_t i = 0; i < 2; i++) {
+            if (!owned[i]) continue;
+            gpu_slot[i] = ds41_engram_gpu_for(m, &g->table[i], i, 0u, false);
+            gpu_ok[i] = gpu_slot[i] != NULL;
+        }
+    }
+    const bool cpu_owned[2] = {owned[0] && !gpu_ok[0], owned[1] && !gpu_ok[1]};
+    const bool overlap_engram = g->engram_reader && (cpu_owned[0] || cpu_owned[1]);
     for (uint32_t i = 0; !overlap_engram && i < 2; i++) {
-        if (!owned[i]) continue;
+        if (!cpu_owned[i]) continue;
 #ifdef __APPLE__
         if (!ds4_engram_read_batch(&g->table[i], ids[i], 1, DS4_ENGRAM_COLS, g->rows[i]))
             return false;
@@ -3272,13 +3603,26 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_slice(ds41_gpu_graph *g, const ds4_
                                DS4_N_HC * sizeof(float)) :
           ds4_gpu_tensor_write(g->pre, 0, initial_pre, sizeof(initial_pre)))) return false;
     for (uint32_t i = 0; !overlap_engram && i < 2; i++)
-        if (owned[i] && !ds4_gpu_tensor_write(g->engram_table_rows[i], 0, g->rows[i], sizeof(g->rows[i])))
+        if (cpu_owned[i] && !ds4_gpu_tensor_write(g->engram_table_rows[i], 0, g->rows[i], sizeof(g->rows[i])))
             return false;
+    if (gpu_ok[0] || gpu_ok[1]) {
+        const uint32_t zero = 0u;
+        if (!ds4_gpu_tensor_write(g->engram_inv, 0, &zero, sizeof(zero))) return false;
+        for (uint32_t i = 0; i < 2; i++)
+            if (gpu_ok[i] &&
+                !ds4_gpu_tensor_write(g->engram_kv, (uint64_t)i * DS41_ENGRAM_IDS_SLOT_BYTES,
+                                      ids[i], sizeof(ids[i])))
+                return false;
+    }
     if (!ds4_gpu_begin_commands()) return false;
     const uint32_t *const step_ids[2] = {ids[0], ids[1]};
     float *const step_rows[2] = {g->rows[0], g->rows[1]};
-    bool ok = (!overlap_engram || ds4_engram_reader_start(g->engram_reader, g->table, owned, step_ids, 1, step_rows)) &&
+    bool ok = (!overlap_engram || ds4_engram_reader_start(g->engram_reader, g->table, cpu_owned, step_ids, 1, step_rows)) &&
         (input ? true : ds41_embed(g, m, w, g->residual, g->x, token, g->pos));
+    for (uint32_t i = 0; ok && i < 2; i++)
+        if (gpu_ok[i])
+            ok = ds41_engram_gpu_dispatch(g->engram_table_rows[i], g->engram_inv, g->engram_kv,
+                                          i, gpu_slot[i], 1u);
     const bool layer_resident = g->streaming && g->quality;
     if (layer_resident && !ds4_gpu_end_commands()) ok = false;
     if (layer_profile) {
@@ -3301,7 +3645,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_slice(ds41_gpu_graph *g, const ds4_
             ok = metal_graph_stream_map_layer(m, w, il) && ds4_gpu_begin_commands();
         if (ok && ds41_engram_layer(il)) {
             const unsigned table = il == 1 ? 0 : 1;
-            if (overlap_engram && owned[table]) {
+            if (overlap_engram && cpu_owned[table]) {
                 const double wait_t0 = layer_profile ? now_sec() : 0.0;
                 ok = ds4_engram_reader_wait(g->engram_reader, table) &&
                     ds4_gpu_tensor_write_unwaited(g->engram_table_rows[table], 0, g->rows[table],
@@ -3371,6 +3715,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_slice(ds41_gpu_graph *g, const ds4_
         ok = g->tp_head_unread ? !ds4_gpu_commands_active() || ds4_gpu_end_commands() != 0 :
             ds41_graph_logits_at(g, m, w, logits, g->pos);
     if (head_joins && g->tp_world > 1 && ds4_gpu_tp_failed()) ok = false;
+    if (ok && (gpu_ok[0] || gpu_ok[1]) && !ds41_engram_gpu_bad_ok(g)) ok = false;
     if (layer_profile)
         step_out_ms += (now_sec() - step_t0) * 1000.0 - this_engram - this_pre;
     if (layer_profile) {
@@ -5553,19 +5898,16 @@ static int ds41_narrow_rows(ds4_gpu_tensor *out, const void *model_map, uint64_t
                             uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint32_t rows) {
     if (rows <= 8u)
         return ds4_gpu_matmul_narrow_rows_tensor(out, model_map, offset, in_dim, out_dim, x, rows);
-    const uint32_t first = rows == 9u ? 5u : 8u;
-    const uint32_t chunks[2] = { first, rows - first };
     const uint64_t in_row = in_dim * sizeof(float), out_row = out_dim * sizeof(float);
-    uint32_t off = 0;
-    for (int c = 0; c < 2; c++) {
-        const uint32_t n = chunks[c];
+    for (uint32_t off = 0, n = 0; off < rows; off += n) {
+        n = rows - off;
+        if (n > 8u) n = n == 9u ? 5u : 8u;
         ds4_gpu_tensor *xv = ds4_gpu_tensor_view((ds4_gpu_tensor *)x, (uint64_t)off * in_row, (uint64_t)n * in_row);
         ds4_gpu_tensor *yv = ds4_gpu_tensor_view(out, (uint64_t)off * out_row, (uint64_t)n * out_row);
         const int rc = xv && yv && ds4_gpu_matmul_narrow_rows_tensor(yv, model_map, offset, in_dim, out_dim, xv, n);
         ds4_gpu_tensor_free(xv);
         ds4_gpu_tensor_free(yv);
         if (!rc) return 0;
-        off += n;
     }
     return 1;
 }
@@ -5576,12 +5918,10 @@ static bool ds41_attn_out_low_rows(ds4_gpu_tensor *low, const ds4_model *m, uint
     if (rows <= 8u)
         return DS41_ROUNDED(ds4_gpu_attention_output_low_q8_rows_tensor(low, m->map, m->size, out_a_offset,
             4096, DS4_N_LORA_O, DS4_N_OUT_GROUP, heads, rows), low, rows * (uint32_t)low_stride);
-    const uint32_t first = rows == 9u ? 5u : 8u;
-    const uint32_t chunks[2] = { first, rows - first };
     const uint64_t heads_stride = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
-    uint32_t off = 0;
-    for (int c = 0; c < 2; c++) {
-        const uint32_t n = chunks[c];
+    for (uint32_t off = 0, n = 0; off < rows; off += n) {
+        n = rows - off;
+        if (n > 8u) n = n == 9u ? 5u : 8u;
         ds4_gpu_tensor *low_v = ds4_gpu_tensor_view(low, (uint64_t)off * low_stride * sizeof(float),
                                                     (uint64_t)n * low_stride * sizeof(float));
         const bool ok = low_v &&
@@ -5591,9 +5931,48 @@ static bool ds41_attn_out_low_rows(ds4_gpu_tensor *low, const ds4_model *m, uint
                 low_v, n * (uint32_t)low_stride);
         ds4_gpu_tensor_free(low_v);
         if (!ok) return false;
-        off += n;
     }
     return true;
+}
+
+static bool ds41_tp_attn_out_rows(ds4_gpu_tensor *low, ds4_gpu_tensor *attn_slot, const ds4_model *m,
+                                  const ds4_layer_weights *l, const ds4_gpu_tensor *heads,
+                                  uint32_t group0, uint32_t groups, uint64_t q_dim, uint32_t rows) {
+    const uint64_t low_cols = (uint64_t)groups * DS4_N_LORA_O;
+    if (rows <= 8u) {
+        return DS41_ROUNDED(ds4_gpu_attention_output_low_q8_rows_range_tensor(low, 0, groups, m->map, m->size,
+                l->attn_output_a->abs_offset, 4096, DS4_N_LORA_O, DS4_N_OUT_GROUP, group0, groups,
+                heads, 0, q_dim, rows), low, rows * (uint32_t)low_cols) &&
+            ds4_gpu_matmul_q8_0_kslice_tok_tensor(attn_slot, m->map, m->size, l->attn_output_b->abs_offset,
+                (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O, (uint64_t)group0 * DS4_N_LORA_O, low_cols,
+                DS4_N_EMBD, low, 0, low_cols, rows);
+    }
+    for (uint32_t off = 0, n = 0; off < rows; off += n) {
+        n = rows - off;
+        if (n > 8u) n = n == 9u ? 5u : 8u;
+        ds4_gpu_tensor *low_v = ds4_gpu_tensor_view(low, (uint64_t)off * low_cols * sizeof(float),
+                                                    (uint64_t)n * low_cols * sizeof(float));
+        ds4_gpu_tensor *slot_v = ds4_gpu_tensor_view(attn_slot, (uint64_t)off * DS4_N_EMBD * sizeof(float),
+                                                     (uint64_t)n * DS4_N_EMBD * sizeof(float));
+        const bool ok = low_v && slot_v &&
+            DS41_ROUNDED(ds4_gpu_attention_output_low_q8_rows_range_tensor(low, (uint64_t)off * low_cols, groups,
+                m->map, m->size, l->attn_output_a->abs_offset, 4096, DS4_N_LORA_O, DS4_N_OUT_GROUP, group0, groups,
+                heads, (uint64_t)off * q_dim, q_dim, n), low_v, n * (uint32_t)low_cols) &&
+            ds4_gpu_matmul_q8_0_kslice_tok_tensor(slot_v, m->map, m->size, l->attn_output_b->abs_offset,
+                (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O, (uint64_t)group0 * DS4_N_LORA_O, low_cols,
+                DS4_N_EMBD, low, (uint64_t)off * low_cols, low_cols, n);
+        ds4_gpu_tensor_free(low_v);
+        ds4_gpu_tensor_free(slot_v);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static ds4_gpu_tensor *ds41_batch_logits_storage(const ds41_gpu_graph *g, uint64_t bytes) {
+    if (!g) return NULL;
+    if (g->batch.mid && ds4_gpu_tensor_bytes(g->batch.mid) >= bytes) return g->batch.mid;
+    if (g->batch.q && ds4_gpu_tensor_bytes(g->batch.q) >= bytes) return g->batch.q;
+    return NULL;
 }
 
 static bool ds41_index_project_rows(const ds41_gpu_graph *rowg, ds41_prefill_row *b, const ds4_model *m,
@@ -5672,10 +6051,16 @@ static bool ds41_rows_own_state(const ds41_gpu_graph *rowg, uint32_t rows, uint3
     return true;
 }
 
+static bool ds41_tp_select_rows_on(void) {
+    const char *v = getenv("DS4_V41_TP_SELECT_ROWS");
+    return !(v && strcmp(v, "0") == 0);
+}
+
 static bool ds41_select_rows(ds41_prefill_row *b, const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                              const ds41_gpu_graph *rowg, uint32_t rows, bool *ok_out) {
     const uint32_t ratio = ds4_layer_compress_ratio(il);
-    if (!ds41_index_source(il) || !ratio || rowg[0].tp_world > 1 || rowg[0].tp_head0 != 0 ||
+    const bool tp_ok = (rowg[0].tp_world <= 1 && rowg[0].tp_head0 == 0) || ds41_tp_select_rows_on();
+    if (!ds41_index_source(il) || !ratio || !tp_ok ||
         !ds41_fuse(&rowg[0], "rowsloops") || !ds41_rows_own_state(rowg, rows, il)) return false;
     for (uint32_t i = 0; i < rows; i++)
         if ((rowg[i].pos + 1u) / ratio == 0u) return false;
@@ -5727,14 +6112,48 @@ static bool ds41_attention_rows(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds41_pr
     if (ok && select_rows && !ds41_index_select_rows(g, rowg, b, il, pos0, rows, projected))
         for (uint32_t i = 0; ok && i < rows; i++)
             ok = ds41_attention_select_published(&rowg[i], m, l, il, projected);
-    const bool back_rows = ok && ds41_fuse(&rowg[0], "reduceback") &&
-        ds4_gpu_dsv41_reduce_heads_back_rows(D, heads, pos0, rows, true);
-    const int rc = ok ? ds4_gpu_attention_decode_heads_gather_rows_tensor(b->heads, m->map, m->size,
-        l->attn_sinks->abs_offset + (uint64_t)rowg[0].tp_head0 * sizeof(float), b->q, g->window[il], 128u, 128u,
-        pos0, b->kv, g->compressed[owner],
-        ds41_comp_format(), (pos0 + rows) / ratio, b->selected_comp, DS4_N_INDEXER_TOP_K, attended, heads, D, rows) : 0;
-    const bool back_done = rc == 1 && back_rows && ds4_gpu_attention_decode_reduce_epilogue_used();
-    ds4_gpu_attention_decode_reduce_epilogue(NULL, NULL, 0);
+    int rc = 0;
+    bool back_done = false;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (ok && ds41_attn_nax_on(&rowg[0]) && ds41_fuse(&rowg[0], "reduceback")) {
+        ds4_gpu_tensor *raw_arr[DS41_SESSION_MAX_ROWS];
+        ds4_gpu_tensor *comp_arr[DS41_SESSION_MAX_ROWS];
+        ds4_gpu_tensor *ids_arr[DS41_SESSION_MAX_ROWS];
+        uint32_t n_raw_arr[DS41_SESSION_MAX_ROWS], start_arr[DS41_SESSION_MAX_ROWS];
+        uint32_t cr_arr[DS41_SESSION_MAX_ROWS], nc_arr[DS41_SESSION_MAX_ROWS];
+        uint32_t nkc_arr[DS41_SESSION_MAX_ROWS], brow_arr[DS41_SESSION_MAX_ROWS], pos_arr[DS41_SESSION_MAX_ROWS];
+        for (uint32_t i = 0; i < rows; i++) {
+            raw_arr[i] = g->window[il];
+            comp_arr[i] = g->compressed[owner];
+            ids_arr[i] = rowg[i].selected_comp;
+            n_raw_arr[i] = 128u;
+            start_arr[i] = (pos0 + i + 1u) % 128u;
+            cr_arr[i] = (pos0 + i + 1u) / ratio;
+            nc_arr[i] = attended;
+            nkc_arr[i] = i + 1u;
+            brow_arr[i] = i;
+            pos_arr[i] = pos0 + i;
+        }
+        rc = ds4_gpu_dsv41_attention_nax_sessions(
+            b->heads, m->map, m->size, l->attn_sinks->abs_offset + (uint64_t)rowg[0].tp_head0 * sizeof(float),
+            b->q, raw_arr, n_raw_arr, 128u, start_arr,
+            comp_arr, ds41_comp_format(), cr_arr, ids_arr, nc_arr,
+            b->kv, nkc_arr, brow_arr, pos_arr, heads, rows, true, true);
+        if (rc < 0) ok = false;
+        else if (rc == 1) back_done = true;
+    }
+#endif
+    if (ok && rc == 0) {
+        const bool back_rows = ds41_fuse(&rowg[0], "reduceback") &&
+            ds4_gpu_dsv41_reduce_heads_back_rows(D, heads, pos0, rows, true);
+        rc = ds4_gpu_attention_decode_heads_gather_rows_tensor(b->heads, m->map, m->size,
+            l->attn_sinks->abs_offset + (uint64_t)rowg[0].tp_head0 * sizeof(float), b->q, g->window[il], 128u, 128u,
+            pos0, b->kv, g->compressed[owner],
+            ds41_comp_format(), (pos0 + rows) / ratio, b->selected_comp, DS4_N_INDEXER_TOP_K, attended, heads, D, rows);
+        if (rc < 0) ok = false;
+        back_done = rc == 1 && back_rows && ds4_gpu_attention_decode_reduce_epilogue_used();
+        ds4_gpu_attention_decode_reduce_epilogue(NULL, NULL, 0);
+    }
     if (ok && rc == 1) {
         static bool said;
         if (!said) {
@@ -5821,24 +6240,31 @@ static bool ds41_batch_tapes(void) {
     return on;
 }
 
-static bool ds41_front_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, uint32_t il, uint32_t rows, bool *ok_out) {
-    if (!ds41_rows_step(DS41_ROWS_FRONT) || !ds41_batch_rows() || rows < 2u || rows > DS41_SESSION_MAX_ROWS ||
-        rowg[0].tp_world > 1 || rowg[0].tp_head0 != 0 || rowg[0].tp_heads != DS4_N_HEAD ||
-        !ds41_fuse(&rowg[0], "front") || !ds41_rows_own_state(rowg, rows, il)) return false;
+static bool ds41_front_rows_ex(ds41_gpu_graph *rowg, ds41_prefill_row *b, uint32_t il, uint32_t rows,
+                               bool force, bool *ok_out) {
+    const bool tp_ok = (rowg[0].tp_world <= 1 && rowg[0].tp_head0 == 0 && rowg[0].tp_heads == DS4_N_HEAD) ||
+        (ds41_tp_select_rows_on() && rowg[0].tp_heads > 0u);
+    if ((!force && !ds41_rows_step(DS41_ROWS_FRONT)) || !ds41_batch_rows() || rows < 2u || rows > DS41_SESSION_MAX_ROWS ||
+        !tp_ok || !ds41_fuse(&rowg[0], "front") || !ds41_rows_own_state(rowg, rows, il)) return false;
     ds4_gpu_tensor *windows[DS41_SESSION_MAX_ROWS];
     uint32_t pos[DS41_SESSION_MAX_ROWS];
     for (uint32_t i = 0; i < rows; i++) {
+        if (rowg[i].tp_heads != rowg[0].tp_heads) return false;
         windows[i] = rowg[i].window[il];
         pos[i] = rowg[i].pos;
     }
-    const int front = ds4_gpu_dsv41_rope_qkv_fp8_store_sessions(b->q, DS4_N_HEAD, b->kv, windows, pos,
+    const int front = ds4_gpu_dsv41_rope_qkv_fp8_store_sessions(b->q, rowg[0].tp_heads, b->kv, windows, pos,
                                                                 DS4_N_HEAD_DIM, rows,
                                                                 ds4_layer_compress_ratio(il) != 0);
     if (front == 0) return false;
     *ok_out = front > 0;
     for (uint32_t i = 0; i < rows; i++) rowg[i].front_done = front > 0;
-    if (front > 0) ds41_rows_step_ran(DS41_ROWS_FRONT);
+    if (front > 0 && ds41_rows_step(DS41_ROWS_FRONT)) ds41_rows_step_ran(DS41_ROWS_FRONT);
     return true;
+}
+
+static DS4_MAYBE_UNUSED bool ds41_front_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, uint32_t il, uint32_t rows, bool *ok_out) {
+    return ds41_front_rows_ex(rowg, b, il, rows, false, ok_out);
 }
 
 static ds4_gpu_tensor *ds41_publish_scratch(void) {
@@ -5849,13 +6275,15 @@ static ds4_gpu_tensor *ds41_publish_scratch(void) {
     return scratch;
 }
 
-static bool ds41_publish_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, const ds4_model *m,
-                              const ds4_layer_weights *l, uint32_t il, uint32_t rows, bool projected, bool *ok_out) {
+static bool ds41_publish_rows_ex(ds41_gpu_graph *rowg, ds41_prefill_row *b, const ds4_model *m,
+                                 const ds4_layer_weights *l, uint32_t il, uint32_t rows, bool projected,
+                                 bool force, bool *ok_out) {
     enum { R = DS41_SESSION_MAX_ROWS, D = 512, K = 128 };
     const uint32_t ratio = ds4_layer_compress_ratio(il);
-    if (!ds41_rows_step(DS41_ROWS_PUBLISH) || !ds41_batch_rows() || !projected || !ds41_kv_source(il) ||
+    const bool tp_ok = (rowg[0].tp_world <= 1 && rowg[0].tp_head0 == 0) || ds41_tp_select_rows_on();
+    if ((!force && !ds41_rows_step(DS41_ROWS_PUBLISH)) || !ds41_batch_rows() || !projected || !ds41_kv_source(il) ||
         DS4_N_HEAD_DIM != D || DS4_N_INDEXER_HEAD_DIM != K ||
-        (ratio != 1u && ratio != 2u) || rows < 2u || rows > R || rowg[0].tp_world > 1 || rowg[0].tp_head0 != 0 ||
+        (ratio != 1u && ratio != 2u) || rows < 2u || rows > R || !tp_ok ||
         !ds41_kv_packed() || !ds41_f16_rows_exact(&rowg[0], m, l->indexer_attn_k, rows) ||
         !ds41_rows_own_state(rowg, rows, il)) return false;
     const uint32_t owner = ds41_kv_owner(il);
@@ -5914,8 +6342,13 @@ static bool ds41_publish_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, const d
     ds4_gpu_tensor_free(ik);
     for (uint32_t i = 0; i < rows; i++) rowg[i].publish_done = true;
     *ok_out = ok;
-    if (ok && (ratio == 2u || packed > 0)) ds41_rows_step_ran(DS41_ROWS_PUBLISH);
+    if (ok && ds41_rows_step(DS41_ROWS_PUBLISH) && (ratio == 2u || packed > 0)) ds41_rows_step_ran(DS41_ROWS_PUBLISH);
     return true;
+}
+
+static DS4_MAYBE_UNUSED bool ds41_publish_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, const ds4_model *m,
+                              const ds4_layer_weights *l, uint32_t il, uint32_t rows, bool projected, bool *ok_out) {
+    return ds41_publish_rows_ex(rowg, b, m, l, il, rows, projected, false, ok_out);
 }
 
 static uint32_t ds41_heads_rows_take(ds41_gpu_graph *rowg, uint32_t il, uint32_t rows) {
@@ -5932,6 +6365,16 @@ static uint32_t ds41_heads_rows_take(ds41_gpu_graph *rowg, uint32_t il, uint32_t
     return taken;
 }
 
+static uint32_t ds41_nax_heads_rows_take(ds41_gpu_graph *rowg, uint32_t il, uint32_t rows) {
+    if (!ds41_attn_nax_on(&rowg[0]) || !ds41_batch_rows() || rows < 2u || rows > DS41_SESSION_MAX_ROWS ||
+        !rowg[0].tp_heads || !ds41_fuse(&rowg[0], "gather") || !ds41_fuse(&rowg[0], "reduceback") ||
+        ds41_fuse_check("back") || !ds41_rows_own_state(rowg, rows, il)) return 0;
+    for (uint32_t i = 1; i < rows; i++)
+        if (rowg[i].tp_heads != rowg[0].tp_heads || rowg[i].tp_head0 != rowg[0].tp_head0) return 0;
+    for (uint32_t i = 0; i < rows; i++) rowg[i].heads_rows = true;
+    return rows;
+}
+
 static bool ds41_heads_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, const ds4_model *m,
                             const ds4_layer_weights *l, uint32_t il, uint32_t rows, uint32_t *groups_out) {
     const uint32_t ratio = ds4_layer_compress_ratio(il);
@@ -5942,19 +6385,38 @@ static bool ds41_heads_rows(ds41_gpu_graph *rowg, ds41_prefill_row *b, const ds4
     for (uint32_t i = 0; i < rows; i++) {
         const ds41_gpu_graph *r = &rowg[i];
         if (!r->heads_rows) continue;
-        const uint32_t n_comp = (r->pos + 1u) / ratio;
+        const uint32_t n_comp = ratio ? (r->pos + 1u) / ratio : 0u;
         n_raw[n] = r->pos + 1u < 128u ? r->pos + 1u : 128u;
         start[n] = (r->pos + 1u - n_raw[n]) % 128u;
         comp_rows[n] = n_comp;
         attended[n] = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
         windows[n] = r->window[il];
-        comps[n] = r->compressed[owner];
-        ids[n] = r->selected_comp;
+        comps[n] = n_comp ? r->compressed[owner] : NULL;
+        ids[n] = n_comp ? r->selected_comp : NULL;
         row_of[n] = i;
         pos[n++] = r->pos;
     }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (n && ds41_attn_nax_on(&rowg[0])) {
+        const int nax_rc = ds4_gpu_dsv41_attention_nax_sessions(
+            b->heads, m->map, m->size, l->attn_sinks->abs_offset + (uint64_t)rowg[0].tp_head0 * sizeof(float),
+            b->q, windows, n_raw, 128u, start,
+            comps, ds41_comp_format(), comp_rows, ids, attended,
+            NULL, NULL, row_of, pos, rowg[0].tp_heads, n, ratio != 0, true);
+        if (nax_rc != 0) {
+            *groups_out = nax_rc > 0 ? 1u : 0u;
+            if (nax_rc > 0 && ds41_rows_step(DS41_ROWS_HEADS)) ds41_rows_step_ran(DS41_ROWS_HEADS);
+            return nax_rc > 0;
+        }
+    }
+#endif
+    bool can_gather_sessions = rowg[0].tp_world <= 1 && rowg[0].tp_head0 == 0 &&
+        rowg[0].tp_heads == DS4_N_HEAD && ratio != 0;
+    for (uint32_t k = 0; can_gather_sessions && k < n; k++)
+        if (!comps[k] || !ids[k] || !attended[k]) can_gather_sessions = false;
     uint32_t groups = 0;
-    const int rc = ds4_gpu_dsv41_reduce_heads_back_sessions(DS4_N_HEAD_DIM, DS4_N_HEAD, pos, n, ratio != 0) ?
+    const int rc = can_gather_sessions &&
+        ds4_gpu_dsv41_reduce_heads_back_sessions(DS4_N_HEAD_DIM, DS4_N_HEAD, pos, n, ratio != 0) ?
         ds4_gpu_attention_decode_heads_gather_sessions_tensor(b->heads, m->map, m->size, l->attn_sinks->abs_offset,
             b->q, windows, n_raw, 128u, start, comps, ds41_comp_format(), comp_rows, ids, attended, row_of,
             DS4_N_HEAD, DS4_N_HEAD_DIM, n, &groups) : 0;
@@ -6005,7 +6467,7 @@ static bool ds41_attention_taped(ds41_gpu_graph *rowg, const ds4_model *m, const
 
 static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds41_prefill_row *b,
                                     const ds4_gpu_tensor *engram1, ds4_gpu_tensor *const *engram1_rows,
-                                    const int *tokens, uint32_t rows,
+                                    const int *tokens, uint32_t rows, bool allow_nax_moe,
                                     const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
     ds4_gpu_tensor *engram0_rows[DS41_SESSION_MAX_ROWS] = {0};
     for (uint32_t i = 0; il == 1 && i < rows; i++) engram0_rows[i] = g->rows_view[i].engram_rows;
@@ -6040,16 +6502,23 @@ static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds4
     const bool projected = ok && !attn_rows && project_rows && ds41_batch_rows() &&
         ds41_select_rows(b, m, l, il, rowg, rows, &projected_ok);
     if (projected) ok = projected_ok;
+    const bool nax_rows = ds41_attn_nax_on(&rowg[0]);
     bool front_ok = true;
-    const bool front_rows = ok && !attn_rows && project_rows && ds41_front_rows(rowg, b, il, rows, &front_ok);
+    const bool front_rows = ok && !attn_rows && project_rows &&
+        ds41_front_rows_ex(rowg, b, il, rows, nax_rows, &front_ok);
     if (front_rows) ok = front_ok;
     bool publish_ok = true;
     const bool publish_rows = ok && !attn_rows && project_rows &&
-        ds41_publish_rows(rowg, b, m, l, il, rows, projected, &publish_ok);
+        ds41_publish_rows_ex(rowg, b, m, l, il, rows, projected, nax_rows, &publish_ok);
     if (publish_rows) ok = publish_ok;
-    const bool heads_rows = ok && !attn_rows && project_rows && ds41_heads_rows_take(rowg, il, rows) != 0;
-    const bool taped = ok && !attn_rows && project_rows && ds41_attention_taped(rowg, m, l, il, rows, projected);
-    for (uint32_t i = 0; ok && !attn_rows && i < rows; i++) {
+    uint32_t heads_taken = ok && !attn_rows && project_rows ? ds41_heads_rows_take(rowg, il, rows) : 0u;
+    if (ok && !attn_rows && project_rows && !heads_taken && nax_rows)
+        heads_taken = ds41_nax_heads_rows_take(rowg, il, rows);
+    const bool heads_rows = heads_taken != 0u;
+    const bool attn_done = front_rows && !ds41_index_source(il) && heads_taken == rows;
+    const bool taped = ok && !attn_rows && !attn_done && project_rows &&
+        ds41_attention_taped(rowg, m, l, il, rows, projected);
+    for (uint32_t i = 0; ok && !attn_rows && !attn_done && i < rows; i++) {
         rowg[i].rows_projected = projected;
         ok = (taped || ((project_rows || ds41_attention_project(&rowg[i], m, l)) &&
                         ds41_attention(&rowg[i], m, l, il, true))) &&
@@ -6062,21 +6531,20 @@ static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds4
     if (ok && tp) {
         const uint32_t group_heads = DS4_N_HEAD / DS4_N_OUT_GROUP;
         const uint32_t groups = rowg[0].tp_heads / group_heads, group0 = rowg[0].tp_head0 / group_heads;
-        const uint64_t low_cols = (uint64_t)groups * DS4_N_LORA_O;
         const bool seam_ffn_rows = !ds41_xseam(&rowg[0]) && ds41_fuse(&rowg[0], "seam") &&
             l->hc_ffn_fn->type == DS4_TENSOR_F16;
-        const bool attn_fold = seam_ffn_rows &&
+        const bool tp_out_rows = l->attn_output_a->type == DS4_TENSOR_Q8_0 &&
+            l->attn_output_b->type == DS4_TENSOR_Q8_0;
+        const bool attn_fold = tp_out_rows && seam_ffn_rows &&
             ds41_gate_rows_into_expand(g, &rowg[0], il, DS4_TP_GATE_ATTN, rows);
         ds4_gpu_tensor *attn_slot = attn_fold ? ds41_gate_rows_slot(g, il, DS4_TP_GATE_ATTN, rows) : b->block;
         ds4_gpu_tensor *attn_sum[2] = {NULL, NULL};
-        ok = attn_slot && l->attn_output_a->type == DS4_TENSOR_Q8_0 &&
-            l->attn_output_b->type == DS4_TENSOR_Q8_0 &&
-            DS41_ROUNDED(ds4_gpu_attention_output_low_q8_rows_range_tensor(b->low, 0, groups, m->map, m->size,
-                l->attn_output_a->abs_offset, 4096, DS4_N_LORA_O, DS4_N_OUT_GROUP, group0, groups,
-                b->heads, 0, q_dim, rows), b->low, rows * (uint32_t)low_cols) &&
-            ds4_gpu_matmul_q8_0_kslice_tok_tensor(attn_slot, m->map, m->size, l->attn_output_b->abs_offset,
-                (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O, (uint64_t)group0 * DS4_N_LORA_O, low_cols,
-                DS4_N_EMBD, b->low, 0, low_cols, rows) &&
+        if (tp_out_rows) {
+            ok = attn_slot && ds41_tp_attn_out_rows(b->low, attn_slot, m, l, b->heads, group0, groups, q_dim, rows);
+        } else {
+            for (uint32_t i = 0; ok && i < rows; i++) ok = ds41_attention_output(&rowg[i], m, l);
+        }
+        ok = ok &&
             (attn_fold ? ds41_gate_rows_deferred(g, il, DS4_TP_GATE_ATTN, rows, attn_sum)
                        : ds41_sum_partial_batch(g, b->block, il, rows, DS4_TP_GATE_ATTN)) &&
             (attn_fold || (ds41_bf16(b->block, rows * DS4_N_EMBD) &&
@@ -6171,13 +6639,49 @@ static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds4
     uint64_t gate_row = 0, down_row = 0;
     if (ok) ok = tensor_nbytes(l->ffn_gate_exps->type, DS4_N_EMBD, &gate_row) &&
         tensor_nbytes(l->ffn_down_exps->type, DS4_N_FF_EXP, &down_row);
-    const bool ffn_fold = ok && tp && ds41_gate_rows_into_expand(g, &rowg[0], il, DS4_TP_GATE_FFN, rows);
+    const bool shared_owner = tp && ds41_tp_shared_owner(&rowg[0]);
+    const bool ffn_fold = ok && shared_owner && ds41_gate_rows_into_expand(g, &rowg[0], il, DS4_TP_GATE_FFN, rows);
     ds4_gpu_tensor *ffn_sum[2] = {NULL, NULL};
     ds4_gpu_tensor *slot = ffn_fold ? ds41_gate_rows_slot(g, il, DS4_TP_GATE_FFN, rows) : b->block;
-    const bool spair = ok && slot && mid_rows && (!tp || ds41_tp_shared_owner(&rowg[0])) &&
-        !rowg[0].streaming && ds41_fuse(&rowg[0], "spair") &&
-        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS &&
-        l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+    const char *fused_exp_env = getenv("DS4_V41_FUSED_FFN_EXPAND");
+    const bool fused_exp_on = !(fused_exp_env && strcmp(fused_exp_env, "0") == 0);
+    const bool q2_exps = l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        l->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K;
+    int routed_rows = 0;
+    bool shared_done = false;
+    bool ffn_expanded = false;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (ok && !routed_rows && allow_nax_moe && rows >= 8u && !rowg[0].streaming && !rowg[0].quality &&
+        ds41_core_moe_mm_try(b->routed, b, m, l, gate_row, down_row, rows, tp))
+        routed_rows = 1;
+    const char *tiled_env = getenv("DS4_V41_BATCH_MOE_TILED");
+    uint32_t tiled_min = UINT32_MAX;
+    if (tiled_env && tiled_env[0]) {
+        const int v = atoi(tiled_env);
+        if (v == 1) tiled_min = 12u;
+        else if (v >= 2) tiled_min = (uint32_t)v;
+    }
+    if (ok && !routed_rows && rows >= tiled_min && rows <= DS41_SESSION_MAX_ROWS && !rowg[0].streaming &&
+        !rowg[0].quality && q2_exps) {
+        const bool tiled_shared = shared_here && shared_rows;
+        const bool tiled_expand = tiled_shared && !tp && fused_exp_on &&
+            !rowg[0].steer.dirs && getenv("DS4_METAL_V41_TRACE") == NULL;
+        if (ds4_gpu_dsv41_moe_tiled(b->routed, b->mid, b->experts, m->map, m->size,
+                l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
+                DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
+                DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, il, b->norm, rows,
+                tiled_shared ? l->ffn_down_shexp->abs_offset : UINT64_MAX,
+                tiled_shared ? b->shared_mid : NULL, tiled_shared ? b->shared : NULL,
+                tiled_expand ? b->after_attn : NULL, tiled_expand ? b->ffn_split : NULL,
+                tiled_expand ? b->residual : NULL)) {
+            routed_rows = 1;
+            shared_done = tiled_shared;
+            ffn_expanded = tiled_expand;
+        }
+    }
+#endif
+    const bool spair = ok && !routed_rows && slot && mid_rows && (!tp || shared_owner) &&
+        !rowg[0].streaming && ds41_fuse(&rowg[0], "spair") && q2_exps &&
         ds4_gpu_routed_moe_shared_down_q8_0_rows_next(b->shared, m->map, m->size, l->ffn_down_shexp->abs_offset,
             DS4_N_FF_EXP, DS4_N_EMBD, b->shared_mid, rows);
     if (spair && !tp) ds4_gpu_core_store_bf16_begin();
@@ -6189,10 +6693,13 @@ static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds4
             DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, b->norm, b->shared, il, true, rows) : 0;
     if (spair && !tp && !ds4_gpu_core_store_bf16_end() && spair_rows) ok = ds41_bf16(b->block, rows * DS4_N_EMBD);
-    if (ok && shared_here && shared_rows && !spair_rows)
+    if (spair_rows) {
+        routed_rows = spair_rows;
+        shared_done = true;
+    }
+    if (ok && shared_here && shared_rows && !shared_done)
         ok = ds41_matmul_batch(b->shared, m, l->ffn_down_shexp, b->shared_mid, rows, true);
-    int routed_rows = spair_rows;
-    if (!routed_rows && ok && !rowg[0].streaming && rows >= 2u) {
+    if (!routed_rows && ok && !rowg[0].streaming && !q2_exps && rows >= 2u) {
         routed_rows = ds4_gpu_core_moe_tiled_tensor(b->routed, b->mid, m->map, m->size,
             l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
             l->ffn_gate_exps->type, l->ffn_up_exps->type, l->ffn_down_exps->type,
@@ -6215,7 +6722,10 @@ static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds4
             DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, r->selected, r->route_weights,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, r->norm, NULL, il, !r->streaming) != 0;
     }
-    if (ok && tp) {
+    const bool fused_ffn_expand = fused_exp_on && !ffn_expanded &&
+        !ffn_fold && !spair_rows && (!tp || !shared_owner) &&
+        !rowg[0].steer.dirs && getenv("DS4_METAL_V41_TRACE") == NULL;
+    if (ok && tp && shared_owner) {
         ok = slot && (spair_rows ||
                       (shared_here ? ds4_gpu_add_tensor(slot, b->routed, b->shared, rows * DS4_N_EMBD) :
                                      ds4_gpu_tensor_copy(slot, 0, b->routed, 0,
@@ -6223,13 +6733,29 @@ static bool ds41_session_rows_layer(ds41_gpu_graph *g, ds41_gpu_graph *rowg, ds4
             (ffn_fold ? ds41_gate_rows_deferred(g, il, DS4_TP_GATE_FFN, rows, ffn_sum)
                       : ds41_sum_partial_batch(g, b->block, il, rows, DS4_TP_GATE_FFN)) &&
             (ffn_fold || ds41_bf16(b->block, rows * DS4_N_EMBD));
+    } else if (ok && ffn_expanded) {
+    } else if (ok && fused_ffn_expand) {
+        if (tp) ok = ds41_sum_partial_batch(g, b->routed, il, rows, DS4_TP_GATE_FFN);
+        if (ok) {
+            ds4_gpu_core_store_bf16_begin();
+            const bool rc = ds4_gpu_hc_expand_add_split_tensor(b->residual, b->routed, b->shared,
+                b->after_attn, b->ffn_split, DS4_N_EMBD, DS4_N_HC) != 0;
+            ffn_expanded = rc && ds4_gpu_core_store_bf16_end();
+            if (!ffn_expanded)
+                ok = DS41_ROUNDED(ds4_gpu_add_tensor(b->block, b->routed, b->shared, rows * DS4_N_EMBD),
+                                  b->block, rows * DS4_N_EMBD);
+        }
+    } else if (ok && tp) {
+        ok = ds41_sum_partial_batch(g, b->routed, il, rows, DS4_TP_GATE_FFN) &&
+            DS41_ROUNDED(ds4_gpu_add_tensor(b->block, b->routed, b->shared, rows * DS4_N_EMBD),
+                         b->block, rows * DS4_N_EMBD);
     } else if (ok && !spair_rows) {
         ok = DS41_ROUNDED(ds4_gpu_add_tensor(b->block, b->routed, b->shared, rows * DS4_N_EMBD),
                           b->block, rows * DS4_N_EMBD);
     }
     if (ffn_fold) ds4_gpu_tensor_free(slot);
-    if (ok && !ffn_fold) ok = ds41_steer(&rowg[0], b->block, il, rows, false);
-    if (ok) ok = ffn_fold ? ds41_expand_rows_sum(b, b->residual, ffn_sum, b->after_attn, b->ffn_split, rows)
+    if (ok && !ffn_fold && !ffn_expanded) ok = ds41_steer(&rowg[0], b->block, il, rows, false);
+    if (ok && !ffn_expanded) ok = ffn_fold ? ds41_expand_rows_sum(b, b->residual, ffn_sum, b->after_attn, b->ffn_split, rows)
                           : DS41_ROUNDED(ds4_gpu_hc_expand_split_tensor(b->residual, b->block, b->after_attn,
                                 b->ffn_split, DS4_N_EMBD, DS4_N_HC), b->residual, rows * DS4_N_EMBD * DS4_N_HC);
     ds41_gate_rows_sums_free(ffn_sum);
@@ -6288,10 +6814,78 @@ static bool ds41_batch_table0_write(ds41_gpu_graph *const *graphs, ds41_gpu_grap
     return true;
 }
 
-static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int *tokens, int count,
-                                       uint32_t prefill_rows, bool same_session_rows, bool packed_spans,
-                                       ds4_gpu_tensor *row_logits, const float *input_hc,
-                                       const ds4_model *model, const ds4_weights *weights) {
+static bool ds41_engram_batch_overlap_on(void) {
+    const char *v = getenv("DS4_V41_ENGRAM_BATCH_OVERLAP");
+    return !(v && strcmp(v, "0") == 0);
+}
+
+static bool ds41_engram_same_table(const ds4_engram_table *a, const ds4_engram_table *b,
+                                   bool allow_diff_fd) {
+    if (!a || !b || a->offset != b->offset || a->rows != b->rows) return false;
+    if (a->remote || b->remote)
+        return a->remote && a->remote == b->remote && a->remote_table == b->remote_table;
+    if (a->fd < 0 || b->fd < 0) return false;
+    if (a->fd == b->fd) return true;
+    if (!allow_diff_fd) return false;
+    struct stat sa, sb;
+    return fstat(a->fd, &sa) == 0 && fstat(b->fd, &sb) == 0 &&
+        sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static void ds41_engram_batch_tables_match(ds41_gpu_graph *const *graphs, int count,
+                                           bool same_gpu[2], bool same_cpu[2]) {
+    const bool allow_diff_fd = ds41_engram_batch_overlap_on();
+    same_gpu[0] = same_gpu[1] = true;
+    same_cpu[0] = same_cpu[1] = true;
+    for (int i = 0; i < count; i++) {
+        for (unsigned table = 0; table < 2u; table++) {
+            const ds4_engram_table *t0 = &graphs[0]->table[table];
+            const ds4_engram_table *ti = &graphs[i]->table[table];
+            const bool local_ok = !graphs[i]->streaming && ti->fd >= 0 && !ti->remote;
+            same_gpu[table] = same_gpu[table] && local_ok &&
+                (i == 0 || ds41_engram_same_table(t0, ti, true));
+            same_cpu[table] = same_cpu[table] &&
+                (i == 0 ? (ti->fd >= 0 || ti->remote != NULL)
+                        : ds41_engram_same_table(t0, ti, allow_diff_fd));
+        }
+    }
+}
+
+static bool ds41_tp_session_rows_on(void) {
+    const char *v = getenv("DS4_V41_TP_SESSION_ROWS");
+    return !(v && strcmp(v, "0") == 0);
+}
+
+static bool ds41_step_batch_uses_session_rows(ds41_gpu_graph *const *graphs, int count,
+                                              uint32_t prefill_rows, bool same_session_rows) {
+    if (!graphs || count < 2 || count > DS41_SESSION_MAX_ROWS) return false;
+    const uint32_t rows = (uint32_t)count;
+    if (!(prefill_rows <= 1u || (same_session_rows && prefill_rows == rows)) ||
+        getenv("DS4_METAL_DISABLE_V41_SESSION_ROWS") != NULL)
+        return false;
+    const bool tp_rows = same_session_rows && prefill_rows == rows;
+    const bool tp_session_rows = ds41_tp_session_rows_on();
+    for (int i = 0; i < count; i++) {
+        if (!graphs[i]) return false;
+        if (graphs[i]->tp_world <= 1u) continue;
+        if (tp_rows) continue;
+        if (!tp_session_rows || graphs[i]->tp_logits_half ||
+            graphs[i]->tp_world != graphs[0]->tp_world ||
+            graphs[i]->tp_rank != graphs[0]->tp_rank ||
+            graphs[i]->tp_head0 != graphs[0]->tp_head0 ||
+            graphs[i]->tp_heads != graphs[0]->tp_heads ||
+            graphs[i]->tp_head_unread != graphs[0]->tp_head_unread)
+            return false;
+    }
+    return true;
+}
+
+static bool ds41_graph_step_batch_impl_ex(ds41_gpu_graph *const *graphs, const int *tokens, int count,
+                                          uint32_t prefill_rows, bool same_session_rows, bool packed_spans,
+                                          ds4_gpu_tensor *row_logits, const float *input_hc,
+                                          const ds4_model *model, const ds4_weights *weights,
+                                          bool want_argmax, bool *argmax_done) {
+    if (argmax_done) *argmax_done = false;
     if (!graphs || !tokens || count < 2 || count > DS41_SESSION_MAX_ROWS ||
         prefill_rows > (uint32_t)count) return false;
     ds41_gpu_graph *g = ds41_batch_workspace(graphs, count);
@@ -6334,12 +6928,11 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     g_ds41_rows_table0_wait = 0.0;
     const float initial_pre[] = {1, 0, 0, 0};
     const bool held = graphs[0]->held_encode;
-    bool session_rows = (prefill_rows <= 1 || (same_session_rows && prefill_rows == rows)) &&
-        !getenv("DS4_METAL_DISABLE_V41_SESSION_ROWS");
     const bool tp_rows = same_session_rows && prefill_rows == rows;
-    for (int i = 0; session_rows && i < count; i++) session_rows = graphs[i]->tp_world <= 1 || tp_rows;
+    const bool session_rows = ds41_step_batch_uses_session_rows(graphs, count, prefill_rows, same_session_rows);
     const bool rows_setup = !held && session_rows && ds41_fuse(graphs[0], "rowsetup");
-    const bool embed_rows = rows_setup && !input_hc && (tp_rows || ds41_rows_step(DS41_ROWS_EMBED));
+    const bool embed_rows = rows_setup && !input_hc &&
+        (tp_rows || ds41_rows_step(DS41_ROWS_EMBED) || ds41_attn_nax_on(graphs[0]));
     uint32_t row_ids[DS41_SESSION_MAX_ROWS][2][DS4_ENGRAM_COLS];
     for (int i = 0; ok && i < count; i++) {
         ds41_gpu_graph *s = graphs[i];
@@ -6357,16 +6950,27 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     if (ok && (held || embed_rows))
         ok = !input_hc && ds4_gpu_embed_tokens_hc_tensor(active.residual, g->prefill_tokens, model->map, model->size,
             weights->token_embd->abs_offset, DS4_N_VOCAB, rows, DS4_N_EMBD, DS4_N_HC) != 0;
-    if (ok && embed_rows && !tp_rows) ds41_rows_step_ran(DS41_ROWS_EMBED);
+    if (ok && embed_rows && !tp_rows && ds41_rows_step(DS41_ROWS_EMBED)) ds41_rows_step_ran(DS41_ROWS_EMBED);
     if (ok && input_hc) ok = ds41_slice_rows_in(g, input_hc, rows);
-    bool one_table = true;
-    for (int i = 1; i < count; i++)
-        one_table = one_table && graphs[i]->table[0].fd == graphs[0]->table[0].fd &&
-            graphs[i]->table[1].fd == graphs[0]->table[1].fd;
-    const bool overlap = ok && one_table && !held && g->engram_reader;
-    const bool overlap_table0 = overlap && rows_setup && first_layer == 0u && ds41_graph_owns_engram(graphs[0], 0);
-    const bool overlap_table1 = overlap && ds41_graph_owns_engram(graphs[0], 1);
-    float (*batch_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = ok && one_table ?
+    bool same_gpu_table[2], same_cpu_table[2];
+    ds41_engram_batch_tables_match(graphs, count, same_gpu_table, same_cpu_table);
+    const ds41_engram_gpu_table *gpu_slot[2] = {NULL, NULL};
+    bool gpu_ok[2] = {false, false};
+    if (ok && ds41_engram_gpu_scratch_ok(g)) {
+        for (unsigned table = 0; table < 2u; table++) {
+            if (!ds41_graph_owns_engram(graphs[0], table) || !same_gpu_table[table]) continue;
+            gpu_slot[table] = ds41_engram_gpu_for(model, &graphs[0]->table[table], table, 0u, false);
+            gpu_ok[table] = gpu_slot[table] != NULL;
+        }
+    }
+    const bool cpu_need[2] = {ds41_graph_owns_engram(graphs[0], 0) && !gpu_ok[0],
+                              ds41_graph_owns_engram(graphs[0], 1) && !gpu_ok[1]};
+    const bool overlap_base = ok && !held && g->engram_reader;
+    const bool overlap_table0 = overlap_base && same_cpu_table[0] && rows_setup && first_layer == 0u && cpu_need[0];
+    const bool overlap_table1 = overlap_base && same_cpu_table[1] && first_layer < 14u && cpu_need[1];
+    const bool need_batch_rows = ok && !held &&
+        ((cpu_need[0] && same_cpu_table[0]) || (cpu_need[1] && same_cpu_table[1]));
+    float (*batch_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = need_batch_rows ?
         malloc((size_t)count * (overlap_table1 ? 2u : 1u) * sizeof(*batch_rows)) : NULL;
     float (*const table0_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = overlap_table0 ? batch_rows : NULL;
     float (*const table1_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] =
@@ -6387,18 +6991,19 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     bool table0_written = false, table1_written = false;
     const double engram_read_at = ds41_engram_read_profiled() ? now_sec() : 0.0;
     for (unsigned table = 0; ok && !held && table < 2; table++) {
-        if (!ds41_graph_owns_engram(graphs[0], table) || (table ? table1_started : table0_started)) continue;
+        if (!cpu_need[table] || (table ? table1_started : table0_started)) continue;
+        const bool use_batch = batch_rows != NULL && same_cpu_table[table] && !table0_started;
         uint32_t flat[DS41_SESSION_MAX_ROWS * DS4_ENGRAM_COLS];
-        for (int i = 0; batch_rows && i < count; i++)
+        for (int i = 0; use_batch && i < count; i++)
             memcpy(&flat[(size_t)i * DS4_ENGRAM_COLS], row_ids[i][table], sizeof(row_ids[i][table]));
-        if (batch_rows)
+        if (use_batch)
             ok = ds4_engram_read_batch(&graphs[0]->table[table], flat, (size_t)count, DS4_ENGRAM_COLS,
                                        &batch_rows[0][0]);
         for (int i = 0; ok && i < count; i++) {
             ds41_gpu_graph *s = graphs[i];
             float (*disk_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] =
                 engram && (uint32_t)i < staged_rows ? engram[i] : s->rows;
-            if (batch_rows) memcpy(disk_rows[table], batch_rows[i], sizeof(batch_rows[i]));
+            if (use_batch) memcpy(disk_rows[table], batch_rows[i], sizeof(batch_rows[i]));
             else ok = ds4_engram_read_batch(&s->table[table], row_ids[i][table], 1, DS4_ENGRAM_COLS,
                                             disk_rows[table]);
         }
@@ -6406,20 +7011,36 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     if (!table0_started && !table1_started) free(batch_rows);
     if (engram_read_at > 0.0) ds41_engram_read_note((now_sec() - engram_read_at) * 1000.0, count);
     if (ok && !held && !embed_rows) ok = ds4_gpu_tensor_write(g->prefill_tokens, 0, tokens, rows * sizeof(int));
+    if (ok && !held && g->engram_inv && ds4_gpu_tensor_bytes(g->engram_inv) >= sizeof(uint32_t)) {
+        const uint32_t zero = 0u;
+        ok = ds4_gpu_tensor_write(g->engram_inv, 0, &zero, sizeof(zero)) != 0;
+    }
     const uint64_t engram_row_bytes = (uint64_t)DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(float);
     ds4_gpu_tensor *engram1 = ok ? ds4_gpu_tensor_view(g->engram_prefetch, 0, rows * engram_row_bytes) : NULL;
     ok = ok && engram1 && ds4_gpu_tensor_bytes(g->engram_prefetch) >= rows * engram_row_bytes;
     for (int i = 0; ok && !held && i < count; i++) {
         ds41_gpu_graph *s = graphs[i];
         const bool own = engram && (uint32_t)i < staged_rows;
-        ok = (table0_started ||
+        ok = (table0_started || !cpu_need[0] ||
               ds4_gpu_tensor_write(g->rows_view[i].engram_rows, 0, own ? engram[i][0] : s->rows[0],
                                    sizeof(s->rows[0]))) &&
-            (table1_started ||
+            (table1_started || !cpu_need[1] ||
              ds4_gpu_tensor_write(engram1, (uint64_t)i * engram_row_bytes, own ? engram[i][1] : s->rows[1],
                                   sizeof(s->rows[1])));
     }
     ds4_gpu_tensor *const engram0 = active.engram_rows;
+    for (unsigned table = 0; ok && table < 2u; table++) {
+        if (!gpu_ok[table]) continue;
+        if (!held) {
+            uint32_t flat[DS41_SESSION_MAX_ROWS * DS4_ENGRAM_COLS];
+            for (int i = 0; i < count; i++)
+                memcpy(&flat[(size_t)i * DS4_ENGRAM_COLS], row_ids[i][table], sizeof(row_ids[i][table]));
+            ok = ds4_gpu_tensor_write(g->engram_kv, (uint64_t)table * DS41_ENGRAM_IDS_SLOT_BYTES,
+                                      flat, (uint64_t)rows * DS4_ENGRAM_COLS * sizeof(uint32_t)) != 0;
+        }
+        if (ok) ok = ds41_engram_gpu_dispatch(table == 0u ? engram0 : engram1, g->engram_inv, g->engram_kv,
+                                              table, gpu_slot[table], rows);
+    }
     if ((sliced || held) && !session_rows) ok = false;
     ds41_gpu_graph *rowg = session_rows ? malloc((size_t)count * sizeof(*rowg)) : NULL;
     ds4_gpu_tensor *engram1_rows[DS41_SESSION_MAX_ROWS] = {0};
@@ -6461,8 +7082,17 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
         if (!ok) fprintf(stderr, "ds4: V4.1 tensor verify window setup failed (%u rows)\n", rows);
     }
     const bool rows_flag_gates = g->tp_batch_out && g->tp_batch_in && ds4_tp_rows_take_flag_gate(rows);
+    bool defer_table0 = table0_started && g->tp_world <= 1 && !rows_flag_gates &&
+        !g->streaming && !g->quality && ds4_gpu_commands_active() &&
+        getenv("DS4_METAL_SYNC") == NULL && getenv("DS4_METAL_PROFILE") == NULL &&
+        getenv("DS4_GPU_DUMP") == NULL && getenv("DS4_METAL_TIMELINE") == NULL &&
+        getenv("DS4_METAL_V41_TRACE") == NULL && getenv("DS4_METAL_V41_HASH_STREAM") == NULL &&
+        getenv("DS4_V41_FUSE_CHECK") == NULL;
+    for (int i = 0; defer_table0 && i < count; i++)
+        if (graphs[i]->streaming || graphs[i]->quality || graphs[i]->steer.dirs)
+            defer_table0 = false;
     for (; ok && session_rows && il <= last_layer; il++) {
-        if (table0_started && !table0_written && il == 1u) {
+        if (table0_started && !table0_written && il == 1u && !defer_table0) {
             ok = ds41_batch_table0_write(graphs, g, count, staged_rows, engram, table0_rows);
             table0_written = true;
             if (!ok) break;
@@ -6474,12 +7104,23 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
         }
         if (rows_flag_gates)
             ds41_gate_prefetch_plans(graphs[0], model, weights, il, true,
-                                     (!prefill_only || row_logits) && last_layer + 1u == DS4_N_LAYER);
-        ok = ds41_session_rows_layer(g, rowg, &active, engram1, engram1_rows, tokens, rows, model,
-                                     &weights->layer[il], il);
+                                     (!prefill_only || row_logits) && last_layer + 1u == DS4_N_LAYER &&
+                                     !graphs[0]->tp_head_unread);
+        const bool allow_nax_moe = (packed_spans || same_session_rows) && !g_ds41_wide_exact_sampling;
+        ok = ds41_session_rows_layer(g, rowg, &active, engram1, engram1_rows, tokens, rows, allow_nax_moe,
+                                     model, &weights->layer[il], il);
         const bool table0_commit = table0_started && il == 0u && (g->tp_world <= 1 || rows_flag_gates);
-        if (ok && il < last_layer && (table0_commit || ds4_core_commit_after(il, first_layer, (uint32_t)flush_every)))
-            ok = ds4_gpu_commit_point() != 0;
+        if (ok && il < last_layer && (table0_commit || ds4_core_commit_after(il, first_layer, (uint32_t)flush_every))) {
+            if (defer_table0 && !table0_written && il >= 1u) {
+                ok = ds41_batch_table0_write(graphs, g, count, staged_rows, engram, table0_rows);
+                table0_written = true;
+            }
+            if (ok) ok = ds4_gpu_commit_point() != 0;
+        }
+    }
+    if (ok && defer_table0 && !table0_written && last_layer >= 1u) {
+        ok = ds41_batch_table0_write(graphs, g, count, staged_rows, engram, table0_rows);
+        table0_written = true;
     }
     if (tp_block && g_ds41_tp_block_defer) {
         g_ds41_tp_block_open = true;
@@ -6557,12 +7198,14 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     const bool every_head = row_logits != NULL;
     if (ok && every_head && last_layer + 1u != DS4_N_LAYER) ok = false;
     if (ok && every_head && ds4_gpu_tensor_bytes(row_logits) < rows * logits_bytes) ok = false;
-    ds4_gpu_tensor *batch_logits = every_head ? row_logits : NULL;
-    if (ok && !every_head && !prefill_only && !getenv("DS4_METAL_DISABLE_V41_BATCH_HEAD") &&
-        ds4_gpu_tensor_bytes(g->batch.mid) >= rows * logits_bytes)
-        batch_logits = ds4_gpu_tensor_view(g->batch.mid, 0, rows * logits_bytes);
-    const bool head_rows = (!prefill_only || every_head) && last_layer + 1u == DS4_N_LAYER;
-    const int first_output = head_rows ? 0 : count - 1;
+    const bool head_rows = (!prefill_only || every_head) && last_layer + 1u == DS4_N_LAYER &&
+        !graphs[0]->tp_head_unread;
+    ds4_gpu_tensor *batch_logits = head_rows && every_head ? row_logits : NULL;
+    ds4_gpu_tensor *logits_store = ok && head_rows && !every_head && !getenv("DS4_METAL_DISABLE_V41_BATCH_HEAD")
+        ? ds41_batch_logits_storage(g, rows * logits_bytes) : NULL;
+    if (logits_store)
+        batch_logits = ds4_gpu_tensor_view(logits_store, 0, rows * logits_bytes);
+    const int first_output = (!prefill_only || every_head) ? 0 : count - 1;
     const bool prelude_rows = ok && head_rows && batch_logits && rows <= DS41_SESSION_MAX_ROWS &&
         ds41_fuse(graphs[0], "rowsloops") && weights->output_norm->dim[0] == DS4_N_EMBD;
     if (prelude_rows)
@@ -6585,7 +7228,7 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     for (int i = first_output; ok && i < count; i++) {
         ds41_gpu_graph *s = graphs[i];
         bool later = false;
-        for (int j = i + 1; prelude_rows && j < count; j++) later = later || graphs[j] == s;
+        for (int j = i + 1; (prelude_rows || !head_rows) && j < count; j++) later = later || graphs[j] == s;
         if (later) continue;
         ok = ds4_gpu_tensor_copy(s->residual, 0, g->rows_view[i].residual, 0,
                                  (uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float)) &&
@@ -6601,9 +7244,14 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     }
     if (ok && batch_logits)
         ok = ds41_output_projection(g, batch_logits, model, weights, active.norm, rows);
+    const bool did_argmax = ok && batch_logits && !every_head && want_argmax && prefill_rows == 0u &&
+        !g->tp_logits_half && g->prefill_tokens &&
+        ds4_gpu_tensor_bytes(g->prefill_tokens) >= (uint64_t)rows * sizeof(int32_t) &&
+        ds4_gpu_rows_argmax_tensor(g->prefill_tokens, batch_logits, DS4_N_VOCAB, rows) != 0;
+    if (argmax_done) *argmax_done = did_argmax;
     for (int i = first_output; ok && i < count; i++) {
         ds41_gpu_graph *s = graphs[i];
-        if (batch_logits && !every_head)
+        if (batch_logits && !every_head && !did_argmax)
             ok = ds4_gpu_tensor_copy(s->tp_logits_half ? s->tp_logits_half : s->logits,
                 0, batch_logits, (uint64_t)i * logits_bytes, logits_bytes);
         if (ok) { s->history = history[i]; s->pos = positions[i] + 1u; }
@@ -6622,10 +7270,19 @@ static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int 
     return ok;
 }
 
+static bool ds41_graph_step_batch_impl(ds41_gpu_graph *const *graphs, const int *tokens, int count,
+                                       uint32_t prefill_rows, bool same_session_rows, bool packed_spans,
+                                       ds4_gpu_tensor *row_logits, const float *input_hc,
+                                       const ds4_model *model, const ds4_weights *weights) {
+    return ds41_graph_step_batch_impl_ex(graphs, tokens, count, prefill_rows, same_session_rows, packed_spans,
+                                         row_logits, input_hc, model, weights, false, NULL);
+}
+
 static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs, const int *tokens, int count,
                                    uint32_t prefill_rows,
                                    const ds4_model *model, const ds4_weights *weights) {
-    return ds41_graph_step_batch_impl(graphs, tokens, count, prefill_rows, false, false, NULL, NULL, model, weights);
+    return ds41_graph_step_batch_impl_ex(graphs, tokens, count, prefill_rows, false, false, NULL, NULL,
+                                         model, weights, false, NULL);
 }
 
 static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
@@ -6640,6 +7297,7 @@ static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
         (int)count, count, rows_test != 0, false, NULL, NULL, m, w);
     if (ok) ok = ds4_gpu_end_commands() != 0;
     else (void)ds4_gpu_synchronize();
+    if (ok && !ds41_engram_gpu_bad_ok(g)) ok = false;
     if (!ok) g->valid = false;
     return ok;
 }
@@ -7820,6 +8478,93 @@ static uint64_t ds41_engine_sessions_bytes(const ds4_engine *e, uint32_t ctx, ui
     return ds4_add_sat_u64(each, ds4_mul_sat_u64(each - shared, sessions - 1u));
 }
 
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static uint32_t ds41_engram_gpu_plan_mask(const ds4_engine *e, uint64_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!e || !ds41_engram_gpu_on() || e->backend != DS4_BACKEND_METAL || e->ssd_streaming ||
+        e->gpu_table_refused || ds4_disk_rows_tables_remote() || ds4_disk_rows_leader() ||
+        !ds4_gpu_model_residency_planned() || e->model.fd < 0)
+        return 0;
+    uint64_t table_bytes[2] = {0, 0};
+    const uint32_t start = e->weights.bound_layer_start, end = e->weights.bound_layer_end;
+    for (uint32_t i = 0; i < 2u; i++) {
+        const uint32_t il = i ? 14u : 1u;
+        if (il < start || il > end) continue;
+        const ds4_tensor *t = model_find_tensor(&e->model, i ? "blk.14.engram_embd.weight" : "blk.1.engram_embd.weight");
+        if (!t || t->ndim != 2 || t->type != 24 || t->dim[0] != DS4_ENGRAM_ROW_BYTES ||
+            !t->dim[1] || t->dim[1] > UINT32_MAX) continue;
+        table_bytes[i] = ds41_engram_map_bytes(t->abs_offset, (uint32_t)t->dim[1]);
+    }
+    if (!table_bytes[0] && !table_bytes[1]) return 0;
+    const uint64_t room = ds4_gpu_resident_limit();
+    const uint64_t ceiling = (e == g_ds41_admit_engine && g_ds41_admit_ceiling != 0)
+        ? g_ds41_admit_ceiling : ds4_gpu_memory_ceiling();
+    const uint64_t limit = ceiling != 0 && (room == 0 || ceiling < room) ? ceiling : room;
+    uint64_t base = e->startup_model_span_bytes;
+    if (!base && e->model.size > e->model.tensor_data_pos)
+        base = e->model.size - e->model.tensor_data_pos;
+    base = ds4_add_sat_u64(base, ds41_e4m3_bytes(start, end));
+    base = ds4_add_sat_u64(base, e->tp.packed_bytes);
+    base = ds4_add_sat_u64(base, ds41_dfly_q4_bytes(e));
+    if (!e->tp.planned_worker && e->mtp_model.size > e->mtp_model.tensor_data_pos)
+        base = ds4_add_sat_u64(base, e->mtp_model.size - e->mtp_model.tensor_data_pos);
+    if (e->vision_model.size > e->vision_model.tensor_data_pos)
+        base = ds4_add_sat_u64(base, e->vision_model.size - e->vision_model.tensor_data_pos);
+    base = ds4_add_sat_u64(base, e->vision_cache_bytes);
+    const uint32_t ctx = (e == g_ds41_admit_engine && g_ds41_admit_ctx > 0) ? g_ds41_admit_ctx : 4096u;
+    const uint64_t session_bytes = e->launch_session_bytes != 0
+        ? e->launch_session_bytes
+        : ds41_engine_sessions_bytes(e, ctx, engine_placement_session_count(e));
+    base = ds4_add_sat_u64(base, session_bytes);
+    return ds41_engram_gpu_admit_tables(table_bytes, base, limit, bytes_out);
+}
+
+static uint64_t ds41_family_gpu_table_bytes(const ds4_engine *e) {
+    uint64_t bytes = 0;
+    (void)ds41_engram_gpu_plan_mask(e, &bytes);
+    return bytes;
+}
+
+static void ds41_engram_gpu_prepare_engine(const ds4_engine *e, const ds41_gpu_graph *g) {
+    if (!e || !g || !ds41_engram_gpu_on()) return;
+    const uint32_t plan_mask = ds41_engram_gpu_plan_mask(e, NULL);
+    for (uint32_t table = 0; table < 2u; table++) {
+        if (!ds41_graph_owns_engram(g, table)) continue;
+        if ((plan_mask & (1u << table)) != 0u)
+            (void)ds41_engram_gpu_for(&e->model, &g->table[table], table, e->launch_session_bytes, true);
+        else
+            ds41_engram_gpu_mark_refused(&e->model, &g->table[table], table);
+    }
+}
+
+static void ds41_engram_gpu_prepare_admitted(const ds4_model *m, const ds41_gpu_graph *g) {
+    if (m && g && g_ds41_admit_engine && g_ds41_admit_engine->model.map == m->map)
+        ds41_engram_gpu_prepare_engine(g_ds41_admit_engine, g);
+}
+
+static void ds41_engram_gpu_prepare_model(const ds4_engine *e) {
+    if (!e || !ds41_engram_gpu_on() || e->backend != DS4_BACKEND_METAL || e->ssd_streaming ||
+        ds4_disk_rows_tables_remote() || ds4_disk_rows_leader() || e->model.fd < 0)
+        return;
+    const uint32_t plan_mask = ds41_engram_gpu_plan_mask(e, NULL);
+    const uint32_t start = e->weights.bound_layer_start, end = e->weights.bound_layer_end;
+    for (uint32_t table = 0; table < 2u; table++) {
+        const uint32_t il = table ? 14u : 1u;
+        if (il < start || il > end) continue;
+        const ds4_tensor *t = model_find_tensor(&e->model,
+                                                table ? "blk.14.engram_embd.weight" : "blk.1.engram_embd.weight");
+        if (!t || t->ndim != 2 || t->type != 24 || t->dim[0] != DS4_ENGRAM_ROW_BYTES ||
+            !t->dim[1] || t->dim[1] > UINT32_MAX)
+            continue;
+        const ds4_engram_table tbl = {.fd = e->model.fd, .offset = t->abs_offset, .rows = (uint32_t)t->dim[1]};
+        if ((plan_mask & (1u << table)) != 0u)
+            (void)ds41_engram_gpu_for(&e->model, &tbl, table, e->launch_session_bytes, true);
+        else
+            ds41_engram_gpu_mark_refused(&e->model, &tbl, table);
+    }
+}
+#endif
+
 typedef struct {
     uint64_t budget;
     uint64_t fixed;
@@ -8062,6 +8807,9 @@ static int ds41_family_session_create(ds4_session **out, ds4_session *s, ds4_eng
     }
     if (drafts || dfly_here) s->ds41_graph.allocation_bytes += spec_bytes;
     if (share && !e->ds41_shared_workspace) ds41_shared_workspace_adopt(e, &s->ds41_graph);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    ds41_engram_gpu_prepare_engine(e, &s->ds41_graph);
+#endif
     s->ds41_graph_ready = true;
     s->ds41_graph.quality = e->quality;
     if (ds4_steering_load(&s->ds41_graph.steer, e, "V4.1")) {
@@ -8993,7 +9741,7 @@ static void ds41_held_encode_next(ds4_session *s, uint32_t pos, uint32_t rows, i
     ds4_gpu_tensor_free(rl);
     ds4_gpu_tensor_free(am);
     const bool staged_same = h->prefill_tokens == g->prefill_tokens && h->rows_view == g->rows_view &&
-        h->engram_prefetch == g->engram_prefetch;
+        h->engram_prefetch == g->engram_prefetch && h->engram_kv == g->engram_kv && h->engram_inv == g->engram_inv;
     (void)ds4_spec_held_end(&s->spec_held, ok && staged_same, pos, rows, first_token);
     ds->verify_pos = before_begin.verify_pos;
     ds->verify_history = before_begin.verify_history;
@@ -9001,7 +9749,8 @@ static void ds41_held_encode_next(ds4_session *s, uint32_t pos, uint32_t rows, i
     ds->save_rows = before_begin.save_rows;
 }
 
-static bool ds41_held_stage(ds41_gpu_graph *g, const int *tokens, uint32_t rows, ds4_engram_history history) {
+static bool ds41_held_stage(ds41_gpu_graph *g, const ds4_model *m, const int *tokens, uint32_t rows,
+                            ds4_engram_history history) {
     const float initial_pre[] = {1, 0, 0, 0};
     uint32_t ids[DS41_DSPARK_VERIFY_MAX][2][DS4_ENGRAM_COLS];
     bool ok = true;
@@ -9009,17 +9758,34 @@ static bool ds41_held_stage(ds41_gpu_graph *g, const int *tokens, uint32_t rows,
     for (uint32_t i = 0; ok && i < rows; i++)
         ok = ds4_engram_hash(&shape, history.tail, DS4_ENGRAM_NGRAM - 1, &tokens[i], NULL, 1, &ids[i][0][0]) &&
             ds4_gpu_tensor_write(g->rows_view[i].pre, 0, initial_pre, sizeof(initial_pre));
+    bool gpu_ok[2] = {false, false};
+    if (ok && !g->streaming && ds41_engram_gpu_scratch_ok(g)) {
+        for (unsigned table = 0; table < 2u; table++)
+            gpu_ok[table] = ds41_graph_owns_engram(g, table) &&
+                ds41_engram_gpu_ready_for(m, &g->table[table], table);
+    }
+    if (ok && g->engram_inv && ds4_gpu_tensor_bytes(g->engram_inv) >= sizeof(uint32_t)) {
+        const uint32_t zero = 0u;
+        ok = ds4_gpu_tensor_write(g->engram_inv, 0, &zero, sizeof(zero)) != 0;
+    }
+    const bool need_cpu = (ds41_graph_owns_engram(g, 0) && !gpu_ok[0]) ||
+                          (ds41_graph_owns_engram(g, 1) && !gpu_ok[1]);
     const uint64_t row_bytes = (uint64_t)DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(float);
-    float (*table_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = ok ? malloc((size_t)rows * row_bytes) : NULL;
-    ok = ok && table_rows;
+    float (*table_rows)[DS4_ENGRAM_COLS * DS4_ENGRAM_DIM] = ok && need_cpu ? malloc((size_t)rows * row_bytes) : NULL;
+    if (need_cpu) ok = ok && table_rows;
     for (unsigned table = 0; ok && table < 2; table++) {
         if (!ds41_graph_owns_engram(g, table)) continue;
         uint32_t flat[DS41_DSPARK_VERIFY_MAX * DS4_ENGRAM_COLS];
         for (uint32_t i = 0; i < rows; i++) memcpy(&flat[(size_t)i * DS4_ENGRAM_COLS], ids[i][table], sizeof(ids[i][table]));
-        ok = ds4_engram_read_batch(&g->table[table], flat, rows, DS4_ENGRAM_COLS, &table_rows[0][0]);
-        for (uint32_t i = 0; ok && table == 0 && i < rows; i++)
-            ok = ds4_gpu_tensor_write(g->rows_view[i].engram_rows, 0, table_rows[i], row_bytes);
-        if (ok && table == 1) ok = ds4_gpu_tensor_write(g->engram_prefetch, 0, table_rows, (uint64_t)rows * row_bytes);
+        if (gpu_ok[table]) {
+            ok = ds4_gpu_tensor_write(g->engram_kv, (uint64_t)table * DS41_ENGRAM_IDS_SLOT_BYTES,
+                                      flat, (uint64_t)rows * DS4_ENGRAM_COLS * sizeof(uint32_t)) != 0;
+        } else {
+            ok = ds4_engram_read_batch(&g->table[table], flat, rows, DS4_ENGRAM_COLS, &table_rows[0][0]);
+            for (uint32_t i = 0; ok && table == 0 && i < rows; i++)
+                ok = ds4_gpu_tensor_write(g->rows_view[i].engram_rows, 0, table_rows[i], row_bytes);
+            if (ok && table == 1) ok = ds4_gpu_tensor_write(g->engram_prefetch, 0, table_rows, (uint64_t)rows * row_bytes);
+        }
     }
     free(table_rows);
     if (ok) ok = ds4_gpu_tensor_write(g->prefill_tokens, 0, tokens, rows * sizeof(int));
@@ -9038,11 +9804,11 @@ static bool ds41_held_verify(ds4_session *s, const int *tokens, uint32_t n, ds4_
                              int32_t *argmax) {
     ds41_gpu_graph *g = &s->ds41_graph;
     ds41_dspark_state *ds = g->dspark;
-    bool ok = ds41_held_stage(g, tokens, n, history);
+    bool ok = ds41_held_stage(g, &s->engine->model, tokens, n, history);
     if (ok) ok = ds4_spec_held_commit(&s->spec_held);
     else ds4_spec_held_drop(&s->spec_held);
     int32_t got[DS41_DSPARK_VERIFY_MAX];
-    ok = ok && ds4_gpu_synchronize() != 0 &&
+    ok = ok && ds4_gpu_synchronize() != 0 && ds41_engram_gpu_bad_ok(g) &&
         ds4_gpu_tensor_read(ds->verify_argmax, 0, got, (uint64_t)n * sizeof(int32_t)) != 0;
     if (!ok) {
         (void)ds4_gpu_synchronize();
@@ -9113,6 +9879,7 @@ static bool ds41_window_forward(void *vctx, const int *tokens, uint32_t pos, uin
             ok = false;
         }
     }
+    if (ok && !ds41_engram_gpu_bad_ok(g)) ok = false;
     static int trace = -1;
     if (trace < 0) trace = getenv("DS4_SPEC_WINDOW_TRACE") != NULL;
     if (trace)
@@ -9261,6 +10028,7 @@ static int ds41_stage_verify(ds4_session *s, const int *tokens, uint32_t n, uint
         ds41_graph_step_batch_impl(graphs, tokens, (int)n, n, true, false, rl, g->layer_start ? input_hc : NULL,
                                    &e->model, &e->weights);
     if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+    if (ok && !ds41_engram_gpu_bad_ok(g)) ok = false;
     const uint64_t residual = (uint64_t)DS4_N_HC * DS4_N_EMBD;
     for (uint32_t i = 0; ok && output_hc && i < n; i++)
         ok = ds4_gpu_tensor_read(g->rows_view[i].residual, 0, output_hc + (uint64_t)i * DS41_HIDDEN_FLOATS,
@@ -9882,6 +10650,7 @@ static int ds41_family_prepare(ds4_engine *e, const ds4_engine_options *opt,
                                const ds4_family_load *load) {
     (void)load;
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+    ds41_engram_gpu_reset();
     if (!opt->inspect_only) {
         const uint32_t ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096;
         if (!ds41_sessions_admit(e, ctx)) return -1;
@@ -9895,6 +10664,9 @@ static int ds41_family_prepare(ds4_engine *e, const ds4_engine_options *opt,
 #ifdef DS4_HAS_DEEPSEEK41_GPU
 static bool ds41_family_gpu_admit(ds4_engine *e, const ds4_engine_options *opt) {
     const uint32_t ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096;
+    g_ds41_admit_engine = e;
+    g_ds41_admit_ctx = ctx;
+    g_ds41_admit_ceiling = opt->memory_ceiling_bytes;
     return ds41_sessions_admit(e, ctx);
 }
 
@@ -9917,6 +10689,9 @@ static int ds41_family_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *splits, s
                  "its CUDA paths own the experts and the vocabulary in halves");
         return 0;
     }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    ds41_engram_gpu_prepare_model(e);
+#endif
     return 1;
 }
 #endif
@@ -9931,6 +10706,10 @@ static bool ds41_sessions_batch_supported(ds4_decode_item *items, int count,
     if (cuda ? !ds4_env_flag("DS4_CUDA_SESSION_BATCH_MOE", true) :
         (e->backend != DS4_BACKEND_METAL || getenv("DS4_METAL_DISABLE_V41_SESSION_BATCH")))
         return false;
+    const char *sb = getenv("DS4_METAL_V41_SESSION_BATCH");
+    const bool tp_batch_on = !(sb && strcmp(sb, "0") == 0);
+    const bool asked = !drafter && sb && sb[0] && strcmp(sb, "0") != 0;
+    const bool tp_worker_verify = !cuda && e->tp.active && e->tp.rank > 0 && drafter;
     ds41_gpu_graph *graphs[DS41_SESSION_MAX_ROWS];
     for (int i = 0; i < count; i++) {
         ds4_session *s = items[i].session;
@@ -9940,12 +10719,30 @@ static bool ds41_sessions_batch_supported(ds4_decode_item *items, int count,
             !s->ds41_graph.valid || s->ds41_graph.image_count ||
             s->ds41_graph.pos != (uint32_t)s->checkpoint.len) return false;
         if ((s->ds41_graph.tp_world > 1) != (items[0].session->ds41_graph.tp_world > 1)) return false;
-        if (s->ds41_graph.tp_world > 1 &&
-            (count > DS4_TP_BATCH_MAX_ROWS || drafter ||
-             (cuda ? count < 5 : getenv("DS4_METAL_V41_SESSION_BATCH") == NULL))) return false;
-        if (!cuda && s->ds41_graph.tp_world <= 1) {
+        int span_start = i;
+        while (span_start > 0 && items[span_start - 1].session == s) span_start--;
+        const uint32_t span_pos = (uint32_t)(i - span_start);
+        if (s->ds41_graph.tp_world > 1) {
+            if (count > DS4_TP_BATCH_MAX_ROWS) return false;
+            if (cuda) {
+                if (count < 5) return false;
+                for (int k = 0; k < i; k++)
+                    if (items[k].session == s) return false;
+            } else {
+                if (!tp_batch_on || getenv("DS4_METAL_V41_SESSION_TURNS")) return false;
+                if (drafter && (!ds41_tp_session_rows_on() || getenv("DS4_METAL_DISABLE_V41_SESSION_ROWS")))
+                    return false;
+                if (span_pos > 0u && !asked) {
+                    if (!tp_worker_verify || !s->ds41_graph.dspark ||
+                        span_pos >= DS41_DSPARK_VERIFY_MAX ||
+                        s->ds41_graph.pos + span_pos >= s->ds41_graph.ctx)
+                        return false;
+                }
+                for (int k = 0; !asked && k < span_start; k++)
+                    if (items[k].session == s) return false;
+            }
+        } else if (!cuda) {
             if (getenv("DS4_METAL_V41_SESSION_TURNS")) return false;
-            const bool asked = !drafter && getenv("DS4_METAL_V41_SESSION_BATCH") != NULL;
             if (!asked && getenv("DS4_METAL_DISABLE_V41_SESSION_ROWS")) return false;
             for (int k = 0; !asked && k < i; k++)
                 if (items[k].session == s) return false;
@@ -9965,7 +10762,8 @@ typedef struct {
     ds41_window_ctx ctx;
     ds4_spec_greedy_round round;
     int32_t argmax[DS41_DSPARK_VERIFY_MAX];
-    uint32_t done, shared_rows;
+    uint32_t done;
+    uint64_t shared_rows;
     double target_s;
 } ds41_wide_member;
 
@@ -9979,20 +10777,39 @@ static uint64_t g_ds41_wide_native_groups, g_ds41_wide_native_proposals, g_ds41_
 #endif
 
 static bool ds41_wide_group(const ds41_wide_span *spans, uint32_t count, uint32_t rows,
-                            ds4_gpu_tensor *logits, ds4_gpu_tensor *argmax) {
-    const ds4_engine *e = spans[0].member->ctx.s->engine;
+                            ds4_gpu_tensor *logits, ds4_gpu_tensor *argmax, char *err, size_t errlen) {
+    ds4_engine *e = spans[0].member->ctx.s->engine;
+    const bool tp_mirror = e->tp.active && e->tp.rank == 0;
     ds41_gpu_graph *graphs[DS4_TP_BATCH_MAX_ROWS];
     int tokens[DS4_TP_BATCH_MAX_ROWS];
+    ds4_tp_batch_item wire[DS4_TP_BATCH_MAX_ROWS];
     uint32_t row = 0;
-    bool ok = ds4_gpu_begin_commands() != 0;
+    for (uint32_t i = 0; i < count; i++) {
+        ds41_wide_member *m = spans[i].member;
+        ds41_gpu_graph *g = &m->ctx.s->ds41_graph;
+        for (uint32_t j = 0; j < spans[i].rows; j++) {
+            const int tok = m->round.tokens[m->done + j];
+            graphs[row] = g;
+            tokens[row] = tok;
+            wire[row] = (ds4_tp_batch_item){ .session_id = m->ctx.s->tp_session_id, .token = (int32_t)tok };
+            row++;
+        }
+    }
+    if (tp_mirror && !ds4_tp_send_eval_batch(e->tp.ctx, wire, rows)) {
+        if (err && errlen) snprintf(err, errlen, "tp: V4.1 spec_wide worker batch send failed");
+        return false;
+    }
+#if defined(__APPLE__)
+    const uint32_t tp_exec = tp_mirror ? ds4_tp_batch_rows_descriptor(NULL, (int)rows, e) : 0u;
+    const bool session_batch_mode = tp_mirror &&
+        !ds4_tp_batch_coherent_gates_wanted(NULL, (int)rows, e, NULL, tp_exec);
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(1);
+#endif
+    bool ok = (!tp_mirror || ds4_gpu_wait_committed() != 0) && ds4_gpu_begin_commands() != 0;
     for (uint32_t i = 0; ok && i < count; i++) {
         ds41_wide_member *m = spans[i].member;
         ds41_gpu_graph *g = &m->ctx.s->ds41_graph;
         if (!m->done && m->round.rows > 1u) ok = ds41_window_saves(g, m->round.pos);
-        for (uint32_t j = 0; j < spans[i].rows; j++) {
-            graphs[row] = g;
-            tokens[row++] = m->round.tokens[m->done + j];
-        }
     }
     ok = ok && ds41_graph_step_batch_impl(graphs, tokens, (int)rows, 0u, false, true, logits, NULL,
                                           &e->model, &e->weights) &&
@@ -10007,6 +10824,18 @@ static bool ds41_wide_group(const ds41_wide_span *spans, uint32_t count, uint32_
         row += spans[i].rows;
     }
     if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+#if defined(__APPLE__)
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(0);
+#endif
+    if (e->tp.active && ds4_gpu_tp_failed()) {
+        ds4_tp_mark_failed(e->tp.ctx);
+        if (ok && err && errlen) snprintf(err, errlen, "tp: V4.1 spec_wide gate transport failed");
+        ok = false;
+    }
+    if (ok && !ds41_engram_gpu_bad_ok(ds41_batch_workspace(graphs, (int)rows))) {
+        for (uint32_t i = 0; i < count; i++) spans[i].member->ctx.s->ds41_graph.valid = false;
+        ok = false;
+    }
     int32_t winners[DS4_TP_BATCH_MAX_ROWS];
     ok = ok && ds4_gpu_tensor_read(argmax, 0, winners, sizeof(*winners) * rows) != 0;
     row = 0;
@@ -10017,76 +10846,204 @@ static bool ds41_wide_group(const ds41_wide_span *spans, uint32_t count, uint32_
         if (m->round.rows == 1u) ok = ds4_gpu_tensor_read(s->ds41_graph.logits, 0, s->logits, v) != 0;
         row += spans[i].rows;
     }
+    if (ok && tp_mirror)
+        ok = ds4_tp_leader_wait_command_ack(e->tp.ctx, 0, "V4.1 spec_wide verify", err, errlen);
     return ok;
 }
 
-static int ds41_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
-                                       ds4_engine *e, int *accepted, int stride, int *n_accepted,
-                                       char *err, size_t errlen) {
+static int ds41_spec_wide_min_members(void) {
+    const char *v = getenv("DS4_V41_SPEC_WIDE_SMALL");
+    return (v && strcmp(v, "0") == 0) ? DS4_TP_BATCH_MAX_ROWS + 1 : 2;
+}
+
+static bool ds41_spec_wide_admit_ex(ds4_decode_item *items, int count, const ds4_engine *e,
+                                    ds4_gpu_tensor **logits_base_out, uint32_t *group_limit_out) {
     enum { R = DS4_TP_BATCH_MAX_ROWS };
-    const int drafts = ds41_alone_draft_tokens(e);
-    if (count <= R || count > DS41_WIDE_MEMBERS || drafts < 2 || drafts >= (int)DS41_DSPARK_VERIFY_MAX ||
-        !ds41_sessions_batch_supported(items, (count + 1) / 2, e) ||
-        !ds41_sessions_batch_supported(items + (count + 1) / 2, count / 2, e) ||
+    if (logits_base_out) *logits_base_out = NULL;
+    if (group_limit_out) *group_limit_out = 0u;
+    const char *wide_env = getenv("DS4_V41_SPEC_WIDE");
+    if (wide_env && strcmp(wide_env, "0") == 0) return false;
+    const bool tp_leader = e && e->tp.active;
+    if (tp_leader && (e->tp.rank != 0 || !ds41_tp_verifier(e) || !e->tp.ctx ||
+                      !g_tp_block_ctx || ds4_tp_failed(e->tp.ctx)))
+        return false;
+    const int min_count = ds41_spec_wide_min_members();
+    const int drafts = tp_leader ? ds41_tp_draft_tokens(e) : ds41_alone_draft_tokens(e);
+    const bool batch_ok = count >= min_count && count <= DS41_WIDE_MEMBERS &&
+        (count <= R ? ds41_sessions_batch_supported(items, count, e)
+                    : (ds41_sessions_batch_supported(items, (count + 1) / 2, e) &&
+                       ds41_sessions_batch_supported(items + (count + 1) / 2, count / 2, e)));
+    if (!batch_ok || drafts < 2 || drafts >= (int)DS41_DSPARK_VERIFY_MAX ||
         getenv("DS4_METAL_DISABLE_V41_BATCH_HEAD") || getenv("DS4_METAL_V41_TRACE") ||
         metal_graph_debug_hash_mode() || metal_graph_debug_any())
-        return DS4_BATCH_ROWS_REFUSED;
-    const uint64_t logits_bytes = R * (uint64_t)DS4_N_VOCAB * sizeof(float);
+        return false;
+    const uint32_t block_rows = (uint32_t)drafts + 1u;
+    const uint32_t min_group = tp_leader ? block_rows + 2u : block_rows;
+    if (min_group > R) return false;
+    const uint64_t row_logits_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    const uint64_t min_logits_bytes = (uint64_t)min_group * row_logits_bytes;
     ds4_gpu_tensor *logits_base = NULL;
+    uint64_t best_logits_bytes = 0u;
+    uint32_t cap_limit = R;
     for (int i = 0; i < count; i++) {
         ds4_session *s = items[i].session;
+        for (int j = 0; j < i; j++)
+            if (items[j].session == s) return false;
         ds41_gpu_graph *g = &s->ds41_graph;
         const ds41_dspark_state *ds = g->dspark;
         const uint32_t win_drafts = g->dfly ? g->dfly->block - 1u : 0u;
-        if (!ds || win_drafts != (uint32_t)drafts || ds->verifying || g->prefill_cap < R ||
-            g->pos >= g->ctx || g->tp_world > 1u || g->tp_head_unread || g->tp_logits_half ||
+        if (!ds || win_drafts != (uint32_t)drafts || ds->verifying || g->prefill_cap < min_group ||
+            g->pos >= g->ctx || g->tp_head_unread || g->tp_logits_half ||
             g->layer_start || g->layer_end + 1u != DS4_N_LAYER || g->steer.dirs ||
             s->spec_sampling || s->spec_next_held || s->spec_held.cb || ds41_held_wanted(s))
-            return DS4_BATCH_ROWS_REFUSED;
-        if (!logits_base && ds4_gpu_tensor_bytes(g->batch.mid) >= logits_bytes) logits_base = g->batch.mid;
-    }
-    if (!logits_base) return DS4_BATCH_ROWS_REFUSED;
-    ds4_gpu_tensor *logits = ds4_gpu_tensor_view(logits_base, 0, logits_bytes);
-    if (!logits) return DS4_BATCH_ROWS_REFUSED;
-    ds4_gpu_tensor *argmax = items[0].session->ds41_graph.dspark->verify_argmax;
-    const ds4_spec_window_ops ops = ds41_alone_window_ops(items[0].session);
-    ds41_wide_member members[DS41_WIDE_MEMBERS] = {0};
-    bool ok = true;
-    for (int i = 0; ok && i < count; i++) {
-        ds41_wide_member *m = &members[i];
-        ds4_session *s = items[i].session;
-        ds41_gpu_graph *g = &s->ds41_graph;
-        m->ctx.s = s;
-        const uint32_t win_rows = g->dfly->block;
-        ds4_spec_greedy_prepare(s, &ops, &m->ctx, items[i].token, g->pos, g->ctx, win_rows,
-                                stride, &m->round);
-        if (m->round.rows > 1u) {
-            ok = ds41_window_begin(&m->ctx, m->round.pos, m->round.rows);
-            memcpy(g->dspark->verify_tokens, m->round.tokens, m->round.rows * sizeof(int));
+            return false;
+        if (tp_leader) {
+            if (g->tp_world != 2u || g->tp_rank != 0u || s->tp_session_id == 0 ||
+                s->tp_workers_behind || s->tp_alone_whole || !g->tp_batch_out || !g->tp_batch_in)
+                return false;
+        } else if (g->tp_world > 1u) {
+            return false;
+        }
+        if (g->prefill_cap < cap_limit) cap_limit = g->prefill_cap;
+        ds4_gpu_tensor *cand = ds41_batch_logits_storage(g, min_logits_bytes);
+        if (cand) {
+            const uint64_t cb = ds4_gpu_tensor_bytes(cand);
+            if (!logits_base || cb > best_logits_bytes) {
+                logits_base = cand;
+                best_logits_bytes = cb;
+            }
         }
     }
-    uint32_t native_groups = 0, native_proposals = 0, remaining = 0;
-    for (int i = 0; ok && i < count; i++) remaining += members[i].round.rows;
-    for (int first = 0; ok && first < count;) {
-        const uint32_t limit = remaining == R + 1u ? R - 1u : R;
-        ds41_wide_span spans[R];
-        uint32_t rows = 0, n = 0, proposals = 0;
-        for (int i = first; i < count && rows < limit; i++) {
-            ds41_wide_member *m = &members[i];
-            uint32_t take = m->round.rows - m->done;
-            if (!take) continue;
+    const ds41_dspark_state *ds0 = items[0].session->ds41_graph.dspark;
+    if (!logits_base || !ds0) return false;
+    const uint64_t max_logit_rows = best_logits_bytes / row_logits_bytes;
+    if (max_logit_rows < cap_limit) cap_limit = (uint32_t)max_logit_rows;
+    if (ds0->verify_argmax) {
+        const uint64_t max_argmax_rows = ds4_gpu_tensor_bytes(ds0->verify_argmax) / sizeof(int32_t);
+        if (max_argmax_rows < cap_limit) cap_limit = (uint32_t)max_argmax_rows;
+    }
+    if (e->dspark_exact_sampling && cap_limit > 16u) cap_limit = 16u;
+    if (cap_limit < min_group || (tp_leader && !ds4_tp_rows_take_flag_gate(cap_limit))) return false;
+    if (logits_base_out) *logits_base_out = logits_base;
+    if (group_limit_out) *group_limit_out = cap_limit;
+    return true;
+}
+
+static DS4_MAYBE_UNUSED bool ds41_spec_wide_admit(ds4_decode_item *items, int count, const ds4_engine *e,
+                                                  ds4_gpu_tensor **logits_base_out) {
+    return ds41_spec_wide_admit_ex(items, count, e, logits_base_out, NULL);
+}
+
+static uint32_t ds41_wide_pack_group_ex(ds41_wide_member *members, int first, int count, uint32_t remaining,
+                                        uint32_t group_limit, bool whole_members, ds41_wide_span *spans,
+                                        uint32_t *n_out, uint32_t *proposals_out) {
+    const uint32_t R = group_limit;
+    const uint32_t limit = remaining == R + 1u ? R - 1u : R;
+    uint32_t rows = 0, n = 0, proposals = 0;
+    for (int i = first; i < count && rows < limit; i++) {
+        ds41_wide_member *m = &members[i];
+        uint32_t take = m->round.rows - m->done;
+        if (!take) continue;
+        if (whole_members) {
+            if (rows > 0u && rows + take > limit) break;
+            if (remaining > limit && remaining - (rows + take) == 1u && rows >= 2u) break;
+            if (remaining > limit && rows > n && take > 1u) {
+                const uint32_t rem_after = remaining - (rows + take);
+                uint32_t rem_multi = 0u;
+                for (int k = i + 1; k < count; k++) {
+                    if (members[k].round.rows - members[k].done > 1u) rem_multi++;
+                }
+                const uint32_t min_rem_groups = (rem_after + R - 1u) / R;
+                if (rem_after > 0u && rem_multi < min_rem_groups) break;
+            }
+        } else {
             uint32_t room = limit - rows;
             if (!rows && i + 1 < count) {
                 const uint32_t next = members[i + 1].round.rows - members[i + 1].done;
                 room -= next < R / 2u ? next : R / 2u;
             }
             if (take > room) take = room;
-            spans[n++] = (ds41_wide_span){m, take};
-            rows += take;
-            if (m->round.rows > 1u) proposals += take - (m->done == 0u);
+        }
+        spans[n++] = (ds41_wide_span){m, take};
+        rows += take;
+        if (m->round.rows > 1u) proposals += take - (m->done == 0u);
+    }
+    *n_out = n;
+    if (proposals_out) *proposals_out = proposals;
+    return rows;
+}
+
+static DS4_MAYBE_UNUSED uint32_t ds41_wide_pack_group(ds41_wide_member *members, int first, int count,
+                                                      uint32_t remaining, ds41_wide_span *spans,
+                                                      uint32_t *n_out, uint32_t *proposals_out) {
+    return ds41_wide_pack_group_ex(members, first, count, remaining, DS4_TP_BATCH_MAX_ROWS, false,
+                                   spans, n_out, proposals_out);
+}
+
+static int ds41_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                       ds4_engine *e, int *accepted, int stride, int *n_accepted,
+                                       char *err, size_t errlen) {
+    enum { R = DS4_TP_BATCH_MAX_ROWS };
+    ds4_gpu_tensor *logits_base = NULL;
+    uint32_t group_limit = 0u;
+    if (!ds41_spec_wide_admit_ex(items, count, e, &logits_base, &group_limit)) return DS4_BATCH_ROWS_REFUSED;
+    const uint64_t logits_bytes = (uint64_t)group_limit * DS4_N_VOCAB * sizeof(float);
+    ds4_gpu_tensor *logits = ds4_gpu_tensor_view(logits_base, 0, logits_bytes);
+    if (!logits) return DS4_BATCH_ROWS_REFUSED;
+    ds4_gpu_tensor *argmax = items[0].session->ds41_graph.dspark->verify_argmax;
+    if (!argmax || ds4_gpu_tensor_bytes(argmax) < (uint64_t)group_limit * sizeof(int32_t)) {
+        ds4_gpu_tensor_free(logits);
+        return DS4_BATCH_ROWS_REFUSED;
+    }
+    const bool tp_mirror = e->tp.active && e->tp.rank == 0;
+    const ds4_spec_window_ops ops = ds41_alone_window_ops(items[0].session);
+    ds41_wide_member members[DS41_WIDE_MEMBERS] = {0};
+    ds4_spec_window saved_win[DS41_WIDE_MEMBERS];
+    uint32_t native_groups = 0, native_proposals = 0, remaining = 0, n_multi = 0;
+    const uint32_t fair_rows = e->dspark_exact_sampling
+        ? (tp_mirror ? group_limit : UINT32_MAX)
+        : ((uint32_t)count > 0u && group_limit >= 2u * (uint32_t)count
+           ? group_limit / (uint32_t)count : 2u);
+    for (int i = 0; i < count; i++) {
+        ds41_wide_member *m = &members[i];
+        ds4_session *s = items[i].session;
+        ds41_gpu_graph *g = &s->ds41_graph;
+        saved_win[i] = s->spec_window;
+        m->ctx.s = s;
+        const uint32_t win_rows = g->dfly->block < fair_rows ? g->dfly->block : fair_rows;
+        ds4_spec_greedy_prepare(s, &ops, &m->ctx, items[i].token, g->pos, g->ctx, win_rows,
+                                stride, &m->round);
+        remaining += m->round.rows;
+        if (m->round.rows > 1u) n_multi++;
+    }
+    if (tp_mirror && (remaining <= (uint32_t)count ||
+                      n_multi < (remaining + group_limit - 1u) / group_limit)) {
+        for (int i = 0; i < count; i++) items[i].session->spec_window = saved_win[i];
+        ds4_gpu_tensor_free(logits);
+        return DS4_BATCH_ROWS_REFUSED;
+    }
+    const bool prev_wide_exact = g_ds41_wide_exact_sampling;
+    g_ds41_wide_exact_sampling = e->dspark_exact_sampling;
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++) {
+        ds41_wide_member *m = &members[i];
+        ds41_gpu_graph *g = &items[i].session->ds41_graph;
+        if (m->round.rows > 1u) {
+            ok = ds41_window_begin(&m->ctx, m->round.pos, m->round.rows);
+            memcpy(g->dspark->verify_tokens, m->round.tokens, m->round.rows * sizeof(int));
+        }
+    }
+    for (int first = 0; ok && first < count;) {
+        ds41_wide_span spans[R];
+        uint32_t n = 0, proposals = 0;
+        const uint32_t rows = ds41_wide_pack_group_ex(members, first, count, remaining, group_limit,
+                                                      tp_mirror, spans, &n, &proposals);
+        if (n == 0u || rows < 2u || rows > group_limit || (tp_mirror && rows <= n)) {
+            ok = false;
+            break;
         }
         const double started = now_sec();
-        ok = ds41_wide_group(spans, n, rows, logits, argmax);
+        ok = ds41_wide_group(spans, n, rows, logits, argmax, err, errlen);
         const double elapsed = now_sec() - started;
         remaining -= rows;
         if (ok && n > 1u) {
@@ -10098,13 +11055,14 @@ static int ds41_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_
         }
         for (uint32_t i = 0; ok && i < n; i++) {
             ds41_wide_member *m = spans[i].member;
-            if (n > 1u) m->shared_rows |= ((1u << spans[i].rows) - 1u) << m->done;
+            if (n > 1u) m->shared_rows |= ((UINT64_C(1) << spans[i].rows) - 1u) << m->done;
             m->done += spans[i].rows;
             m->round.forwards++;
             m->target_s += elapsed;
         }
         while (ok && first < count && members[first].done == members[first].round.rows) first++;
     }
+    g_ds41_wide_exact_sampling = prev_wide_exact;
     ds4_gpu_tensor_free(logits);
     uint32_t kept = 0, native_kept = 0;
     for (int i = 0; ok && i < count; i++) {
@@ -10122,10 +11080,17 @@ static int ds41_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_
         const int got = ds4_spec_greedy_finish(s, &ops, &m->ctx, &m->round, m->argmax,
                                                masks ? &masks[i] : NULL, out, err, errlen);
         ok = ds41_dfly_flush_keep(&s->ds41_graph) && got > 0;
+        if (ok && tp_mirror && s->checkpoint.len < (int)(m->round.pos + m->round.rows)) {
+            if (!ds4_tp_send_rewind(e->tp.ctx, s->tp_session_id, s->checkpoint.len)) {
+                s->checkpoint_valid = false;
+                if (err && errlen && !err[0]) snprintf(err, errlen, "tp: V4.1 spec_wide worker rewind send failed");
+                ok = false;
+            }
+        }
         if (ok) {
             n_accepted[i] = got;
             kept += (uint32_t)(got - 1);
-            native_kept += (uint32_t)__builtin_popcount(m->shared_rows & ((1u << got) - 2u));
+            native_kept += (uint32_t)__builtin_popcountll(m->shared_rows & ((UINT64_C(1) << got) - 2u));
             for (int j = got; j < stride; j++) out[j] = -1;
         }
     }
@@ -10165,24 +11130,118 @@ static bool ds41_family_batch_encode(ds4_decode_item *items, int count, ds4_engi
         graphs[i] = &prefill->ds41_graph;
         tokens[i] = prefill_prompt->v[prefill->checkpoint.len + i];
     }
+    bool packed_spans = false;
     for (int i = 0; i < count; i++) {
         graphs[prefill_rows + i] = &items[i].session->ds41_graph;
         tokens[prefill_rows + i] = items[i].token;
+        if (i > 0 && items[i].session == items[i - 1].session) packed_spans = true;
     }
-    const bool ok = ds41_graph_step_batch(graphs, tokens, count + (int)prefill_rows,
-                                          prefill_rows, &e->model, &e->weights);
+    bool prep_ok = true;
+#if defined(__APPLE__)
+    for (int i = 0; i < count; i++) {
+        ds41_dspark_state *ds = items[i].session->ds41_graph.dspark;
+        if (ds) {
+            ds->verifying = false;
+            ds->save_rows = 0;
+            ds->stage_rows = 0;
+        }
+    }
+    if (packed_spans) {
+        if (prefill_rows != 0u || !e->tp.active || e->tp.rank == 0) return false;
+        for (int i = 0; prep_ok && i < count;) {
+            ds4_session *s = items[i].session;
+            int j = i + 1;
+            while (j < count && items[j].session == s) j++;
+            const uint32_t span_rows = (uint32_t)(j - i);
+            if (span_rows > 1u) {
+                ds41_window_ctx c = { .s = s };
+                ds41_gpu_graph *g = &s->ds41_graph;
+                prep_ok = g->dspark && span_rows <= DS41_DSPARK_VERIFY_MAX &&
+                    ds41_window_begin(&c, g->pos, span_rows);
+                if (prep_ok) {
+                    for (uint32_t r = 0; r < span_rows; r++)
+                        g->dspark->verify_tokens[r] = items[i + (int)r].token;
+                    prep_ok = ds41_window_saves(g, g->pos);
+                    g->dspark->stage_rows = span_rows;
+                }
+            }
+            i = j;
+        }
+    }
+#else
+    if (packed_spans) return false;
+#endif
+    bool want_argmax = false, argmax_done = false;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    want_argmax = !packed_spans && prefill_rows == 0u && ds4_batch_gpu_argmax_wanted(items, count, e);
+#endif
+    const bool prev_wide_exact = g_ds41_wide_exact_sampling;
+    if (packed_spans) g_ds41_wide_exact_sampling = e->dspark_exact_sampling;
+    const bool ok = prep_ok &&
+        ds41_graph_step_batch_impl_ex(graphs, tokens, count + (int)prefill_rows,
+                                      prefill_rows, false, packed_spans, NULL, NULL,
+                                      &e->model, &e->weights, want_argmax, &argmax_done);
+    g_ds41_wide_exact_sampling = prev_wide_exact;
+#if defined(__APPLE__)
+    if (packed_spans) {
+        for (int i = 0; i < count; i++) {
+            ds41_dspark_state *ds = items[i].session->ds41_graph.dspark;
+            if (!ds) continue;
+            ds->verifying = false;
+            ds->save_rows = 0;
+            if (!ok) ds->stage_rows = 0;
+        }
+    }
+#endif
     if (ok) {
-        paths->decode_logits = graphs[0]->layer_end + 1u == DS4_N_LAYER
-            ? DS4_BATCH_LOGITS_HOST : DS4_BATCH_LOGITS_MISSING;
-        if (prefill_rows) paths->prefill_logits = paths->decode_logits;
+        const bool have_head = graphs[0]->layer_end + 1u == DS4_N_LAYER && !graphs[0]->tp_head_unread;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+        if (have_head && argmax_done) {
+            paths->decode_gpu_argmax = true;
+            paths->decode_logits = DS4_BATCH_LOGITS_FAMILY;
+        } else
+#endif
+        {
+            paths->decode_logits = have_head ? DS4_BATCH_LOGITS_HOST : DS4_BATCH_LOGITS_MISSING;
+            if (prefill_rows) paths->prefill_logits = paths->decode_logits;
+        }
     }
     return ok;
 }
 
 static bool ds41_family_batch_read_logits(ds4_decode_item *items, int count, ds4_engine *e,
         ds4_session *prefill, const ds4_batch_paths *paths) {
-    (void)e; (void)paths;
-    bool ok = true;
+    (void)e;
+    ds41_gpu_graph *graphs[DS41_SESSION_MAX_ROWS];
+    int ng = 0;
+    if (prefill && ng < DS41_SESSION_MAX_ROWS) graphs[ng++] = &prefill->ds41_graph;
+    for (int i = 0; i < count && ng < DS41_SESSION_MAX_ROWS; i++) graphs[ng++] = &items[i].session->ds41_graph;
+    ds41_gpu_graph *ws = ds41_batch_workspace(graphs, ng);
+    bool ok = ds41_engram_gpu_bad_ok(ws);
+    if (!ok) {
+        if (prefill) prefill->ds41_graph.valid = false;
+        for (int i = 0; i < count; i++) items[i].session->ds41_graph.valid = false;
+        return false;
+    }
+    if (paths && paths->decode_logits == DS4_BATCH_LOGITS_MISSING) return true;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (paths && paths->decode_gpu_argmax) {
+        int32_t ids[DS41_SESSION_MAX_ROWS];
+        const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        ds4_gpu_tensor *logits_store = ds41_batch_logits_storage(ws, (uint64_t)count * row_bytes);
+        if (!ws || !ws->prefill_tokens || !logits_store || count < 1 || count > DS41_SESSION_MAX_ROWS ||
+            !ds4_gpu_tensor_read(ws->prefill_tokens, 0, ids, (uint64_t)count * sizeof(int32_t)))
+            return false;
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            if (ds4_session_publish_batch_argmax(s, (int)ids[i])) continue;
+            if (!s->logits || !ds4_gpu_tensor_read(logits_store, (uint64_t)i * row_bytes, s->logits, row_bytes))
+                return false;
+            ds4_session_publish_batch_host_logits(s);
+        }
+        return true;
+    }
+#endif
     if (ok && prefill)
         ok = ds4_gpu_tensor_read(prefill->ds41_graph.logits, 0, prefill->logits,
                                   (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
@@ -10241,6 +11300,26 @@ static bool ds41_family_checkpoint_current(const ds4_session *s) {
     return s->ds41_graph_ready && s->ds41_graph.valid &&
            s->ds41_graph.pos == (uint32_t)s->checkpoint.len;
 }
+
+#if defined(__APPLE__)
+static bool ds41_family_drafts_rewind_in_place(const ds4_session *s) {
+    (void)s;
+    return false;
+}
+
+static bool ds41_family_rewind_state(ds4_session *s, int pos) {
+    if (!s || !s->ds41_graph_ready || pos <= 0) return false;
+    ds41_gpu_graph *g = &s->ds41_graph;
+    ds41_dspark_state *ds = g->dspark;
+    if (!ds || !g->valid || ds->stage_rows <= 1u || ds->verify_pos + ds->stage_rows != g->pos)
+        return false;
+    if ((uint32_t)pos <= ds->verify_pos || (uint32_t)pos >= g->pos) return false;
+    const uint32_t ran = ds->stage_rows;
+    const uint32_t kept = (uint32_t)pos - ds->verify_pos;
+    ds->stage_rows = 0;
+    return ds41_verify_keep(s, ds->verify_pos, kept, ran, false) && g->pos == (uint32_t)pos;
+}
+#endif
 #endif
 const ds4_family_ops ds4_family_deepseek41 = {
     .name = "DeepSeek V4.1",
@@ -10324,6 +11403,9 @@ const ds4_family_ops ds4_family_deepseek41 = {
     .memory.session_context = ds41_family_session_context,
     .memory.shares_workspace = ds41_engine_shares_workspace,
     .memory.streamed_workspace = ds41_streamed_workspace,
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    .memory.gpu_table_bytes = ds41_family_gpu_table_bytes,
+#endif
     .streaming.drafter_weights_here = ds41_streamed_drafter_here,
     .streaming.drafter_compatible = ds41_streamed_drafter_compatible,
     .streaming.min_cache_experts = ds41_streaming_min_cache_experts,
@@ -10350,6 +11432,10 @@ const ds4_family_ops ds4_family_deepseek41 = {
     .stage.output_head = ds41_family_output_head,
     .tp.residual_hash = ds41_family_residual_hash,
     .session.checkpoint_current = ds41_family_checkpoint_current,
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    .session.drafts_rewind_in_place = ds41_family_drafts_rewind_in_place,
+    .session.rewind_state = ds41_family_rewind_state,
+#endif
 #elif !defined(DS4_NO_GPU)
     .session.create = v4_family_session_create,
     .stage.reset = v4_family_stage_reset,

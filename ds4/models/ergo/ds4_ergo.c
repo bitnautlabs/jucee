@@ -10,6 +10,31 @@ const char *ds4_ergo_default_system(void) {
            "Do not present yourself as a real human being; act as a helpful assistant.";
 }
 
+static uint64_t g_ergo_batch_grouped_layers;
+static uint64_t g_ergo_batch_fast_layers;
+static uint64_t g_ergo_batch_fence_layers;
+static uint64_t g_ergo_batch_tp_steps;
+
+void ds4_ergo_batch_stats(uint64_t *grouped_layers, uint64_t *fast_layers,
+                          uint64_t *fence_layers, uint64_t *tp_steps) {
+    if (grouped_layers) *grouped_layers = g_ergo_batch_grouped_layers;
+    if (fast_layers) *fast_layers = g_ergo_batch_fast_layers;
+    if (fence_layers) *fence_layers = g_ergo_batch_fence_layers;
+    if (tp_steps) *tp_steps = g_ergo_batch_tp_steps;
+}
+
+bool ds4_ergo_batch_gpu_argmax_set(ds4_session *s, bool allow) {
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    ds4_session_set_greedy_request(s, allow);
+    ds4_session_set_batch_gpu_argmax(s, allow, NULL);
+    return true;
+#else
+    (void)s;
+    (void)allow;
+    return false;
+#endif
+}
+
 static bool ergo_layer_is_sliding(uint32_t il) {
     return g_ds4_shape.n_full_attn_interval > 0u &&
            ((il + 1u) % g_ds4_shape.n_full_attn_interval) != 0u;
@@ -151,6 +176,30 @@ static bool ergo_expert_type_ok(uint32_t t) {
     return t == DS4_TENSOR_IQ2_XXS || t == DS4_TENSOR_Q2_K || t == DS4_TENSOR_MXFP4;
 }
 
+static uint64_t ergo_dense_slice_bytes(const ds4_tensor *t, uint64_t width) {
+    return t->type == DS4_TENSOR_Q8_0 ? width / 32u * 34u : width * 2u;
+}
+
+static uint64_t ergo_dense_row_bytes(const ds4_tensor *t) {
+    return ergo_dense_slice_bytes(t, t->dim[0]);
+}
+
+static void ergo_expect_dense(const ds4_tensor *t, const char *role, uint32_t il, uint64_t in_dim, uint64_t out_dim,
+                              uint64_t cut_unit) {
+    if (!t) ds4_die("internal error: missing Ergo dense tensor while validating layout");
+    const bool q8 = t->type == DS4_TENSOR_Q8_0;
+    const bool cut_ok = cut_unit == 0u || ((cut_unit % 32u) == 0u && in_dim >= DS4_TP_SHARE_SLOTS * 32u);
+    if (t->type != DS4_TENSOR_BF16 && !(q8 && (in_dim % 32u) == 0u && cut_ok)) {
+        char msg[224];
+        snprintf(msg, sizeof(msg),
+                 "Ergo blk.%u.%s.weight has unsupported quant type %u (expected BF16, or Q8_0 on a width "
+                 "that splits across Macs in 32s)",
+                 il, role, (unsigned)t->type);
+        ds4_die(msg);
+    }
+    tensor_expect_layout(t, t->type, 2, in_dim, out_dim, 0);
+}
+
 static void weights_validate_ergo_layout(const ds4_weights *w, uint32_t layer_start, uint32_t layer_end,
                                          bool require_token_embd, bool require_output) {
     const uint64_t E = DS4_N_EMBD, D = DS4_N_HEAD_DIM;
@@ -170,21 +219,21 @@ static void weights_validate_ergo_layout(const ds4_weights *w, uint32_t layer_st
     for (uint32_t il = layer_start; il <= layer_end; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         tensor_expect_layout(l->attn_norm, DS4_TENSOR_F32, 1, E, 0, 0);
-        tensor_expect_layout(l->attn_qkv, DS4_TENSOR_BF16, 2, E, QKV, 0);
+        ergo_expect_dense(l->attn_qkv, "attn_qkv", il, E, QKV, 0u);
         tensor_expect_layout(l->attn_q_norm, DS4_TENSOR_F32, 1, D, 0, 0);
         tensor_expect_layout(l->attn_k_norm, DS4_TENSOR_F32, 1, D, 0, 0);
-        tensor_expect_layout(l->attn_output, DS4_TENSOR_BF16, 2, QD, E, 0);
+        ergo_expect_dense(l->attn_output, "attn_output", il, QD, E, (uint64_t)(DS4_N_HEAD / DS4_N_HEAD_KV) * DS4_N_HEAD_DIM);
         tensor_expect_layout(l->post_attention_norm, DS4_TENSOR_F32, 1, E, 0, 0);
         tensor_expect_layout(l->attn_residual, DS4_TENSOR_F32, 1, E, 0, 0);
         tensor_expect_layout(l->ffn_norm, DS4_TENSOR_F32, 1, E, 0, 0);
         tensor_expect_layout(l->post_ffw_norm, DS4_TENSOR_F32, 1, E, 0, 0);
         tensor_expect_layout(l->ffn_residual, DS4_TENSOR_F32, 1, E, 0, 0);
         if (il < DS4_N_LEADING_DENSE) {
-            tensor_expect_layout(l->ffn_up, DS4_TENSOR_BF16, 2, E, FFD, 0);
-            tensor_expect_layout(l->ffn_down, DS4_TENSOR_BF16, 2, FFD, E, 0);
+            ergo_expect_dense(l->ffn_up, "ffn_up", il, E, FFD, 0u);
+            ergo_expect_dense(l->ffn_down, "ffn_down", il, FFD, E, 32u);
         } else {
-            tensor_expect_layout(l->ffn_up_shexp, DS4_TENSOR_BF16, 2, E, FFS, 0);
-            tensor_expect_layout(l->ffn_down_shexp, DS4_TENSOR_BF16, 2, FFS, E, 0);
+            ergo_expect_dense(l->ffn_up_shexp, "ffn_up_shexp", il, E, FFS, 0u);
+            ergo_expect_dense(l->ffn_down_shexp, "ffn_down_shexp", il, FFS, E, 32u);
             tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_BF16, 2, E, N, 0);
             tensor_expect_layout(l->ffn_exp_probs_b, DS4_TENSOR_F32, 1, N, 0, 0);
             tensor_expect_layout(l->ffn_exp_norm, DS4_TENSOR_F32, 2, E, N, 0);
@@ -540,7 +589,7 @@ typedef struct ds4_ergo_workspace {
     uint64_t scratch_bytes;
     ds4_gpu_tensor *rope, *state, *norm, *qkv, *q, *attn, *branch, *mid, *shared;
     ds4_gpu_tensor *expert_x, *expert_y, *routes, *map, *scores, *prob, *owned_mask;
-    ds4_gpu_tensor *batch_logits;
+    ds4_gpu_tensor *batch_logits, *batch_argmax;
     int *map_host, *owned_host;
     float *scores_host, *prob_host, *emb_host;
     bool streaming;
@@ -781,7 +830,7 @@ static void ergo_workspace_free(void *ptr) {
     ds4_gpu_tensor *bufs[] = {
         ws->rope, ws->state, ws->norm, ws->qkv, ws->q, ws->attn, ws->branch, ws->mid,
         ws->shared, ws->expert_x, ws->expert_y, ws->routes, ws->map, ws->scores, ws->prob,
-        ws->owned_mask, ws->batch_logits,
+        ws->owned_mask, ws->batch_logits, ws->batch_argmax,
     };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(*bufs); i++) ds4_gpu_tensor_free(bufs[i]);
     free(ws->map_host);
@@ -1475,18 +1524,18 @@ static bool ergo_shared_ffn_partial(const struct ds4_ergo_graph *g, ds4_ergo_wor
     const uint32_t full = moe ? g_ds4_shape.n_ff_shared : DS4_N_FF_DENSE;
     const uint32_t c0 = moe ? g->tp_shared_c0 : g->tp_dense_c0;
     const uint32_t nc = moe ? g->tp_shared_nc : g->tp_dense_nc;
-    const uint64_t up_off = up->abs_offset + (uint64_t)c0 * d * 2u;
-    const uint64_t up_bytes = (uint64_t)nc * d * 2u;
+    const uint64_t up_off = up->abs_offset + (uint64_t)c0 * ergo_dense_row_bytes(up);
+    const uint64_t up_bytes = (uint64_t)nc * ergo_dense_row_bytes(up);
     if (!ds4_gpu_ergo_project_map(ws->mid, mdl->map, mdl->size, up_off, up_bytes,
-                                  ws->norm, DS4_TENSOR_BF16, d, nc, b) ||
+                                  ws->norm, up->type, d, nc, b) ||
         !ergo_rows_map_call(DS4_ERGO_RELU2, b, nc, ws->mid, NULL, ws->mid, NULL, NULL, NULL, NULL, NULL, 0u, 0u))
         return false;
     const ds4_ergo_tp_pack *pack = (const ds4_ergo_tp_pack *)e->tp.pack;
     if (pack && pack->ffn_split && pack->ffn_down[il]) {
-        return ds4_gpu_ergo_project_tensor(out, pack->ffn_down[il], ws->mid, DS4_TENSOR_BF16, nc, d, b) != 0;
+        return ds4_gpu_ergo_project_tensor(out, pack->ffn_down[il], ws->mid, down->type, nc, d, b) != 0;
     }
     return ds4_gpu_ergo_project_slice_map(out, mdl->map, mdl->size, down->abs_offset, down->bytes,
-                                          ws->mid, DS4_TENSOR_BF16, full, c0, nc, d, d, 0u, b) != 0;
+                                          ws->mid, down->type, full, c0, nc, d, d, 0u, b) != 0;
 }
 
 static bool ergo_shared_ffn_into(ds4_ergo_workspace *ws, const ds4_model *mdl, const ds4_layer_weights *lw,
@@ -1495,18 +1544,13 @@ static bool ergo_shared_ffn_into(ds4_ergo_workspace *ws, const ds4_model *mdl, c
     const ds4_tensor *up = moe ? lw->ffn_up_shexp : lw->ffn_up;
     const ds4_tensor *down = moe ? lw->ffn_down_shexp : lw->ffn_down;
     if (!ds4_gpu_ergo_project_map(ws->mid, mdl->map, mdl->size, up->abs_offset, up->bytes,
-                                  ws->norm, DS4_TENSOR_BF16, d, width, b) ||
+                                  ws->norm, up->type, d, width, b) ||
         !ergo_rows_map_call(DS4_ERGO_RELU2, b, width, ws->mid, NULL, ws->mid, NULL, NULL, NULL, NULL, NULL, 0u, 0u) ||
         !ds4_gpu_ergo_project_map(ws->branch, mdl->map, mdl->size, down->abs_offset, down->bytes,
-                                  ws->mid, DS4_TENSOR_BF16, width, d, b))
+                                  ws->mid, down->type, width, d, b))
         return false;
     return !moe || ergo_rows_map_call(DS4_ERGO_NORM, b, d, shared_out, NULL, ws->branch,
                                       mdl, lw->ffn_shexp_norm, NULL, NULL, NULL, 0u, 1u);
-}
-
-static bool ergo_shared_ffn(ds4_ergo_workspace *ws, const ds4_model *mdl, const ds4_layer_weights *lw,
-                            uint32_t b, uint32_t width, bool moe) {
-    return ergo_shared_ffn_into(ws, mdl, lw, b, width, moe, ws->shared);
 }
 
 static bool ergo_router(ds4_ergo_workspace *ws, const ds4_model *mdl, const ds4_layer_weights *lw,
@@ -1606,43 +1650,128 @@ static bool ergo_fence(const ds4_engine *e) {
            (!e || !e->tp.active || (!ds4_gpu_tp_failed() && !ds4_tp_failed(e->tp.ctx)));
 }
 
+static bool ergo_moe_shared_step(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
+                                 uint32_t il, uint32_t b, ds4_gpu_tensor *shared_out,
+                                 ds4_gpu_tensor *part, bool split_ffn, bool big, bool bf16) {
+    if (!split_ffn)
+        return ergo_shared_ffn_into(ws, &e->model, &e->weights.layer[il], b, g_ds4_shape.n_ff_shared, true, shared_out);
+    if (big && bf16)
+        return ergo_shared_ffn_partial(g, ws, e, il, b, true, ws->branch);
+    const uint64_t half = (uint64_t)b * DS4_N_EMBD * sizeof(float);
+    ds4_gpu_tensor *part_hi = ds4_gpu_tensor_view(part, half, half);
+    const bool ok = part_hi && ergo_shared_ffn_partial(g, ws, e, il, b, true, part_hi);
+    ds4_gpu_tensor_free(part_hi);
+    return ok;
+}
+
+static bool ergo_moe_tp_reduce_kick(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
+                                    uint32_t il, uint32_t b, ds4_gpu_tensor *shared_out,
+                                    ds4_gpu_tensor *part, ergo_tp_slot tp_slot, bool big, bool bf16,
+                                    uint32_t sum_expert, const ds4_gpu_tensor *sum_map,
+                                    uint64_t *seq_out, bool *dual_out) {
+    const ds4_model *mdl = &e->model;
+    const ds4_layer_weights *lw = &e->weights.layer[il];
+    const uint32_t k = DS4_N_EXPERT_USED, d = DS4_N_EMBD;
+    const bool split_ffn = g->tp_ffn;
+    const uint64_t half = (uint64_t)b * d * sizeof(float);
+    if (split_ffn) {
+        if (big) {
+            if (bf16) {
+                if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->expert_y, NULL, ws->routes,
+                                        NULL, NULL, NULL, NULL, sum_map, sum_expert, k))
+                    return false;
+                *dual_out = true;
+                return ergo_tp_big_kick_dual(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, ws->branch,
+                                             tp_slot, true, seq_out);
+            }
+            ds4_gpu_tensor *part_lo = ds4_gpu_tensor_view(part, 0, half);
+            const bool summed = part_lo && ergo_rows_map_call(DS4_ERGO_SUM, b, d, part_lo, NULL, ws->routes,
+                                                              NULL, NULL, NULL, NULL, sum_map, sum_expert, k);
+            ds4_gpu_tensor_free(part_lo);
+            if (!summed) return false;
+            *dual_out = true;
+            return ergo_tp_big_kick_dual(g, il, DS4_TP_GATE_FFN, b, NULL, part, tp_slot, false, seq_out);
+        }
+        ds4_gpu_tensor *part_lo = ds4_gpu_tensor_view(part, 0, half);
+        const bool summed = part_lo && ergo_rows_map_call(DS4_ERGO_SUM, b, d, part_lo, NULL, ws->routes,
+                                                          NULL, NULL, NULL, NULL, sum_map, sum_expert, k);
+        ds4_gpu_tensor_free(part_lo);
+        if (!summed || !ergo_tp_f32_gate_dual(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, ws->branch))
+            return false;
+        if (!ergo_rows_map_call(DS4_ERGO_NORM, b, d, shared_out, NULL, ws->branch,
+                                mdl, lw->ffn_shexp_norm, NULL, NULL, NULL, 0u, 1u))
+            return false;
+        return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
+                                  NULL, NULL, NULL, shared_out, NULL, 2u, k);
+    }
+    if (big) {
+        if (bf16) {
+            if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->expert_y, NULL, ws->routes,
+                                    NULL, NULL, NULL, NULL, sum_map, sum_expert, k))
+                return false;
+            return ergo_tp_big_kick(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, tp_slot, true, seq_out);
+        }
+        if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, part, NULL, ws->routes,
+                                NULL, NULL, NULL, NULL, sum_map, sum_expert, k))
+            return false;
+        return ergo_tp_big_kick(g, il, DS4_TP_GATE_FFN, b, part, tp_slot, false, seq_out);
+    }
+    if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, part, NULL, ws->routes,
+                            NULL, NULL, NULL, NULL, sum_map, sum_expert, k))
+        return false;
+    if (!ergo_tp_f32_gate(g, il, DS4_TP_GATE_FFN, b, ws->expert_y)) return false;
+    return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
+                              NULL, NULL, NULL, shared_out, NULL, 2u, k);
+}
+
 static bool ergo_moe_layer_resident_fast(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws,
-                                         const ds4_engine *e, uint32_t il, uint32_t b) {
+                                         const ds4_engine *e, uint32_t il, uint32_t b,
+                                         ds4_gpu_tensor *shared_out, ergo_tp_slot tp_slot,
+                                         bool bf16, uint64_t *seq_out, bool *dual_out) {
     const ds4_model *mdl = &e->model;
     const ds4_layer_weights *lw = &e->weights.layer[il];
     const uint32_t n = DS4_N_EXPERT, k = DS4_N_EXPERT_USED, d = DS4_N_EMBD, inter = DS4_N_FF_EXP;
     const bool tp = g->tp_world >= 2u;
     const bool split_ffn = tp && g->tp_ffn;
+    const bool big = tp && b > 1u && !ergo_tp_batch_rows(g, b);
     const uint32_t exp_first = tp ? g->tp_first : 0u;
     const uint32_t exp_count = tp ? g->tp_count : n;
-    const uint64_t half = (uint64_t)b * d * sizeof(float);
-    ds4_gpu_tensor *part = tp ? ergo_tp_partial(g, il, DS4_TP_GATE_FFN, b) : NULL;
+    *seq_out = 0u;
+    *dual_out = false;
+    ds4_gpu_tensor *part = tp ? (big ? tp_slot.out : ergo_tp_partial(g, il, DS4_TP_GATE_FFN, b)) : NULL;
     if (tp && !part) return false;
     if (!ds4_gpu_core_moe_router_sigmoid_topk_tensor(ws->map, ws->prob, ws->scores,
                                                      mdl->map, mdl->size, lw->ffn_exp_probs_b->abs_offset,
                                                      b, n, k, 1e-20f))
         return false;
-    if (split_ffn) {
-        ds4_gpu_tensor *part_hi = ds4_gpu_tensor_view(part, half, half);
-        const bool ok = part_hi && ergo_shared_ffn_partial(g, ws, e, il, b, true, part_hi);
-        ds4_gpu_tensor_free(part_hi);
-        if (!ok) return false;
-    } else if (!ergo_shared_ffn(ws, mdl, lw, b, g_ds4_shape.n_ff_shared, true)) {
+    if (!ergo_moe_shared_step(g, ws, e, il, b, shared_out, part, split_ffn, big, bf16))
         return false;
+    const char *tiled_env = getenv("DS4_ERGO_MOE_TILED");
+    const uint32_t tiled_min_b = (lw->ffn_up_exps->type == DS4_TENSOR_MXFP4 &&
+                                  lw->ffn_down_exps->type == DS4_TENSOR_MXFP4) ? 4u : 6u;
+    const bool tiled = b >= 2u && b <= DS4_SESSION_BATCH_ROWS &&
+        (uint64_t)b * k <= 256u &&
+        (tiled_env ? ds4_env_flag("DS4_ERGO_MOE_TILED", true) : b >= tiled_min_b);
+    if (!tiled ||
+        !ds4_gpu_ergo_moe_tiled_map(ws->routes, ws->mid, mdl->map, mdl->size,
+                                    lw->ffn_up_exps->abs_offset, lw->ffn_up_exps->bytes,
+                                    lw->ffn_down_exps->abs_offset, lw->ffn_down_exps->bytes,
+                                    ws->norm, ws->map, lw->ffn_up_exps->type, lw->ffn_down_exps->type,
+                                    d, inter, d, n, k, b, exp_first, exp_count)) {
+        if (!ds4_gpu_ergo_moe_id_map(ws->mid, mdl->map, mdl->size,
+                                     lw->ffn_up_exps->abs_offset, lw->ffn_up_exps->bytes,
+                                     ws->norm, ws->map, lw->ffn_up_exps->type, d, inter, n, 1u, k, b,
+                                     g->tp_rank, tp ? g->tp_world : 1u, exp_first, exp_count))
+            return false;
+        if (!ergo_rows_map_call(DS4_ERGO_RELU2, b * k, inter, ws->mid, NULL, ws->mid,
+                                NULL, NULL, NULL, NULL, NULL, 0u, 0u))
+            return false;
+        if (!ds4_gpu_ergo_moe_id_map(ws->routes, mdl->map, mdl->size,
+                                     lw->ffn_down_exps->abs_offset, lw->ffn_down_exps->bytes,
+                                     ws->mid, ws->map, lw->ffn_down_exps->type, inter, d, n, k, k, b,
+                                     g->tp_rank, tp ? g->tp_world : 1u, exp_first, exp_count))
+            return false;
     }
-    if (!ds4_gpu_ergo_moe_id_map(ws->mid, mdl->map, mdl->size,
-                                 lw->ffn_up_exps->abs_offset, lw->ffn_up_exps->bytes,
-                                 ws->norm, ws->map, lw->ffn_up_exps->type, d, inter, n, 1u, k, b,
-                                 g->tp_rank, tp ? g->tp_world : 1u, exp_first, exp_count))
-        return false;
-    if (!ergo_rows_map_call(DS4_ERGO_RELU2, b * k, inter, ws->mid, NULL, ws->mid,
-                            NULL, NULL, NULL, NULL, NULL, 0u, 0u))
-        return false;
-    if (!ds4_gpu_ergo_moe_id_map(ws->routes, mdl->map, mdl->size,
-                                 lw->ffn_down_exps->abs_offset, lw->ffn_down_exps->bytes,
-                                 ws->mid, ws->map, lw->ffn_down_exps->type, inter, d, n, k, k, b,
-                                 g->tp_rank, tp ? g->tp_world : 1u, exp_first, exp_count))
-        return false;
     const ds4_ergo_args rp = {
         .op = DS4_ERGO_ROUTE,
         .dim = d,
@@ -1659,41 +1788,10 @@ static bool ergo_moe_layer_resident_fast(struct ds4_ergo_graph *g, ds4_ergo_work
         return false;
     if (!tp) {
         return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->routes,
-                                  NULL, NULL, NULL, ws->shared, NULL, 0u, k);
+                                  NULL, NULL, NULL, shared_out, NULL, 0u, k);
     }
-    if (split_ffn) {
-        ds4_gpu_tensor *part_lo = ds4_gpu_tensor_view(part, 0, half);
-        const bool summed = part_lo && ergo_rows_map_call(DS4_ERGO_SUM, b, d, part_lo, NULL, ws->routes,
-                                                          NULL, NULL, NULL, NULL, NULL, 3u, k);
-        ds4_gpu_tensor_free(part_lo);
-        if (!summed || !ergo_tp_f32_gate_dual(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, ws->branch))
-            return false;
-        if (!ergo_rows_map_call(DS4_ERGO_NORM, b, d, ws->shared, NULL, ws->branch,
-                                mdl, lw->ffn_shexp_norm, NULL, NULL, NULL, 0u, 1u))
-            return false;
-        return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
-                                  NULL, NULL, NULL, ws->shared, NULL, 2u, k);
-    }
-    if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, part, NULL, ws->routes,
-                            NULL, NULL, NULL, NULL, NULL, 3u, k))
-        return false;
-    if (!ergo_tp_f32_gate(g, il, DS4_TP_GATE_FFN, b, ws->expert_y)) return false;
-    return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
-                              NULL, NULL, NULL, ws->shared, NULL, 2u, k);
-}
-
-static bool ergo_moe_shared_step(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
-                                 uint32_t il, uint32_t b, ds4_gpu_tensor *shared_out,
-                                 ds4_gpu_tensor *part, bool split_ffn, bool big, bool bf16) {
-    if (!split_ffn)
-        return ergo_shared_ffn_into(ws, &e->model, &e->weights.layer[il], b, g_ds4_shape.n_ff_shared, true, shared_out);
-    if (big && bf16)
-        return ergo_shared_ffn_partial(g, ws, e, il, b, true, ws->branch);
-    const uint64_t half = (uint64_t)b * DS4_N_EMBD * sizeof(float);
-    ds4_gpu_tensor *part_hi = ds4_gpu_tensor_view(part, half, half);
-    const bool ok = part_hi && ergo_shared_ffn_partial(g, ws, e, il, b, true, part_hi);
-    ds4_gpu_tensor_free(part_hi);
-    return ok;
+    return ergo_moe_tp_reduce_kick(g, ws, e, il, b, shared_out, part, tp_slot, big, bf16,
+                                   3u, NULL, seq_out, dual_out);
 }
 
 static bool ergo_moe_layer_resident_grouped_kick(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws,
@@ -1708,7 +1806,6 @@ static bool ergo_moe_layer_resident_grouped_kick(struct ds4_ergo_graph *g, ds4_e
     const bool big = tp && b > 1u && !ergo_tp_batch_rows(g, b);
     const uint32_t exp_first = tp ? g->tp_first : 0u;
     const uint32_t exp_count = tp ? g->tp_count : n;
-    const uint64_t half = (uint64_t)b * d * sizeof(float);
     *seq_out = 0u;
     *dual_out = false;
     ds4_gpu_tensor *part = tp ? (big ? tp_slot.out : ergo_tp_partial(g, il, DS4_TP_GATE_FFN, b)) : NULL;
@@ -1716,16 +1813,7 @@ static bool ergo_moe_layer_resident_grouped_kick(struct ds4_ergo_graph *g, ds4_e
         ds4_gpu_core_mm_same_input(0);
         return false;
     }
-    bool shared_ok = false;
-    if (!split_ffn) {
-        shared_ok = ergo_shared_ffn_into(ws, mdl, lw, b, g_ds4_shape.n_ff_shared, true, shared_out);
-    } else if (big && bf16) {
-        shared_ok = ergo_shared_ffn_partial(g, ws, e, il, b, true, ws->branch);
-    } else {
-        ds4_gpu_tensor *part_hi = ds4_gpu_tensor_view(part, half, half);
-        shared_ok = part_hi && ergo_shared_ffn_partial(g, ws, e, il, b, true, part_hi);
-        ds4_gpu_tensor_free(part_hi);
-    }
+    const bool shared_ok = ergo_moe_shared_step(g, ws, e, il, b, shared_out, part, split_ffn, big, bf16);
     ds4_gpu_core_mm_same_input(0);
     if (!shared_ok) return false;
     if (!ds4_gpu_core_moe_router_sigmoid_topk_tensor(ws->map, ws->prob, ws->scores,
@@ -1758,54 +1846,8 @@ static bool ergo_moe_layer_resident_grouped_kick(struct ds4_ergo_graph *g, ds4_e
         return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->routes,
                                   NULL, NULL, NULL, shared_out, NULL, 0u, k);
     }
-    if (split_ffn) {
-        if (big) {
-            if (bf16) {
-                if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->expert_y, NULL, ws->routes,
-                                        NULL, NULL, NULL, NULL, ws->owned_mask, 4u, k))
-                    return false;
-                *dual_out = true;
-                return ergo_tp_big_kick_dual(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, ws->branch,
-                                             tp_slot, true, seq_out);
-            }
-            ds4_gpu_tensor *part_lo = ds4_gpu_tensor_view(part, 0, half);
-            const bool summed = part_lo && ergo_rows_map_call(DS4_ERGO_SUM, b, d, part_lo, NULL, ws->routes,
-                                                              NULL, NULL, NULL, NULL, ws->owned_mask, 4u, k);
-            ds4_gpu_tensor_free(part_lo);
-            if (!summed) return false;
-            *dual_out = true;
-            return ergo_tp_big_kick_dual(g, il, DS4_TP_GATE_FFN, b, NULL, part, tp_slot, false, seq_out);
-        }
-        ds4_gpu_tensor *part_lo = ds4_gpu_tensor_view(part, 0, half);
-        const bool summed = part_lo && ergo_rows_map_call(DS4_ERGO_SUM, b, d, part_lo, NULL, ws->routes,
-                                                          NULL, NULL, NULL, NULL, ws->owned_mask, 4u, k);
-        ds4_gpu_tensor_free(part_lo);
-        if (!summed || !ergo_tp_f32_gate_dual(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, ws->branch))
-            return false;
-        if (!ergo_rows_map_call(DS4_ERGO_NORM, b, d, shared_out, NULL, ws->branch,
-                                mdl, lw->ffn_shexp_norm, NULL, NULL, NULL, 0u, 1u))
-            return false;
-        return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
-                                  NULL, NULL, NULL, shared_out, NULL, 2u, k);
-    }
-    if (big) {
-        if (bf16) {
-            if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->expert_y, NULL, ws->routes,
-                                    NULL, NULL, NULL, NULL, ws->owned_mask, 4u, k))
-                return false;
-            return ergo_tp_big_kick(g, il, DS4_TP_GATE_FFN, b, ws->expert_y, tp_slot, true, seq_out);
-        }
-        if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, part, NULL, ws->routes,
-                                NULL, NULL, NULL, NULL, ws->owned_mask, 4u, k))
-            return false;
-        return ergo_tp_big_kick(g, il, DS4_TP_GATE_FFN, b, part, tp_slot, false, seq_out);
-    }
-    if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, part, NULL, ws->routes,
-                            NULL, NULL, NULL, NULL, ws->owned_mask, 4u, k))
-        return false;
-    if (!ergo_tp_f32_gate(g, il, DS4_TP_GATE_FFN, b, ws->expert_y)) return false;
-    return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
-                              NULL, NULL, NULL, shared_out, NULL, 2u, k);
+    return ergo_moe_tp_reduce_kick(g, ws, e, il, b, shared_out, part, tp_slot, big, bf16,
+                                   4u, ws->owned_mask, seq_out, dual_out);
 }
 
 static bool ergo_moe_layer(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
@@ -2001,7 +2043,7 @@ static bool ergo_grouped_resident_layer_ok(const struct ds4_ergo_graph *g, const
                                            const ds4_layer_weights *lw, uint32_t b, uint32_t exp_count) {
     const uint32_t up_align = lw->ffn_up_exps->type == DS4_TENSOR_MXFP4 ? 32u : 256u;
     const uint32_t dn_align = lw->ffn_down_exps->type == DS4_TENSOR_MXFP4 ? 32u : 256u;
-    return !ws->streaming && b > 8u && DS4_N_EXPERT <= 256u &&
+    return !ws->streaming && b >= 8u && DS4_N_EXPERT <= 256u &&
         ds4_gpu_core_moe_mm_relu2_bf16_available() &&
         (DS4_N_EMBD % 64u) == 0u && (DS4_N_EMBD % up_align) == 0u &&
         (DS4_N_FF_EXP % 64u) == 0u && (DS4_N_FF_EXP % dn_align) == 0u &&
@@ -2013,6 +2055,17 @@ static bool ergo_grouped_resident_layer_ok(const struct ds4_ergo_graph *g, const
          lw->ffn_down_exps->type == DS4_TENSOR_MXFP4) &&
         (g->tp_world < 2u || exp_count > 0u) &&
         ds4_env_flag("DS4_ERGO_MOE_GROUPED_NAX", true);
+}
+
+static bool ergo_qkv_fused_wanted(const ds4_engine *e, uint32_t d, uint32_t q_rows,
+                                  uint32_t kv_rows, uint32_t b) {
+    if (b < 2u || b > DS4_SESSION_BATCH_ROWS || !ds4_env_flag("DS4_ERGO_QKV_FUSED", true))
+        return false;
+    if (b <= 8u) return true;
+    const bool nax_ok = (!e || !e->quality) && (d % 64u) == 0u &&
+        (q_rows % 64u) == 0u && (kv_rows % 64u) == 0u &&
+        ds4_env_flag("DS4_ERGO_BF16_STAGED", true);
+    return !nax_ok;
 }
 
 static bool ergo_attn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
@@ -2031,7 +2084,7 @@ static bool ergo_attn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace
     const uint32_t kvs = cut && !g->cache_whole ? HKr : HK;
     const uint32_t kv_off_heads = cut && g->cache_whole ? kv0 : 0u;
     const uint32_t total_heads = Hr + 2u * HKr;
-    const uint64_t qkv_row_bytes = (uint64_t)d * 2u;
+    const uint64_t qkv_row_bytes = ergo_dense_row_bytes(lw->attn_qkv);
     const uint32_t cap = ergo_layer_kv_cap(il, g->ctx, g->prefill_cap);
     const uint32_t win = ergo_layer_is_sliding(il) ? DS4_N_SWA : 0u;
     *attn_seq_out = 0u;
@@ -2048,34 +2101,40 @@ static bool ergo_attn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace
         return false;
     if (!cut) {
         if (!ds4_gpu_ergo_project_map(ws->qkv, mdl->map, mdl->size, lw->attn_qkv->abs_offset,
-                                      lw->attn_qkv->bytes, ws->norm, DS4_TENSOR_BF16,
+                                      lw->attn_qkv->bytes, ws->norm, lw->attn_qkv->type,
                                       d, total_heads * hd, b))
             return false;
     } else {
-        const uint64_t q_out_bytes = (uint64_t)b * Hr * hd * sizeof(float);
-        const uint64_t k_out_bytes = (uint64_t)b * HKr * hd * sizeof(float);
         const uint64_t q_off = lw->attn_qkv->abs_offset + (uint64_t)h0 * hd * qkv_row_bytes;
         const uint64_t k_off = lw->attn_qkv->abs_offset + (uint64_t)(H + kv0) * hd * qkv_row_bytes;
         const uint64_t v_off = lw->attn_qkv->abs_offset + (uint64_t)(H + HK + kv0) * hd * qkv_row_bytes;
-        ds4_gpu_tensor *qv = ds4_gpu_tensor_view(ws->qkv, 0u, q_out_bytes);
-        ds4_gpu_tensor *kv = ds4_gpu_tensor_view(ws->qkv, q_out_bytes, k_out_bytes);
-        ds4_gpu_tensor *vv = ds4_gpu_tensor_view(ws->qkv, q_out_bytes + k_out_bytes, k_out_bytes);
-        if (b >= 9u) ds4_gpu_core_mm_same_input(1);
-        const bool qkv_ok = qv && kv && vv &&
-            ds4_gpu_ergo_project_map(qv, mdl->map, mdl->size, q_off,
-                                     (uint64_t)Hr * hd * qkv_row_bytes, ws->norm, DS4_TENSOR_BF16,
-                                     d, Hr * hd, b) &&
-            ds4_gpu_ergo_project_map(kv, mdl->map, mdl->size, k_off,
-                                     (uint64_t)HKr * hd * qkv_row_bytes, ws->norm, DS4_TENSOR_BF16,
-                                     d, HKr * hd, b) &&
-            ds4_gpu_ergo_project_map(vv, mdl->map, mdl->size, v_off,
-                                     (uint64_t)HKr * hd * qkv_row_bytes, ws->norm, DS4_TENSOR_BF16,
-                                     d, HKr * hd, b);
-        if (b >= 9u) ds4_gpu_core_mm_same_input(0);
-        ds4_gpu_tensor_free(qv);
-        ds4_gpu_tensor_free(kv);
-        ds4_gpu_tensor_free(vv);
-        if (!qkv_ok) return false;
+        const bool fused_qkv = lw->attn_qkv->type == DS4_TENSOR_BF16 &&
+            ergo_qkv_fused_wanted(e, d, Hr * hd, HKr * hd, b) &&
+            ds4_gpu_ergo_project_qkv_map(ws->qkv, mdl->map, mdl->size, q_off, k_off, v_off,
+                                         ws->norm, d, Hr * hd, HKr * hd, b) != 0;
+        if (!fused_qkv) {
+            const uint64_t q_out_bytes = (uint64_t)b * Hr * hd * sizeof(float);
+            const uint64_t k_out_bytes = (uint64_t)b * HKr * hd * sizeof(float);
+            ds4_gpu_tensor *qv = ds4_gpu_tensor_view(ws->qkv, 0u, q_out_bytes);
+            ds4_gpu_tensor *kv = ds4_gpu_tensor_view(ws->qkv, q_out_bytes, k_out_bytes);
+            ds4_gpu_tensor *vv = ds4_gpu_tensor_view(ws->qkv, q_out_bytes + k_out_bytes, k_out_bytes);
+            if (b >= 9u) ds4_gpu_core_mm_same_input(1);
+            const bool qkv_ok = qv && kv && vv &&
+                ds4_gpu_ergo_project_map(qv, mdl->map, mdl->size, q_off,
+                                         (uint64_t)Hr * hd * qkv_row_bytes, ws->norm, lw->attn_qkv->type,
+                                         d, Hr * hd, b) &&
+                ds4_gpu_ergo_project_map(kv, mdl->map, mdl->size, k_off,
+                                         (uint64_t)HKr * hd * qkv_row_bytes, ws->norm, lw->attn_qkv->type,
+                                         d, HKr * hd, b) &&
+                ds4_gpu_ergo_project_map(vv, mdl->map, mdl->size, v_off,
+                                         (uint64_t)HKr * hd * qkv_row_bytes, ws->norm, lw->attn_qkv->type,
+                                         d, HKr * hd, b);
+            if (b >= 9u) ds4_gpu_core_mm_same_input(0);
+            ds4_gpu_tensor_free(qv);
+            ds4_gpu_tensor_free(kv);
+            ds4_gpu_tensor_free(vv);
+            if (!qkv_ok) return false;
+        }
     }
     if (!ds4_gpu_ergo_rows_map(&p, ws->q, g->kv[il], ws->qkv, mdl->map, mdl->size,
                                lw->attn_q_norm->abs_offset, lw->attn_q_norm->bytes,
@@ -2089,7 +2148,7 @@ static bool ergo_attn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace
         return false;
     if (!cut) {
         return ds4_gpu_ergo_project_map(ws->branch, mdl->map, mdl->size, lw->attn_output->abs_offset,
-                                        lw->attn_output->bytes, ws->attn, DS4_TENSOR_BF16,
+                                        lw->attn_output->bytes, ws->attn, lw->attn_output->type,
                                         H * hd, d, b) != 0;
     }
     const bool big = b > 1u && !ergo_tp_batch_rows(g, b);
@@ -2097,9 +2156,9 @@ static bool ergo_attn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace
     const ds4_ergo_tp_pack *pack = (const ds4_ergo_tp_pack *)e->tp.pack;
     const bool proj_ok = part && (pack && pack->attn_split && pack->attn_output[il]
         ? ds4_gpu_ergo_project_tensor(part, pack->attn_output[il], ws->attn,
-                                      DS4_TENSOR_BF16, Hr * hd, d, b) != 0
+                                      lw->attn_output->type, Hr * hd, d, b) != 0
         : ds4_gpu_ergo_project_slice_map(part, mdl->map, mdl->size, lw->attn_output->abs_offset,
-                                         lw->attn_output->bytes, ws->attn, DS4_TENSOR_BF16,
+                                         lw->attn_output->bytes, ws->attn, lw->attn_output->type,
                                          H * hd, h0 * hd, Hr * hd, d, d, 0u, b) != 0);
     if (!proj_ok) return false;
     if (big) return ergo_tp_big_kick(g, il, DS4_TP_GATE_ATTN, b, part, tp_slot, bf16, attn_seq_out);
@@ -2118,10 +2177,11 @@ static bool ergo_attn_stage_finish(struct ds4_ergo_graph *g, ds4_ergo_workspace 
                            mdl, lw->post_attention_norm, lw->attn_residual, NULL, NULL, 0u, 0u);
 }
 
-static bool ergo_ffn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
-                                   uint32_t il, uint32_t b, bool staged, ds4_gpu_tensor *state_in,
-                                   ds4_gpu_tensor *shared_out, ergo_tp_slot tp_slot, bool bf16,
-                                   uint64_t *ffn_seq_out, bool *ffn_dual_out) {
+static bool ergo_ffn_stage_compute_ex(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
+                                      uint32_t il, uint32_t b, bool staged, ds4_gpu_tensor *state_in,
+                                      ds4_gpu_tensor *shared_out, ergo_tp_slot tp_slot, bool bf16,
+                                      bool allow_fast16, bool allow_grouped, bool batch_stats,
+                                      uint64_t *ffn_seq_out, bool *ffn_dual_out) {
     const ds4_model *mdl = &e->model;
     const ds4_layer_weights *lw = &e->weights.layer[il];
     const uint32_t d = DS4_N_EMBD;
@@ -2157,11 +2217,19 @@ static bool ergo_ffn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace 
     if (DS4_N_FF_EXP > maxmid) maxmid = DS4_N_FF_EXP;
     const uint32_t up_align = lw->ffn_up_exps->type == DS4_TENSOR_MXFP4 ? 32u : 256u;
     const uint32_t dn_align = lw->ffn_down_exps->type == DS4_TENSOR_MXFP4 ? 32u : 256u;
-    const bool fast_resident = !ws->streaming && b <= 8u && DS4_N_EXPERT <= 256u &&
+    const uint32_t fast_cap = allow_fast16 ? DS4_TP_BATCH_MAX_ROWS : 8u;
+    const bool fast_cap_ok = !ws->streaming && b <= fast_cap && DS4_N_EXPERT <= 256u &&
         (uint64_t)b * DS4_N_EXPERT_USED * DS4_N_FF_EXP <= (uint64_t)ws->prefill_cap * maxmid &&
         (DS4_N_EMBD % up_align) == 0u && (DS4_N_FF_EXP % dn_align) == 0u &&
         (g->tp_world < 2u || exp_count > 0u);
-    const bool grouped_resident = ergo_grouped_resident_layer_ok(g, ws, lw, b, exp_count);
+    const char *grouped_env = getenv("DS4_ERGO_MOE_GROUPED_NAX");
+    const bool prefer_tiled = !grouped_env && fast_cap_ok && b < 8u &&
+        (uint64_t)b * DS4_N_EXPERT_USED <= 256u &&
+        (uint64_t)b * DS4_N_EXPERT_USED < (uint64_t)DS4_N_EXPERT * 3u &&
+        ds4_env_flag("DS4_ERGO_MOE_TILED", true);
+    const bool grouped_resident = allow_grouped && !prefer_tiled &&
+        ergo_grouped_resident_layer_ok(g, ws, lw, b, exp_count);
+    const bool fast_resident = !grouped_resident && fast_cap_ok;
     if (grouped_resident) ds4_gpu_core_mm_same_input(1);
     if (!ds4_gpu_ergo_project_map(ws->scores, mdl->map, mdl->size, lw->ffn_gate_inp->abs_offset,
                                   lw->ffn_gate_inp->bytes, ws->norm, DS4_TENSOR_BF16,
@@ -2169,12 +2237,51 @@ static bool ergo_ffn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace 
         if (grouped_resident) ds4_gpu_core_mm_same_input(0);
         return false;
     }
-    if (fast_resident) return ergo_moe_layer_resident_fast(g, ws, e, il, b);
-    if (grouped_resident)
+    if (grouped_resident) {
+        if (batch_stats) g_ergo_batch_grouped_layers++;
         return ergo_moe_layer_resident_grouped_kick(g, ws, e, il, b, shared_out, tp_slot,
                                                     bf16, ffn_seq_out, ffn_dual_out);
+    }
+    if (fast_resident) {
+        if (batch_stats) g_ergo_batch_fast_layers++;
+        return ergo_moe_layer_resident_fast(g, ws, e, il, b, shared_out, tp_slot,
+                                            bf16, ffn_seq_out, ffn_dual_out);
+    }
+    if (batch_stats) g_ergo_batch_fence_layers++;
     return ergo_fence(e) && ergo_moe_layer(g, ws, e, il, b, staged, shared_out, tp_slot,
                                            bf16, ffn_seq_out, ffn_dual_out);
+}
+
+static bool ergo_ffn_stage_compute(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
+                                   uint32_t il, uint32_t b, bool staged, ds4_gpu_tensor *state_in,
+                                   ds4_gpu_tensor *shared_out, ergo_tp_slot tp_slot, bool bf16,
+                                   uint64_t *ffn_seq_out, bool *ffn_dual_out) {
+    return ergo_ffn_stage_compute_ex(g, ws, e, il, b, staged, state_in, shared_out, tp_slot, bf16,
+                                     false, true, false, ffn_seq_out, ffn_dual_out);
+}
+
+static bool ergo_ffn_tp_finish(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
+                               uint32_t il, uint32_t b, ds4_gpu_tensor *shared_in,
+                               ergo_tp_slot tp_slot, bool bf16, uint64_t ffn_seq, bool ffn_dual) {
+    const ds4_model *mdl = &e->model;
+    const ds4_layer_weights *lw = &e->weights.layer[il];
+    const uint32_t d = DS4_N_EMBD;
+    if (!ffn_seq) return true;
+    if (ffn_dual) {
+        if (!ergo_tp_big_finish_dual(g, ffn_seq, b, ws->expert_y, ws->branch, tp_slot, bf16))
+            return false;
+        if (!ergo_rows_map_call(DS4_ERGO_NORM, b, d, shared_in, NULL, ws->branch,
+                                mdl, lw->ffn_shexp_norm, NULL, NULL, NULL, 0u, 1u))
+            return false;
+        return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
+                                  NULL, NULL, NULL, shared_in, NULL, 2u, DS4_N_EXPERT_USED);
+    }
+    if (il < DS4_N_LEADING_DENSE) {
+        return ergo_tp_big_finish(g, ffn_seq, b, ws->branch, tp_slot, bf16);
+    }
+    if (!ergo_tp_big_finish(g, ffn_seq, b, ws->expert_y, tp_slot, bf16)) return false;
+    return ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
+                              NULL, NULL, NULL, shared_in, NULL, 2u, DS4_N_EXPERT_USED);
 }
 
 static bool ergo_ffn_stage_finish(struct ds4_ergo_graph *g, ds4_ergo_workspace *ws, const ds4_engine *e,
@@ -2184,25 +2291,8 @@ static bool ergo_ffn_stage_finish(struct ds4_ergo_graph *g, ds4_ergo_workspace *
     const ds4_model *mdl = &e->model;
     const ds4_layer_weights *lw = &e->weights.layer[il];
     const uint32_t d = DS4_N_EMBD;
-    if (ffn_seq) {
-        if (ffn_dual) {
-            if (!ergo_tp_big_finish_dual(g, ffn_seq, b, ws->expert_y, ws->branch, tp_slot, bf16))
-                return false;
-            if (!ergo_rows_map_call(DS4_ERGO_NORM, b, d, shared_in, NULL, ws->branch,
-                                    mdl, lw->ffn_shexp_norm, NULL, NULL, NULL, 0u, 1u))
-                return false;
-            if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
-                                    NULL, NULL, NULL, shared_in, NULL, 2u, DS4_N_EXPERT_USED))
-                return false;
-        } else if (il < DS4_N_LEADING_DENSE) {
-            if (!ergo_tp_big_finish(g, ffn_seq, b, ws->branch, tp_slot, bf16)) return false;
-        } else {
-            if (!ergo_tp_big_finish(g, ffn_seq, b, ws->expert_y, tp_slot, bf16)) return false;
-            if (!ergo_rows_map_call(DS4_ERGO_SUM, b, d, ws->branch, NULL, ws->expert_y,
-                                    NULL, NULL, NULL, shared_in, NULL, 2u, DS4_N_EXPERT_USED))
-                return false;
-        }
-    }
+    if (!ergo_ffn_tp_finish(g, ws, e, il, b, shared_in, tp_slot, bf16, ffn_seq, ffn_dual))
+        return false;
     if (!ergo_steer(g, ws->branch, il, b, false) ||
         !ergo_rows_map_call(DS4_ERGO_MIX, b, d, state_inout, state_inout, ws->branch,
                             mdl, lw->post_ffw_norm, lw->ffn_residual, NULL, NULL, 0u, 0u))
@@ -2279,7 +2369,7 @@ static bool ergo_forward(ds4_session *session, struct ds4_ergo_graph *g, const i
     if (staged && first_moe <= layer_end)
         ergo_stage_layer(ws, &e->weights.layer[first_moe], first_moe, exp_first, exp_count);
 
-    if (g->tp_world >= 2u && b > 8u && !g->tp_prefill_logged) {
+    if (g->tp_world >= 2u && b > 1u && !ergo_tp_batch_rows(g, b) && !g->tp_prefill_logged) {
         g->tp_prefill_logged = true;
         if (use_halves) {
             fprintf(stderr, "ds4-tp: rank %u Ergo prefill big gates (%u rows): %s, halves(%u+%u)\n",
@@ -3860,19 +3950,22 @@ static uint64_t ergo_tp_packed_bytes(const ds4_engine *e, int rank, uint32_t wor
     if (!e || e->ssd_streaming || world < 2u || world > 8u || rank < 0 || rank >= (int)world) return 0u;
     uint64_t total = 0u;
     const uint32_t d = DS4_N_EMBD, hd = DS4_N_HEAD_DIM, group = DS4_N_HEAD / DS4_N_HEAD_KV;
-    if (g_ergo_tp_attn_split) {
-        uint32_t kv0 = 0u, nkv = 0u;
+    uint32_t kv0 = 0u, nkv = 0u, dc0 = 0u, dnc = 0u, sc0 = 0u, snc = 0u;
+    if (g_ergo_tp_attn_split)
         ds4_tp_dense_split_by_shares((uint32_t)rank, world, DS4_N_HEAD_KV, 1u, &kv0, &nkv);
-        total += (uint64_t)DS4_N_LAYER * d * ((uint64_t)nkv * group * hd) * 2u;
-    }
     if (g_ergo_tp_ffn_split) {
-        uint32_t dc0 = 0u, dnc = 0u, sc0 = 0u, snc = 0u;
         ds4_tp_dense_split_by_shares((uint32_t)rank, world, DS4_N_FF_DENSE,
                                      ergo_tp_ffn_align(DS4_N_FF_DENSE, world), &dc0, &dnc);
         ds4_tp_dense_split_by_shares((uint32_t)rank, world, g_ds4_shape.n_ff_shared,
                                      ergo_tp_ffn_align(g_ds4_shape.n_ff_shared, world), &sc0, &snc);
-        total += (uint64_t)DS4_N_LEADING_DENSE * d * dnc * 2u;
-        total += (uint64_t)(DS4_N_LAYER - DS4_N_LEADING_DENSE) * d * snc * 2u;
+    }
+    for (uint32_t il = 0u; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &e->weights.layer[il];
+        const ds4_tensor *down = il < DS4_N_LEADING_DENSE ? l->ffn_down : l->ffn_down_shexp;
+        if (g_ergo_tp_attn_split && l->attn_output)
+            total += (uint64_t)d * ergo_dense_slice_bytes(l->attn_output, (uint64_t)nkv * group * hd);
+        if (g_ergo_tp_ffn_split && down)
+            total += (uint64_t)d * ergo_dense_slice_bytes(down, il < DS4_N_LEADING_DENSE ? dnc : snc);
     }
     return total;
 }
@@ -3880,9 +3973,9 @@ static uint64_t ergo_tp_packed_bytes(const ds4_engine *e, int rank, uint32_t wor
 static ds4_gpu_tensor *ergo_tp_pack_matrix(int fd, const ds4_tensor *t, uint32_t full_in, uint32_t rows,
                                            uint32_t k0, uint32_t kw, void *staging, size_t staging_cap) {
     if (!t || kw == 0u || rows == 0u || k0 > full_in || kw > full_in - k0) return NULL;
-    const uint64_t full_row = (uint64_t)full_in * 2u;
-    const uint64_t part_row = (uint64_t)kw * 2u;
-    const uint64_t k_off = (uint64_t)k0 * 2u;
+    const uint64_t full_row = ergo_dense_slice_bytes(t, full_in);
+    const uint64_t part_row = ergo_dense_slice_bytes(t, kw);
+    const uint64_t k_off = ergo_dense_slice_bytes(t, k0);
     const uint64_t dst_bytes = (uint64_t)rows * part_row;
     ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc(dst_bytes);
     uint8_t *out = dst ? (uint8_t *)ds4_gpu_tensor_contents(dst) : NULL;
@@ -3985,7 +4078,7 @@ static bool ergo_tp_pack_build(ds4_engine *e, int rank, uint32_t world) {
         ergo_tp_pack_free(e);
         return false;
     }
-    fprintf(stderr, "ds4: Ergo TP rank %d packed %.2f GiB of column-sliced BF16 weights in %.2fs\n",
+    fprintf(stderr, "ds4: Ergo TP rank %d packed %.2f GiB of column-sliced dense weights in %.2fs\n",
             rank, ds4_bytes_to_gib(pack->total_bytes), now_sec() - t0);
     return true;
 }
@@ -4022,20 +4115,21 @@ static bool ergo_tp_shard_spans(const ds4_weights *w, const ds4_model *m, int ra
         ergo_span_tensor(spans, l->post_ffw_norm);
         ergo_span_tensor(spans, l->ffn_residual);
         if (g_ergo_tp_attn_split && l->attn_qkv) {
-            ergo_span_add(spans, l->attn_qkv->abs_offset + (uint64_t)h0 * hd * row_bf16,
-                          (uint64_t)hr * hd * row_bf16, false);
-            ergo_span_add(spans, l->attn_qkv->abs_offset + (uint64_t)(H + kv0) * hd * row_bf16,
-                          (uint64_t)nkv * hd * row_bf16, false);
-            ergo_span_add(spans, l->attn_qkv->abs_offset + (uint64_t)(H + HK + kv0) * hd * row_bf16,
-                          (uint64_t)nkv * hd * row_bf16, false);
+            const uint64_t qkv_row = ergo_dense_row_bytes(l->attn_qkv);
+            ergo_span_add(spans, l->attn_qkv->abs_offset + (uint64_t)h0 * hd * qkv_row,
+                          (uint64_t)hr * hd * qkv_row, false);
+            ergo_span_add(spans, l->attn_qkv->abs_offset + (uint64_t)(H + kv0) * hd * qkv_row,
+                          (uint64_t)nkv * hd * qkv_row, false);
+            ergo_span_add(spans, l->attn_qkv->abs_offset + (uint64_t)(H + HK + kv0) * hd * qkv_row,
+                          (uint64_t)nkv * hd * qkv_row, false);
         } else {
             ergo_span_tensor(spans, l->attn_qkv);
             ergo_span_tensor(spans, l->attn_output);
         }
         if (il < DS4_N_LEADING_DENSE) {
             if (g_ergo_tp_ffn_split && l->ffn_up) {
-                ergo_span_add(spans, l->ffn_up->abs_offset + (uint64_t)dense_c0 * row_bf16,
-                              (uint64_t)dense_nc * row_bf16, false);
+                ergo_span_add(spans, l->ffn_up->abs_offset + (uint64_t)dense_c0 * ergo_dense_row_bytes(l->ffn_up),
+                              (uint64_t)dense_nc * ergo_dense_row_bytes(l->ffn_up), false);
             } else {
                 ergo_span_tensor(spans, l->ffn_up);
                 ergo_span_tensor(spans, l->ffn_down);
@@ -4047,8 +4141,9 @@ static bool ergo_tp_shard_spans(const ds4_weights *w, const ds4_model *m, int ra
         ergo_span_tensor(spans, l->ffn_exp_norm);
         ergo_span_tensor(spans, l->ffn_shexp_norm);
         if (g_ergo_tp_ffn_split && l->ffn_up_shexp) {
-            ergo_span_add(spans, l->ffn_up_shexp->abs_offset + (uint64_t)shared_c0 * row_bf16,
-                          (uint64_t)shared_nc * row_bf16, false);
+            ergo_span_add(spans, l->ffn_up_shexp->abs_offset +
+                              (uint64_t)shared_c0 * ergo_dense_row_bytes(l->ffn_up_shexp),
+                          (uint64_t)shared_nc * ergo_dense_row_bytes(l->ffn_up_shexp), false);
         } else {
             ergo_span_tensor(spans, l->ffn_up_shexp);
             ergo_span_tensor(spans, l->ffn_down_shexp);
@@ -4235,43 +4330,168 @@ static int ergo_family_worker_verify(ds4_session *s, const int *tokens, int n, c
                                      ergo_worker_run, ergo_worker_keep, err, errlen);
 }
 
-static ds4_ergo_workspace *ergo_batch_owner(ds4_decode_item *items, int count, const char **why) {
-    const uint32_t rows = (uint32_t)count < DS4_SESSION_BATCH_ROWS ? (uint32_t)count : DS4_SESSION_BATCH_ROWS;
-    ds4_ergo_workspace *ws = NULL;
-    for (int i = 0; i < count && !ws; i++)
-        if (items[i].session->ergo_graph->ws->prefill_cap >= rows)
-            ws = items[i].session->ergo_graph->ws;
-    const uint64_t bytes = (uint64_t)rows * DS4_N_VOCAB * sizeof(float);
-    if (ws && (!ws->batch_logits || ds4_gpu_tensor_bytes(ws->batch_logits) < bytes)) {
-        ds4_gpu_tensor_free(ws->batch_logits);
-        ws->batch_logits = ds4_gpu_tensor_alloc(bytes);
+static void ergo_batch_head_mode(const ds4_engine *e, const struct ds4_ergo_graph *og,
+                                 bool *vocab_slice_out, bool *skip_head_out) {
+    const bool tp = e->tp.active && og && og->tp_world >= 2u;
+    const bool vocab_slice = tp && g_ergo_tp_vocab_split && og->tp_vocab_nv > 0u;
+    const bool skip_head = tp && og->tp_rank != 0u && !vocab_slice &&
+        (g_ergo_tp_vocab_split ? !ds4_env_flag("DS4_TP_WORKER_HEAD", false) : !ds4_engine_tp_head_read(e));
+    if (vocab_slice_out) *vocab_slice_out = vocab_slice;
+    if (skip_head_out) *skip_head_out = skip_head;
+}
+
+static bool ergo_batch_analyze_spans(const ds4_decode_item *items, int count,
+                                     uint32_t *span_row0, uint32_t *span_len,
+                                     uint32_t *n_spans_out, bool *has_repeats_out) {
+    if (!items || count <= 0) return false;
+    uint32_t n_spans = 0u;
+    bool has_repeats = false;
+    for (int i = 0; i < count; ) {
+        ds4_session *s = items[i].session;
+        for (int k = 0; k < i; k++) {
+            if (items[k].session == s) return false;
+        }
+        int j = i + 1;
+        while (j < count && items[j].session == s) j++;
+        const uint32_t len = (uint32_t)(j - i);
+        if (len > 1u) has_repeats = true;
+        if (n_spans >= DS4_TP_BATCH_MAX_ROWS) return false;
+        if (span_row0) span_row0[n_spans] = (uint32_t)i;
+        if (span_len) span_len[n_spans] = len;
+        n_spans++;
+        i = j;
     }
-    if (!ws || !ws->batch_logits) {
-        *why = "ergo: sessions take turns (batch logits buffer unavailable)";
+    if (n_spans_out) *n_spans_out = n_spans;
+    if (has_repeats_out) *has_repeats_out = has_repeats;
+    return n_spans > 0u;
+}
+
+static struct ds4_ergo_graph *ergo_batch_owner_ex(ds4_decode_item *items, int count, const ds4_engine *e,
+                                                  uint32_t need_rows, uint32_t logit_rows,
+                                                  bool force_skip_head, bool want_argmax, const char **why) {
+    const uint32_t rows = need_rows < DS4_TP_BATCH_MAX_ROWS ? need_rows : DS4_TP_BATCH_MAX_ROWS;
+    struct ds4_ergo_graph *og = NULL;
+    for (int i = 0; i < count && !og; i++) {
+        struct ds4_ergo_graph *g = items[i].session->ergo_graph;
+        if (!g || !g->ws || g->ws->prefill_cap < rows) continue;
+        if (e->tp.active &&
+            (g->prefill_cap < rows || !g->tp_out || !g->tp_in || !g->tp_bounce_out || !g->tp_bounce_in))
+            continue;
+        og = g;
+    }
+    if (!og) {
+        *why = "ergo: sessions take turns (batch workspace unavailable)";
         return NULL;
     }
-    return ws;
+    bool vocab_slice = false, skip_head = false;
+    ergo_batch_head_mode(e, og, &vocab_slice, &skip_head);
+    if (force_skip_head) {
+        vocab_slice = false;
+        skip_head = true;
+    } else if (want_argmax) {
+        vocab_slice = false;
+        skip_head = false;
+    }
+    if (vocab_slice) {
+        for (int i = 0; i < count; i++) {
+            const struct ds4_ergo_graph *g = items[i].session->ergo_graph;
+            if (!g || !g->tp_vocab_logits || g->tp_vocab_v0 != og->tp_vocab_v0 ||
+                g->tp_vocab_nv != og->tp_vocab_nv ||
+                g->tp_vocab_v0 > DS4_N_VOCAB || g->tp_vocab_nv > DS4_N_VOCAB - g->tp_vocab_v0) {
+                *why = "ergo: sessions take turns (vocabulary slice buffer unavailable)";
+                return NULL;
+            }
+        }
+    }
+    ds4_ergo_workspace *ws = og->ws;
+    if (!skip_head) {
+        uint32_t lrows = logit_rows < DS4_TP_BATCH_MAX_ROWS ? logit_rows : DS4_TP_BATCH_MAX_ROWS;
+        if (ws->prefill_cap < lrows) lrows = ws->prefill_cap;
+        const uint32_t vocab_rows = vocab_slice ? og->tp_vocab_nv : DS4_N_VOCAB;
+        const uint64_t bytes = (uint64_t)lrows * vocab_rows * sizeof(float);
+        if (!ws->batch_logits || ds4_gpu_tensor_bytes(ws->batch_logits) < bytes) {
+            ds4_gpu_tensor_free(ws->batch_logits);
+            ws->batch_logits = ds4_gpu_tensor_alloc(bytes);
+        }
+        if (!ws->batch_logits) {
+            *why = "ergo: sessions take turns (batch logits buffer unavailable)";
+            return NULL;
+        }
+    }
+    if (want_argmax) {
+        const uint64_t abytes = (uint64_t)DS4_TP_BATCH_MAX_ROWS * sizeof(int32_t);
+        if (!ws->batch_argmax || ds4_gpu_tensor_bytes(ws->batch_argmax) < abytes) {
+            ds4_gpu_tensor_free(ws->batch_argmax);
+            ws->batch_argmax = ds4_gpu_tensor_alloc(abytes);
+        }
+        if (!ws->batch_argmax) {
+            *why = "ergo: sessions take turns (batch argmax buffer unavailable)";
+            return NULL;
+        }
+    }
+    return og;
+}
+
+static struct ds4_ergo_graph *ergo_batch_owner(ds4_decode_item *items, int count, const ds4_engine *e,
+                                               bool worker_verify, const char **why) {
+    const uint32_t rows = worker_verify
+        ? ((uint32_t)count < DS4_TP_BATCH_MAX_ROWS ? (uint32_t)count : DS4_TP_BATCH_MAX_ROWS)
+        : ((uint32_t)count < DS4_SESSION_BATCH_ROWS ? (uint32_t)count : DS4_SESSION_BATCH_ROWS);
+    return ergo_batch_owner_ex(items, count, e, rows, rows, worker_verify, false, why);
 }
 
 static bool ergo_family_batch_supported(ds4_decode_item *items, int count, const ds4_engine *e) {
     const char *why = NULL;
     if (!ds4_env_flag("DS4_METAL_ERGO_BATCH_ROWS", true))
         why = "ergo: sessions take turns (DS4_METAL_ERGO_BATCH_ROWS=0)";
-    else if (e->tp.active)
-        why = "ergo: sessions take turns (a tensor world)";
+    else if (e->tp.active && !ds4_env_flag("DS4_ERGO_TP_BATCH", true))
+        why = "ergo: sessions take turns (DS4_ERGO_TP_BATCH=0)";
     else if (e->distributed.role != DS4_DISTRIBUTED_NONE)
         why = "ergo: sessions take turns (a pipeline stage)";
+    const struct ds4_ergo_graph *g0 = NULL;
     for (int i = 0; !why && i < count; i++) {
         ds4_session *s = items[i].session;
         const struct ds4_ergo_graph *g = s ? s->ergo_graph : NULL;
         if (!s || s->engine != e || s->distributed || ds4_session_is_cpu(s) || !s->checkpoint_valid)
             why = "a session is distributed, on the CPU or without a valid checkpoint";
         else if (!g || !g->valid || g->failed || g->pos != (uint32_t)s->checkpoint.len ||
-                 g->pos >= g->ctx || g->tp_world >= 2u ||
+                 g->pos >= g->ctx || ((g->tp_world >= 2u) != e->tp.active) ||
                  g->layer_start != 0u || g->layer_end + 1u != DS4_N_LAYER)
             why = "ergo: sessions take turns (session state not eligible)";
+        else if (e->tp.active) {
+            if (!e->tp.ctx || g->tp_world != ds4_tp_world(e->tp.ctx) ||
+                g->tp_rank != (uint32_t)e->tp.rank)
+                why = "ergo: sessions take turns (tensor state mismatch)";
+            else if (g0 && (g->tp_attn != g0->tp_attn || g->tp_ffn != g0->tp_ffn ||
+                            g->tp_kv0 != g0->tp_kv0 || g->tp_nkv != g0->tp_nkv ||
+                            g->tp_first != g0->tp_first || g->tp_count != g0->tp_count ||
+                            g->tp_dense_c0 != g0->tp_dense_c0 || g->tp_dense_nc != g0->tp_dense_nc ||
+                            g->tp_shared_c0 != g0->tp_shared_c0 || g->tp_shared_nc != g0->tp_shared_nc ||
+                            g->tp_vocab_v0 != g0->tp_vocab_v0 || g->tp_vocab_nv != g0->tp_vocab_nv))
+                why = "ergo: sessions take turns (tensor split mismatch)";
+        }
+        if (!g0) g0 = g;
     }
-    if (!why) (void)ergo_batch_owner(items, count, &why);
+    uint32_t span_row0[DS4_TP_BATCH_MAX_ROWS], span_len[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t n_spans = 0u;
+    bool has_repeats = false;
+    if (!why) {
+        if (!ergo_batch_analyze_spans(items, count, span_row0, span_len, &n_spans, &has_repeats) ||
+            (has_repeats && (!e->tp.active || e->tp.rank <= 0))) {
+            why = "ergo: sessions take turns (repeated session in batch)";
+        } else if (has_repeats) {
+            if (count > (int)DS4_TP_BATCH_MAX_ROWS) {
+                why = "ergo: sessions take turns (verify batch exceeds transport row cap)";
+            } else {
+                for (uint32_t u = 0; !why && u < n_spans; u++) {
+                    const struct ds4_ergo_graph *g = items[span_row0[u]].session->ergo_graph;
+                    if (g->pos + span_len[u] > g->ctx)
+                        why = "ergo: sessions take turns (verify span exceeds context)";
+                }
+            }
+        }
+    }
+    if (!why) (void)ergo_batch_owner(items, count, e, has_repeats, &why);
     if (why) {
         ds4_session_batch_refused(why);
         return false;
@@ -4279,58 +4499,128 @@ static bool ergo_family_batch_supported(ds4_decode_item *items, int count, const
     return true;
 }
 
-static bool ergo_batch_rows_step(ds4_decode_item *items, uint32_t n, ds4_engine *e, ds4_ergo_workspace *ws) {
-    const ds4_model *mdl = &e->model;
-    const ds4_weights *w = &e->weights;
-    const uint32_t d = DS4_N_EMBD, hd = DS4_N_HEAD_DIM, H = DS4_N_HEAD, HK = DS4_N_HEAD_KV;
-    const uint32_t V = DS4_N_VOCAB, total_heads = H + 2u * HK;
-    struct ds4_ergo_graph *g[DS4_SESSION_BATCH_ROWS];
-    ds4_gpu_tensor *logits[DS4_SESSION_BATCH_ROWS];
-    uint32_t pos[DS4_SESSION_BATCH_ROWS];
-    for (uint32_t r = 0; r < n; r++) {
-        g[r] = items[r].session->ergo_graph;
-        pos[r] = g[r]->pos;
-        logits[r] = g[r]->head;
-        if ((uint32_t)items[r].token >= V) return false;
-        if (!ergo_read(mdl->fd, w->token_embd->abs_offset + (uint64_t)(uint32_t)items[r].token * d * 4u,
-                       (uint64_t)d * 4u, ws->emb_host + (size_t)r * d))
-            return false;
-    }
-    if (!ds4_gpu_tensor_write(ws->state, 0, ws->emb_host, (uint64_t)n * d * sizeof(float))) return false;
-    ergo_fill_rope(ws->emb_host, pos, n, hd);
-    if (!ds4_gpu_tensor_write(ws->rope, 0, ws->emb_host, (uint64_t)n * hd * sizeof(float)))
-        return false;
-
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const ds4_layer_weights *lw = &w->layer[il];
-        const uint32_t win = ergo_layer_is_sliding(il) ? DS4_N_SWA : 0u;
-        if (!ergo_rows_map_call(DS4_ERGO_NORM, n, d, ws->norm, NULL, ws->state,
-                                mdl, lw->attn_norm, NULL, NULL, NULL, 0u, 0u) ||
-            !ds4_gpu_ergo_project_map(ws->qkv, mdl->map, mdl->size, lw->attn_qkv->abs_offset,
-                                      lw->attn_qkv->bytes, ws->norm, DS4_TENSOR_BF16,
-                                      d, total_heads * hd, n))
-            return false;
-        for (uint32_t r = 0; r < n; r++) {
-            const uint32_t cap = ergo_layer_kv_cap(il, g[r]->ctx, g[r]->prefill_cap);
-            ds4_gpu_tensor *qkv_r = metal_graph_tensor_row_view(ws->qkv, r, (uint64_t)total_heads * hd);
-            ds4_gpu_tensor *q_r = metal_graph_tensor_row_view(ws->q, r, (uint64_t)H * hd);
-            ds4_gpu_tensor *attn_r = metal_graph_tensor_row_view(ws->attn, r, (uint64_t)H * hd);
+static bool ergo_span_attend_rows(struct ds4_ergo_graph *const *g, const uint32_t *pos,
+                                  const uint32_t *span_row0, const uint32_t *span_len, uint32_t n_spans,
+                                  uint32_t n, ds4_ergo_workspace *ws, const ds4_model *mdl,
+                                  const ds4_layer_weights *lw, uint32_t il, uint32_t d, uint32_t hd,
+                                  uint32_t HK, uint32_t Hr, uint32_t HKr, uint32_t kv0, uint32_t total_heads,
+                                  uint32_t win, bool cut) {
+    for (uint32_t u = 0u; u < n_spans; u++) {
+        const uint32_t r0 = span_row0[u], len = span_len[u];
+        struct ds4_ergo_graph *gu = g[r0];
+        const uint32_t cap = ergo_layer_kv_cap(il, gu->ctx, gu->prefill_cap);
+        const uint32_t kvs = cut && !gu->cache_whole ? HKr : HK;
+        const uint32_t kv_off_heads = cut && gu->cache_whole ? kv0 : 0u;
+        const bool span_batch_ok = (!win || (cap >= win && len <= cap - win + 1u));
+        if (!cut && span_batch_ok) {
+            ds4_gpu_tensor *qkv_u = ds4_gpu_tensor_view(ws->qkv,
+                (uint64_t)r0 * total_heads * hd * sizeof(float),
+                (uint64_t)len * total_heads * hd * sizeof(float));
+            ds4_gpu_tensor *q_u = ds4_gpu_tensor_view(ws->q,
+                (uint64_t)r0 * Hr * hd * sizeof(float),
+                (uint64_t)len * Hr * hd * sizeof(float));
+            ds4_gpu_tensor *attn_u = ds4_gpu_tensor_view(ws->attn,
+                (uint64_t)r0 * Hr * hd * sizeof(float),
+                (uint64_t)len * Hr * hd * sizeof(float));
+            ds4_gpu_tensor *rope_u = ds4_gpu_tensor_view(ws->rope,
+                (uint64_t)r0 * hd * sizeof(float),
+                (uint64_t)len * hd * sizeof(float));
+            ds4_ergo_args p = {
+                .op = DS4_ERGO_PREP, .dim = d, .rows = len * total_heads,
+                .heads = Hr, .kv_heads = HKr, .head_dim = hd,
+                .pos = pos[r0], .cap = cap, .window = win,
+                .used = 0u, .expert = 0u,
+                .kv0 = kv_off_heads, .kv_stride = kvs,
+                .eps = DS4_RMS_EPS, .theta = DS4_ROPE_FREQ_BASE,
+            };
+            bool ok = qkv_u && q_u && attn_u && rope_u &&
+                ds4_gpu_ergo_rows_map(&p, q_u, gu->kv[il], qkv_u, mdl->map, mdl->size,
+                                      lw->attn_q_norm->abs_offset, lw->attn_q_norm->bytes,
+                                      lw->attn_k_norm->abs_offset, lw->attn_k_norm->bytes,
+                                      NULL, rope_u) != 0;
+            if (ok) {
+                p.op = DS4_ERGO_ATTN;
+                p.rows = len * Hr;
+                ok = ds4_gpu_ergo_rows_map(&p, attn_u, gu->kv[il], q_u,
+                                           NULL, 0u, 0u, 0u, 0u, 0u, NULL, NULL) != 0;
+            }
+            ds4_gpu_tensor_free(qkv_u);
+            ds4_gpu_tensor_free(q_u);
+            ds4_gpu_tensor_free(attn_u);
+            ds4_gpu_tensor_free(rope_u);
+            if (!ok) return false;
+            continue;
+        }
+        if (cut && span_batch_ok) {
+            bool ok = true;
+            for (uint32_t j = 0u; ok && j < len; j++) {
+                const uint32_t r = r0 + j;
+                ds4_gpu_tensor *q_r = metal_graph_tensor_row_view(ws->q, r, (uint64_t)Hr * hd);
+                ds4_gpu_tensor *rope_r = metal_graph_tensor_row_view(ws->rope, r, hd);
+                ds4_ergo_args p = {
+                    .op = DS4_ERGO_PREP, .dim = d, .rows = total_heads,
+                    .heads = Hr, .kv_heads = HKr, .head_dim = hd,
+                    .pos = pos[r], .cap = cap, .window = win,
+                    .used = n, .expert = r,
+                    .kv0 = kv_off_heads, .kv_stride = kvs,
+                    .eps = DS4_RMS_EPS, .theta = DS4_ROPE_FREQ_BASE,
+                };
+                ok = q_r && rope_r &&
+                    ds4_gpu_ergo_rows_map(&p, q_r, gu->kv[il], ws->qkv, mdl->map, mdl->size,
+                                          lw->attn_q_norm->abs_offset, lw->attn_q_norm->bytes,
+                                          lw->attn_k_norm->abs_offset, lw->attn_k_norm->bytes,
+                                          NULL, rope_r) != 0;
+                ds4_gpu_tensor_free(q_r);
+                ds4_gpu_tensor_free(rope_r);
+            }
+            if (!ok) return false;
+            ds4_gpu_tensor *q_u = ds4_gpu_tensor_view(ws->q,
+                (uint64_t)r0 * Hr * hd * sizeof(float),
+                (uint64_t)len * Hr * hd * sizeof(float));
+            ds4_gpu_tensor *attn_u = ds4_gpu_tensor_view(ws->attn,
+                (uint64_t)r0 * Hr * hd * sizeof(float),
+                (uint64_t)len * Hr * hd * sizeof(float));
+            ds4_ergo_args ap = {
+                .op = DS4_ERGO_ATTN, .dim = d, .rows = len * Hr,
+                .heads = Hr, .kv_heads = HKr, .head_dim = hd,
+                .pos = pos[r0], .cap = cap, .window = win,
+                .used = 0u, .expert = 0u,
+                .kv0 = kv_off_heads, .kv_stride = kvs,
+                .eps = DS4_RMS_EPS, .theta = DS4_ROPE_FREQ_BASE,
+            };
+            ok = q_u && attn_u &&
+                ds4_gpu_ergo_rows_map(&ap, attn_u, gu->kv[il], q_u,
+                                      NULL, 0u, 0u, 0u, 0u, 0u, NULL, NULL) != 0;
+            ds4_gpu_tensor_free(q_u);
+            ds4_gpu_tensor_free(attn_u);
+            if (!ok) return false;
+            continue;
+        }
+        for (uint32_t j = 0u; j < len; j++) {
+            const uint32_t r = r0 + j;
+            ds4_gpu_tensor *qkv_r = cut ? NULL : metal_graph_tensor_row_view(ws->qkv, r, (uint64_t)total_heads * hd);
+            ds4_gpu_tensor *q_r = metal_graph_tensor_row_view(ws->q, r, (uint64_t)Hr * hd);
+            ds4_gpu_tensor *attn_r = metal_graph_tensor_row_view(ws->attn, r, (uint64_t)Hr * hd);
             ds4_gpu_tensor *rope_r = metal_graph_tensor_row_view(ws->rope, r, hd);
             ds4_ergo_args p = {
                 .op = DS4_ERGO_PREP, .dim = d, .rows = total_heads,
-                .heads = H, .kv_heads = HK, .head_dim = hd,
+                .heads = Hr, .kv_heads = HKr, .head_dim = hd,
                 .pos = pos[r], .cap = cap, .window = win,
+                .used = cut ? n : 0u, .expert = cut ? r : 0u,
+                .kv0 = kv_off_heads, .kv_stride = kvs,
                 .eps = DS4_RMS_EPS, .theta = DS4_ROPE_FREQ_BASE,
             };
-            bool ok = qkv_r && q_r && attn_r && rope_r &&
-                ds4_gpu_ergo_rows_map(&p, q_r, g[r]->kv[il], qkv_r, mdl->map, mdl->size,
+            bool ok = (cut || qkv_r) && q_r && attn_r && rope_r &&
+                ds4_gpu_ergo_rows_map(&p, q_r, gu->kv[il], cut ? ws->qkv : qkv_r, mdl->map, mdl->size,
                                       lw->attn_q_norm->abs_offset, lw->attn_q_norm->bytes,
                                       lw->attn_k_norm->abs_offset, lw->attn_k_norm->bytes,
                                       NULL, rope_r) != 0;
             if (ok) {
                 p.op = DS4_ERGO_ATTN;
-                p.rows = H;
-                ok = ds4_gpu_ergo_rows_map(&p, attn_r, g[r]->kv[il], q_r,
+                p.rows = Hr;
+                p.used = 0u;
+                p.expert = 0u;
+                ok = ds4_gpu_ergo_rows_map(&p, attn_r, gu->kv[il], q_r,
                                            NULL, 0u, 0u, 0u, 0u, 0u, NULL, NULL) != 0;
             }
             ds4_gpu_tensor_free(qkv_r);
@@ -4339,10 +4629,212 @@ static bool ergo_batch_rows_step(ds4_decode_item *items, uint32_t n, ds4_engine 
             ds4_gpu_tensor_free(rope_r);
             if (!ok) return false;
         }
-        if (!ds4_gpu_ergo_project_map(ws->branch, mdl->map, mdl->size, lw->attn_output->abs_offset,
-                                      lw->attn_output->bytes, ws->attn, DS4_TENSOR_BF16,
-                                      H * hd, d, n))
+    }
+    return true;
+}
+
+static bool ergo_batch_rows_step(ds4_decode_item *items, uint32_t n, ds4_engine *e,
+                                 struct ds4_ergo_graph *og, ds4_ergo_workspace *ws,
+                                 const uint32_t *span_row0, const uint32_t *span_len,
+                                 const uint32_t *span_cap_off, uint32_t n_spans,
+                                 bool force_skip_head, bool spec_mode, bool gpu_argmax) {
+    if (n == 0u || n > DS4_TP_BATCH_MAX_ROWS || n > ws->prefill_cap) return false;
+    const ds4_model *mdl = &e->model;
+    const ds4_weights *w = &e->weights;
+    const uint32_t d = DS4_N_EMBD, hd = DS4_N_HEAD_DIM, H = DS4_N_HEAD, HK = DS4_N_HEAD_KV;
+    const uint32_t V = DS4_N_VOCAB;
+    const bool tp = og->tp_world >= 2u;
+    const bool cut = tp && og->tp_attn;
+    const uint32_t HKr = cut ? og->tp_nkv : HK;
+    const uint32_t Hr = HKr * (H / HK);
+    const uint32_t kv0 = cut ? og->tp_kv0 : 0u;
+    const uint32_t h0 = kv0 * (H / HK);
+    const uint32_t total_heads = Hr + 2u * HKr;
+    const bool bf16_gates = tp && ergo_tp_big_gate_bf16(e);
+    const ergo_tp_slot whole_slot = { og->tp_bounce_out, og->tp_bounce_in };
+    const bool attn_big = cut && n > 1u && !ergo_tp_batch_rows(og, n);
+    const bool fast16 = ds4_env_flag("DS4_ERGO_BATCH_FAST16", true);
+    const char *attn_batch_env = getenv("DS4_ERGO_ATTN_BATCH");
+    const bool attn_batch_force = attn_batch_env && ds4_env_flag("DS4_ERGO_ATTN_BATCH", true);
+    const bool attn_batch_allow = !attn_batch_env || attn_batch_force;
+    const bool fused_qkv = ergo_qkv_fused_wanted(e, d, Hr * hd, HKr * hd, n);
+    const bool batch_flush = !tp && ds4_env_flag("DS4_ERGO_BATCH_FLUSH", true);
+    bool vocab_slice = false, skip_head = false;
+    ergo_batch_head_mode(e, og, &vocab_slice, &skip_head);
+    if (force_skip_head) {
+        vocab_slice = false;
+        skip_head = true;
+    } else if (spec_mode) {
+        vocab_slice = false;
+        skip_head = false;
+    }
+    struct ds4_ergo_graph *g[DS4_TP_BATCH_MAX_ROWS];
+    ds4_gpu_tensor *logits[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t pos[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t max_pos = 0u;
+    if (span_row0) {
+        for (uint32_t u = 0u; u < n_spans; u++) {
+            const uint32_t r0 = span_row0[u], len = span_len[u];
+            struct ds4_ergo_graph *gu = items[r0].session->ergo_graph;
+            for (uint32_t j = 0u; j < len; j++) {
+                const uint32_t r = r0 + j;
+                g[r] = gu;
+                pos[r] = gu->pos + (span_cap_off ? span_cap_off[u] : 0u) + j;
+                if (pos[r] > max_pos) max_pos = pos[r];
+                logits[r] = gu->head;
+                if ((uint32_t)items[r].token >= V) return false;
+                if (!ergo_read(mdl->fd, w->token_embd->abs_offset + (uint64_t)(uint32_t)items[r].token * d * 4u,
+                               (uint64_t)d * 4u, ws->emb_host + (size_t)r * d))
+                    return false;
+            }
+        }
+    } else {
+        for (uint32_t r = 0; r < n; r++) {
+            g[r] = items[r].session->ergo_graph;
+            pos[r] = g[r]->pos;
+            if (pos[r] > max_pos) max_pos = pos[r];
+            logits[r] = g[r]->head;
+            if ((uint32_t)items[r].token >= V) return false;
+            if (!ergo_read(mdl->fd, w->token_embd->abs_offset + (uint64_t)(uint32_t)items[r].token * d * 4u,
+                           (uint64_t)d * 4u, ws->emb_host + (size_t)r * d))
+                return false;
+        }
+    }
+    if (!ds4_gpu_tensor_write(ws->state, 0, ws->emb_host, (uint64_t)n * d * sizeof(float))) return false;
+    ergo_fill_rope(ws->emb_host, pos, n, hd);
+    if (!ds4_gpu_tensor_write(ws->rope, 0, ws->emb_host, (uint64_t)n * hd * sizeof(float)))
+        return false;
+
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *lw = &w->layer[il];
+        const uint64_t qkv_row_bytes = ergo_dense_row_bytes(lw->attn_qkv);
+        const uint32_t win = ergo_layer_is_sliding(il) ? DS4_N_SWA : 0u;
+        if (!ergo_rows_map_call(DS4_ERGO_NORM, n, d, ws->norm, NULL, ws->state,
+                                mdl, lw->attn_norm, NULL, NULL, NULL, 0u, 0u))
             return false;
+        if (!cut) {
+            if (!ds4_gpu_ergo_project_map(ws->qkv, mdl->map, mdl->size, lw->attn_qkv->abs_offset,
+                                          lw->attn_qkv->bytes, ws->norm, lw->attn_qkv->type,
+                                          d, total_heads * hd, n))
+                return false;
+        } else {
+            const uint64_t q_off = lw->attn_qkv->abs_offset + (uint64_t)h0 * hd * qkv_row_bytes;
+            const uint64_t k_off = lw->attn_qkv->abs_offset + (uint64_t)(H + kv0) * hd * qkv_row_bytes;
+            const uint64_t v_off = lw->attn_qkv->abs_offset + (uint64_t)(H + HK + kv0) * hd * qkv_row_bytes;
+            const bool qkv_fused_ok = lw->attn_qkv->type == DS4_TENSOR_BF16 && fused_qkv &&
+                ds4_gpu_ergo_project_qkv_map(ws->qkv, mdl->map, mdl->size, q_off, k_off, v_off,
+                                             ws->norm, d, Hr * hd, HKr * hd, n) != 0;
+            if (!qkv_fused_ok) {
+                const uint64_t q_out_bytes = (uint64_t)n * Hr * hd * sizeof(float);
+                const uint64_t k_out_bytes = (uint64_t)n * HKr * hd * sizeof(float);
+                ds4_gpu_tensor *qv = ds4_gpu_tensor_view(ws->qkv, 0u, q_out_bytes);
+                ds4_gpu_tensor *kv = ds4_gpu_tensor_view(ws->qkv, q_out_bytes, k_out_bytes);
+                ds4_gpu_tensor *vv = ds4_gpu_tensor_view(ws->qkv, q_out_bytes + k_out_bytes, k_out_bytes);
+                if (n >= 9u) ds4_gpu_core_mm_same_input(1);
+                const bool qkv_ok = qv && kv && vv &&
+                    ds4_gpu_ergo_project_map(qv, mdl->map, mdl->size, q_off,
+                                             (uint64_t)Hr * hd * qkv_row_bytes, ws->norm, lw->attn_qkv->type,
+                                             d, Hr * hd, n) &&
+                    ds4_gpu_ergo_project_map(kv, mdl->map, mdl->size, k_off,
+                                             (uint64_t)HKr * hd * qkv_row_bytes, ws->norm, lw->attn_qkv->type,
+                                             d, HKr * hd, n) &&
+                    ds4_gpu_ergo_project_map(vv, mdl->map, mdl->size, v_off,
+                                             (uint64_t)HKr * hd * qkv_row_bytes, ws->norm, lw->attn_qkv->type,
+                                             d, HKr * hd, n);
+                if (n >= 9u) ds4_gpu_core_mm_same_input(0);
+                ds4_gpu_tensor_free(qv);
+                ds4_gpu_tensor_free(kv);
+                ds4_gpu_tensor_free(vv);
+                if (!qkv_ok) return false;
+            }
+        }
+        if (span_row0) {
+            if (!ergo_span_attend_rows(g, pos, span_row0, span_len, n_spans, n, ws, mdl, lw,
+                                       il, d, hd, HK, Hr, HKr, kv0, total_heads, win, cut))
+                return false;
+        } else {
+            bool attn_done = false;
+            if (n <= DS4_SESSION_BATCH_ROWS &&
+                attn_batch_allow && (attn_batch_force || win != 0u || max_pos < 512u || n >= 12u)) {
+                ds4_gpu_ergo_attn_row arows[DS4_SESSION_BATCH_ROWS];
+                for (uint32_t r = 0u; r < n; r++) {
+                    arows[r].kv = g[r]->kv[il];
+                    arows[r].pos = pos[r];
+                    arows[r].cap = ergo_layer_kv_cap(il, g[r]->ctx, g[r]->prefill_cap);
+                    arows[r].kv0 = cut && g[r]->cache_whole ? kv0 : 0u;
+                    arows[r].kv_stride = cut && !g[r]->cache_whole ? HKr : HK;
+                }
+                attn_done = ds4_gpu_ergo_attn_batch_map(
+                    arows, n, Hr, HKr, hd, win, cut, DS4_RMS_EPS,
+                    ws->q, ws->attn, ws->qkv, ws->rope,
+                    mdl->map, mdl->size,
+                    lw->attn_q_norm->abs_offset, lw->attn_q_norm->bytes,
+                    lw->attn_k_norm->abs_offset, lw->attn_k_norm->bytes) != 0;
+            }
+            if (!attn_done) {
+                for (uint32_t r = 0; r < n; r++) {
+                    const uint32_t cap = ergo_layer_kv_cap(il, g[r]->ctx, g[r]->prefill_cap);
+                    const uint32_t kvs = cut && !g[r]->cache_whole ? HKr : HK;
+                    const uint32_t kv_off_heads = cut && g[r]->cache_whole ? kv0 : 0u;
+                    ds4_gpu_tensor *qkv_r = cut ? NULL : metal_graph_tensor_row_view(ws->qkv, r, (uint64_t)total_heads * hd);
+                    ds4_gpu_tensor *q_r = metal_graph_tensor_row_view(ws->q, r, (uint64_t)Hr * hd);
+                    ds4_gpu_tensor *attn_r = metal_graph_tensor_row_view(ws->attn, r, (uint64_t)Hr * hd);
+                    ds4_gpu_tensor *rope_r = metal_graph_tensor_row_view(ws->rope, r, hd);
+                    ds4_ergo_args p = {
+                        .op = DS4_ERGO_PREP, .dim = d, .rows = total_heads,
+                        .heads = Hr, .kv_heads = HKr, .head_dim = hd,
+                        .pos = pos[r], .cap = cap, .window = win,
+                        .used = cut ? n : 0u, .expert = cut ? r : 0u,
+                        .kv0 = kv_off_heads, .kv_stride = kvs,
+                        .eps = DS4_RMS_EPS, .theta = DS4_ROPE_FREQ_BASE,
+                    };
+                    bool ok = (cut || qkv_r) && q_r && attn_r && rope_r &&
+                        ds4_gpu_ergo_rows_map(&p, q_r, g[r]->kv[il], cut ? ws->qkv : qkv_r, mdl->map, mdl->size,
+                                              lw->attn_q_norm->abs_offset, lw->attn_q_norm->bytes,
+                                              lw->attn_k_norm->abs_offset, lw->attn_k_norm->bytes,
+                                              NULL, rope_r) != 0;
+                    if (ok) {
+                        p.op = DS4_ERGO_ATTN;
+                        p.rows = Hr;
+                        p.used = 0u;
+                        p.expert = 0u;
+                        ok = ds4_gpu_ergo_rows_map(&p, attn_r, g[r]->kv[il], q_r,
+                                                   NULL, 0u, 0u, 0u, 0u, 0u, NULL, NULL) != 0;
+                    }
+                    ds4_gpu_tensor_free(qkv_r);
+                    ds4_gpu_tensor_free(q_r);
+                    ds4_gpu_tensor_free(attn_r);
+                    ds4_gpu_tensor_free(rope_r);
+                    if (!ok) return false;
+                }
+            }
+        }
+        if (!cut) {
+            if (!ds4_gpu_ergo_project_map(ws->branch, mdl->map, mdl->size, lw->attn_output->abs_offset,
+                                          lw->attn_output->bytes, ws->attn, lw->attn_output->type,
+                                          H * hd, d, n))
+                return false;
+        } else {
+            ds4_gpu_tensor *part = attn_big
+                ? (bf16_gates ? ws->branch : whole_slot.out)
+                : ergo_tp_partial(og, il, DS4_TP_GATE_ATTN, n);
+            const ds4_ergo_tp_pack *pack = (const ds4_ergo_tp_pack *)e->tp.pack;
+            const bool proj_ok = part && (pack && pack->attn_split && pack->attn_output[il]
+                ? ds4_gpu_ergo_project_tensor(part, pack->attn_output[il], ws->attn,
+                                              lw->attn_output->type, Hr * hd, d, n) != 0
+                : ds4_gpu_ergo_project_slice_map(part, mdl->map, mdl->size, lw->attn_output->abs_offset,
+                                                 lw->attn_output->bytes, ws->attn, lw->attn_output->type,
+                                                 H * hd, h0 * hd, Hr * hd, d, d, 0u, n) != 0);
+            if (!proj_ok) return false;
+            if (attn_big) {
+                uint64_t attn_seq = 0u;
+                if (!ergo_tp_big_kick(og, il, DS4_TP_GATE_ATTN, n, part, whole_slot, bf16_gates, &attn_seq) ||
+                    !ergo_tp_big_finish(og, attn_seq, n, ws->branch, whole_slot, bf16_gates))
+                    return false;
+            } else if (!ergo_tp_f32_gate(og, il, DS4_TP_GATE_ATTN, n, ws->branch)) {
+                return false;
+            }
+        }
         for (uint32_t r = 0; r < n; r++) {
             if (!ds4_steering_on(&g[r]->steer, true)) continue;
             ds4_gpu_tensor *row = metal_graph_tensor_row_view(ws->branch, r, d);
@@ -4351,36 +4843,17 @@ static bool ergo_batch_rows_step(ds4_decode_item *items, uint32_t n, ds4_engine 
             if (!ok) return false;
         }
         if (!ergo_rows_map_call(DS4_ERGO_MIX, n, d, ws->state, ws->state, ws->branch,
-                                mdl, lw->post_attention_norm, lw->attn_residual, NULL, NULL, 0u, 0u) ||
-            !ergo_rows_map_call(DS4_ERGO_NORM, n, d, ws->norm, NULL, ws->state,
-                                mdl, lw->ffn_norm, NULL, NULL, NULL, 0u, 0u))
+                                mdl, lw->post_attention_norm, lw->attn_residual, NULL, NULL, 0u, 0u))
             return false;
-        if (il < DS4_N_LEADING_DENSE) {
-            if (!ergo_shared_ffn(ws, mdl, lw, n, DS4_N_FF_DENSE, false)) return false;
-        } else {
-            uint64_t maxmid = DS4_N_FF_DENSE;
-            if (g_ds4_shape.n_ff_shared > maxmid) maxmid = g_ds4_shape.n_ff_shared;
-            if (DS4_N_FF_EXP > maxmid) maxmid = DS4_N_FF_EXP;
-            const uint32_t up_align = lw->ffn_up_exps->type == DS4_TENSOR_MXFP4 ? 32u : 256u;
-            const uint32_t dn_align = lw->ffn_down_exps->type == DS4_TENSOR_MXFP4 ? 32u : 256u;
-            const bool fast_resident = !ws->streaming && n <= 8u && DS4_N_EXPERT <= 256u &&
-                (uint64_t)n * DS4_N_EXPERT_USED * DS4_N_FF_EXP <= (uint64_t)ws->prefill_cap * maxmid &&
-                (DS4_N_EMBD % up_align) == 0u && (DS4_N_FF_EXP % dn_align) == 0u;
-            if (!ds4_gpu_ergo_project_map(ws->scores, mdl->map, mdl->size, lw->ffn_gate_inp->abs_offset,
-                                          lw->ffn_gate_inp->bytes, ws->norm, DS4_TENSOR_BF16,
-                                          d, DS4_N_EXPERT, n))
-                return false;
-            if (fast_resident) {
-                if (!ergo_moe_layer_resident_fast(g[0], ws, e, il, n)) return false;
-            } else {
-                const ergo_tp_slot no_slot = { NULL, NULL };
-                uint64_t ffn_seq = 0u;
-                bool ffn_dual = false;
-                if (!ergo_fence(e) ||
-                    !ergo_moe_layer(g[0], ws, e, il, n, false, ws->shared, no_slot, false, &ffn_seq, &ffn_dual))
-                    return false;
-            }
-        }
+        uint64_t ffn_seq = 0u;
+        bool ffn_dual = false;
+        if (!ergo_ffn_stage_compute_ex(og, ws, e, il, n, false, ws->state, ws->shared,
+                                       whole_slot, bf16_gates, fast16, fast16, !spec_mode,
+                                       &ffn_seq, &ffn_dual))
+            return false;
+        if (ffn_seq &&
+            !ergo_ffn_tp_finish(og, ws, e, il, n, ws->shared, whole_slot, bf16_gates, ffn_seq, ffn_dual))
+            return false;
         for (uint32_t r = 0; r < n; r++) {
             if (!ds4_steering_on(&g[r]->steer, false)) continue;
             ds4_gpu_tensor *row = metal_graph_tensor_row_view(ws->branch, r, d);
@@ -4391,26 +4864,72 @@ static bool ergo_batch_rows_step(ds4_decode_item *items, uint32_t n, ds4_engine 
         if (!ergo_rows_map_call(DS4_ERGO_MIX, n, d, ws->state, ws->state, ws->branch,
                                 mdl, lw->post_ffw_norm, lw->ffn_residual, NULL, NULL, 0u, 0u))
             return false;
-        for (uint32_t r = 0; r < n; r++) {
-            if (!g[r]->df.dw) continue;
-            ds4_gpu_tensor *row = metal_graph_tensor_row_view(ws->state, r, d);
-            const bool ok = row && ds4_dflash_draft_capture(&g[r]->df, il, row, 1u, 0u, 1u);
-            ds4_gpu_tensor_free(row);
-            if (!ok) return false;
+        if (span_row0) {
+            if (spec_mode) {
+                for (uint32_t u = 0u; u < n_spans; u++) {
+                    struct ds4_ergo_graph *gu = g[span_row0[u]];
+                    if (!gu->df.dw || (gu->tp_world >= 2u && gu->tp_rank != 0u)) continue;
+                    ds4_gpu_tensor *srows = ds4_gpu_tensor_view(ws->state,
+                        (uint64_t)span_row0[u] * d * sizeof(float),
+                        (uint64_t)span_len[u] * d * sizeof(float));
+                    const uint32_t coff = span_cap_off ? span_cap_off[u] : 0u;
+                    const bool ok = srows && ds4_dflash_draft_capture(&gu->df, il, srows, 1u, coff, span_len[u]);
+                    ds4_gpu_tensor_free(srows);
+                    if (!ok) return false;
+                }
+            }
+        } else {
+            for (uint32_t r = 0; r < n; r++) {
+                if (!g[r]->df.dw || (g[r]->tp_world >= 2u && g[r]->tp_rank != 0u)) continue;
+                ds4_gpu_tensor *row = metal_graph_tensor_row_view(ws->state, r, d);
+                const bool ok = row && ds4_dflash_draft_capture(&g[r]->df, il, row, 1u, 0u, 1u);
+                ds4_gpu_tensor_free(row);
+                if (!ok) return false;
+            }
         }
-    }
-
-    for (uint32_t r = 0; r < n; r++) {
-        if (g[r]->df.dw && !ds4_dflash_draft_commit(&g[r]->df, pos[r], 0u, 1u))
+        if (batch_flush && (il & 7u) == 7u && il + 1u < DS4_N_LAYER &&
+            ds4_gpu_commands_active() && !ds4_gpu_flush_commands())
             return false;
     }
 
-    if (!ergo_rows_map_call(DS4_ERGO_NORM, n, d, ws->norm, NULL, ws->state,
-                            mdl, w->output_norm, NULL, NULL, NULL, 0u, 0u) ||
-        !ds4_gpu_ergo_project_map(ws->batch_logits, mdl->map, mdl->size, w->output->abs_offset,
-                                  w->output->bytes, ws->norm, DS4_TENSOR_BF16, d, V, n) ||
-        !ds4_rows_logits_copy(logits, ws->batch_logits, n))
-        return false;
+    if (!span_row0) {
+        for (uint32_t r = 0; r < n; r++) {
+            if (g[r]->df.dw && (g[r]->tp_world < 2u || g[r]->tp_rank == 0u) &&
+                !ds4_dflash_draft_commit(&g[r]->df, pos[r], 0u, 1u))
+                return false;
+        }
+    }
+
+    if (!skip_head) {
+        if (!ergo_rows_map_call(DS4_ERGO_NORM, n, d, ws->norm, NULL, ws->state,
+                                mdl, w->output_norm, NULL, NULL, NULL, 0u, 0u))
+            return false;
+        if (vocab_slice) {
+            const uint64_t row_bytes = (uint64_t)d * 2u;
+            const uint64_t off = w->output->abs_offset + (uint64_t)og->tp_vocab_v0 * row_bytes;
+            const uint64_t bytes = (uint64_t)og->tp_vocab_nv * row_bytes;
+            const uint64_t slice_bytes = (uint64_t)og->tp_vocab_nv * sizeof(float);
+            if (!ds4_gpu_ergo_project_map(ws->batch_logits, mdl->map, mdl->size, off, bytes,
+                                          ws->norm, DS4_TENSOR_BF16, d, og->tp_vocab_nv, n))
+                return false;
+            for (uint32_t r = 0; r < n; r++) {
+                if (!ds4_gpu_tensor_copy(g[r]->tp_vocab_logits, 0, ws->batch_logits,
+                                         (uint64_t)r * slice_bytes, slice_bytes))
+                    return false;
+            }
+        } else if (gpu_argmax) {
+            if (!ds4_gpu_ergo_project_map(ws->batch_logits, mdl->map, mdl->size, w->output->abs_offset,
+                                          w->output->bytes, ws->norm, DS4_TENSOR_BF16, d, V, n) ||
+                !ds4_gpu_core_argmax_rows_tensor(ws->batch_argmax, ws->batch_logits, V, n))
+                return false;
+        } else {
+            if (!ds4_gpu_ergo_project_map(ws->batch_logits, mdl->map, mdl->size, w->output->abs_offset,
+                                          w->output->bytes, ws->norm, DS4_TENSOR_BF16, d, V, n) ||
+                !ds4_rows_logits_copy(logits, ws->batch_logits, n))
+                return false;
+        }
+    }
+    if (tp && !spec_mode) g_ergo_batch_tp_steps++;
     return true;
 }
 
@@ -4419,18 +4938,394 @@ static bool ergo_family_batch_encode(ds4_decode_item *items, int count, ds4_engi
                                      ds4_batch_paths *paths) {
     (void)prefill_prompt; (void)prefill_rows;
     const char *why = NULL;
-    ds4_ergo_workspace *ws = prefill ? NULL : ergo_batch_owner(items, count, &why);
-    bool ok = ws != NULL;
-    for (int off = 0; ok && off < count; off += (int)DS4_SESSION_BATCH_ROWS) {
-        if (off > 0 && (!ergo_fence(e) || !ds4_gpu_begin_commands())) {
+    uint32_t span_row0[DS4_TP_BATCH_MAX_ROWS], span_len[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t n_spans = 0u;
+    bool has_repeats = false;
+    const bool spans_ok = !prefill &&
+        ergo_batch_analyze_spans(items, count, span_row0, span_len, &n_spans, &has_repeats);
+    const bool worker_verify = spans_ok && has_repeats && e->tp.active && e->tp.rank > 0;
+    struct ds4_ergo_graph *og = (!prefill && spans_ok && (!has_repeats || worker_verify))
+        ? ergo_batch_owner(items, count, e, worker_verify, &why) : NULL;
+    ds4_ergo_workspace *ws = og ? og->ws : NULL;
+    bool ok = og != NULL && ws != NULL;
+    bool vocab_slice = false, skip_head = false;
+    if (ok) {
+        ergo_batch_head_mode(e, og, &vocab_slice, &skip_head);
+        if (worker_verify) {
+            vocab_slice = false;
+            skip_head = true;
+        }
+    }
+    bool gpu_argmax = false;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (ok && !skip_head && !vocab_slice && !worker_verify &&
+        count <= (int)DS4_SESSION_BATCH_ROWS && ds4_batch_gpu_argmax_wanted(items, count, e)) {
+        const uint64_t abytes = (uint64_t)DS4_TP_BATCH_MAX_ROWS * sizeof(int32_t);
+        if (!ws->batch_argmax || ds4_gpu_tensor_bytes(ws->batch_argmax) < abytes) {
+            ds4_gpu_tensor_free(ws->batch_argmax);
+            ws->batch_argmax = ds4_gpu_tensor_alloc(abytes);
+        }
+        gpu_argmax = ws->batch_argmax != NULL;
+    }
+#endif
+    bool prev_ended = false;
+    const int step_cap = worker_verify ? count : (int)DS4_SESSION_BATCH_ROWS;
+    for (int off = 0; ok && off < count; off += step_cap) {
+        if (off > 0 && !prev_ended && (!ergo_fence(e) || !ds4_gpu_begin_commands())) {
             ok = false;
             break;
         }
-        const int m = count - off < (int)DS4_SESSION_BATCH_ROWS ? count - off : (int)DS4_SESSION_BATCH_ROWS;
-        ok = ergo_batch_rows_step(items + off, (uint32_t)m, e, ws);
+        const uint32_t m = (uint32_t)(count - off < step_cap ? count - off : step_cap);
+        const bool tp_window = ergo_tp_window_wanted(og, m, 0u, DS4_N_LAYER - 1u);
+        if (tp_window && !ergo_tp_window_begin(og, m, 0u, DS4_N_LAYER - 1u)) {
+            ok = false;
+            break;
+        }
+        ok = ergo_batch_rows_step(items + off, m, e, og, ws,
+                                  worker_verify ? span_row0 : NULL, worker_verify ? span_len : NULL,
+                                  NULL, worker_verify ? n_spans : 0u, worker_verify, false, gpu_argmax);
+        prev_ended = false;
+        if (tp_window) {
+            if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+            if (!ok) (void)ds4_gpu_synchronize();
+            if (!ergo_tp_window_end()) ok = false;
+            if (ok && off + (int)m < count && !ds4_gpu_synchronize()) ok = false;
+            if (ok && !ds4_gpu_begin_commands()) ok = false;
+            prev_ended = true;
+        }
+    }
+    if (ok) {
+        paths->decode_logits = skip_head ? DS4_BATCH_LOGITS_MISSING
+            : (vocab_slice || gpu_argmax) ? DS4_BATCH_LOGITS_FAMILY : DS4_BATCH_LOGITS_HOST;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+        paths->decode_gpu_argmax = gpu_argmax;
+#endif
     }
     paths->ergo_rows = ok;
     return ok;
+}
+
+typedef struct {
+    ergo_window_ctx ctx;
+    ds4_spec_greedy_round round;
+    int32_t argmax[DS4_SPEC_WINDOW_MAX];
+    uint32_t done;
+    uint64_t shared_rows;
+    double target_s;
+    bool via_eval_batch;
+} ergo_wide_member;
+
+typedef struct {
+    ergo_wide_member *member;
+    uint32_t rows;
+} ergo_wide_span;
+
+static bool ergo_wide_keep(void *vctx, uint32_t pos, uint32_t kept, uint32_t ran, int next) {
+    ergo_window_ctx *c = vctx;
+    ds4_session *s = c->s;
+    struct ds4_ergo_graph *g = s->ergo_graph;
+    (void)next;
+    if (!g || !g->win_logits || kept == 0u || kept > ran || ran > g->win_rows) return false;
+    if (!ds4_gpu_tensor_read(g->win_logits, (uint64_t)(kept - 1u) * DS4_N_VOCAB * sizeof(float),
+                             s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float)))
+        return false;
+    g->pos = pos + kept;
+    g->ring_min_pos = ergo_ring_min_after_write(g->ring_min_pos, g->ring_cap, g->pos);
+    if ((!g->tp_attn || g->cache_whole) && g->full_pos == pos) g->full_pos = g->pos;
+    else if (g->full_pos > g->pos) g->full_pos = g->pos;
+    s->logits_behind = false;
+    s->checkpoint_valid = true;
+    ds4_session_discard_deferred_logits(s);
+    if (s->engine && s->engine->tp.active && s->engine->tp.rank == 0 && kept < ran &&
+        !ds4_tp_send_rewind(s->engine->tp.ctx, s->tp_session_id, (int)(pos + kept)))
+        return false;
+    if (!g->df.dw) return true;
+    const bool committed = (ds4_gpu_commands_active() || ds4_gpu_begin_commands() != 0) &&
+                           ds4_dflash_draft_commit(&g->df, pos, 0u, kept);
+    if (committed) return ds4_gpu_end_commands() != 0;
+    (void)ds4_gpu_synchronize();
+    return false;
+}
+
+static bool ergo_wide_group(struct ds4_ergo_graph *og, ds4_ergo_workspace *ws, ds4_engine *e,
+                            const ergo_wide_span *spans, uint32_t n_spans, uint32_t rows) {
+    const uint32_t V = DS4_N_VOCAB;
+    const bool tp = e->tp.active && og->tp_world >= 2u;
+    if (n_spans == 0u || n_spans > DS4_SESSION_BATCH_ROWS || rows == 0u ||
+        rows > DS4_TP_BATCH_MAX_ROWS || rows > ws->prefill_cap || (tp && rows > og->prefill_cap))
+        return false;
+    if (tp && rows <= n_spans) {
+        ds4_decode_item one_items[DS4_SESSION_BATCH_ROWS];
+        for (uint32_t u = 0u; u < n_spans; u++) {
+            ergo_wide_member *m = spans[u].member;
+            if (spans[u].rows != 1u || m->round.rows != 1u) return false;
+            one_items[u] = (ds4_decode_item){ m->ctx.s, m->round.tokens[0] };
+        }
+        char berr[160] = "";
+        if (ds4_sessions_eval_batch(one_items, (int)n_spans, berr, sizeof(berr)) != 0) return false;
+        const uint64_t v_bytes = (uint64_t)V * sizeof(float);
+        for (uint32_t u = 0u; u < n_spans; u++) {
+            ergo_wide_member *m = spans[u].member;
+            ds4_session *s = m->ctx.s;
+            m->argmax[0] = ds4_session_argmax(s);
+            if (m->argmax[0] < 0) return false;
+            if (s->batch_argmax_valid) {
+                if (!ws->batch_logits ||
+                    !ds4_gpu_tensor_read(ws->batch_logits, (uint64_t)u * v_bytes, s->logits, v_bytes))
+                    return false;
+                ds4_session_publish_batch_host_logits(s);
+            }
+        }
+        return true;
+    }
+    ds4_decode_item row_items[DS4_TP_BATCH_MAX_ROWS];
+    ds4_tp_batch_item wire[DS4_TP_BATCH_MAX_ROWS];
+    uint32_t span_row0[DS4_SESSION_BATCH_ROWS];
+    uint32_t span_len[DS4_SESSION_BATCH_ROWS];
+    uint32_t span_cap_off[DS4_SESSION_BATCH_ROWS];
+    uint32_t row = 0u;
+    for (uint32_t u = 0u; u < n_spans; u++) {
+        ergo_wide_member *m = spans[u].member;
+        span_row0[u] = row;
+        span_len[u] = spans[u].rows;
+        span_cap_off[u] = m->done;
+        for (uint32_t j = 0u; j < spans[u].rows; j++) {
+            const int tok = m->round.tokens[m->done + j];
+            row_items[row] = (ds4_decode_item){ m->ctx.s, tok };
+            wire[row] = (ds4_tp_batch_item){ .session_id = m->ctx.s->tp_session_id, .token = tok };
+            row++;
+        }
+    }
+    if (row != rows) return false;
+    if (tp && !ds4_tp_send_eval_batch(e->tp.ctx, wire, rows)) return false;
+#if defined(__APPLE__)
+    const uint32_t tp_exec = tp ? ds4_tp_batch_rows_descriptor(NULL, (int)rows, e) : 0u;
+    const bool session_batch_mode = tp &&
+        !ds4_tp_batch_coherent_gates_wanted(NULL, (int)rows, e, NULL, tp_exec);
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(1);
+#endif
+    bool ok = ds4_gpu_wait_committed() != 0 && ds4_gpu_begin_commands() != 0;
+    const bool tp_window = ok && ergo_tp_window_wanted(og, rows, 0u, DS4_N_LAYER - 1u);
+    if (tp_window && !ergo_tp_window_begin(og, rows, 0u, DS4_N_LAYER - 1u)) ok = false;
+    if (ok) {
+        ok = ergo_batch_rows_step(row_items, rows, e, og, ws, span_row0, span_len, span_cap_off,
+                                  n_spans, false, true, true);
+    }
+    const uint64_t v_bytes = (uint64_t)V * sizeof(float);
+    for (uint32_t u = 0u; ok && u < n_spans; u++) {
+        const ergo_wide_member *m = spans[u].member;
+        struct ds4_ergo_graph *mg = m->ctx.s->ergo_graph;
+        ds4_gpu_tensor *dst = m->round.rows == 1u ? mg->head : mg->win_logits;
+        ok = ds4_gpu_tensor_copy(dst, (uint64_t)m->done * v_bytes, ws->batch_logits,
+                                 (uint64_t)span_row0[u] * v_bytes, (uint64_t)span_len[u] * v_bytes) != 0;
+        if (ok && m->round.rows == 1u && mg->df.dw)
+            ok = ds4_dflash_draft_commit(&mg->df, m->round.pos, 0u, 1u);
+    }
+    if (ok && ds4_gpu_commands_active()) ok = ds4_gpu_end_commands() != 0;
+    if (!ok) (void)ds4_gpu_synchronize();
+    if (tp_window && !ergo_tp_window_end()) ok = false;
+#if defined(__APPLE__)
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(0);
+#endif
+    if (tp) {
+        char ack_err[160] = "";
+        if (!ds4_tp_leader_wait_command_ack(e->tp.ctx, 0, "spec wide batch", ack_err, sizeof(ack_err))) ok = false;
+    }
+    int32_t winners[DS4_TP_BATCH_MAX_ROWS];
+    ok = ok && ds4_gpu_tensor_read(ws->batch_argmax, 0, winners, (uint64_t)rows * sizeof(int32_t)) != 0;
+    for (uint32_t u = 0u; ok && u < n_spans; u++) {
+        ergo_wide_member *m = spans[u].member;
+        ds4_session *s = m->ctx.s;
+        memcpy(m->argmax + m->done, winners + span_row0[u], (size_t)span_len[u] * sizeof(int32_t));
+        if (m->round.rows == 1u)
+            ok = ds4_gpu_tensor_read(s->ergo_graph->head, 0, s->logits, v_bytes) != 0;
+    }
+    if (ok && tp) g_ergo_batch_tp_steps++;
+    return ok;
+}
+
+static uint32_t ergo_wide_win_rows(const struct ds4_ergo_graph *g) {
+    const uint32_t max_rows = g->df.dw->sample_from_anchor ? g->df.dw->block_size + 1u : g->df.dw->block_size;
+    uint32_t win_rows = max_rows < g->win_rows ? max_rows : g->win_rows;
+    if (g->df.feat_cap < win_rows) win_rows = g->df.feat_cap;
+    if (DS4_SPEC_WINDOW_CHUNK < win_rows) win_rows = DS4_SPEC_WINDOW_CHUNK;
+    return win_rows;
+}
+
+static int ergo_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                       ds4_engine *e, int *accepted, int stride, int *n_accepted,
+                                       char *err, size_t errlen) {
+    const uint32_t want_world = e && e->tp.active && e->tp.ctx ? ds4_tp_world(e->tp.ctx) : 0u;
+    if (!items || !e || !accepted || !n_accepted || count < 2 || count > (int)DS4_SESSION_BATCH_ROWS || stride < 1 ||
+        e->backend != DS4_BACKEND_METAL || e->ssd_streaming ||
+        (e->tp.active && (e->tp.rank != 0 || want_world < 2u || !ds4_env_flag("DS4_ERGO_TP_BATCH", true))) ||
+        e->distributed.role != DS4_DISTRIBUTED_NONE ||
+        !ds4_env_flag("DS4_ERGO_SPEC_WIDE", true) || !ds4_env_flag("DS4_METAL_ERGO_BATCH_ROWS", true) ||
+        !ergo_engine_drafts(e))
+        return DS4_BATCH_ROWS_REFUSED;
+    const struct ds4_ergo_graph *g0 = items[0].session ? items[0].session->ergo_graph : NULL;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        const struct ds4_ergo_graph *g = s ? s->ergo_graph : NULL;
+        if (!s || s->engine != e || s->distributed || ds4_session_is_cpu(s) || !s->checkpoint_valid ||
+            s->spec_sampling || s->spec_next_held || s->spec_held.cb ||
+            !g || !g->valid || g->failed || g->pos != (uint32_t)s->checkpoint.len || g->pos >= g->ctx ||
+            g->tp_world != want_world ||
+            (want_world && (g->tp_rank != 0u || !g->tp_out || !g->tp_in || !g->tp_bounce_out || !g->tp_bounce_in ||
+                            !g0 || g->tp_attn != g0->tp_attn || g->tp_ffn != g0->tp_ffn ||
+                            g->tp_kv0 != g0->tp_kv0 || g->tp_nkv != g0->tp_nkv ||
+                            g->tp_first != g0->tp_first || g->tp_count != g0->tp_count ||
+                            g->tp_dense_c0 != g0->tp_dense_c0 || g->tp_dense_nc != g0->tp_dense_nc ||
+                            g->tp_shared_c0 != g0->tp_shared_c0 || g->tp_shared_nc != g0->tp_shared_nc)) ||
+            g->layer_start != 0u || g->layer_end + 1u != DS4_N_LAYER ||
+            !ergo_dspark_drafts(s) || !g->win_logits || g->win_rows < 2u || g->df.feat_cap < 2u)
+            return DS4_BATCH_ROWS_REFUSED;
+        for (int k = 0; k < i; k++)
+            if (items[k].session == s) return DS4_BATCH_ROWS_REFUSED;
+    }
+    const char *why = NULL;
+    struct ds4_ergo_graph *og = ergo_batch_owner_ex(items, count, e, 2u, DS4_TP_BATCH_MAX_ROWS, false, true, &why);
+    if (!og || !og->ws) return DS4_BATCH_ROWS_REFUSED;
+    ds4_ergo_workspace *ws = og->ws;
+    uint32_t R = ws->prefill_cap < DS4_TP_BATCH_MAX_ROWS ? ws->prefill_cap : DS4_TP_BATCH_MAX_ROWS;
+    if (want_world && og->prefill_cap < R) R = og->prefill_cap;
+    if (R < 2u) return DS4_BATCH_ROWS_REFUSED;
+
+    ergo_wide_member members[DS4_SESSION_BATCH_ROWS] = {0};
+    uint32_t max_win_rows = 1u;
+    const uint32_t fair_rows = (uint32_t)count > 0u && R >= 2u * (uint32_t)count
+        ? R / (uint32_t)count : 2u;
+    for (int i = 0; i < count; i++) {
+        ergo_wide_member *m = &members[i];
+        ds4_session *s = items[i].session;
+        const struct ds4_ergo_graph *g = s->ergo_graph;
+        m->ctx.s = s;
+        uint32_t win_rows = ergo_wide_win_rows(g);
+        if (fair_rows < win_rows) win_rows = fair_rows;
+        if (want_world && R < win_rows) win_rows = R;
+        if (win_rows > max_win_rows) max_win_rows = win_rows;
+        const ds4_spec_window_ops ops = {
+            .chunk = win_rows,
+            .steps_alone = true,
+            .by_cost = true,
+            .block_drafts = true,
+            .guard = true,
+            .keep = ergo_wide_keep,
+            .draft = ergo_window_draft,
+        };
+        ds4_spec_greedy_prepare(s, &ops, &m->ctx, items[i].token, g->pos, g->ctx, win_rows, stride, &m->round);
+    }
+    bool ok = true;
+    uint32_t native_groups = 0u, native_proposals = 0u, remaining = 0u;
+    for (int i = 0; i < count; i++) remaining += members[i].round.rows;
+    if (want_world && remaining <= (uint32_t)count) return DS4_BATCH_ROWS_REFUSED;
+    if (!ergo_batch_owner_ex(items, count, e, remaining < R ? remaining : R, remaining < R ? remaining : R,
+                             false, true, &why))
+        return DS4_BATCH_ROWS_REFUSED;
+
+    for (int first = 0; ok && first < count;) {
+        const uint32_t limit = (remaining == R + 1u && (!want_world || R > max_win_rows)) ? R - 1u : R;
+        ergo_wide_span spans[DS4_SESSION_BATCH_ROWS];
+        uint32_t rows = 0u, n = 0u, proposals = 0u;
+        for (int i = first; i < count && rows < limit; i++) {
+            ergo_wide_member *m = &members[i];
+            uint32_t take = m->round.rows - m->done;
+            if (!take) continue;
+            if (want_world) {
+                if (rows > 0u && rows + take > limit) break;
+                if (remaining > limit && rows > n && take > 1u) {
+                    const uint32_t rem_after = remaining - rows - take;
+                    uint32_t rem_multi = 0u;
+                    for (int k = i + 1; k < count; k++) {
+                        if (members[k].round.rows - members[k].done > 1u) rem_multi++;
+                    }
+                    const uint32_t min_rem_groups = (rem_after + R - 1u) / R;
+                    if (rem_after > 0u && rem_multi < min_rem_groups) break;
+                }
+            } else {
+                uint32_t room = limit - rows;
+                if (!rows && i + 1 < count && limit > 1u) {
+                    const uint32_t next = members[i + 1].round.rows - members[i + 1].done;
+                    const uint32_t reserve = next < limit / 2u ? next : limit / 2u;
+                    room -= reserve;
+                }
+                if (take > room) take = room;
+            }
+            spans[n++] = (ergo_wide_span){ m, take };
+            rows += take;
+            if (m->round.rows > 1u) proposals += take - (m->done == 0u ? 1u : 0u);
+        }
+        if (n == 0u) { ok = false; break; }
+        const bool via_eval_batch = want_world && rows <= n;
+        const double started = now_sec();
+        ok = ergo_wide_group(og, ws, e, spans, n, rows);
+        const double elapsed = now_sec() - started;
+        remaining -= rows;
+        if (ok && n > 1u) {
+            native_groups++;
+            native_proposals += proposals;
+        }
+        for (uint32_t u = 0u; ok && u < n; u++) {
+            ergo_wide_member *m = spans[u].member;
+            if (n > 1u) m->shared_rows |= ((UINT64_C(1) << spans[u].rows) - 1u) << m->done;
+            m->done += spans[u].rows;
+            m->round.forwards++;
+            m->target_s += elapsed;
+            if (via_eval_batch) m->via_eval_batch = true;
+        }
+        while (ok && first < count && members[first].done == members[first].round.rows) first++;
+    }
+    uint32_t kept = 0u, native_kept = 0u;
+    for (int i = 0; ok && i < count; i++) {
+        ergo_wide_member *m = &members[i];
+        ds4_session *s = m->ctx.s;
+        struct ds4_ergo_graph *g = s->ergo_graph;
+        const uint32_t win_rows = ergo_wide_win_rows(g);
+        const ds4_spec_window_ops ops = {
+            .chunk = win_rows,
+            .steps_alone = true,
+            .by_cost = true,
+            .block_drafts = true,
+            .guard = true,
+            .keep = ergo_wide_keep,
+            .draft = ergo_window_draft,
+        };
+        if (m->round.rows == 1u && !m->via_eval_batch) {
+            g->pos += 1u;
+            g->ring_min_pos = ergo_ring_min_after_write(g->ring_min_pos, g->ring_cap, g->pos);
+            if (!g->tp_attn || g->cache_whole) g->full_pos = g->pos;
+            token_vec_push(&s->checkpoint, m->round.tokens[0]);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            s->logits_behind = false;
+            ds4_session_discard_deferred_logits(s);
+        }
+        int *out = accepted + (size_t)i * (size_t)stride;
+        m->round.started = now_sec() - m->target_s;
+        const int got = ds4_spec_greedy_finish(s, &ops, &m->ctx, &m->round, m->argmax,
+                                               masks ? &masks[i] : NULL, out, err, errlen);
+        ok = got > 0;
+        if (ok) {
+            n_accepted[i] = got;
+            kept += (uint32_t)(got - 1);
+            if (got > 1)
+                native_kept += (uint32_t)__builtin_popcountll(m->shared_rows & ((UINT64_C(1) << got) - 2u));
+            for (int j = got; j < stride; j++) out[j] = -1;
+        }
+    }
+    if (!ok) {
+        (void)ds4_gpu_synchronize();
+        for (int i = 0; i < count; i++) {
+            ergo_discard_draft_context(items[i].session);
+            items[i].session->checkpoint_valid = false;
+        }
+        if (err && errlen && !err[0]) snprintf(err, errlen, "Ergo DSpark packed verify failed");
+        return 1;
+    }
+    if (getenv("DS4_METAL_SESSION_BATCH_LOG"))
+        fprintf(stderr, "ds4: Ergo DSpark packed verify members=%d native_groups=%u native_proposals=%u "
+                        "kept=%u native_kept=%u\n", count, native_groups, native_proposals, kept, native_kept);
+    return 0;
 }
 
 static ds4_gpu_tensor *ergo_session_logits(const ds4_session *s) {
@@ -4439,7 +5334,55 @@ static ds4_gpu_tensor *ergo_session_logits(const ds4_session *s) {
 
 static bool ergo_family_batch_read_logits(ds4_decode_item *items, int count, ds4_engine *e,
                                           ds4_session *prefill, const ds4_batch_paths *paths) {
-    (void)e; (void)prefill; (void)paths;
+    (void)prefill; (void)paths;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (paths && paths->decode_gpu_argmax) {
+        ds4_ergo_workspace *ws = NULL;
+        for (int i = 0; i < count && !ws; i++) {
+            const struct ds4_ergo_graph *g = items[i].session ? items[i].session->ergo_graph : NULL;
+            if (!g || !g->ws || g->ws->prefill_cap < (uint32_t)count) continue;
+            if (e->tp.active &&
+                (g->prefill_cap < (uint32_t)count || !g->tp_out || !g->tp_in ||
+                 !g->tp_bounce_out || !g->tp_bounce_in))
+                continue;
+            if (g->ws->batch_argmax && g->ws->batch_logits) ws = g->ws;
+        }
+        int32_t ids[DS4_SESSION_BATCH_ROWS];
+        const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        if (!ws || count <= 0 || count > (int)DS4_SESSION_BATCH_ROWS ||
+            !ds4_gpu_tensor_read(ws->batch_argmax, 0, ids, (uint64_t)count * sizeof(int32_t)))
+            return false;
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            if (ds4_session_publish_batch_argmax(s, ids[i])) continue;
+            if (!ds4_gpu_tensor_read(ws->batch_logits, (uint64_t)i * row_bytes, s->logits, row_bytes))
+                return false;
+            ds4_session_publish_batch_host_logits(s);
+        }
+        return true;
+    }
+#endif
+    const struct ds4_ergo_graph *og = count > 0 && items[0].session ? items[0].session->ergo_graph : NULL;
+    bool vocab_slice = false, skip_head = false;
+    ergo_batch_head_mode(e, og, &vocab_slice, &skip_head);
+    if (skip_head) return true;
+    if (vocab_slice) {
+        const uint64_t slice_bytes = (uint64_t)og->tp_vocab_nv * sizeof(float);
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            struct ds4_ergo_graph *g = s->ergo_graph;
+            char err[128] = "";
+            if (!g || !g->tp_vocab_logits ||
+                g->tp_vocab_v0 > DS4_N_VOCAB || g->tp_vocab_nv > DS4_N_VOCAB - g->tp_vocab_v0 ||
+                !ds4_gpu_tensor_read(g->tp_vocab_logits, 0, s->logits + g->tp_vocab_v0, slice_bytes))
+                return false;
+            if (!ds4_session_tp_vocab_exchange(s, err, sizeof(err))) {
+                fprintf(stderr, "ds4: %s\n", err);
+                return false;
+            }
+        }
+        return true;
+    }
     return ds4_session_batch_read_logits(items, count, ergo_session_logits);
 }
 
@@ -4449,12 +5392,15 @@ static bool ergo_family_batch_support_ok(const ds4_engine *e) {
 
 static void ergo_family_batch_committed(ds4_session *s, uint32_t pos, bool dense_updated,
                                         const ds4_batch_paths *paths) {
-    (void)pos; (void)dense_updated; (void)paths;
+    (void)pos; (void)dense_updated;
     struct ds4_ergo_graph *g = s->ergo_graph;
     g->pos += 1u;
     g->ring_min_pos = ergo_ring_min_after_write(g->ring_min_pos, g->ring_cap, g->pos);
-    g->full_pos = g->pos;
-    s->logits_behind = false;
+    if (!g->tp_attn || g->cache_whole) g->full_pos = g->pos;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (!paths || !paths->decode_gpu_argmax)
+#endif
+        s->logits_behind = paths && paths->decode_logits == DS4_BATCH_LOGITS_MISSING;
     s->spec_window.n = 0u;
     ds4_spec_window_shadow_drop(&s->spec_window);
 }
@@ -4637,11 +5583,14 @@ const ds4_family_ops ds4_family_ergo = {
     .tp.expert_slots_unused = "Ergo ranks own whole experts by range",
     .tp.prefill_expert_shares_unused = "Ergo prefill chunks take decode expert shares",
     .tp.prefill_dense_shares_unused = "Ergo prefill attention takes decode heads",
+    .batch.group_width = DS4_TP_BATCH_MAX_ROWS,
+    .batch.checked_descriptor = ds4_tp_batch_rows_descriptor,
     .batch.support_ok = ergo_family_batch_support_ok,
     .batch.supported = ergo_family_batch_supported,
     .batch.encode = ergo_family_batch_encode,
     .batch.read_logits = ergo_family_batch_read_logits,
     .batch.committed = ergo_family_batch_committed,
+    .batch.spec_wide = ergo_family_batch_spec_wide,
 #else
     .prefill = ds4_no_gpu_family_prefill,
     .verify = ds4_no_gpu_family_verify,

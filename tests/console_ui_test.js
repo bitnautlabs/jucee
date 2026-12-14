@@ -290,6 +290,18 @@ async function planAnswered(text, send) {
   const body = JSON.parse(text || '{}');
   if (body.world) body.world.tensorShares = fixture.tensorShares || null;
   if (fixture.planLog && body.failover) fixture.planLog.push('launch asked: ' + body.model);
+  if (fixture.planOverride) {
+    const custom = fixture.planOverride(body);
+    if (custom) {
+      const replyText = JSON.stringify(custom);
+      if (!body.preview && !body.bench) {
+        fixture.lastPlan = replyText;
+        fixture.lastPlanBody = text;
+      }
+      if (fixture.observePlanReply) fixture.observePlanReply(body, custom);
+      return send(200, replyText);
+    }
+  }
   const began = Date.now();
   const answer = await plannerPost('/plan', body);
   const gate = fixture.planGate?.(body);
@@ -407,6 +419,37 @@ function fixtureFetch(url, opts) {
     });
   };
   const read = (name) => fs.readFileSync(path.join(DIR, 'mock', name), 'utf8');
+  {
+    const live = /^bench\/results\/([^/?]+)\/(export|share)(?:\?.*)?$/.exec(p);
+    const mocked = /^bench-(export|share)\.json\?(.*)$/.exec(p);
+    if (live || mocked) {
+      const action = live ? live[2] : mocked[1];
+      const id = live ? decodeURIComponent(live[1])
+        : decodeURIComponent((/(?:^|&)id=([^&]*)/.exec(mocked[2]) || [])[1] || '');
+      const sent = opts && opts.body ? JSON.parse(opts.body) : null;
+      const type = opts && opts.headers ? opts.headers['Content-Type'] || '' : '';
+      if (action === 'share') {
+        (fixture.shareSends = fixture.shareSends || []).push({ id, url: p, method, type, body: sent });
+        const a = fixture.shareAnswer
+          || { status: 200, body: { code: 201, id: 'abcdefgh23', link: 'https://jucee.ai/benchmarks/#run=abcdefgh23' } };
+        if (a.throws) return Promise.reject(new TypeError('Failed to fetch'));
+        if (a.hold) return a.hold.then(() => send(a.status, a.body));
+        return send(a.status, a.body);
+      }
+      (fixture.exportAsks = fixture.exportAsks || []).push({ id, url: p, method, body: sent });
+      if (fixture.exportRefusal) return send(fixture.exportRefusal.status, fixture.exportRefusal.body);
+      const doc = JSON.parse(read('bench-export.json'));
+      if (method !== 'POST' && doc.client) delete doc.client.macId;
+      if (sent && sent.handle === 'Studio-Machine') {
+        return send(400, { error: { type: 'bad_handle', code: 'bad_handle',
+          message: 'That public name looks like a machine name or an address. Pick another.' } });
+      }
+      if (sent && sent.handle) doc.handle = sent.handle;
+      if (sent && sent.note) doc.note = sent.note.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, '[removed]');
+      fixture.exportText = JSON.stringify(doc);
+      return send(200, fixture.exportText);
+    }
+  }
   if (method === 'GET') {
     if (NOMODEL && (p === 'state' || p === 'state.json')) {
       return send(503, { error: { message: 'no model is running', code: 'no_model' } });
@@ -414,8 +457,14 @@ function fixtureFetch(url, opts) {
     if (p === 'models' || p === 'models.json') {
       const rows = (fixture.models && fixture.models.models) || [];
       return send(200, Object.assign({}, fixture.models, {
-        models: rows.map((e) => (e.blend || 'streamsOffered' in e ? e
-          : Object.assign({}, e, { streamsOffered: ((e.gguf || {}).arch || '') !== 'qwen4exp' }))),
+        models: rows.map((e) => {
+          if (e.blend) return e;
+          const arch = (e.gguf || {}).arch || '';
+          const patch = {};
+          if (!('streamsOffered' in e)) patch.streamsOffered = arch !== 'qwen4exp';
+          if (!('pipelineStreamsOffered' in e)) patch.pipelineStreamsOffered = arch !== 'qwen4exp' && arch !== 'deepseek41';
+          return Object.keys(patch).length ? Object.assign({}, e, patch) : e;
+        }),
       }));
     }
     if (p.startsWith('tensor/shares')) {
@@ -527,7 +576,7 @@ function fixtureFetch(url, opts) {
       for (const key of ['kvMemCache', 'kvDiskDir', 'kvDiskSpaceMb', 'kvCacheMinTokens',
         'kvCacheColdMaxTokens', 'kvCacheContinuedIntervalTokens',
         'kvCacheBoundaryTrimTokens', 'kvCacheBoundaryAlignTokens',
-        'kvCacheRejectDifferentQuant', 'ttl', 'memoryGuardAggressive',
+        'kvCacheRejectDifferentQuant', 'ttl', 'memoryGuardAggressive', 'communityUpload',
         'temperature', 'top_p', 'top_k', 'min_p']) empty[key] = '';
       return send(200, Object.assign(empty, fixture.engine || {}));
     }
@@ -721,6 +770,11 @@ function fixtureFetch(url, opts) {
   if (p.startsWith('models/partials?file=') && method === 'DELETE') {
     const file = decodeURIComponent(p.slice('models/partials?file='.length));
     fixture.partialDeletes = (fixture.partialDeletes || []).concat([file]);
+    if (fixture.partialDeleteNote) {
+      const note = fixture.partialDeleteNote;
+      fixture.partialDeleteNote = null;
+      return send(200, { partials: fixture.partials, note });
+    }
     fixture.partials = (fixture.partials || []).filter((x) => x.file !== file);
     return send(200, { partials: fixture.partials });
   }
@@ -1378,14 +1432,17 @@ async function supervisorSuite() {
         gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Flash', blockCount: 60, fileBytes: 366145961984, ds4Family: true } },
       { id: 'ergo-mxfp4', model: '/Volumes/Models/gguf/Ergo-MXFP4.gguf', ctx: 65536, onDisk: true,
         gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 626012045312, ds4Family: true } },
-      { id: 'ergo-q2', model: '/Volumes/Models/gguf/Ergo-IQ2_XXS-Q2_K.gguf', ctx: 65536, onDisk: true,
-        gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 368112467968, ds4Family: true } },
+      { id: 'ergo-iq2-mxfp4', model: '/Volumes/Models/gguf/Ergo-IQ2_XXS-MXFP4-DenseQ8.gguf', ctx: 65536, onDisk: true,
+        gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 460546539520, ds4Family: true } },
+      { id: 'ergo-q2', model: '/Volumes/Models/gguf/Ergo-IQ2_XXS-Q2_K-DenseQ8.gguf', ctx: 65536, onDisk: true,
+        gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 350622220288, ds4Family: true } },
       { id: 'local-custom', model: '/Volumes/Models/gguf/custom-weights.gguf', ctx: 32768, onDisk: true,
         gguf: { readable: true, arch: 'deepseek4', name: 'Custom Local', blockCount: 30, fileBytes: 10737418240, ds4Family: true } },
     ]) });
     await sleep(1600);
     const pureRow = rowWith('ds41f-mxfp4');
     const ergoPureRow = rowWith('ergo-mxfp4');
+    const ergoFreshRow = rowWith('ergo-iq2-mxfp4');
     const ergoSqueezedRow = rowWith('ergo-q2');
     const catalogByFileRow = rowWith('ds4f-renamed-q4');
     const parkedGlmRow = rowWith('GLM-5.3-Q2K-Q4K');
@@ -1394,6 +1451,7 @@ async function supervisorSuite() {
     const freshRow = rowWith('deepseek-v4-flash');
     const rowTiersOk = pureRow?.querySelector('.model-tier-col')?.dataset.tier === 'pure'
       && ergoPureRow?.querySelector('.model-tier-col')?.dataset.tier === 'pure'
+      && ergoFreshRow?.querySelector('.model-tier-col')?.dataset.tier === 'fresh'
       && ergoSqueezedRow?.querySelector('.model-tier-col')?.dataset.tier === 'squeezed'
       && catalogByFileRow?.querySelector('.model-tier-col')?.dataset.tier === 'fresh'
       && parkedGlmRow?.querySelector('.model-tier-col')?.dataset.tier === 'local'
@@ -1442,6 +1500,13 @@ async function supervisorSuite() {
     ok('installed rows, model settings header, and top-bar model picker show flush-left quality tier strips (icon-only in picker) and a neutral local fallback',
       rowTiersOk && configSqueezed && configLocal && pickerListOk && squeezedNoRawId && btnPure && btnLocalHidden,
       JSON.stringify({ rowTiersOk, configSqueezed, configLocal, pickerListOk, squeezedNoRawId, btnPure, btnLocalHidden }));
+    fixture.models = Object.assign({}, beforeTiers, { models: beforeTiers.models.concat([
+      { id: 'ergo-q2', model: '/Volumes/Models/gguf/Ergo-IQ2_XXS-Q2_K.gguf', ctx: 65536, onDisk: true,
+        gguf: { readable: true, arch: 'ergo', name: 'Amazon Ergo', blockCount: 64, fileBytes: 368112467968, ds4Family: true } },
+    ]) });
+    await sleep(1600);
+    const legacyErgoSqueezedOk = rowWith('ergo-q2')?.querySelector('.model-tier-col')?.dataset.tier === 'squeezed';
+    ok('legacy Ergo-IQ2_XXS-Q2_K.gguf under id ergo-q2 retains the Squeezed tier badge', legacyErgoSqueezedOk);
     fixture.models = beforeTiers;
     await sleep(1600);
     rowWith('deepseek-v4-flash')?.click();
@@ -1809,6 +1874,48 @@ async function supervisorSuite() {
           dflashOff.dflash === false && dflashOff.mtp === true
           && dflashOff.mtpModel === 'GLM-5.3-Flash-DFly2-Q4_K.gguf' && dflashOff.dspark === undefined,
           JSON.stringify({ dflash: dflashOff.dflash, mtp: dflashOff.mtp, mtpModel: dflashOff.mtpModel }));
+        fixture.models = Object.assign({}, beforeDflash, { models: beforeDflash.models.concat([
+          {
+            id: 'glm-split-only', model: '/Volumes/Models/gguf/GLM-5.3-Flash-Q2.gguf',
+            ctx: 65536, running: false, onDisk: false, sliced: true, holders: [],
+            ssdStreaming: false, streamsOffered: true, pipelineStreamsOffered: true,
+            gguf: { readable: true, arch: 'glm5-next', name: 'GLM 5.3 Flash Q2', blockCount: 45,
+                    contextLength: 1048576, fileBytes: 96500000000, residentBytes: 96500000000, ds4Family: true },
+          },
+          {
+            id: 'v41-split-only', model: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-Q2.gguf',
+            ctx: 65536, running: false, onDisk: false, sliced: true, holders: [],
+            ssdStreaming: false, streamsOffered: true, pipelineStreamsOffered: false,
+            gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Q2', blockCount: 40,
+                    contextLength: 163840, fileBytes: 180000000000, residentBytes: 180000000000, ds4Family: true },
+          },
+          {
+            id: 'v41-whole', model: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-Q2-Whole.gguf',
+            ctx: 65536, running: false, onDisk: true, sliced: false, holders: [],
+            ssdStreaming: false, streamsOffered: true, pipelineStreamsOffered: false,
+            gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Whole', blockCount: 40,
+                    contextLength: 163840, fileBytes: 180000000000, residentBytes: 180000000000, ds4Family: true },
+          },
+        ]) });
+        await sleep(1700);
+        rowWith('glm-split-only').click();
+        await sleep(300);
+        ok('a split-only Pipeline-streamable model keeps SSD streaming visible in Settings with a Pipeline-mode hint',
+          !$('#config-stream').closest('label').hidden
+          && /Pipeline mode while split across Macs/.test($('#config-help-stream').textContent)
+          && !/\b(slice|shard|rank|coordinator|gguf)\b/i.test($('#config-help-stream').textContent),
+          'hidden=' + $('#config-stream').closest('label').hidden + ' hint=' + JSON.stringify($('#config-help-stream').textContent));
+        rowWith('v41-split-only').click();
+        await sleep(300);
+        ok('a split-only DeepSeek V4.1 model hides SSD streaming in Settings because it cannot stream in any split mode',
+          $('#config-stream').closest('label').hidden === true,
+          'hidden=' + $('#config-stream').closest('label').hidden);
+        rowWith('v41-whole').click();
+        await sleep(300);
+        ok('a whole DeepSeek V4.1 model still shows SSD streaming in Settings with the standard hint',
+          !$('#config-stream').closest('label').hidden
+          && $('#config-help-stream').textContent === 'Stream weights from disk instead of RAM',
+          'hidden=' + $('#config-stream').closest('label').hidden + ' hint=' + JSON.stringify($('#config-help-stream').textContent));
         fixture.models = Object.assign({}, beforeDflash, { models: beforeDflash.models.concat([{
           id: 'glm-5.3-full', model: '/Volumes/Models/gguf/GLM-5.3-UD-IQ2_XXS.gguf',
           ctx: 65536, vision: null, mtpModel: 'GLM-5.3-DFlash2-Q8_0.gguf', mtpDraft: 0,
@@ -1868,6 +1975,7 @@ async function supervisorSuite() {
         ok("a Muse Spark model offers its attention cut and vocabulary split and no other family\\u2019s (+1 more)",
           (['config-tp-vocab', 'config-tp-attn'].every(tpShown)
           && !['config-tp-kda', 'config-tp-dense', 'config-tp-shared', 'config-tp-delta', 'config-tp-rows', 'config-tp-merge'].some(tpShown))
+          && !$('#config-tp-mesh')
           && (drafterSwitches() === 'none'),
           (['kda', 'dense', 'vocab', 'attn', 'shared', 'delta', 'rows', 'merge']
             .map((k) => k + ':' + tpShown('config-tp-' + k)).join(' ')) + " | " + (drafterSwitches()));
@@ -3144,6 +3252,373 @@ async function fetchSuite() {
     ok('the bar draws the byte figures, not the downloader\u2019s walking percentage',
       w1 !== null && w2 !== null && w2 >= w1 && w1 > 0 && w1 < 0.6,
       'fill at 60% stage=' + w1 + ', at 12.5% stage=' + w2);
+
+    console.log('\n== split download preview and waiting-for-Mac state ==');
+    const savedHost = fixture.host ? JSON.parse(JSON.stringify(fixture.host)) : null;
+    const savedPeers = fixture.peers ? JSON.parse(JSON.stringify(fixture.peers)) : null;
+    const savedDl = JSON.parse(JSON.stringify(fixture.dl));
+    const savedSetupPick = fixture.setupPick ? JSON.parse(JSON.stringify(fixture.setupPick)) : null;
+    const GIB = 1073741824;
+    fixture.dlStep = -1;
+    fixture.dl = { state: 'idle', active: false, id: '', queue: [] };
+    fixture.setupPick = null;
+    fixture.host = Object.assign({}, fixture.host || {}, { diskFreeBytes: 4 * GIB, modelsDiskFreeBytes: 4 * GIB });
+    fixture.peers = {
+      peers: [
+        {
+          id: 'studio-b', nodeId: 'studio-b', name: 'Studio B', host: '10.0.0.2', port: 18080,
+          self: false, offline: false,
+          probe: {
+            answered: true,
+            supervisor: {
+              host: {
+                memoryPhysicalBytes: 512 * GIB, memoryAvailableBytes: 440 * GIB,
+                gpuBudgetBytes: 420 * GIB, diskFreeBytes: 600 * GIB, modelsDiskFreeBytes: 600 * GIB,
+              },
+            },
+          },
+        },
+      ],
+    };
+    await sleep(2400);
+    const delRow = rowFor('ds4f-fail');
+    const delText = delRow ? delRow.textContent.replace(/\s+/g, ' ') : '';
+    ok('low-disk clicked Mac previews whole-file delegation to a peer with room',
+      !!delRow && /Downloads on Studio B/.test(delText) && !/slice|coordinator|rank/i.test(delText),
+      delText.slice(0, 200));
+
+    fixture.host = Object.assign({}, fixture.host || {}, { diskFreeBytes: 7 * GIB, modelsDiskFreeBytes: 7 * GIB });
+    fixture.peers.peers[0].probe.supervisor.host.diskFreeBytes = 7 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFreeBytes = 7 * GIB;
+    await sleep(2400);
+    const noSplitRow = rowFor('ds4f-fail');
+    const noSplitText = noSplitRow ? noSplitRow.textContent.replace(/\s+/g, ' ') : '';
+    ok('when no Mac fits whole and server did not mark canSplit, preview says plainly it does not fit any one Mac',
+      !!noSplitRow && !/Splits across /.test(noSplitText) && /doesn\u2019t fit on any one Mac|not have enough free disk/i.test(noSplitText)
+      && !/slice|coordinator|rank|block|shard|span|GGUF|SHA-256|relay/i.test(noSplitText),
+      noSplitText.slice(0, 220));
+
+    fixture.host = Object.assign({}, fixture.host || {}, { diskFreeBytes: 120 * GIB, modelsDiskFreeBytes: 120 * GIB, modelsDiskFloorBytes: 0 });
+    fixture.peers.peers[0].probe.supervisor.host.diskFreeBytes = 120 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFreeBytes = 120 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFloorBytes = 0;
+    await sleep(2400);
+    const splitRow = rowFor('glm53-q4');
+    const splitNote = splitRow && splitRow.querySelector('.dl-placement');
+    const splitText = splitNote ? splitNote.textContent.replace(/\s+/g, ' ') : '';
+    ok('when no Mac fits whole and server marks canSplit, download card previews splitting across Macs in plain language',
+      !!splitRow && /Splits across /.test(splitText) && /Studio B/.test(splitText)
+      && !/slice|coordinator|rank|block|shard|span|GGUF|SHA-256|relay/i.test(splitText),
+      splitText.slice(0, 220));
+
+    fixture.lastDownloadBody = null;
+    const splitFetchBtn = splitRow && splitRow.querySelector('button[data-action="fetch"]');
+    if (splitFetchBtn) splitFetchBtn.click();
+    await sleep(600);
+    const autoNoTbBody = fixture.lastDownloadBody;
+    ok('clicking Download on a split model sends Auto members (largest RAM first) and pipeline mode when not on Thunderbolt',
+      !!autoNoTbBody && autoNoTbBody.id === 'glm53-q4'
+      && autoNoTbBody.mode === 'pipeline'
+      && Array.isArray(autoNoTbBody.members) && autoNoTbBody.members.length === 2
+      && autoNoTbBody.members[0] === 'studio-b',
+      JSON.stringify(autoNoTbBody));
+    fixture.dl = { state: 'idle', active: false, id: '', queue: [] };
+    fixture.host = Object.assign({}, fixture.host, {
+      interfaces: [{ name: 'en2', up: true, kind: 'thunderbolt', ipv4: '169.254.1.1' }],
+    });
+    fixture.peers.peers[0].cables = [{ via: 'en2', addr: '169.254.1.2' }];
+    fixture.peers.peers[0].route = { via: 'en2', addr: '169.254.1.2', rttMs: 0.3 };
+    fixture.lastDownloadBody = null;
+    await sleep(2400);
+    const splitRowTb = rowFor('glm53-q4');
+    const splitBtnTb = splitRowTb && splitRowTb.querySelector('button[data-action="fetch"]');
+    if (splitBtnTb) splitBtnTb.click();
+    await sleep(600);
+    const autoTbBody = fixture.lastDownloadBody;
+    ok('clicking Download on a split model sends tensor mode when participating Macs have Thunderbolt',
+      !!autoTbBody && autoTbBody.id === 'glm53-q4'
+      && autoTbBody.mode === 'tensor'
+      && Array.isArray(autoTbBody.members) && autoTbBody.members.length === 2
+      && autoTbBody.members[0] === 'studio-b',
+      JSON.stringify(autoTbBody));
+
+    fixture.dl = {
+      state: 'running', active: true, id: 'ds4f-fail', split: true, paused: false,
+      waitingFor: 'Studio B', percent: 40, have: 9 * GIB, total: 23 * GIB,
+      stage: 'Waiting for Studio B to come back online',
+      summary: 'Splits across this Mac, Studio B', queue: [],
+    };
+    await sleep(800);
+    const waitBar = $('#models-fetch-bar');
+    const waitText = waitBar ? waitBar.textContent.replace(/\s+/g, ' ') : '';
+    const waitBtns = waitBar ? Array.from(waitBar.querySelectorAll('button')).map((b) => b.textContent.trim()) : [];
+    const waitNotes = waitBar ? waitBar.querySelectorAll('.fetchbar-note').length : 0;
+    const waitingMatches = (waitText.match(/Waiting for Studio B/g) || []).length;
+    ok('waiting-for-Mac split download separates waiting from user Pause and says everything once',
+      !!waitBar && waitBar.dataset.paused === 'true'
+      && /Waiting for Studio B/.test(waitText) && waitingMatches === 1
+      && !waitBtns.includes('Resume') && waitNotes === 1,
+      'paused=' + (waitBar && waitBar.dataset.paused) + ' btns=' + JSON.stringify(waitBtns)
+        + ' notes=' + waitNotes + ' matches=' + waitingMatches + ' ' + waitText.slice(0, 220));
+
+    fixture.dl = { state: 'idle', active: false, id: '', queue: [] };
+    fixture.host = Object.assign({}, fixture.host || {}, {
+      diskFreeBytes: 120 * GIB, modelsDiskFreeBytes: 120 * GIB,
+      diskTotalBytes: 1024 * GIB, modelsDiskFloorBytes: 64 * GIB,
+    });
+    fixture.peers.peers[0].probe.supervisor.host.diskFreeBytes = 120 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFreeBytes = 120 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.diskTotalBytes = 1024 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFloorBytes = 64 * GIB;
+    await sleep(2400);
+    const floorRow = rowFor('glm53-q4');
+    const floorNote = floorRow && floorRow.querySelector('.dl-warn, .dl-placement');
+    const floorText = floorNote ? floorNote.textContent.replace(/\s+/g, ' ') : '';
+    ok('split preview honors the 10% / 64 GiB disk floor and refuses when free minus floor cannot hold shares',
+      !!floorRow && !/Splits across /.test(floorText) && /do not have enough combined free disk/i.test(floorText),
+      floorText.slice(0, 220));
+
+    {
+      const savedCatalogItems = fixture.catalog.items.slice();
+      const savedLocalBuild = fixture.localBuild;
+      fixture.catalog = Object.assign({}, fixture.catalog, {
+        items: savedCatalogItems.concat([
+          {
+            id: 'ds41f-q2', packageName: 'DeepSeek V4.1 Flash', quant: 'Q2',
+            label: 'DeepSeek V4.1 Flash Q2', size: '341 GiB',
+            memory: '256 GB, or 128 GB + SSD streaming',
+            runnable: true, present: false, weightsPresent: false, canSplit: true,
+            residentBytes: Math.round(151.76 * GIB), fileBytes: Math.round(340.6 * GIB), joinBytes: 0,
+            besideMissingBytes: 0, files: ['DeepSeek-V4.1-Flash-Q2_K.gguf'],
+          },
+          {
+            id: 'ds41f-mxfp4', packageName: 'DeepSeek V4.1 Flash', quant: 'MXFP4',
+            label: 'DeepSeek V4.1 Flash MXFP4', size: '467 GiB',
+            memory: '384 GB+ total, or 512 GB Mac',
+            runnable: true, present: false, weightsPresent: false, canSplit: true,
+            residentBytes: Math.round(278.32 * GIB), fileBytes: Math.round(467.15 * GIB), joinBytes: 95 * GIB,
+            besideMissingBytes: 0, files: ['DeepSeek-V4.1-Flash-MXFP4.gguf'],
+          },
+        ]),
+      });
+      fixture.localBuild = Object.assign({}, savedLocalBuild || {}, { git: 'v41-split-catalog-check' });
+      fixture.host = Object.assign({}, fixture.host || {}, {
+        memoryPhysicalBytes: 128 * GIB, memoryAvailableBytes: 100 * GIB, gpuBudgetBytes: 100 * GIB,
+        memoryCeilingBytes: 96 * GIB, diskFreeBytes: 300 * GIB, modelsDiskFreeBytes: 300 * GIB,
+        modelsDiskFloorBytes: 0,
+        interfaces: [{ name: 'en2', up: true, kind: 'thunderbolt', ipv4: '169.254.1.1' }],
+      });
+      fixture.peers = {
+        peers: [
+          {
+            id: 'studio-b', nodeId: 'studio-b', name: 'Studio B', host: '10.0.0.2', port: 18080,
+            self: false, offline: false,
+            cables: [{ via: 'en2', addr: '169.254.1.2' }],
+            route: { via: 'en2', addr: '169.254.1.2', rttMs: 0.3 },
+            probe: {
+              answered: true,
+              supervisor: {
+                host: {
+                  memoryPhysicalBytes: 32 * GIB, memoryAvailableBytes: 24 * GIB,
+                  gpuBudgetBytes: 24 * GIB, memoryCeilingBytes: 24 * GIB,
+                  diskFreeBytes: 200 * GIB, modelsDiskFreeBytes: 200 * GIB, modelsDiskFloorBytes: 0,
+                  interfaces: [{ name: 'en2', up: true, kind: 'thunderbolt', ipv4: '169.254.1.2' }],
+                },
+              },
+            },
+          },
+        ],
+      };
+      await sleep(2600);
+      const v41StreamRow = rowFor('ds41f-q2');
+      const v41StreamNote = v41StreamRow && v41StreamRow.querySelector('.dl-warn, .dl-placement');
+      const v41StreamText = v41StreamNote ? v41StreamNote.textContent.replace(/\s+/g, ' ') : '';
+      const v41StreamBtn = v41StreamRow && v41StreamRow.querySelector('button[data-action="fetch"]');
+      ok('stream-only DeepSeek V4.1 refuses split download preview and disables Download so users cannot strand an unlaunchable split',
+        !!v41StreamRow && !!v41StreamNote && v41StreamNote.classList.contains('dl-warn')
+        && !/Splits across /.test(v41StreamText)
+        && /whole model on one Mac to stream from SSD/i.test(v41StreamText)
+        && !!v41StreamBtn && v41StreamBtn.disabled === true,
+        'text=' + JSON.stringify(v41StreamText) + ' disabled=' + (v41StreamBtn && v41StreamBtn.disabled));
+
+      fixture.peers.peers[0].probe.supervisor.host.memoryPhysicalBytes = 256 * GIB;
+      fixture.peers.peers[0].probe.supervisor.host.memoryAvailableBytes = 220 * GIB;
+      fixture.peers.peers[0].probe.supervisor.host.gpuBudgetBytes = 220 * GIB;
+      fixture.peers.peers[0].probe.supervisor.host.memoryCeilingBytes = 210 * GIB;
+      fixture.peers.peers[0].probe.supervisor.host.diskFreeBytes = 400 * GIB;
+      fixture.peers.peers[0].probe.supervisor.host.modelsDiskFreeBytes = 400 * GIB;
+      fixture.host = Object.assign({}, fixture.host, {
+        diskFreeBytes: 200 * GIB, modelsDiskFreeBytes: 200 * GIB, modelsDiskFloorBytes: 0,
+      });
+      await sleep(2400);
+      const v41ShortRow = rowFor('ds41f-mxfp4');
+      const v41ShortNote = v41ShortRow && v41ShortRow.querySelector('.dl-warn, .dl-placement');
+      const v41ShortText = v41ShortNote ? v41ShortNote.textContent.replace(/\s+/g, ' ') : '';
+      ok('Tensor split download preview accounts for per-Mac on-disk tables (189 GiB V4.1 Engram) and refuses when 200 GiB free is short of 282 GiB',
+        !!v41ShortRow && !!v41ShortNote && v41ShortNote.classList.contains('dl-warn')
+        && !/Splits across /.test(v41ShortText)
+        && /do not have enough combined free disk/i.test(v41ShortText),
+        v41ShortText.slice(0, 220));
+
+      fixture.host = Object.assign({}, fixture.host, {
+        diskFreeBytes: 300 * GIB, modelsDiskFreeBytes: 300 * GIB, modelsDiskFloorBytes: 0,
+      });
+      await sleep(2400);
+      const v41FitRow = rowFor('ds41f-mxfp4');
+      const v41FitNote = v41FitRow && v41FitRow.querySelector('.dl-warn, .dl-placement');
+      const v41FitText = v41FitNote ? v41FitNote.textContent.replace(/\s+/g, ' ') : '';
+      ok('Tensor split download preview turns green once each Mac holds its resident share plus on-disk tables',
+        !!v41FitRow && !!v41FitNote && v41FitNote.classList.contains('dl-placement')
+        && /Splits across /.test(v41FitText),
+        v41FitText.slice(0, 220));
+
+      fixture.catalog = Object.assign({}, fixture.catalog, { items: savedCatalogItems });
+      fixture.localBuild = savedLocalBuild;
+      await sleep(2400);
+    }
+
+    fixture.host = Object.assign({}, fixture.host || {}, {
+      diskFreeBytes: 20 * GIB, modelsDiskFreeBytes: 20 * GIB,
+      diskTotalBytes: 100 * GIB, modelsDiskFloorBytes: 10 * GIB,
+    });
+    fixture.peers = {
+      peers: [
+        {
+          id: 'studio-b', nodeId: 'studio-b', name: 'Studio B', host: '10.0.0.2', port: 18080,
+          self: false, offline: false,
+          probe: {
+            answered: true,
+            supervisor: {
+              host: {
+                memoryPhysicalBytes: 256 * GIB, memoryAvailableBytes: 220 * GIB,
+                gpuBudgetBytes: 200 * GIB, diskFreeBytes: 140 * GIB, modelsDiskFreeBytes: 140 * GIB,
+                modelsDiskFloorBytes: 10 * GIB,
+              },
+            },
+          },
+        },
+        {
+          id: 'studio-c', nodeId: 'studio-c', name: 'Studio C', host: '10.0.0.3', port: 18080,
+          self: false, offline: false,
+          probe: {
+            answered: true,
+            supervisor: {
+              host: {
+                memoryPhysicalBytes: 256 * GIB, memoryAvailableBytes: 220 * GIB,
+                gpuBudgetBytes: 200 * GIB, diskFreeBytes: 160 * GIB, modelsDiskFreeBytes: 160 * GIB,
+                modelsDiskFloorBytes: 10 * GIB,
+              },
+            },
+          },
+        },
+      ],
+    };
+    $('#tab-topology').click();
+    await sleep(1600);
+    const selfRingOut = win.document.querySelector('#topo-graph .topo-node[data-node="c3db55a17267f12d"]');
+    if (selfRingOut) selfRingOut.dispatchEvent(new win.MouseEvent('click', { metaKey: true, bubbles: true }));
+    await sleep(400);
+    $('#tab-models').click();
+    await sleep(1600);
+    const outRow = rowFor('glm53-q4');
+    const outText = outRow && outRow.querySelector('.dl-placement')
+      ? outRow.querySelector('.dl-placement').textContent.replace(/\s+/g, ' ') : '';
+    ok('when this Mac is left out of split members but has block+floor room, preview names this Mac as the downloader',
+      !!outRow && /Splits across Studio B, Studio C/.test(outText)
+      && /\([^)]*Studio-Machine[^)]*downloads and shares each part\)/.test(outText)
+      && !/\(Studio C downloads/.test(outText),
+      outText.slice(0, 220));
+    fixture.host = Object.assign({}, fixture.host || {}, {
+      diskFreeBytes: 5 * GIB, modelsDiskFreeBytes: 5 * GIB,
+      diskTotalBytes: 100 * GIB, modelsDiskFloorBytes: 10 * GIB,
+    });
+    fixture.peers.peers[0].probe.supervisor.host.diskFreeBytes = 160 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFreeBytes = 160 * GIB;
+    fixture.peers.peers[0].probe.supervisor.host.modelsDiskFloorBytes = 64 * GIB;
+    fixture.peers.peers[1].probe.supervisor.host.diskFreeBytes = 150 * GIB;
+    fixture.peers.peers[1].probe.supervisor.host.modelsDiskFreeBytes = 150 * GIB;
+    fixture.peers.peers[1].probe.supervisor.host.modelsDiskFloorBytes = 10 * GIB;
+    await sleep(1600);
+    const fbRow = rowFor('glm53-q4');
+    const fbText = fbRow && fbRow.querySelector('.dl-placement')
+      ? fbRow.querySelector('.dl-placement').textContent.replace(/\s+/g, ' ') : '';
+    ok('when this Mac cannot relay, fallback relay picks highest raw free space matching the server even when floors differ',
+      !!fbRow && /Splits across Studio B, Studio C/.test(fbText)
+      && /\(Studio B downloads and shares each part\)/.test(fbText),
+      fbText.slice(0, 220));
+    $('#tab-topology').click();
+    await sleep(400);
+    const selfRingBack = win.document.querySelector('#topo-graph .topo-node[data-node="c3db55a17267f12d"]');
+    if (selfRingBack && selfRingBack.classList.contains('is-out'))
+      selfRingBack.dispatchEvent(new win.MouseEvent('click', { metaKey: true, bubbles: true }));
+    await sleep(400);
+    $('#tab-models').click();
+    await sleep(800);
+
+    fixture.host = Object.assign({}, fixture.host || {}, {
+      diskFreeBytes: 600 * GIB, modelsDiskFreeBytes: 600 * GIB, modelsDiskFloorBytes: 0,
+    });
+    const savedPartials = JSON.parse(JSON.stringify(fixture.partials || []));
+    fixture.partials = [{
+      file: 'GLM-5.3-Flash-Q4_K-AttnQ8.gguf.split',
+      base: 'GLM-5.3-Flash-Q4_K-AttnQ8.gguf',
+      catalogId: 'glm53-q4',
+      kind: 'split',
+      grouped: true,
+      mode: 'pipeline',
+      memberIds: ['studio-b', 'c3db55a17267f12d'],
+      nodes: ['Studio B', 'This Mac'],
+      bytes: 20 * GIB,
+      totalBytes: 173 * GIB,
+      modifiedAt: Math.floor(Date.now() / 1000) - 60,
+    }];
+    fixture.lastDownloadBody = null;
+    await sleep(1600);
+    const resumeBtn = Array.from($$('#models-partials button')).find((b) => b.textContent.trim() === 'Resume');
+    if (resumeBtn) resumeBtn.click();
+    await sleep(600);
+    const resBody = fixture.lastDownloadBody;
+    ok('resuming a split partial sends forceSplit with the saved members and mode even if a Mac now fits whole',
+      !!resBody && resBody.id === 'glm53-q4' && resBody.forceSplit === true
+      && resBody.mode === 'pipeline'
+      && Array.isArray(resBody.members) && resBody.members.join(',') === 'studio-b,c3db55a17267f12d',
+      JSON.stringify(resBody));
+
+    fixture.dl = { state: 'idle', active: false, id: '', queue: [] };
+    fixture.partialDeleteNote = 'Could not reach Studio B; delete again when it is back online.';
+    await sleep(800);
+    const rmBtn = $('#models-partials button.btn-danger');
+    if (rmBtn) rmBtn.click();
+    await sleep(300);
+    const delAllBtn = Array.from($$('#models-partials button')).find((b) => /Delete on all Macs/.test(b.textContent));
+    if (delAllBtn) delAllBtn.click();
+    await sleep(600);
+    const actionErrText = ($('#banner') && $('#banner').textContent) || '';
+    ok('when grouped partial delete leaves a row due to an offline Mac, Console explains why',
+      /Could not reach Studio B/.test(actionErrText),
+      actionErrText.slice(0, 200));
+    fixture.partials = savedPartials;
+
+    const savedPull = fixture.pull ? JSON.parse(JSON.stringify(fixture.pull)) : null;
+    fixture.pull = {
+      active: true, file: 'GLM-5.3-Flash-Q2.gguf', slice: true,
+      percent: 45, bytesPerSecond: 500e6, have: 10 * GIB, total: 22 * GIB, stage: 'copying',
+    };
+    await sleep(1400);
+    const xferBar = $('#models-transfers');
+    const xferText = xferBar ? xferBar.textContent.replace(/\s+/g, ' ') : '';
+    ok('transfer bar uses plain Mac/part copy instead of This machine and slice tag',
+      !!xferBar && /This Mac is receiving/.test(xferText)
+      && !/This machine is receiving/.test(xferText)
+      && !/\bslice\b/i.test(xferText),
+      xferText.slice(0, 220));
+    fixture.pull = savedPull;
+
+    fixture.host = savedHost;
+    fixture.peers = savedPeers;
+    fixture.dl = savedDl;
+    fixture.setupPick = savedSetupPick;
+    await sleep(800);
   }
 
   console.log("\n== the engine\u2019s own settings are the machine\u2019s ==");
@@ -3153,15 +3628,16 @@ async function fetchSuite() {
     await sleep(700);
     const ids = $$('#engine-form .sec-card:not(#engine-port) input:not([type=range])').map((i) => i.id);
     ok('with the engine\u2019s KV cache group, each asked for on its own',
-      ids.length === 17 && ids[0] === 'engine-temperature'
+      ids.length === 18 && ids[0] === 'engine-temperature'
       && ids[1] === 'engine-top_p' && ids[2] === 'engine-top_k'
       && ids[3] === 'engine-min_p' && ids[4] === 'engine-maxTokens'
       && ids.indexOf('engine-ttl') === 5
       && ids.indexOf('engine-kvMemCache') === 6
       && ids.indexOf('engine-batchedSession') === 7
       && ids.indexOf('engine-memoryGuardAggressive') === 8
-      && ids.indexOf('engine-kvCacheMinTokens') === 11
-      && ids.indexOf('engine-kvCacheRejectDifferentQuant') === 16,
+      && ids.indexOf('engine-communityUpload') === 11
+      && ids.indexOf('engine-kvCacheMinTokens') === 12
+      && ids.indexOf('engine-kvCacheRejectDifferentQuant') === 17,
       ids.join(','));
     const heads = $$('#engine-form .sec-card:not(#engine-port) .field-head');
     const words = heads.map((n) => n.textContent.trim().split(' ')[0]);
@@ -3254,6 +3730,32 @@ async function fetchSuite() {
         .find((r) => /App version/.test(r.textContent));
     }
     if (MODE === '--fixtures') {
+      fixture.engine = { communityUpload: 'false', kvMemCache: '5GB' };
+      gear.click(); await sleep(200); gear.click(); await sleep(700);
+      const upload = () => $('#engine-communityUpload');
+      const shownOff = !!upload() && upload().checked === false;
+      const resetOpen = $('#engine-reset').disabled === false;
+      $('#engine-reset').click();
+      const resetKeeps = !!upload() && upload().checked === false && $('#engine-kvMemCache').value === '';
+      $('#engine-cancel').click();
+      fixture.engine = { communityUpload: 'false' };
+      gear.click(); await sleep(200); gear.click(); await sleep(700);
+      const resetIdle = $('#engine-reset').disabled === true;
+      fixture.engine = {};
+      gear.click(); await sleep(200); gear.click(); await sleep(700);
+      const defaultOn = !!upload() && upload().checked === true;
+      const nav = $$('#engine-nav a').map((a) => a.textContent);
+      upload().checked = false;
+      $('#engine-form').dispatchEvent(new win.Event('input', { bubbles: true }));
+      $('#engine-save').click();
+      await sleep(700);
+      const sentOff = !!fixture.lastEngineBody && fixture.lastEngineBody.communityUpload === 'false';
+      const savedNote = $('#engine-foot-note') ? $('#engine-foot-note').textContent : '';
+      ok('Upload finished benchmarks is on unless turned off, turning it off saves false, and Reset to defaults leaves it as it is',
+        shownOff && resetOpen && resetKeeps && resetIdle && defaultOn && sentOff && nav.includes('Community Benchmarks'),
+        JSON.stringify({ shownOff, resetOpen, resetKeeps, resetIdle, defaultOn, sentOff, nav, savedNote }));
+    }
+    if (MODE === '--fixtures') {
       fixture.engine = { kvMemCache: '5GB', kvDiskSpaceMb: '8192' };
       gear.click();
       await sleep(200);
@@ -3334,6 +3836,16 @@ async function fetchSuite() {
           /above 0/.test(zero.note) && zero.off && /at most 2,097,151 GB/.test(huge.note) && huge.off,
           JSON.stringify({ zero, huge }));
       }
+      {
+        $('#engine-kvCacheMinTokens').value = '0';
+        $('#engine-kvCacheMinTokens').dispatchEvent(new win.Event('input', { bubbles: true }));
+        const minZero = { note: $('#engine-note').textContent, off: $('#engine-save').disabled };
+        $('#engine-kvCacheMinTokens').value = '';
+        $('#engine-kvCacheMinTokens').dispatchEvent(new win.Event('input', { bubbles: true }));
+        ok('minimum tokens of 0 is refused with Save off',
+          /above 0/.test(minZero.note) && minZero.off,
+          JSON.stringify(minZero));
+      }
       fixture.engineSpace = { volume: null, why: 'This machine could not read the space on that volume.' };
       $('#engine-kvDiskDir').value = '/Volumes/NAS/other';
       $('#engine-kvDiskDir').dispatchEvent(new win.Event('input', { bubbles: true }));
@@ -3398,8 +3910,9 @@ async function fetchSuite() {
         && fixture.lastEngineBody.temperature === '0.7'
         && fixture.lastEngineBody.top_k === ''
         && fixture.lastEngineBody.memoryGuardAggressive === ''
+        && fixture.lastEngineBody.communityUpload === ''
         && fixture.lastEngineBody.maxTokens === ''
-        && Object.keys(fixture.lastEngineBody).length === 17)
+        && Object.keys(fixture.lastEngineBody).length === 18)
         && ($('#view-engine').hidden === false && $('#engine-actions').hidden)
         && (fixture.engineWrites === 1) && diskShown === '8',
         (JSON.stringify(fixture.lastEngineBody).slice(0, 600)) + " | " + ('writes=' + fixture.engineWrites));
@@ -3728,9 +4241,8 @@ async function blendsSuite() {
     $('#tab-topology').click();
     await sleep(400);
     const planText = $('#topo-plan').textContent.replace(/\s+/g, ' ');
-    ok("a loaded machine is named with what it serves; and the plan points to the list beside Launch as the way out",
-      (/Mac mini is already serving ds4f-studio/.test(planText))
-      && (/stop that run from the list beside Launch to free this blend/.test(planText)),
+    ok("a loaded machine is named with what it runs; and the plan tells you to stop it first",
+      (/Mac mini is already running ds4f-studio\. Stop it first to run this blend\./.test(planText)),
       (planText.slice(0, 200)) + " | " + (planText.slice(0, 200)));
     const takenStop = runStopFor(/Mac mini/);
     ok('the list beside Launch is where that run is stopped, and its strip carries no Stop',
@@ -4692,7 +5204,7 @@ async function peersSuite() {
           await sleep(1300);
           ok('the memory guard\u2019s ceiling, not the wired limit, is what a machine can hold',
             $('#model-launch').disabled === true
-            && /This machine can hold 8\d\.\d GiB/.test($('#topo-plan').textContent)
+            && /This (?:Mac|machine) can hold (?:90|8\d\.\d) GiB/.test($('#topo-plan').textContent)
             && !/sudo sysctl/.test($('#topo-plan').textContent),
             JSON.stringify($('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220)));
           fixture.host = Object.assign({}, fixture.host,
@@ -4846,8 +5358,273 @@ async function peersSuite() {
           fixture.lastInstanceBody = null;
           $('#model-launch').click();
           ok('Topology refuses a streamed launch when the selected drafter file cannot be measured',
-            $('#model-launch').disabled && /selected drafter file could not be measured/.test($('#topo-plan').textContent)
+            $('#model-launch').disabled && /Couldn't read the drafter file size needed for SSD streaming/.test($('#topo-plan').textContent)
             && fixture.lastInstanceBody === null, $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 180));
+        }
+        {
+          const savedPeersSplit = fixture.peers;
+          const selfPeer = (fixture.peers.peers || []).find((p) => p.self);
+          const peerB = {
+            name: 'Mac B', nodeId: 'bbbbbbbbbbbbbbbb', host: 'mac-b.local', port: 47291,
+            model: null, seenSecondsAgo: 1, self: false, offline: false,
+            probe: { answered: true, cors: true, pull: null,
+                     supervisor: {
+                       role: 'supervisor',
+                       slicedHere: ['glm-split-pipe-stream', 'glm-split-fits-tp'],
+                       host: { memoryAvailableBytes: 96 * 1024 ** 3, memoryPhysicalBytes: 128 * 1024 ** 3,
+                               memoryCeilingBytes: 90 * 1024 ** 3, gpuBudgetBytes: 100 * 1024 ** 3,
+                               modelsDiskFreeBytes: 20 * 1024 ** 3 } } },
+          };
+          fixture.host = { memoryAvailableBytes: 96 * 1024 ** 3, memoryPhysicalBytes: 128 * 1024 ** 3,
+            memoryCeilingBytes: 90 * 1024 ** 3, gpuBudgetBytes: 100 * 1024 ** 3,
+            modelsDiskFreeBytes: 120 * 1024 ** 3 };
+          fixture.peers = { thisNode: selfPeer && selfPeer.nodeId,
+            peers: selfPeer ? [selfPeer, peerB] : [peerB],
+            links: selfPeer ? [{ a: selfPeer.nodeId, b: peerB.nodeId, answered: true }] : [] };
+          fixture.models = Object.assign({}, savedModels, { models: [{
+            id: 'glm-split-pipe-stream', model: '/models/GLM-Split-Big.gguf', ctx: 16384,
+            running: false, onDisk: false, sliced: true, holders: [], ssdStreaming: false,
+            streamsOffered: true, pipelineStreamsOffered: true,
+            gguf: { readable: true, arch: 'glm5-next', blockCount: 40, contextLength: 131072,
+                    fileBytes: 300 * 1024 ** 3, residentBytes: 300 * 1024 ** 3,
+                    expertBytes: 270 * 1024 ** 3, expertCount: 256,
+                    expertSlotBytes: Array(40).fill(Math.floor((270 * 1024 ** 3) / (40 * 256))),
+                    diskOnlyBytes: 0, ds4Family: true },
+          }].concat(savedModels.models) });
+          await sleep(1400);
+          if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+          await sleep(300);
+          const spRow = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'glm-split-pipe-stream');
+          if (spRow) spRow.click();
+          await sleep(400);
+          await leadHere();
+          setPlacement('pipeline');
+          await sleep(600);
+          ok('a split-only model exceeding RAM in Pipeline shows the SSD streaming toggle on Topology',
+            /Turn on SSD streaming to run it from disk\./.test($('#topo-plan').textContent)
+            && !!$('#topo-plan .plan-switch input')
+            && $('#topo-plan .plan-switch input').checked === false,
+            $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220));
+          const pipeStreamCtrl = $('#plan-stream') || ($('#topo-plan .plan-switch') && $('#topo-plan .plan-switch').closest('.plan-control'));
+          const pipeStreamTip = pipeStreamCtrl ? (pipeStreamCtrl.title || '') : '';
+          ok('multi-Mac Pipeline SSD streaming tooltip does not say bigger than this machine and avoids internal jargon',
+            !!pipeStreamTip && !/bigger than this machine/i.test(pipeStreamTip)
+            && !/\b(slice|rank|coordinator|world)\b/i.test(pipeStreamTip),
+            JSON.stringify(pipeStreamTip));
+          if ($('#topo-plan .plan-switch input')) $('#topo-plan .plan-switch input').click();
+          await sleep(600);
+          ok('turning SSD streaming on in Pipeline for a split-only model clears the memory warning, avoids Single suggestion, and allows Launch',
+            $('#model-launch').disabled === false
+            && /SSD streaming\s*On/.test($('#topo-plan').textContent)
+            && !/Single avoids network hops/.test($('#topo-plan').textContent)
+            && /split across Macs/.test($('#model-picker-sub').textContent),
+            'disabled=' + $('#model-launch').disabled + ' sub=' + JSON.stringify($('#model-picker-sub').textContent)
+            + ' text=' + $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220));
+          setPlacement('tensor');
+          await sleep(600);
+          ok('switching that split-only model to Tensor clears the Pipeline streaming override, refuses on memory, and hides the toggle',
+            $('#model-launch').disabled === true
+            && !$('#topo-plan .plan-switch input')
+            && !/Streaming from disk needs/.test($('#topo-plan').textContent),
+            'disabled=' + $('#model-launch').disabled + ' text=' + $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220));
+          fixture.models = Object.assign({}, savedModels, { models: [Object.assign(streamingModel(false), {
+            id: 'v41-switch-clear', onDisk: true, holders: [{ nodeId: peerB.nodeId, name: peerB.name }],
+          })].concat(savedModels.models) });
+          await sleep(1400);
+          if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+          await sleep(300);
+          const v41Row = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'v41-switch-clear');
+          if (v41Row) v41Row.click();
+          await sleep(400);
+          await leadHere();
+          setPlacement('single');
+          await sleep(500);
+          if ($('#topo-plan .plan-switch input')) $('#topo-plan .plan-switch input').click();
+          await sleep(500);
+          const singleStreamOn = /SSD streaming\s*On/.test($('#topo-plan').textContent);
+          setPlacement('pipeline');
+          await sleep(600);
+          ok('switching from streamed Single to Pipeline on DeepSeek V4.1 clears the per-launch override and avoids trapping Launch',
+            singleStreamOn
+            && $('#model-launch').disabled === false
+            && !/does not support SSD streaming/.test($('#topo-plan').textContent),
+            'singleOn=' + singleStreamOn + ' disabled=' + $('#model-launch').disabled
+            + ' text=' + $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220));
+
+          {
+            const peerC = {
+              name: 'Mac C', nodeId: 'cccccccccccccccc', host: 'mac-c.local', port: 47291,
+              model: null, seenSecondsAgo: 1, self: false, offline: false,
+              probe: { answered: true, cors: true, pull: null,
+                       supervisor: {
+                         role: 'supervisor',
+                         slicedHere: ['glm-split-3mac'],
+                         host: { memoryAvailableBytes: 96 * 1024 ** 3, memoryPhysicalBytes: 128 * 1024 ** 3,
+                                 memoryCeilingBytes: 90 * 1024 ** 3, gpuBudgetBytes: 100 * 1024 ** 3,
+                                 modelsDiskFreeBytes: 200 * 1024 ** 3 } } },
+            };
+            const peerB3 = Object.assign({}, peerB, {
+              probe: Object.assign({}, peerB.probe, {
+                supervisor: Object.assign({}, peerB.probe.supervisor, {
+                  slicedHere: ['glm-split-3mac'],
+                  host: Object.assign({}, peerB.probe.supervisor.host, { modelsDiskFreeBytes: 200 * 1024 ** 3 }),
+                }),
+              }),
+            });
+            fixture.host = Object.assign({}, fixture.host, { modelsDiskFreeBytes: 200 * 1024 ** 3 });
+            fixture.peers = {
+              thisNode: selfPeer && selfPeer.nodeId,
+              peers: selfPeer ? [selfPeer, peerB3, peerC] : [peerB3, peerC],
+              links: selfPeer ? [
+                { a: selfPeer.nodeId, b: peerB3.nodeId, answered: true },
+                { a: selfPeer.nodeId, b: peerC.nodeId, answered: true },
+                { a: peerB3.nodeId, b: peerC.nodeId, answered: true },
+              ] : [],
+            };
+            fixture.models = Object.assign({}, savedModels, { models: [{
+              id: 'glm-split-3mac', model: '/models/GLM-Split-3Mac.gguf', ctx: 16384,
+              running: false, onDisk: false, sliced: false, holders: [],
+              slicedHolders: [
+                { nodeId: peerB3.nodeId, name: peerB3.name, bytes: 150 * 1024 ** 3, layers: '0:19' },
+                { nodeId: peerC.nodeId, name: peerC.name, bytes: 150 * 1024 ** 3, layers: '20:39,output' },
+              ],
+              ssdStreaming: false, streamsOffered: true, pipelineStreamsOffered: true,
+              gguf: { readable: true, arch: 'glm5-next', blockCount: 40, contextLength: 131072,
+                      fileBytes: 300 * 1024 ** 3, residentBytes: 300 * 1024 ** 3,
+                      expertBytes: 270 * 1024 ** 3, expertCount: 256,
+                      expertSlotBytes: Array(40).fill(Math.floor((270 * 1024 ** 3) / (40 * 256))),
+                      diskOnlyBytes: 0, ds4Family: true },
+            }].concat(savedModels.models) });
+            await sleep(1400);
+            if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+            await sleep(300);
+            const row3 = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'glm-split-3mac');
+            const row3Text = row3 ? row3.textContent.replace(/\s+/g, ' ') : '';
+            const row3Missing = !row3 || row3.classList.contains('is-unrunnable') || /not on any machine/i.test(row3Text);
+            if (row3) row3.click();
+            await sleep(500);
+            setPlacement('pipeline');
+            await sleep(600);
+            if ($('#topo-plan .plan-switch input') && !$('#topo-plan .plan-switch input').checked) {
+              $('#topo-plan .plan-switch input').click();
+              await sleep(600);
+            }
+            ok('3rd Mac without local slice sees split-only model as split across Macs and can launch in Pipeline SSD streaming',
+              !!row3 && !row3Missing && /split across Macs/.test(row3Text)
+              && /split across Macs/.test($('#model-picker-sub').textContent)
+              && $('#model-launch').disabled === false,
+              'row3=' + JSON.stringify(row3Text) + ' sub=' + JSON.stringify($('#model-picker-sub').textContent)
+              + ' disabled=' + $('#model-launch').disabled);
+
+            fixture.peers = { thisNode: selfPeer && selfPeer.nodeId,
+              peers: selfPeer ? [selfPeer, peerB] : [peerB],
+              links: selfPeer ? [{ a: selfPeer.nodeId, b: peerB.nodeId, answered: true }] : [] };
+            fixture.models = Object.assign({}, savedModels, { models: [{
+              id: 'glm-split-auto', model: '/models/GLM-Split-Auto.gguf', ctx: 16384,
+              running: false, onDisk: false, sliced: true, holders: [],
+              slicedHolders: [{ nodeId: peerB.nodeId, name: peerB.name, bytes: 190 * 1024 ** 3, layers: 'token,0:24' }],
+              sliceBytes: 205 * 1024 ** 3, sliceLayers: '25:39,output',
+              ssdStreaming: false, streamsOffered: true, pipelineStreamsOffered: true,
+              gguf: { readable: true, arch: 'glm5-next', blockCount: 40, contextLength: 131072,
+                      fileBytes: 300 * 1024 ** 3, residentBytes: 300 * 1024 ** 3,
+                      expertBytes: 270 * 1024 ** 3, expertCount: 256,
+                      expertSlotBytes: Array(40).fill(Math.floor((270 * 1024 ** 3) / (40 * 256))),
+                      diskOnlyBytes: 0, ds4Family: true },
+            }].concat(savedModels.models) });
+            await sleep(1400);
+            if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+            await sleep(300);
+            const autoSpRow = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'glm-split-auto');
+            if (autoSpRow) autoSpRow.click();
+            await sleep(400);
+            setPlacement('single');
+            await sleep(400);
+            $('#strategy-toggle').click();
+            await sleep(100);
+            $('#strategy-auto').click();
+            await sleep(800);
+            ok('clicking Auto on a split-only huge model picks Pipeline instead of dead-ending on Single and exposes the SSD streaming switch',
+              $('#strategy-label').textContent === 'Auto'
+              && !!$('#topo-plan .plan-switch input')
+              && /Pipeline/.test($('#strategy-toggle').title || ''),
+              'label=' + JSON.stringify($('#strategy-label').textContent)
+              + ' title=' + JSON.stringify($('#strategy-toggle').title)
+              + ' hasSwitch=' + !!$('#topo-plan .plan-switch input'));
+
+            fixture.models = Object.assign({}, savedModels, { models: [Object.assign(streamingModel(false), {
+              id: 'v41-stale-tests', onDisk: true, holders: [{ nodeId: peerB.nodeId, name: peerB.name }],
+            }), {
+              id: 'v41-pipe-blend', blend: 'v41-stale-tests', mode: 'pipeline',
+              machines: [{ name: 'this machine' }, { name: peerB.name }],
+            }].concat(savedModels.models) });
+            await sleep(1400);
+            if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+            await sleep(300);
+            const v41StaleRow = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'v41-stale-tests');
+            if (v41StaleRow) v41StaleRow.click();
+            await sleep(400);
+            await leadHere();
+            setPlacement('single');
+            await sleep(500);
+            if ($('#topo-plan .plan-switch input')) $('#topo-plan .plan-switch input').click();
+            await sleep(500);
+            const autoPlanBodies = [];
+            fixture.observePlanReply = (body) => {
+              if (body && body.auto) autoPlanBodies.push(body);
+            };
+            $('#strategy-toggle').click();
+            await sleep(100);
+            $('#strategy-auto').click();
+            await sleep(800);
+            delete fixture.observePlanReply;
+            ok('clicking Auto clears stale ui.streamRun before calling preselectStrategy',
+              autoPlanBodies.length > 0 && autoPlanBodies[autoPlanBodies.length - 1].streamRun === null
+              && $('#model-launch').disabled === false,
+              'autoBodies=' + JSON.stringify(autoPlanBodies.map((x) => x.streamRun))
+              + ' disabled=' + $('#model-launch').disabled);
+
+            setPlacement('pipeline');
+            await sleep(500);
+            const peerRing = win.document.querySelector('#topo-graph .topo-node[data-node="' + peerB.nodeId + '"]');
+            if (peerRing) peerRing.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+            await sleep(500);
+            if ($('#topo-plan .plan-switch input') && !$('#topo-plan .plan-switch input').checked) {
+              $('#topo-plan .plan-switch input').click();
+              await sleep(500);
+            }
+            const soloV41Streamed = /SSD streaming\s*On/.test($('#topo-plan').textContent);
+            const peerRing2 = win.document.querySelector('#topo-graph .topo-node[data-node="' + peerB.nodeId + '"]');
+            if (peerRing2) peerRing2.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+            await sleep(700);
+            ok('toggling a 2nd Mac back into DeepSeek V4.1 Pipeline clears ui.streamRun and avoids trapping Launch',
+              soloV41Streamed
+              && $('#model-launch').disabled === false
+              && !/does not support SSD streaming/.test($('#topo-plan').textContent),
+              'soloOn=' + soloV41Streamed + ' disabled=' + $('#model-launch').disabled
+              + ' text=' + $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220));
+
+            const peerRing3 = win.document.querySelector('#topo-graph .topo-node[data-node="' + peerB.nodeId + '"]');
+            if (peerRing3) peerRing3.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+            await sleep(500);
+            if ($('#topo-plan .plan-switch input') && !$('#topo-plan .plan-switch input').checked) {
+              $('#topo-plan .plan-switch input').click();
+              await sleep(500);
+            }
+            const beforeBlendStreamed = /SSD streaming\s*On/.test($('#topo-plan').textContent);
+            if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+            await sleep(300);
+            const blendRow = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'v41-pipe-blend');
+            if (blendRow) blendRow.click();
+            await sleep(700);
+            ok('selecting a 2-Mac DeepSeek V4.1 Pipeline blend clears stale ui.streamRun and keeps Launch usable',
+              beforeBlendStreamed
+              && $('#model-launch').disabled === false
+              && !/does not support SSD streaming/.test($('#topo-plan').textContent),
+              'before=' + beforeBlendStreamed + ' disabled=' + $('#model-launch').disabled
+              + ' text=' + $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 220));
+          }
+          fixture.peers = savedPeersSplit;
+          await sleep(500);
         }
         {
           fixture.host = { memoryAvailableBytes: 68719476736, memoryPhysicalBytes: 68719476736,
@@ -5909,7 +6686,7 @@ function cssVariablesSuite() {
     !/\b(?:wired limit|coordinator|hand-back)\b/i.test(staticVisibleText),
     (staticVisibleText.match(/\b(?:wired limit|coordinator|hand-back)\b/gi) || []).join(', '));
   const tablist = win.document.querySelector('.rail-group[role="tablist"]');
-  const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+  const tabs = Array.from(tablist.querySelectorAll('[role="tab"]')).filter((b) => !b.hidden);
   const startTab = tabs[0].dataset.tab;
   tabs[0].click();
   tablist.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
@@ -7448,8 +8225,8 @@ async function topologySuite() {
           ok('a launch that will not run says so first, in a band with its reason',
             !!band && band === $('#topo-plan .plan').firstElementChild
             && band.classList.contains('is-bad')
-            && /No contiguous pipeline split fits/.test(band.textContent)
-            && !$$('#topo-plan .plan-msg').some((m) => /No contiguous pipeline split fits/.test(m.textContent))
+            && /Pipeline needs more memory than these Macs can hold/.test(band.textContent)
+            && !$$('#topo-plan .plan-msg').some((m) => /Pipeline needs more memory than these Macs can hold/.test(m.textContent))
             && $('#model-launch').disabled === true,
             band ? band.textContent.slice(0, 200) : 'no band');
         }
@@ -8156,11 +8933,11 @@ async function topologySuite() {
             delete hy4.tpAttnSplit;
             ok('an HY4-Flash tensor worker at 256K fits at the measured experts-only scratch and link boundary',
               worker.over === 0 && /Ready to launch/.test(worker.txt)
-                && small.over > 0 && /Tensor needs [\d.]+ GiB on every machine\. Alpha can hold/.test(small.txt),
+                && small.over > 0 && /Tensor needs [\d.]+ GiB on every machine(?: at 256K context)?\. Alpha can hold/.test(small.txt),
               worker.said + ' || ' + small.said);
             ok('with the attention split on, the HY4-Flash tensor worker fits at the measured whole graph and link boundary',
               wholeRoomy.over === 0 && /Ready to launch/.test(wholeRoomy.txt)
-                && whole.over > 0 && /Tensor needs [\d.]+ GiB on every machine\. Alpha can hold/.test(whole.txt),
+                && whole.over > 0 && /Tensor needs [\d.]+ GiB on every machine(?: at 256K context)?\. Alpha can hold/.test(whole.txt),
               wholeRoomy.said + ' || ' + whole.said);
             {
               const savedScan = fixture.scan;
@@ -8253,7 +9030,7 @@ async function topologySuite() {
               const short = await hy4Plan(5, 0, 0, { placement: 'single' });
               fixture.lastInstanceBody = fixture.lastClusterLaunch = null;
               $('#model-launch').click();
-              const launchRefused = $('#model-launch').disabled && /Streaming from the SSD needs/.test(short.txt);
+              const launchRefused = $('#model-launch').disabled && /(?:Streaming from the SSD|SSD streaming) needs/.test(short.txt);
               $('#model-picker-toggle').click();
               const pickerRefused = $$('#model-picker-list .picker-row')
                 .some((r) => r.dataset.id === 'hy4-pipe' && r.classList.contains('is-unrunnable'));
@@ -8266,13 +9043,13 @@ async function topologySuite() {
                 return ((home && home.querySelector('.topo-role')) || {}).textContent || '';
               };
               preset('quick').click();
-              await untilReal(() => /Streaming from the SSD needs/.test($('#bench-runbar-detail').textContent), 5000);
+              await untilReal(() => /(?:Streaming from the SSD|SSD streaming) needs/.test($('#bench-runbar-detail').textContent), 5000);
               const benchWhy = $('#bench-runbar-detail').textContent;
               fixture.lastBenchBody = null;
               $('#bench-run').click();
               await sleep(300);
               ok('a streamed shortfall disables Launch and Benchmark, explains why, marks the picker, and submits nothing',
-                launchRefused && pickerRefused && $('#bench-run').disabled && /Streaming from the SSD needs/.test(benchWhy)
+                launchRefused && pickerRefused && $('#bench-run').disabled && /(?:Streaming from the SSD|SSD streaming) needs/.test(benchWhy)
                   && !fixture.lastInstanceBody && !fixture.lastClusterLaunch && !fixture.lastBenchBody,
                 short.said + ' | ' + benchWhy);
               const hover = Object.assign({}, hy4, {
@@ -8286,7 +9063,7 @@ async function topologySuite() {
               const quickFits = /Ready to launch/.test(planText()) && benchRole() === 'full model';
               preset('speed').click();
               const pending = $('#bench-run').disabled && /Planning…/.test(planText()) && benchRole() === 'planning';
-              await untilReal(() => /Streaming from the SSD needs/.test($('#bench-runbar-detail').textContent), 5000);
+              await untilReal(() => /(?:Streaming from the SSD|SSD streaming) needs/.test($('#bench-runbar-detail').textContent), 5000);
               const speedWhy = $('#bench-runbar-detail').textContent;
               const speedRefused = $('#bench-run').disabled && planText().includes(speedWhy)
                 && benchRole() === 'does not fit';
@@ -8491,7 +9268,7 @@ async function topologySuite() {
             await sleep(1400);
             const short = $('#topo-plan').textContent.replace(/\s+/g, ' ');
             ok('and at 112 GiB no contiguous cut meets the measured payload and graph minimum',
-              /No contiguous pipeline split fits the selected machines/.test(short)
+              /Pipeline needs more memory than these Macs can hold/.test(short)
               && !/each stage sized/.test(short) && !/leading it fits/.test(short)
               && $('#model-launch').disabled === true,
               short.slice(0, 300) + ' | ' + $('#model-launch').title);
@@ -8642,7 +9419,7 @@ async function topologySuite() {
           const shortPlan = $('#topo-plan').textContent.replace(/\s+/g, ' ');
           const shortRoles = $$('#topo-graph .topo-role').map((x) => x.textContent.replace(/\s+/g, ' '));
           ok('when no split fits, the plan refuses in the supervisor\u2019s figures while showing the attempted split, the button off',
-            /Tensor needs 9\.5 GiB on (Alpha|this machine)\. (Alpha|This machine) can hold 3 GiB\./.test(shortPlan)
+            /Tensor needs 9\.5 GiB on (Alpha|this Mac|this machine)(?: at \S+ context)?\. (Alpha|This Mac|This machine) can hold 3 GiB\./.test(shortPlan)
             && /250 of 512 experts/.test(shortPlan) && /200 of 512 experts/.test(shortPlan)
             && /62 of 512 experts/.test(shortPlan)
             && shortRoles.includes('200/512 experts')
@@ -9978,6 +10755,92 @@ async function benchScoreSuite() {
   fixture.bench = { active: false };
   await sleep(2000);
 
+  {
+    const savedCtx = v4.ctx;
+    const savedGgufCtx = v4.gguf.contextLength;
+    v4.ctx = 262144;
+    v4.gguf = Object.assign({}, v4.gguf, { contextLength: 262144 });
+    try {
+      await sleep(1200);
+      $('#bench-edit').click();
+      await sleep(300);
+      $('#bench-at-once').value = '1';
+      $('#bench-at-once').dispatchEvent(new win.Event('change', { bubbles: true }));
+      $('#bench-gen').value = '128';
+      $('#bench-gen').dispatchEvent(new win.Event('change', { bubbles: true }));
+      const setOnlyLengths = (want) => {
+        for (const c of $$('#bench-lengths .bench-chip')) {
+          const on = c.getAttribute('aria-pressed') === 'true';
+          const should = want.includes(Number(c.dataset.length));
+          if (on !== should) c.click();
+        }
+      };
+      const setAllIntelOff = () => {
+        for (const cb of $$('#bench-sets input[type="checkbox"], #bench-score-sets input[type="checkbox"]')) {
+          if (cb.checked) {
+            cb.checked = false;
+            cb.dispatchEvent(new win.Event('change', { bubbles: true }));
+          }
+        }
+      };
+      const runAndReadCtx = async () => {
+        fixture.lastBenchBody = null;
+        await until(() => !$('#bench-run').hidden && !$('#bench-run').disabled, 4000);
+        $('#bench-run').click();
+        const got = await untilReal(() => fixture.lastBenchBody, 4000);
+        const sentBody = fixture.lastBenchBody || {};
+        $('#bench-stop').click();
+        await sleep(300);
+        fixture.benchBrief = null;
+        fixture.bench = { active: false };
+        await until(() => !$('#bench-run').hidden, 4000);
+        return { got, launchCtx: sentBody.launch && sentBody.launch.ctx,
+                 planCtx: sentBody.plan && sentBody.plan.context };
+      };
+      setAllIntelOff();
+      setOnlyLengths([2048]);
+      const r2k = await runAndReadCtx();
+      setOnlyLengths([32768]);
+      const r32k = await runAndReadCtx();
+      setOnlyLengths([]);
+      const mmluCb = $('#bench-set-on-mmlu');
+      if (mmluCb && !mmluCb.checked) {
+        mmluCb.checked = true;
+        mmluCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+      }
+      const thinkCb = $('#bench-thinking');
+      if (thinkCb && thinkCb.checked) {
+        thinkCb.checked = false;
+        thinkCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+      }
+      const rQaPlain = await runAndReadCtx();
+      if (thinkCb && !thinkCb.checked) {
+        thinkCb.checked = true;
+        thinkCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+      }
+      const rQaThink = await runAndReadCtx();
+      if (thinkCb && thinkCb.checked) {
+        thinkCb.checked = false;
+        thinkCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+      }
+      ok('Benchmark sizes launch context to chosen tests instead of inheriting saved 262K chat context',
+        r2k.got && r2k.launchCtx === '4096' && r2k.planCtx === 4096
+        && r32k.got && r32k.launchCtx === String(32768 + 128 + 512) && r32k.planCtx === 32768 + 128 + 512
+        && rQaPlain.got && rQaPlain.launchCtx === '4096' && rQaPlain.planCtx === 4096
+        && rQaThink.got && rQaThink.launchCtx === String(16384 + 2048) && rQaThink.planCtx === 16384 + 2048,
+        JSON.stringify({ r2k, r32k, rQaPlain, rQaThink }));
+    } finally {
+      if ($('#bench-edit') && $('#bench-edit').getAttribute('aria-expanded') === 'true') {
+        $('#bench-edit').click();
+      }
+      v4.ctx = savedCtx;
+      v4.gguf = Object.assign({}, v4.gguf, { contextLength: savedGgufCtx });
+      fixture.benchBrief = null;
+      fixture.bench = { active: false };
+      await sleep(1200);
+    }
+  }
+
   const base = JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-result.json'), 'utf8'));
   const nll = (lp) => -lp.reduce((a, b) => a + b, 0) / lp.length;
   const make = (id, startedAt, cases, status) => {
@@ -10814,14 +11677,239 @@ async function benchSuite() {
   }
   const actions = () => $$('#bench-report-actions button');
   const icon = (label) => actions().find((b) => b.getAttribute('aria-label') === label);
-  const glyphs = ['Share a picture of this result', 'Export this result', 'Remove this result'].map(icon);
+  const glyphs = ['Share this result', 'Export this result', 'Remove this result'].map(icon);
   const back = $('#bench-report-back');
-  ok('the report\u2019s actions: icon back button, Save as blend in words, then share, export (PNG/JSON) and trash as unboxed glyphs',
+  ok('the report\u2019s actions: icon back button, Save as blend in words, then share, export (PNG/JSON/Shareable JSON) and trash as unboxed glyphs',
     !!back && back.classList.contains('btn-icon') && !!back.querySelector('svg') && !back.textContent.trim()
       && glyphs.every((b) => b && b.classList.contains('btn-icon') && !!b.querySelector('svg') && !b.textContent.trim())
-      && $$('#bench-report-export-menu [data-format]').map((b) => b.dataset.format).join(',') === 'png,json'
+      && $$('#bench-report-export-menu [data-format]').map((b) => b.dataset.format).join(',') === 'png,json,shareable'
       && actions().indexOf(glyphs[0]) < actions().indexOf(glyphs[1]) && actions().indexOf(glyphs[1]) < actions().indexOf(glyphs[2]),
     actions().map((b) => b.getAttribute('aria-label') || b.textContent).join(' / '));
+  {
+    const mockRecord = JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-result.json'), 'utf8'));
+    const mockExport = JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-export.json'), 'utf8'));
+    const products = new Set(['Mac Studio', 'Mac mini', 'Mac Pro', 'MacBook Pro', 'MacBook Air', 'iMac', 'Mac']);
+    const needles = new Set();
+    const add = (v) => { if (typeof v === 'string' && v.trim().length >= 3 && !products.has(v.trim())) needles.add(v.trim()); };
+    const s0 = mockRecord.summary || {};
+    [s0.leader, s0.ranOn, s0.ranOnNode].concat(s0.machines || []).forEach(add);
+    for (const m of mockRecord.machines || []) {
+      [m.nodeId, m.name, m.host, (m.node || {}).nodeId, (m.node || {}).friendlyName].forEach(add);
+      for (const a of ((m.instance || {}).launch || [])) if (/\//.test(a)) add(a);
+    }
+    for (const w of ((mockRecord.launch || {}).workers || [])) { add(w.host); add(w.node); }
+    for (const m of ((mockRecord.plan || {}).machines || [])) { add(m.nodeId); add(m.name); }
+    const shareGlyph = () => $('#bench-report-share');
+    const shareItems = () => $$('#bench-report-share-menu [data-format]');
+    const dialog = () => $('#share-dialog');
+    const pre = () => $('#share-dialog-json');
+    const stateText = () => ($('#share-dialog-state') || { textContent: '' }).textContent;
+    const preDoc = () => { try { return JSON.parse(pre().textContent); } catch (e) { return null; } };
+    const openShare = async () => {
+      shareGlyph().click();
+      await sleep(60);
+      const item = shareItems().find((b) => b.dataset.format === 'community');
+      if (item) item.click();
+      await sleep(200);
+    };
+    const typeInto = async (id, value) => {
+      const before = (fixture.exportAsks || []).length;
+      $(id).value = value;
+      $(id).dispatchEvent(new win.Event('input', { bubbles: true }));
+      await untilReal(() => (fixture.exportAsks || []).length > before, 2000);
+      await sleep(100);
+    };
+    const closeShareFromTest = () => {
+      const cancel = $('#share-dialog-cancel');
+      if (cancel && !cancel.hidden) cancel.click();
+      else $('#share-dialog-send').click();
+    };
+    const escape = async () => {
+      dialog().dispatchEvent(new win.Event('cancel', { cancelable: true }));
+      dialog().removeAttribute('open');
+      dialog().dispatchEvent(new win.Event('close'));
+      await sleep(100);
+    };
+
+    ok('the share glyph is a menu of a picture and Community benchmarks, named Share this result',
+      !!shareGlyph() && shareGlyph().getAttribute('aria-label') === 'Share this result'
+        && shareGlyph().getAttribute('aria-haspopup') === 'menu'
+        && shareItems().map((b) => b.textContent).join('|') === 'Picture|Community benchmarks'
+        && shareItems().every((b) => !b.disabled),
+      shareItems().map((b) => b.textContent + (b.disabled ? ' (off)' : '')).join('|'));
+
+    const origCreateUrl = win.URL.createObjectURL;
+    const origRevokeUrl = win.URL.revokeObjectURL;
+    const origAnchorClick = win.HTMLAnchorElement.prototype.click;
+    const blobs = [];
+    const saved = [];
+    win.URL.createObjectURL = (b) => { blobs.push(b); return 'blob:share-test'; };
+    win.URL.revokeObjectURL = () => {};
+    win.HTMLAnchorElement.prototype.click = function () { if (this.download) saved.push(this.download); };
+    let savedDoc = null;
+    try {
+      fixture.exportAsks = [];
+      $('#bench-report-export').click();
+      await sleep(60);
+      const formats = $$('#bench-report-export-menu [data-format]').map((b) => b.dataset.format + ':' + b.textContent);
+      const item = $('#bench-report-export-menu [data-format="shareable"]');
+      if (item) item.click();
+      await sleep(300);
+      if (blobs.length) {
+        const text = await new Promise((resolve) => {
+          const reader = new win.FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => resolve('');
+          reader.readAsText(blobs[blobs.length - 1]);
+        });
+        try { savedDoc = JSON.parse(text); } catch (e) { savedDoc = null; }
+      }
+      const mockDownload = JSON.parse(JSON.stringify(mockExport));
+      delete mockDownload.client.macId;
+      ok('the Export menu offers PNG, JSON and Shareable JSON; Shareable JSON downloads the export, without the Mac id',
+        formats.join('|') === 'png:PNG|json:JSON|shareable:Shareable JSON'
+          && saved.join('|') === 'benchmark-20261012-214502-3f1a-shareable.json'
+          && 'macId' in mockExport.client && savedDoc && !('macId' in savedDoc.client)
+          && JSON.stringify(savedDoc) === JSON.stringify(mockDownload)
+          && fixture.exportAsks.length === 1 && fixture.exportAsks[0].method === 'GET',
+        JSON.stringify({ formats, saved, asks: fixture.exportAsks }));
+    } finally {
+      win.URL.createObjectURL = origCreateUrl;
+      win.URL.revokeObjectURL = origRevokeUrl;
+      win.HTMLAnchorElement.prototype.click = origAnchorClick;
+    }
+
+    fixture.directReads = [];
+    fixture.exportAsks = [];
+    fixture.shareSends = [];
+    await openShare();
+    ok('opening Community benchmarks shows the export verbatim: the JSON shown is bench-export.json',
+      dialog().open && JSON.stringify(preDoc()) === JSON.stringify(mockExport)
+        && fixture.exportAsks.length === 1 && fixture.exportAsks[0].method === 'POST'
+        && !$('#share-dialog-send').disabled,
+      JSON.stringify({ open: dialog().open, asks: fixture.exportAsks, pre: pre().textContent.slice(0, 120) }));
+    const dialogText = dialog().textContent;
+    const named = [...needles].filter((n) => dialogText.includes(n));
+    ok('the dialog names no machine, host, node id or path from the mock record',
+      needles.size > 4 && named.length === 0, JSON.stringify({ named, needles: needles.size }));
+
+    await typeInto('#share-dialog-note', 'rig at 192.0.2.44');
+    const noteAsk = fixture.exportAsks[fixture.exportAsks.length - 1] || {};
+    ok('typing a note asks the export again, in the body, and shows its scrubbed answer',
+      fixture.exportAsks.length === 2 && noteAsk.body && noteAsk.body.note === 'rig at 192.0.2.44'
+        && !/192\.0\.2\.44|note=/.test(noteAsk.url) && preDoc() && preDoc().note === 'rig at [removed]',
+      JSON.stringify({ asks: fixture.exportAsks.length, ask: noteAsk, note: preDoc() && preDoc().note }));
+
+    await typeInto('#share-dialog-handle', 'Studio-Machine');
+    ok('a public name the export refuses says why and turns Share off',
+      /looks like a machine name/.test(stateText()) && $('#share-dialog-send').disabled,
+      stateText());
+    await typeInto('#share-dialog-handle', 'bench-fan');
+    ok('nothing is sent while the dialog is open: no other host is asked, and nothing is shared',
+      (fixture.directReads || []).length === 0 && fixture.shareSends.length === 0
+        && fixture.exportAsks.every((a) => /^bench-export\.json\?id=20261012-214502-3f1a$/.test(a.url)),
+      JSON.stringify({ direct: fixture.directReads, sends: fixture.shareSends, urls: fixture.exportAsks.map((a) => a.url) }));
+
+    $('#share-dialog-cancel').click();
+    await sleep(100);
+    const afterCancel = { open: dialog().open, focus: doc.activeElement === shareGlyph() };
+    await openShare();
+    await escape();
+    const afterEscape = { open: dialog().open, focus: doc.activeElement === shareGlyph() };
+    ok('Cancel and Escape send nothing and give focus back to the share glyph',
+      !afterCancel.open && afterCancel.focus && !afterEscape.open && afterEscape.focus && fixture.shareSends.length === 0,
+      JSON.stringify({ afterCancel, afterEscape, sends: fixture.shareSends.length }));
+
+    await openShare();
+    await typeInto('#share-dialog-note', 'Fans on auto');
+    const shownText = fixture.exportText;
+    fixture.shareAnswer = null;
+    $('#share-dialog-send').click();
+    await sleep(200);
+    const sent = fixture.shareSends[0] || {};
+    ok('Share sends exactly the shown JSON, once, as application/json, to this Jucee',
+      fixture.shareSends.length === 1 && sent.method === 'POST' && sent.type === 'application/json'
+        && sent.url === 'bench-share.json?id=20261012-214502-3f1a'
+        && sent.body && sent.body.shown === shownText && sent.body.note === 'Fans on auto'
+        && JSON.stringify(JSON.parse(sent.body.shown)) === JSON.stringify(preDoc())
+        && (fixture.directReads || []).length === 0,
+      JSON.stringify({ sends: fixture.shareSends.length, sent: Object.assign({}, sent, { body: sent.body && Object.keys(sent.body) }) }));
+    const link = $('#share-dialog-state a');
+    ok('a 201 says Published and links to jucee.ai/benchmarks/#run=<id>; Share becomes Done',
+      /^Published\./.test(stateText()) && !!link && link.href === 'https://jucee.ai/benchmarks/#run=abcdefgh23'
+        && link.target === '_blank' && /noopener/.test(link.rel) && $('#share-dialog-send').textContent === 'Done'
+        && !$('#share-dialog-send').disabled,
+      JSON.stringify({ state: stateText(), href: link && link.href, button: $('#share-dialog-send').textContent }));
+    $('#share-dialog-send').click();
+    await sleep(100);
+    const doneClosed = !dialog().open;
+
+    const answers = [];
+    for (const answer of [
+      { status: 200, body: { code: 202, id: 'abcdefgh24', message: 'Thanks. This run is waiting for a quick human review before it appears.' } },
+      { status: 200, body: { code: 409, id: 'abcdefgh23', error: 'duplicate', message: 'This run was already submitted.', link: 'https://jucee.ai/benchmarks/#run=abcdefgh23' } },
+      { status: 200, body: { code: 400, error: 'implausible', message: 'These numbers cannot come from a Jucee run.' } },
+      { status: 200, body: { code: 429, error: 'rate_limited', message: 'Too many submissions from here. Try again later.', retryAfter: 600 } },
+    ]) {
+      fixture.shareAnswer = answer;
+      await openShare();
+      $('#share-dialog-send').click();
+      await sleep(200);
+      answers.push(stateText());
+      closeShareFromTest();
+      await sleep(60);
+    }
+    ok('a 202, a 409, a 400 and a 429 each show the server’s answer; a 400 shows its message',
+      doneClosed && /^Waiting for a quick review\.$/.test(answers[0]) && /^Already shared\.Open on jucee\.ai$/.test(answers[1])
+        && answers[2] === 'These numbers cannot come from a Jucee run.'
+        && answers[3] === 'Too many uploads. Try again in 10 minutes.',
+      JSON.stringify({ doneClosed, answers }));
+
+    const unreachable = 'Couldn\'t upload the benchmark. Check your internet connection and try again.';
+    const noReply = 'Couldn\'t confirm the upload. Try again.';
+    const gone = [];
+    for (const answer of [
+      { status: 502, body: { error: { type: 'unreachable', code: 'unreachable', message: unreachable } } },
+      { status: 504, body: { error: { type: 'no_reply', code: 'no_reply', message: noReply } } },
+      { throws: true },
+      { status: 403, body: { error: { type: 'read_only', code: 'read_only', message: 'This Jucee is read-only.' } } },
+    ]) {
+      fixture.shareAnswer = answer;
+      await openShare();
+      $('#share-dialog-send').click();
+      await sleep(200);
+      gone.push([stateText(), $('#share-dialog-send').textContent, $('#share-dialog-send').disabled]);
+      closeShareFromTest();
+      await sleep(60);
+    }
+    let answerLate = null;
+    fixture.shareAnswer = { status: 200, hold: new Promise((r) => { answerLate = r; }),
+      body: { code: 201, id: 'abcdefgh24', link: 'https://jucee.ai/benchmarks/#run=abcdefgh24' } };
+    const sendsBefore = (fixture.shareSends || []).length;
+    await openShare();
+    $('#share-dialog-send').click();
+    await sleep(60);
+    closeShareFromTest();
+    await sleep(60);
+    fixture.shareAnswer = null;
+    await openShare();
+    answerLate();
+    await sleep(300);
+    const reopened = [stateText(), $('#share-dialog-send').textContent, $('#share-dialog-send').disabled,
+      (fixture.shareSends || []).length - sendsBefore];
+    closeShareFromTest();
+    await sleep(60);
+    ok('a send that answers after its dialog closed says nothing in the dialog opened after it',
+      reopened[0] === '' && reopened[1] === 'Share' && reopened[2] === false && reopened[3] === 1,
+      JSON.stringify(reopened));
+    fixture.shareAnswer = null;
+    ok('a failed upload says so in plain words, and Share can be pressed again; this Jucee’s own refusal is shown as is',
+      gone[0][0] === unreachable && gone[1][0] === noReply
+        && gone[2][0] === 'Couldn’t confirm the upload. Try again.'
+        && gone[3][0] === 'This Jucee is read-only.'
+        && gone.slice(0, 3).every((g) => g[1] === 'Share' && g[2] === false),
+      JSON.stringify(gone));
+  }
   const rm = icon('Remove this result');
   if (rm) rm.click();
   await sleep(300);
@@ -10865,6 +11953,63 @@ async function benchSuite() {
     if (box) box.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
     await sleep(300);
   }
+  {
+    const stoppedId = '20261011-093011-0b2c';
+    const stopped = JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-result.json'), 'utf8'));
+    stopped.summary = Object.assign({}, stopped.summary, { id: stoppedId, status: 'stopped', error: 'The run was stopped.' });
+    fixture.benchDetails = Object.assign({}, fixture.benchDetails, { [stoppedId]: stopped });
+    const row = historyRows().find((r) => r.dataset.id === stoppedId);
+    if (row) row.click();
+    await sleep(900);
+    const glyph = $('#bench-report-share');
+    if (glyph) glyph.click();
+    await sleep(60);
+    const item = $('#bench-report-share-menu [data-format="community"]');
+    ok('a run that did not finish shows Community benchmarks disabled, with the reason as its title',
+      !!item && item.disabled && item.title === 'This run did not finish, so it cannot be shared.',
+      item ? item.outerHTML : 'no item');
+    delete fixture.benchDetails[stoppedId];
+    $('#bench-report-back').click();
+    await sleep(400);
+  }
+  {
+    const listed = JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-results.json'), 'utf8')).results;
+    const id = listed[0].id;
+    const seen = async (upload) => {
+      fixture.benchResults = listed.map((r) => (r.id === id ? Object.assign({}, r, { upload }) : r));
+      $('#tab-topology').click();
+      await sleep(300);
+      $('#tab-bench').click();
+      await sleep(1200);
+      const row = historyRows().find((r) => r.dataset.id === id);
+      if (row) row.click();
+      await sleep(900);
+      const line = $('#bench-report-body .bench-run-upload');
+      const glyph = $('#bench-report-share');
+      if (glyph) glyph.click();
+      await sleep(60);
+      const item = $('#bench-report-share-menu [data-format="community"]');
+      const link = line && line.querySelector('a');
+      const got = { text: line ? line.textContent : null, off: !!line && line.classList.contains('is-off'),
+                    link: link ? link.getAttribute('href') : null, item: item ? item.textContent : null };
+      $('#bench-report-back').click();
+      await sleep(400);
+      return got;
+    };
+    const published = await seen({ state: 'published', link: 'https://jucee.ai/benchmarks/#run=abcdefgh23' });
+    const waiting = await seen({ state: 'retry', message: "Couldn't reach Community Benchmarks.", next: 1 });
+    const refused = await seen({ state: 'refused', message: 'These numbers cannot come from a Jucee run.' });
+    const older = await seen(undefined);
+    ok('a finished run says how its automatic upload went: published with a link, waiting to try again, or refused with the server\u2019s reason',
+      published.text === 'On Community Benchmarks. Open' && published.link === 'https://jucee.ai/benchmarks/#run=abcdefgh23'
+        && !published.off && published.item === 'Open on Community Benchmarks'
+        && waiting.text === "Not on Community Benchmarks yet. Couldn't reach Community Benchmarks. Jucee tries again on its own."
+        && !waiting.off && waiting.item === 'Community benchmarks'
+        && refused.text === 'Community Benchmarks refused this run: These numbers cannot come from a Jucee run.' && refused.off
+        && older.text === null && older.item === 'Community benchmarks',
+      JSON.stringify({ published, waiting, refused, older }));
+    fixture.benchResults = listed;
+  }
   for (const r of historyRows().slice(0, 2)) {
     const cb = r.querySelector('input[type=checkbox]');
     cb.checked = true;
@@ -10878,8 +12023,9 @@ async function benchSuite() {
     && $$('#bench-report-body .bench-legend').length > 0)
     && (!/% (faster|slower)|[+-]\d+%/.test(report())),
     (report().slice(0, 300)));
-  ok("two runs compared can be shared or saved as a PNG picture",
-    $$('#bench-report-actions button').some((b) => /^Share a picture of this comparison/.test(b.getAttribute('aria-label') || ''))
+  ok("two runs compared can be shared or saved as a PNG picture, and offer no Community benchmarks",
+    !$('#bench-report-share') && !$('#bench-report-share-menu')
+      && $$('#bench-report-actions button').some((b) => /^Share a picture of this comparison/.test(b.getAttribute('aria-label') || ''))
       && $$('#bench-report-actions button').some((b) => /^Save a picture of this comparison as PNG/.test(b.getAttribute('aria-label') || '')),
     $$('#bench-report-actions button').map((b) => b.getAttribute('aria-label')).join(' | '));
   $('#bench-report-back').click();
@@ -11193,6 +12339,14 @@ async function transfersSuite() {
   await sleep(1400);
 
   const cancelBtn = card() ? card().querySelector('button[data-action="cancel-pull"]') : null;
+  mini.probe.supervisor.pull = Object.assign({}, pull, { have: pull.have + 500 * 1024 * 1024, percent: 45 });
+  await sleep(1400);
+  const cancelAfterTick = card() ? card().querySelector('button[data-action="cancel-pull"]') : null;
+  ok('transfer progress ticks update the bar in place without replacing the Cancel button',
+    !!cancelBtn && cancelBtn === cancelAfterTick && cancelBtn.isConnected,
+    'sameNode=' + String(cancelBtn === cancelAfterTick) + ' connected=' + String(!!(cancelBtn && cancelBtn.isConnected)));
+  mini.probe.supervisor.pull = pull;
+  await sleep(800);
 
   const instForLaunch = fixture.instance;
   fixture.instance = Object.assign({}, instForLaunch,
@@ -11337,6 +12491,61 @@ async function transfersSuite() {
     fixture.partials = [];
     await sleep(2400);
     ok('and with none left the panel is gone', $('#models-partials').hidden === true, String($('#models-partials').hidden));
+
+    fixture.partials = [
+      { file: 'Ergo-MXFP4.gguf.split', base: 'Ergo-MXFP4.gguf', kind: 'split', grouped: true,
+        bytes: 80 * 1073741824, totalBytes: 540 * 1073741824, modifiedAt: now - 3600,
+        catalogId: 'ergo-mxfp4', nodes: ['Studio 1', 'Studio 2', 'Studio 3'] },
+    ];
+    fixture.partialDeletes = [];
+    await sleep(2400);
+    const splitTxt = rowText(0);
+    const splitTrash = rows()[0] && rows()[0].querySelector('button.btn-icon');
+    const splitTrashLabel = splitTrash ? (splitTrash.getAttribute('aria-label') || '') + ' ' + (splitTrash.title || '') : '';
+    ok('grouped split partial download shows one entry naming participating Macs without raw .split jargon',
+      !$('#models-partials').hidden && rows().length === 1
+      && /Ergo-MXFP4\.gguf/.test(splitTxt)
+      && /Split download stopped/.test(splitTxt)
+      && /Studio 1, Studio 2, Studio 3/.test(splitTxt)
+      && !/\.split\b/.test(splitTrashLabel),
+      splitTxt + ' | ' + splitTrashLabel);
+    if (splitTrash) splitTrash.click();
+    await sleep(300);
+    ok('grouped split partial Delete asks once with cluster-wide label before sending',
+      buttons(0).join('|') === 'Delete on all Macs|Keep' && fixture.partialDeletes.length === 0,
+      buttons(0).join('|') + ' ' + JSON.stringify(fixture.partialDeletes));
+    const splitYes = rows()[0] && Array.from(rows()[0].querySelectorAll('button')).find((b) => b.textContent === 'Delete on all Macs');
+    if (splitYes) splitYes.click();
+    await sleep(1200);
+    ok('confirming grouped split partial Delete sends one cluster delete and clears the list',
+      JSON.stringify(fixture.partialDeletes) === '["Ergo-MXFP4.gguf.split"]' && rows().length === 0 && $('#models-partials').hidden === true,
+      JSON.stringify(fixture.partialDeletes) + ' rows=' + rows().length + ' hidden=' + $('#models-partials').hidden);
+    fixture.partials = [];
+    await sleep(800);
+  }
+
+  {
+    const now = Date.now() / 1000;
+    fixture.slices = [
+      { modelId: 'ergo-mxfp4', model: 'Ergo-MXFP4.gguf', layers: 'token,0:20',
+        bytes: 180 * 1073741824, modifiedAt: now - 3600, inUse: false, onlyCopy: true },
+    ];
+    await sleep(2400);
+    const slicesHeading = ($('#models-slices h2') && $('#models-slices h2').textContent.trim()) || '';
+    ok('the kept model parts panel heading avoids slice/cached jargon for split-download only-copy parts',
+      slicesHeading === 'Model parts kept here' && !/\bslice|cached\b/i.test(slicesHeading),
+      JSON.stringify(slicesHeading));
+    const sRow = $$('#models-slices-list .partial-row')[0];
+    const sTrash = sRow && sRow.querySelector('button.btn-icon');
+    if (sTrash) sTrash.click();
+    await sleep(300);
+    const sConfirmRow = $$('#models-slices-list .partial-row')[0];
+    const sConfirmText = sConfirmRow ? sConfirmRow.textContent.replace(/\s+/g, ' ') : '';
+    ok('deleting a split model part warns plainly that it removes the cluster\u2019s only copy',
+      !!sConfirmRow && /only copy/i.test(sConfirmText),
+      sConfirmText);
+    fixture.slices = [];
+    await sleep(800);
   }
 
   {
@@ -11380,6 +12589,706 @@ async function transfersSuite() {
   }
 }
 
+async function contextComboboxSuite() {
+  console.log('\n== one-launch context combobox ==');
+  if (LIVE || NOMODEL || LEGACY || PLAIN || READONLY) {
+    console.log('  (fixtures only)');
+    return;
+  }
+  const savedModels = fixture.models;
+  const savedHost = fixture.host;
+  const savedInstance = fixture.instance;
+  const savedOverride = fixture.planOverride;
+  const selfNode = (fixture.peers.peers || []).find((p) => p.self);
+  const selfId = (selfNode && selfNode.nodeId) || 'c3db55a17267f12d';
+  const museModel = {
+    id: 'muse-spark-iq2xxs',
+    title: 'Muse Spark',
+    model: '/models/muse-spark-iq2xxs.gguf',
+    ctx: 262144,
+    running: false,
+    ssdStreaming: false,
+    gguf: {
+      readable: true,
+      arch: 'muse-spark',
+      blockCount: 62,
+      contextLength: 262144,
+      fileBytes: 225485783040,
+      residentBytes: 225485783040,
+      diskOnlyBytes: 0,
+      ds4Family: true,
+    },
+  };
+  const altModel = {
+    id: 'muse-spark-small',
+    title: 'Muse Spark Small',
+    model: '/models/muse-spark-small.gguf',
+    ctx: 131072,
+    running: false,
+    ssdStreaming: false,
+    gguf: {
+      readable: true,
+      arch: 'muse-spark',
+      blockCount: 40,
+      contextLength: 131072,
+      fileBytes: 85899345920,
+      residentBytes: 85899345920,
+      diskOnlyBytes: 0,
+      ds4Family: true,
+    },
+  };
+  const cfg = {
+    savedCtx: 262144,
+    maxCtx: 262144,
+    minCtx: 4096,
+    fitCeilingCtx: 245760,
+    streamCeilingCtx: 262144,
+    streamsOffered: true,
+    includeDupes: false,
+  };
+  const planReqs = [];
+  const kFmt = (n) => (n % 1024 === 0 ? (n / 1024) + 'K' : String(n));
+  const buildPlan = (body) => {
+    if (body.model !== 'muse-spark-iq2xxs') return null;
+    if (body.preview || body.bench) return null;
+    const rec = Object.assign({}, body);
+    delete rec.world;
+    planReqs.push(rec);
+    const streamed = body.streamRun === true;
+    const ceilingCtx = streamed ? cfg.streamCeilingCtx : cfg.fitCeilingCtx;
+    const reqCtx = body.ctx > 0 ? Number(body.ctx) : cfg.savedCtx;
+    const savedFits = cfg.savedCtx <= ceilingCtx;
+    const reqFits = reqCtx <= ceilingCtx;
+    const bestFitCtx = ceilingCtx >= 16384
+      ? Math.min(cfg.maxCtx, Math.floor(ceilingCtx / 16384) * 16384)
+      : null;
+    const presets = [cfg.savedCtx, bestFitCtx, 196608, 131072, 65536, 32768].filter((v) => v > 0);
+    const contextOptions = [];
+    const seen = new Set();
+    for (const c of presets) {
+      if (!cfg.includeDupes && c > cfg.maxCtx) continue;
+      if (!cfg.includeDupes && seen.has(c)) continue;
+      const fits = c <= ceilingCtx;
+      if (!cfg.includeDupes && !fits) continue;
+      seen.add(c);
+      const opt = { ctx: c, fits };
+      if (c === cfg.savedCtx) opt.saved = true;
+      if (bestFitCtx && c === bestFitCtx) opt.bestFit = true;
+      contextOptions.push(opt);
+    }
+    if (!cfg.includeDupes) {
+      contextOptions.sort((a, b) => a.ctx - b.ctx);
+    } else {
+      if (bestFitCtx) contextOptions.push({ ctx: bestFitCtx, fits: true, bestFit: true });
+      contextOptions.push({ ctx: cfg.maxCtx + 65536, fits: false });
+    }
+    const ctxPart = bestFitCtx ? ' at ' + kFmt(reqCtx) + ' context' : '';
+    const refusal = reqFits ? null
+      : streamed
+        ? ('Single needs 235.9 GiB' + ctxPart + '. This Mac can hold 235.7 GiB.'
+          + (bestFitCtx ? ' Even with SSD streaming, lower context to ' + kFmt(bestFitCtx) + ' to fit.'
+            : ' Too big for this Mac, even with SSD streaming at 32K.'))
+        : ('Single needs 235.9 GiB' + ctxPart + '. This Mac can hold 235.7 GiB.'
+          + (bestFitCtx ? ' Lower context to ' + kFmt(bestFitCtx) + ' to fit.' : '')
+          + (cfg.streamsOffered ? ' Turn on SSD streaming to run it from disk.' : ''));
+    const issues = refusal
+      ? [{ level: 'error', size: true, text: refusal }]
+      : [{ level: 'info', text: 'Fits on this machine.' }];
+    const launchBody = reqFits
+      ? Object.assign({ mode: body.placement || 'single' },
+          streamed ? { ssdStreaming: true } : {},
+          body.ctx > 0 ? { ctx: String(body.ctx) } : {})
+      : null;
+    return {
+      leader: selfId,
+      picked: selfId,
+      streams: streamed,
+      launchStreamsOffered: cfg.streamsOffered,
+      requestedCtx: reqCtx,
+      savedCtx: cfg.savedCtx,
+      maxCtx: cfg.maxCtx,
+      minCtx: cfg.minCtx,
+      bestFitCtx,
+      savedCtxFits: savedFits,
+      contextOptions,
+      refusal,
+      kvCache: 0,
+      ceilings: [{ id: selfId, ceiling: 253080944640 }],
+      planNodes: [selfId],
+      body: launchBody,
+      plan: {
+        model: 'muse-spark-iq2xxs',
+        mode: body.placement || 'single',
+        ok: reqFits,
+        blocks: 62,
+        bytes: 225485783040,
+        nodes: [{ id: selfId, self: true }],
+        leftOut: [],
+        per: [{ id: selfId, cost: reqFits ? 245000000000 : 253295693004, layers: '0:output' }],
+        issues,
+      },
+    };
+  };
+  const waitFor = async (fn, ms = 1600) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (fn()) return true;
+      await sleep(40);
+    }
+    return !!fn();
+  };
+  const setInput = (el, val) => {
+    el.value = val;
+    el.dispatchEvent(new win.Event('input', { bubbles: true }));
+  };
+  const pressKey = (el, key) => {
+    el.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  };
+
+  try {
+    fixture.planOverride = buildPlan;
+    fixture.instance = Object.assign({}, savedInstance, { state: 'off', modelId: null, port: 0, processId: null });
+    fixture.models = Object.assign({}, savedModels, { canControl: true, models: [museModel, altModel].concat(savedModels.models) });
+    fixture.host = {
+      memoryAvailableBytes: 253080944640,
+      memoryPhysicalBytes: 274877906944,
+      memoryCeilingBytes: 253080944640,
+      gpuBudgetBytes: 253080944640,
+    };
+    $('#tab-topology').click();
+    await sleep(300);
+    if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+    await sleep(250);
+    const musePick = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'muse-spark-iq2xxs');
+    if (musePick) musePick.click();
+    await sleep(400);
+    setPlacement('single');
+    await waitFor(() => !!$('#plan-ctx'));
+
+    const controls = $$('#topo-plan .plan-text > .plan-control');
+    const ctxRow = $('#plan-ctx');
+    const ctxTrigger = $('#plan-ctx-trigger');
+    const ctxPop = $('#plan-ctx-popover');
+    const ctxInput = $('#plan-ctx-input');
+    const ctxMenu = $('#plan-ctx-listbox');
+    const triggerVal = () => (($('#plan-ctx-trigger .plan-ctx-trigger-val') || {}).textContent || '').trim();
+    const infoBtn = ctxRow && ctxRow.querySelector('.plan-ctx-info-btn');
+    const infoTip = ctxRow && ctxRow.querySelector('.plan-ctx-tip');
+    ok('context combobox renders as a .plan-control row above SSD streaming with Context label and exact saved tooltip',
+      !!ctxRow && controls.length >= 2 && controls[0] === ctxRow
+      && /SSD streaming/.test(controls[1].textContent)
+      && !!infoBtn && !!infoTip
+      && infoTip.textContent.trim() === 'Only for this launch. Your saved Context (256K) stays the same.'
+      && !/262,144|245,760|196,608/.test(ctxRow.textContent),
+      JSON.stringify({ count: controls.length, firstId: controls[0] && controls[0].id,
+        tip: infoTip && infoTip.textContent.trim(), rowText: ctxRow && ctxRow.textContent.replace(/\s+/g, ' ').slice(0, 140) }));
+
+    ok('closed trigger shows current context in K in red when refused, never auto-lowers, and keeps Launch disabled',
+      !!ctxTrigger && triggerVal() === '256K'
+      && ctxTrigger.classList.contains('is-err')
+      && ctxTrigger.getAttribute('aria-haspopup') === 'dialog'
+      && ctxTrigger.getAttribute('aria-expanded') === 'false'
+      && ctxTrigger.getAttribute('aria-controls') === 'plan-ctx-popover'
+      && !!ctxPop && ctxPop.hidden === true
+      && !!ctxInput && ctxInput.getAttribute('role') === 'combobox'
+      && ctxInput.getAttribute('aria-controls') === 'plan-ctx-listbox'
+      && !!ctxMenu && ctxMenu.getAttribute('role') === 'listbox'
+      && $('#model-launch').disabled === true,
+      JSON.stringify({ val: triggerVal(), err: ctxTrigger && ctxTrigger.classList.contains('is-err'),
+        expanded: ctxTrigger && ctxTrigger.getAttribute('aria-expanded'), launchDisabled: $('#model-launch').disabled }));
+
+    if (infoBtn) infoBtn.click();
+    await sleep(60);
+    ok('clicking the info icon opens the saved-context tooltip',
+      !!ctxRow && ctxRow.querySelector('.plan-ctx-info').classList.contains('is-open')
+      && infoBtn.getAttribute('aria-expanded') === 'true',
+      String(infoBtn && infoBtn.getAttribute('aria-expanded')));
+    pressKey(doc, 'Escape');
+    await sleep(60);
+
+    ctxTrigger.click();
+    await sleep(60);
+    const openOpts = $$('#plan-ctx-listbox [role="option"]');
+    const openTexts = openOpts.map((o) => o.textContent.replace(/\s+/g, ' ').trim());
+    const bestOpt = openOpts[openOpts.length - 1];
+    ok('opening the trigger shows focused empty input inside popover, keeps red trigger, and lists only fitting K presets in ascending order',
+      ctxTrigger.getAttribute('aria-expanded') === 'true'
+      && ctxTrigger.classList.contains('is-err')
+      && ctxPop.hidden === false
+      && doc.activeElement === ctxInput
+      && ctxInput.value === ''
+      && ctxInput.placeholder === 'Type a size (e.g. 200K)'
+      && ctxInput.getAttribute('aria-expanded') === 'true'
+      && !$('#plan-ctx-opt-custom')
+      && !$('#plan-ctx-popover .plan-ctx-hint')
+      && openOpts.length === 5
+      && openTexts[0] === '32K'
+      && openTexts[1] === '64K'
+      && openTexts[2] === '128K'
+      && openTexts[3] === '192K'
+      && openTexts[4] === '240K best fit'
+      && openOpts.every((o) => !!o.querySelector('.plan-ctx-dot.is-ok') && !o.querySelector('.is-bad'))
+      && !!bestOpt.querySelector('.plan-ctx-tag.is-ok')
+      && !/too big|262,144|245,760|196,608|131,072|65,536|32,768/.test(ctxMenu.textContent),
+      JSON.stringify({ focused: doc.activeElement === ctxInput, val: ctxInput.value,
+        placeholder: ctxInput.placeholder, openTexts }));
+
+    const urlBefore = win.location.href;
+    const lsBefore = JSON.stringify(win.localStorage);
+    fixture.lastModelsBody = null;
+    pressKey(ctxInput, 'ArrowDown');
+    await sleep(40);
+    const ad0 = ctxInput.getAttribute('aria-activedescendant');
+    pressKey(ctxInput, 'ArrowDown');
+    await sleep(40);
+    const ad1 = ctxInput.getAttribute('aria-activedescendant');
+    pressKey(ctxInput, 'ArrowUp');
+    await sleep(40);
+    const adBack = ctxInput.getAttribute('aria-activedescendant');
+    pressKey(ctxInput, 'ArrowUp');
+    await sleep(40);
+    const adWrap = ctxInput.getAttribute('aria-activedescendant');
+    pressKey(ctxInput, 'Enter');
+    await waitFor(() => $('#model-launch').disabled === false && triggerVal() === '240K');
+    const pickPlanReq = planReqs[planReqs.length - 1] || {};
+    ok('ArrowDown/ArrowUp/Enter picks 240K, enables Launch, clears red state, keeps streamRun null and never persists',
+      ad0 === 'plan-ctx-opt-0' && ad1 === 'plan-ctx-opt-1' && adBack === 'plan-ctx-opt-0' && adWrap === 'plan-ctx-opt-4'
+      && triggerVal() === '240K'
+      && !$('#plan-ctx-trigger').classList.contains('is-err')
+      && $('#plan-ctx-popover').hidden === true
+      && $('#model-launch').disabled === false
+      && pickPlanReq.ctx === 245760 && pickPlanReq.streamRun === null
+      && win.location.href === urlBefore
+      && JSON.stringify(win.localStorage) === lsBefore
+      && fixture.lastModelsBody === null,
+      JSON.stringify({ ad0, ad1, adBack, adWrap, val: triggerVal(),
+        err: $('#plan-ctx-trigger').classList.contains('is-err'),
+        launchDisabled: $('#model-launch').disabled, req: pickPlanReq }));
+
+    const trigger2 = $('#plan-ctx-trigger');
+    trigger2.focus();
+    pressKey(trigger2, 'ArrowDown');
+    await sleep(40);
+    const input2 = $('#plan-ctx-input');
+    const openedByKey = $('#plan-ctx-popover').hidden === false && doc.activeElement === input2;
+    const reqCountBefore200 = planReqs.length;
+    setInput(input2, '200k');
+    await sleep(80);
+    const customRowImmediate = $('#plan-ctx-opt-custom');
+    const immediateNoProbe = !planReqs.slice(reqCountBefore200).some((r) => r.ctx === 204800);
+    await waitFor(() => {
+      const pill = $('#plan-ctx-opt-custom .plan-ctx-pill');
+      return !!pill && pill.textContent.trim() === 'fits' && pill.classList.contains('is-ok');
+    }, 1200);
+    const probeReq200 = planReqs.slice(reqCountBefore200).find((r) => r.ctx === 204800);
+    const customRow200 = $('#plan-ctx-opt-custom');
+    ok('ArrowDown on trigger opens input, and typing 200k shows Use 200K with debounced green fits pill above presets',
+      openedByKey && !!customRowImmediate && immediateNoProbe
+      && !!probeReq200 && !!customRow200
+      && customRow200.textContent.replace(/\s+/g, ' ').trim() === 'Use 200K fits'
+      && !!$('#plan-ctx-listbox .plan-ctx-sep'),
+      JSON.stringify({ openedByKey, immediateNoProbe, probeReq200,
+        text: customRow200 && customRow200.textContent.replace(/\s+/g, ' ').trim() }));
+
+    const ctxNodeBeforePoll = $('#plan-ctx');
+    const prevSibBeforePoll = ctxNodeBeforePoll && ctxNodeBeforePoll.previousSibling;
+    const titleBeforePoll = $('#topo-plan .plan-title');
+    const optNodeBeforePoll = $('#plan-ctx-opt-0');
+    await sleep(700);
+    ok('background polls while open preserve input, focus, draft, option nodes, and preceding sibling DOM nodes without thrash',
+      doc.activeElement === input2 && input2.value === '200k' && $('#plan-ctx-popover').hidden === false
+      && $('#plan-ctx') === ctxNodeBeforePoll
+      && !!prevSibBeforePoll && $('#plan-ctx').previousSibling === prevSibBeforePoll
+      && !!titleBeforePoll && $('#topo-plan .plan-title') === titleBeforePoll
+      && $('#plan-ctx-opt-0') === optNodeBeforePoll,
+      JSON.stringify({ focused: doc.activeElement === input2, val: input2.value,
+        popHidden: $('#plan-ctx-popover').hidden, sameCtxNode: $('#plan-ctx') === ctxNodeBeforePoll,
+        samePrevSib: $('#plan-ctx') && $('#plan-ctx').previousSibling === prevSibBeforePoll,
+        sameTitle: $('#topo-plan .plan-title') === titleBeforePoll,
+        sameOptNode: $('#plan-ctx-opt-0') === optNodeBeforePoll }));
+
+    let parsedAll = true;
+    for (const sample of ['200K', '204800', '204,800']) {
+      setInput(input2, sample);
+      await sleep(40);
+      const txt = ($('#plan-ctx-opt-custom .plan-ctx-custom-label') || {}).textContent || '';
+      if (txt.replace(/\s+/g, ' ').trim() !== 'Use 200K') parsedAll = false;
+    }
+    ok('custom input accepts 200K, 204800, and 204,800 identically as Use 200K', parsedAll, String(parsedAll));
+
+    const reqBeforeExact = planReqs.length;
+    setInput(input2, '131020');
+    await waitFor(() => {
+      const pill = $('#plan-ctx-opt-custom .plan-ctx-pill');
+      return !!pill && pill.textContent.trim() === 'fits' && pill.classList.contains('is-ok');
+    }, 1200);
+    const exactLabel = (($('#plan-ctx-opt-custom .plan-ctx-custom-label') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    const exactProbe = planReqs.slice(reqBeforeExact).find((r) => r.ctx === 131020);
+    setInput(input2, '131,020');
+    await sleep(40);
+    const exactCommaLabel = (($('#plan-ctx-opt-custom .plan-ctx-custom-label') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    setInput(input2, '192.5K');
+    await sleep(40);
+    const fracKLabel = (($('#plan-ctx-opt-custom .plan-ctx-custom-label') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    setInput(input2, '131020');
+    await sleep(40);
+    pressKey(input2, 'Enter');
+    await waitFor(() => triggerVal() === '131,020');
+    fixture.lastInstanceBody = null;
+    $('#model-launch').click();
+    await waitFor(() => !!fixture.lastInstanceBody);
+    const exactLaunchCtx = String((fixture.lastInstanceBody || {}).ctx);
+    fixture.instance = Object.assign({}, savedInstance, { state: 'off', modelId: null, port: 0, processId: null });
+    await waitFor(() => triggerVal() === '256K');
+    ok('exact custom input 131020 stays exact without rounding, shows Use 131,020 with fits pill, and launches with exact 131020',
+      exactLabel === 'Use 131,020' && exactCommaLabel === 'Use 131,020'
+      && !/rounded/.test(exactLabel) && fracKLabel === 'Use 197,120'
+      && !!exactProbe && exactLaunchCtx === '131020',
+      JSON.stringify({ exactLabel, exactCommaLabel, fracKLabel, exactProbe, exactLaunchCtx }));
+
+    $('#plan-ctx-trigger').click();
+    await sleep(40);
+    const opt240Again = $$('#plan-ctx-listbox [role="option"]').find((o) => o.dataset.ctx === '245760');
+    if (opt240Again) opt240Again.click();
+    await waitFor(() => triggerVal() === '240K' && $('#model-launch').disabled === false);
+    $('#plan-ctx-trigger').click();
+    await sleep(40);
+    const input3 = $('#plan-ctx-input');
+
+    const reqCountBad = planReqs.length;
+    setInput(input3, '300000');
+    await sleep(40);
+    const maxStatus = $('#plan-ctx-listbox .plan-ctx-status');
+    const maxMsg = maxStatus ? maxStatus.textContent.trim() : '';
+    const maxNotOption = !!maxStatus && maxStatus.getAttribute('role') !== 'option' && !$('#plan-ctx-opt-custom');
+    setInput(input3, '1000');
+    await sleep(40);
+    const minStatus = $('#plan-ctx-listbox .plan-ctx-status');
+    const minMsg = minStatus ? minStatus.textContent.trim() : '';
+    const minNotOption = !!minStatus && minStatus.getAttribute('role') !== 'option' && !$('#plan-ctx-opt-custom');
+    let invalidClean = true;
+    for (const bad of ['abc', '0']) {
+      setInput(input3, bad);
+      await sleep(40);
+      if ($('#plan-ctx-opt-custom') || $('#plan-ctx-listbox .plan-ctx-status')) invalidClean = false;
+    }
+    setInput(input3, '300000');
+    await sleep(500);
+    pressKey(input3, 'Enter');
+    await sleep(60);
+    const badProbes = planReqs.slice(reqCountBad).filter((r) => r.ctx !== 245760 && r.ctx !== null);
+    ok('out-of-range inputs show unselectable Max/Minimum status rows without /plan probes, and Enter ignores them',
+      maxMsg === 'Max for this model is 256K' && maxNotOption
+      && minMsg === 'Minimum is 4K' && minNotOption
+      && invalidClean && badProbes.length === 0 && $('#plan-ctx-popover').hidden === false,
+      JSON.stringify({ maxMsg, maxNotOption, minMsg, minNotOption, invalidClean, badProbes }));
+
+    setInput(input3, '250000');
+    await waitFor(() => {
+      const pill = $('#plan-ctx-opt-custom .plan-ctx-pill');
+      return !!pill && pill.textContent.trim() === 'too big' && pill.classList.contains('is-bad');
+    }, 1200);
+    const label250k = (($('#plan-ctx-opt-custom .plan-ctx-custom-label') || {}).textContent || '').replace(/\s+/g, ' ').trim();
+    const pill250 = $('#plan-ctx-opt-custom .plan-ctx-pill');
+    ok('typing in-range oversized 250000 yields Use 250,000 with a red too big pill from debounced /plan check',
+      label250k === 'Use 250,000' && !!pill250 && pill250.textContent.trim() === 'too big' && pill250.classList.contains('is-bad'),
+      JSON.stringify({ label250k, pill: pill250 && pill250.textContent }));
+
+    pressKey(input3, 'Escape');
+    await sleep(60);
+    ok('Escape closes the popover, restores trigger value, and returns focus to the trigger',
+      $('#plan-ctx-popover').hidden === true && triggerVal() === '240K'
+      && $('#plan-ctx-trigger').getAttribute('aria-expanded') === 'false'
+      && doc.activeElement === $('#plan-ctx-trigger'),
+      JSON.stringify({ hidden: $('#plan-ctx-popover').hidden, val: triggerVal(),
+        focusedTrigger: doc.activeElement === $('#plan-ctx-trigger') }));
+
+    $('#plan-ctx-trigger').click();
+    await sleep(40);
+    setInput($('#plan-ctx-input'), '250000');
+    await sleep(40);
+    pressKey($('#plan-ctx-input'), 'Enter');
+    await waitFor(() => $('#model-launch').disabled === true && triggerVal() === '250,000');
+    ok('picking an oversized custom context (250000) shows 250,000 in red, refusal banner, and disables Launch',
+      triggerVal() === '250,000'
+      && $('#plan-ctx-trigger').classList.contains('is-err')
+      && /Won\u2019t run/.test($('#topo-plan').textContent)
+      && $('#model-launch').disabled === true,
+      JSON.stringify({ val: triggerVal(), err: $('#plan-ctx-trigger').classList.contains('is-err'),
+        launchDisabled: $('#model-launch').disabled }));
+
+    const streamSwitch = () => $('#topo-plan .plan-switch input');
+    streamSwitch().click();
+    await waitFor(() => $('#model-launch').disabled === false);
+    $('#plan-ctx-trigger').click();
+    await sleep(60);
+    const streamOpts = $$('#plan-ctx-listbox [role="option"]');
+    const streamTexts = streamOpts.map((o) => o.textContent.replace(/\s+/g, ' ').trim());
+    const savedAfterStream = streamOpts[streamOpts.length - 1];
+    ok('flipping SSD streaming refreshes dots, saved tag, and red/green state in ascending order while keeping active ctxRun independent',
+      triggerVal() === '250,000'
+      && !$('#plan-ctx-trigger').classList.contains('is-err')
+      && streamTexts.join('|') === '32K|64K|128K|192K|256K saved'
+      && !!savedAfterStream && !!savedAfterStream.querySelector('.plan-ctx-dot.is-ok'),
+      JSON.stringify({ val: triggerVal(), err: $('#plan-ctx-trigger').classList.contains('is-err'),
+        streamTexts }));
+    savedAfterStream.click();
+    await waitFor(() => !$('#plan-ctx'));
+    ok('picking saved 256K when SSD streaming makes saved fit clears override and hides the Context row',
+      !$('#plan-ctx'), String(!!$('#plan-ctx')));
+    streamSwitch().click();
+    await waitFor(() => !!$('#plan-ctx') && triggerVal() === '256K');
+
+    cfg.streamCeilingCtx = 131072;
+    streamSwitch().click();
+    await waitFor(() => !!$('#topo-plan .plan-switch input')
+      && $('#topo-plan .plan-switch input').checked === true
+      && /Won\u2019t run/.test($('#topo-plan').textContent)
+      && /Even with SSD streaming/.test($('#topo-plan').textContent)
+      && !!$('#plan-ctx-trigger'));
+    const streamedPlanText = $('#topo-plan').textContent.replace(/\s+/g, ' ');
+    const streamedTrigger = $('#plan-ctx-trigger');
+    ok('when SSD streaming is on and context is still too big, Topology shows Won\u2019t run refusal, red trigger, and disabled Launch',
+      /Won\u2019t run/.test(streamedPlanText)
+      && /Even with SSD streaming, lower context to 128K to fit\./.test(streamedPlanText)
+      && !!streamedTrigger && triggerVal() === '256K' && streamedTrigger.classList.contains('is-err')
+      && $('#model-launch').disabled === true,
+      JSON.stringify({ text: streamedPlanText.slice(0, 220), val: triggerVal(),
+        err: streamedTrigger && streamedTrigger.classList.contains('is-err'), launchDisabled: $('#model-launch').disabled }));
+    if (streamedTrigger) {
+      streamedTrigger.click();
+      await sleep(50);
+      const opt128 = $$('#plan-ctx-listbox [role="option"]').find((o) => o.dataset.ctx === '131072');
+      if (opt128) opt128.click();
+    }
+    await waitFor(() => $('#model-launch').disabled === false && triggerVal() === '128K');
+    ok('picking fitting 128K while SSD streaming is on clears red state and enables Launch',
+      $('#model-launch').disabled === false && !$('#plan-ctx-trigger').classList.contains('is-err')
+      && !/Won\u2019t run/.test($('#topo-plan').textContent),
+      JSON.stringify({ disabled: $('#model-launch').disabled, err: $('#plan-ctx-trigger').classList.contains('is-err') }));
+    cfg.streamCeilingCtx = 262144;
+    streamSwitch().click();
+    await sleep(250);
+    if ($('#plan-ctx-trigger')) {
+      $('#plan-ctx-trigger').click();
+      await sleep(50);
+      const nonFitSavedHidden = !$$('#plan-ctx-listbox [role="option"]').some((o) => o.dataset.ctx === '262144');
+      ok('non-fitting saved 256K is omitted from dropdown list when SSD streaming is off', nonFitSavedHidden, String(nonFitSavedHidden));
+      setInput($('#plan-ctx-input'), '256K');
+      await sleep(40);
+      pressKey($('#plan-ctx-input'), 'Enter');
+    }
+    await waitFor(() => triggerVal() === '256K' && $('#model-launch').disabled === true);
+
+    cfg.maxCtx = 196608;
+    cfg.fitCeilingCtx = 131072;
+    cfg.savedCtx = 196608;
+    cfg.includeDupes = true;
+    await sleep(600);
+    if ($('#plan-ctx-trigger')) $('#plan-ctx-trigger').click();
+    await sleep(60);
+    const dedupeTexts = $$('#plan-ctx-listbox [role="option"]').map((o) => o.textContent.replace(/\s+/g, ' ').trim());
+    ok('menu dedupes bestFit equal to a preset, strips non-fitting and above-maxCtx options, and sorts ascending',
+      dedupeTexts.length === 3
+      && dedupeTexts[0] === '32K'
+      && dedupeTexts[1] === '64K'
+      && dedupeTexts[2] === '128K best fit',
+      JSON.stringify(dedupeTexts));
+    pressKey($('#plan-ctx-input'), 'Escape');
+    await sleep(40);
+
+    cfg.savedCtx = 131072;
+    cfg.maxCtx = 262144;
+    cfg.fitCeilingCtx = 49152;
+    cfg.includeDupes = true;
+    await waitFor(() => triggerVal() === '128K' && $('#plan-ctx-trigger').classList.contains('is-err'));
+    $('#plan-ctx-trigger').click();
+    await sleep(60);
+    const tightOpts = $$('#plan-ctx-listbox [role="option"]');
+    const tightTexts = tightOpts.map((o) => o.textContent.replace(/\s+/g, ' ').trim());
+    const tightNoBad = tightOpts.every((o) => !!o.querySelector('.plan-ctx-dot.is-ok') && !o.querySelector('.is-bad'));
+    setInput($('#plan-ctx-input'), '64K');
+    await waitFor(() => {
+      const pill = $('#plan-ctx-opt-custom .plan-ctx-pill');
+      return !!pill && pill.textContent.trim() === 'too big' && pill.classList.contains('is-bad');
+    }, 1200);
+    const customTooBigRow = ($('#plan-ctx-opt-custom') || {}).textContent.replace(/\s+/g, ' ').trim();
+    ok('tight ceiling (saved 128K too big, bestFit 48K) lists only 32K then 48K best fit ascending while custom too-big probe shows red too big pill',
+      triggerVal() === '128K'
+      && $('#plan-ctx-trigger').classList.contains('is-err')
+      && tightTexts.length === 2
+      && tightTexts[0] === '32K'
+      && tightTexts[1] === '48K best fit'
+      && tightNoBad
+      && customTooBigRow === 'Use 64K too big',
+      JSON.stringify({ val: triggerVal(), tightTexts, tightNoBad, customTooBigRow }));
+    pressKey($('#plan-ctx-input'), 'Escape');
+    await sleep(40);
+
+    cfg.savedCtx = 100000;
+    cfg.maxCtx = 100000;
+    cfg.fitCeilingCtx = 65536;
+    cfg.includeDupes = false;
+    await sleep(600);
+    ok('non-1024-multiple saved context formats with commas instead of K',
+      triggerVal() === '100,000'
+      && /Your saved Context \(100,000\) stays the same\./.test(($('#plan-ctx .plan-ctx-tip') || {}).textContent || ''),
+      JSON.stringify({ val: triggerVal(),
+        tip: ($('#plan-ctx .plan-ctx-tip') || {}).textContent }));
+
+    cfg.savedCtx = 262144;
+    cfg.maxCtx = 262144;
+    cfg.fitCeilingCtx = 245760;
+    await sleep(600);
+    const pick240 = async () => {
+      $('#plan-ctx-trigger').click();
+      await sleep(50);
+      const opt = $$('#plan-ctx-listbox [role="option"]').find((o) => o.dataset.ctx === '245760');
+      if (opt) opt.click();
+      await waitFor(() => triggerVal() === '240K' && $('#model-launch').disabled === false);
+    };
+
+    await pick240();
+    fixture.lastInstanceBody = null;
+    fixture.lastModelsBody = null;
+    $('#model-launch').click();
+    await waitFor(() => !!fixture.lastInstanceBody);
+    await sleep(400);
+    fixture.instance = Object.assign({}, savedInstance, { state: 'off', modelId: null, port: 0, processId: null });
+    await waitFor(() => triggerVal() === '256K');
+    ok('launching sends ctx in POST /instance without touching POST /models, and resets ctxRun after launch',
+      String((fixture.lastInstanceBody || {}).ctx) === '245760'
+      && fixture.lastModelsBody === null
+      && triggerVal() === '256K',
+      JSON.stringify({ inst: fixture.lastInstanceBody, models: fixture.lastModelsBody, val: triggerVal() }));
+
+    await pick240();
+    if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+    await sleep(200);
+    const altPick = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'muse-spark-small');
+    if (altPick) altPick.click();
+    await sleep(300);
+    if ($('#model-picker').hidden) $('#model-picker-toggle').click();
+    await sleep(200);
+    const museAgain = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'muse-spark-iq2xxs');
+    if (museAgain) museAgain.click();
+    await waitFor(() => triggerVal() === '256K');
+    ok('switching models resets ctxRun so returning does not keep the old override',
+      triggerVal() === '256K', triggerVal());
+
+    await pick240();
+    setPlacement('pipeline');
+    await sleep(300);
+    setPlacement('single');
+    await waitFor(() => triggerVal() === '256K');
+    ok('changing strategy resets ctxRun',
+      triggerVal() === '256K', triggerVal());
+
+    await pick240();
+    $('#tab-models').click();
+    await sleep(300);
+    const museTr = rowWith('muse-spark-iq2xxs');
+    if (museTr) museTr.click();
+    await sleep(300);
+    const configValBefore = $('#config-ctx').value;
+    $('#config-save').click();
+    await sleep(400);
+    $('#tab-topology').click();
+    await waitFor(() => triggerVal() === '256K');
+    ok('saving model config keeps #config-ctx on saved value and resets ctxRun',
+      configValBefore === '262144' && triggerVal() === '256K',
+      JSON.stringify({ configValBefore, val: triggerVal() }));
+
+    $('#tab-bench').click();
+    await sleep(400);
+    ok('context combobox is hidden in the Benchmark tab', !$('#plan-ctx'), String(!!$('#plan-ctx')));
+    $('#tab-topology').click();
+    await waitFor(() => !!$('#plan-ctx'));
+
+    fixture.models = Object.assign({}, fixture.models, { canControl: false });
+    await sleep(600);
+    ok('context combobox is hidden in read-only mode', !$('#plan-ctx'), String(!!$('#plan-ctx')));
+    fixture.models = Object.assign({}, fixture.models, { canControl: true });
+    await waitFor(() => !!$('#plan-ctx'));
+
+    cfg.fitCeilingCtx = 0;
+    await waitFor(() => !$('#plan-ctx') && /Turn on SSD streaming to run it from disk\./.test($('#topo-plan').textContent));
+    const noCtxText = $('#topo-plan').textContent.replace(/\s+/g, ' ');
+    ok('when no lower context fits, Context combobox is hidden and refusal omits context suffix',
+      !$('#plan-ctx') && !/at 256K context/.test(noCtxText) && /Turn on SSD streaming to run it from disk\./.test(noCtxText),
+      noCtxText.slice(0, 200));
+    cfg.fitCeilingCtx = 245760;
+    await waitFor(() => !!$('#plan-ctx'));
+
+    {
+      const trig = $('#plan-ctx-trigger');
+      trig.click();
+      await sleep(40);
+      const openFocused = $('#plan-ctx-popover').hidden === false && doc.activeElement === $('#plan-ctx-input');
+      const md = new win.MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      trig.dispatchEvent(md);
+      trig.click();
+      await sleep(40);
+      const closedByToggle = $('#plan-ctx-popover').hidden === true
+        && trig.getAttribute('aria-expanded') === 'false'
+        && doc.activeElement !== $('#plan-ctx-input');
+      trig.click();
+      await sleep(40);
+      const reopened = $('#plan-ctx-popover').hidden === false;
+      const outsideTarget = $('#topo-graph') || doc.body;
+      outsideTarget.dispatchEvent(new win.Event('pointerdown', { bubbles: true }));
+      await sleep(40);
+      const closedByPointerDown = $('#plan-ctx-popover').hidden === true
+        && trig.getAttribute('aria-expanded') === 'false'
+        && doc.activeElement !== $('#plan-ctx-input');
+      ok('clicking trigger while open prevents mousedown focus race and closes popover cleanly, and outside pointerdown closes popover',
+        openFocused && md.defaultPrevented && closedByToggle && reopened && closedByPointerDown,
+        JSON.stringify({ openFocused, prevented: md.defaultPrevented, closedByToggle, reopened, closedByPointerDown }));
+
+      if (doc.activeElement && doc.activeElement.blur) doc.activeElement.blur();
+      trig.dispatchEvent(new win.Event('touchstart', { bubbles: true }));
+      trig.dispatchEvent(new win.Event('touchend', { bubbles: true }));
+      trig.click();
+      await sleep(40);
+      const touchOpenedNoFocus = $('#plan-ctx-popover').hidden === false
+        && doc.activeElement !== $('#plan-ctx-input');
+      trig.click();
+      await sleep(40);
+      const touchClosed = $('#plan-ctx-popover').hidden === true;
+      trig.focus();
+      pressKey(trig, 'ArrowDown');
+      await sleep(40);
+      const keyOpenedFocus = $('#plan-ctx-popover').hidden === false
+        && doc.activeElement === $('#plan-ctx-input');
+      pressKey($('#plan-ctx-input'), 'Escape');
+      await sleep(40);
+      ok('touch open on trigger does not auto-focus input, second tap closes popover, and keyboard open still focuses input',
+        touchOpenedNoFocus && touchClosed && keyOpenedFocus,
+        JSON.stringify({ touchOpenedNoFocus, touchClosed, keyOpenedFocus }));
+    }
+
+    fixture.instance = Object.assign({}, savedInstance, {
+      state: 'ready', modelId: 'muse-spark-iq2xxs', ctx: 245760, port: 58847, processId: 41207, uptimeSeconds: 12,
+    });
+    $('#tab-models').click();
+    await sleep(600);
+    const museRow2 = rowWith('muse-spark-iq2xxs');
+    if (museRow2) museRow2.click();
+    await sleep(300);
+    const runbarText = $('#models-run').textContent.replace(/\s+/g, ' ');
+    ok('Models run bar displays running instance actual inst.ctx while Config drawer stays on saved row.ctx',
+      /245,760/.test(runbarText) && !/262,144/.test(runbarText) && $('#config-ctx').value === '262144',
+      JSON.stringify({ runbarText, configCtx: $('#config-ctx').value }));
+  } finally {
+    fixture.planOverride = savedOverride;
+    fixture.models = savedModels;
+    fixture.host = savedHost;
+    fixture.instance = savedInstance;
+    $('#tab-topology').click();
+    await sleep(400);
+  }
+}
+
 (async () => {
   if (!LIVE) await startPlanner();
   await boot();
@@ -11405,6 +13314,7 @@ async function transfersSuite() {
   await run('port', portSuite);
   await run('peers', peersSuite);
   await run('topology', topologySuite);
+  await run('context-combobox', contextComboboxSuite);
   await run('update', updateDirectionSuite);
   await run('transfers', transfersSuite);
   await run('bench', benchSuite);

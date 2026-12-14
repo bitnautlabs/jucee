@@ -101,15 +101,29 @@
 
 #define TP_DECODE_STEP_DIV 64u
 
+#define TP_DECODE_JUMP_DIV 4u
+
 #define TP_STEP_MIN 4u
 
 #define TP_DECODE_DEAD_BAND 0.12
+
+#define TP_DECODE_JUMP_BAND 0.25
 
 #define TP_WINDOW_BAND_DIV 8u
 
 #define TP_WINDOW_MIN_PASSES 32u
 
 #define TP_ROWS_WEIGHTS 64.0
+
+#define TP_BATCH_ROWS_PASS_MIN 1.5
+
+typedef struct {
+    unsigned world, share, prev_share;
+    double compute_us, prev_compute_us, attn_us, prev_attn_us, ffn_us;
+    double dense_frac, prev_dense_frac, rows_pass, prev_rows_pass;
+    unsigned end_world, end_share;
+    double end_dense_frac;
+} tp_balance_regime;
 
 typedef struct {
     char model[128];
@@ -132,6 +146,7 @@ typedef struct {
     double prev_rows_frac, prev_rows_total, prev_rows_handoff_ms, prev_rows_stage_ms, prev_rows_expert_ms;
     unsigned end_world, end_share, end_pf_share;
     double end_dense_frac, end_rows_frac;
+    tp_balance_regime single, batch;
 } tp_balance_entry;
 
 pthread_mutex_t g_tp_balance_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -145,6 +160,12 @@ static tp_balance_entry g_tp_balance_run;
 static bool g_tp_balance_run_bound;
 
 static bool g_tp_balance_run_first;
+
+static bool g_tp_balance_single_first;
+
+static bool g_tp_balance_batch_first;
+
+static int g_tp_balance_run_regime;
 
 static tp_balance_entry g_tp_balance_rows_before;
 
@@ -236,8 +257,10 @@ static bool tp_follow_set(const char *model);
 static bool tp_arch_moves_experts(const gguf_header *g);
 static const jv *bench_results_parsed(jv **own);
 static bool tp_bench_machines(const jv *r, const char ids[][64], const char names[][160], int world);
-static bool tp_by_rank_measured_faster(const char *model, const char hosts[][160], int world);
+static int tp_by_rank_measured_faster(const char *model, const char hosts[][160], int world, int sessions);
+int tp_launch_sessions(const char *model, const placement *pl);
 bool tp_decode_leader_wanted(const char *model, const char hosts[][160], int world, bool log);
+bool tp_decode_leader_wanted_sessions(const char *model, const char hosts[][160], int world, int sessions, bool log);
 static bool tp_arch_keeps_rows_home(const gguf_header *g);
 static void tp_rows_home_plan(tp_split *sp, const char *model, const gguf_header *g, int world, unsigned n,
                               const double *room, double per_expert);
@@ -249,11 +272,13 @@ static const char *tp_entry_value(void *ctx, const char *key);
 static int tp_entry_env_switch(const char *model, const char *name);
 static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t file_bytes,
                              unsigned ctx, const char hosts[][160], const int ports[], int world,
+                             int sessions, int asked_sessions,
+                             const char *pinned_shares, const char *pinned_dense,
                              tp_split *sp, bool log);
 bool tp_balance_plan(const char *model, const char *model_path, const placement *pl,
                             uint64_t file_bytes, unsigned ctx, tp_split *sp, bool log);
 void payload_tensor_shares(buf *b, const char *query);
-bool plan_tensor_shares(void *ctx, const char *model, const char *ranks, double runCtx, jb *out);
+bool plan_tensor_shares(void *ctx, const char *model, const char *ranks, double runCtx, int sessions, jb *out);
 
 void tp_link_note(const engine_line *ev) {
     if (!ev->tp_transport_seen && !ev->tp_device_seen && !ev->tp_fallback_seen &&
@@ -625,6 +650,153 @@ void payload_stage_rates(buf *b) {
     pthread_mutex_unlock(&g_stage_rate_mu);
 }
 
+static bool tp_balance_batch_scale_on(void) {
+    const char *env = getenv("DS4_TP_BALANCE_BATCH_SCALE");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static bool tp_balance_regime_split_on(void) {
+    const char *env = getenv("DS4_TP_BALANCE_REGIME_SPLIT");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static bool tp_balance_fast_jump_on(void) {
+    const char *env = getenv("DS4_TP_BALANCE_FAST_JUMP");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static double tp_expected_unique_experts(unsigned n, unsigned topk, double rows_pass) {
+    if (!n || !topk) return 0.0;
+    if (!(rows_pass > 1.0)) return (double)topk;
+    if (topk >= n) return (double)n;
+    return (double)n * (1.0 - pow(1.0 - (double)topk / (double)n, rows_pass));
+}
+
+static bool tp_rows_pass_match(double a, double b) {
+    if (!(a > 0.0) || !(b > 0.0))
+        return !(a >= TP_BATCH_ROWS_PASS_MIN) && !(b >= TP_BATCH_ROWS_PASS_MIN);
+    const double hi = a > b ? a : b;
+    return fabs(a - b) <= 0.1 * hi;
+}
+
+static void tp_balance_regime_load(tp_balance_regime *r, const char *sub, double v) {
+    if (!strcmp(sub, "world")) r->world = (unsigned)v;
+    else if (!strcmp(sub, "share")) r->share = (unsigned)v;
+    else if (!strcmp(sub, "prev_share")) r->prev_share = (unsigned)v;
+    else if (!strcmp(sub, "compute_us")) r->compute_us = v;
+    else if (!strcmp(sub, "prev_compute_us")) r->prev_compute_us = v;
+    else if (!strcmp(sub, "attn_us")) r->attn_us = v;
+    else if (!strcmp(sub, "prev_attn_us")) r->prev_attn_us = v;
+    else if (!strcmp(sub, "ffn_us")) r->ffn_us = v;
+    else if (!strcmp(sub, "dense_frac")) r->dense_frac = v;
+    else if (!strcmp(sub, "prev_dense_frac")) r->prev_dense_frac = v;
+    else if (!strcmp(sub, "rows_pass")) r->rows_pass = v;
+    else if (!strcmp(sub, "prev_rows_pass")) r->prev_rows_pass = v;
+    else if (!strcmp(sub, "end_world")) r->end_world = (unsigned)v;
+    else if (!strcmp(sub, "end_share")) r->end_share = (unsigned)v;
+    else if (!strcmp(sub, "end_dense_frac")) r->end_dense_frac = v;
+}
+
+static void tp_balance_regime_save(FILE *f, const char *p, const tp_balance_regime *r) {
+    if (!r->world || !r->share || !(r->compute_us > 0.0)) return;
+    fprintf(f, "%sworld = %u\n%sshare = %u\n%scompute_us = %.3f\n%sattn_us = %.3f\n"
+               "%sffn_us = %.3f\n%sdense_frac = %.6f\n",
+            p, r->world, p, r->share, p, r->compute_us, p, r->attn_us,
+            p, r->ffn_us, p, r->dense_frac);
+    if (r->rows_pass > 0.0) fprintf(f, "%srows_pass = %.3f\n", p, r->rows_pass);
+    if (r->prev_share)
+        fprintf(f, "%sprev_share = %u\n%sprev_compute_us = %.3f\n",
+                p, r->prev_share, p, r->prev_compute_us);
+    if (r->prev_rows_pass > 0.0) fprintf(f, "%sprev_rows_pass = %.3f\n", p, r->prev_rows_pass);
+    if (r->prev_attn_us > 0.0)
+        fprintf(f, "%sprev_dense_frac = %.6f\n%sprev_attn_us = %.3f\n",
+                p, r->prev_dense_frac, p, r->prev_attn_us);
+    if (r->end_world)
+        fprintf(f, "%send_world = %u\n%send_share = %u\n%send_dense_frac = %.6f\n",
+                p, r->end_world, p, r->end_share, p, r->end_dense_frac);
+}
+
+static void tp_balance_regime_snapshot(tp_balance_regime *dst, const tp_balance_entry *e) {
+    dst->world = e->world;
+    dst->share = e->share;
+    dst->prev_share = e->prev_share;
+    dst->compute_us = e->compute_us;
+    dst->prev_compute_us = e->prev_compute_us;
+    dst->attn_us = e->attn_us;
+    dst->prev_attn_us = e->prev_attn_us;
+    dst->ffn_us = e->ffn_us;
+    dst->dense_frac = e->dense_frac;
+    dst->prev_dense_frac = e->prev_dense_frac;
+    dst->rows_pass = e->rows_pass;
+    dst->prev_rows_pass = e->prev_rows_pass;
+    dst->end_world = e->end_world;
+    dst->end_share = e->end_share;
+    dst->end_dense_frac = e->end_dense_frac;
+}
+
+static void tp_balance_regime_apply(tp_balance_entry *e, const tp_balance_regime *r) {
+    e->world = r->world;
+    e->share = r->share;
+    e->prev_share = r->prev_share;
+    e->compute_us = r->compute_us;
+    e->prev_compute_us = r->prev_compute_us;
+    e->attn_us = r->attn_us;
+    e->prev_attn_us = r->prev_attn_us;
+    e->ffn_us = r->ffn_us;
+    e->dense_frac = r->dense_frac;
+    e->prev_dense_frac = r->prev_dense_frac;
+    e->rows_pass = r->rows_pass;
+    e->prev_rows_pass = r->prev_rows_pass;
+    e->end_world = r->end_world;
+    e->end_share = r->end_share;
+    e->end_dense_frac = r->end_dense_frac;
+}
+
+static bool tp_balance_regime_ready(const tp_balance_regime *r, unsigned world) {
+    return r->world == world && r->share != 0 && r->compute_us > 0.0 &&
+           r->attn_us >= 0.0 && r->ffn_us > 0.0;
+}
+
+static void tp_balance_regime_note(tp_balance_regime *r, unsigned world, unsigned share_at,
+                                   double compute_us, double attn_us, double ffn_us,
+                                   double run_frac, double rp, bool first, bool attn_block_new,
+                                   unsigned end_share, double end_dense_frac) {
+    const bool same_world = r->world == world;
+    if (first) {
+        if (!same_world) {
+            r->prev_share = 0;
+            r->prev_compute_us = 0.0;
+            r->prev_rows_pass = 0.0;
+            r->prev_attn_us = 0.0;
+            r->prev_dense_frac = 0.0;
+        } else if (r->share && r->share != share_at && r->compute_us > 0.0) {
+            r->prev_share = r->share;
+            r->prev_compute_us = r->compute_us;
+            r->prev_rows_pass = r->rows_pass;
+        }
+        if (same_world) {
+            if (attn_block_new) {
+                r->prev_dense_frac = 0.0;
+                r->prev_attn_us = 0.0;
+            } else if (r->attn_us > 0.0 && attn_us > 0.0 &&
+                       fabs(r->dense_frac - run_frac) > 1e-6) {
+                r->prev_dense_frac = r->dense_frac;
+                r->prev_attn_us = r->attn_us;
+            }
+        }
+    }
+    r->world = world;
+    r->share = share_at;
+    r->compute_us = compute_us;
+    r->attn_us = attn_us;
+    r->ffn_us = ffn_us;
+    r->dense_frac = run_frac;
+    r->rows_pass = rp;
+    r->end_world = world;
+    r->end_share = end_share;
+    r->end_dense_frac = end_dense_frac;
+}
+
 static void tp_balance_path(char *out, size_t cap) {
     const char *at = strrchr(g_cfg.registry, '/');
     if (!at) { snprintf(out, cap, "tp-balance.ini"); return; }
@@ -711,6 +883,8 @@ static void tp_balance_load(void) {
         else if (!strcmp(key, "end_pf_share")) e->end_pf_share = (unsigned)v;
         else if (!strcmp(key, "end_dense_frac")) e->end_dense_frac = v;
         else if (!strcmp(key, "end_rows_frac")) e->end_rows_frac = v;
+        else if (strncmp(key, "single_", 7) == 0) tp_balance_regime_load(&e->single, key + 7, v);
+        else if (strncmp(key, "batch_", 6) == 0) tp_balance_regime_load(&e->batch, key + 6, v);
     }
     fclose(f);
 }
@@ -792,6 +966,8 @@ static void tp_balance_save(void) {
             fprintf(f, "end_world = %u\nend_share = %u\nend_pf_share = %u\nend_dense_frac = %.6f\n"
                        "end_rows_frac = %.6f\n", e->end_world, e->end_share, e->end_pf_share, e->end_dense_frac,
                     e->end_rows_frac);
+        tp_balance_regime_save(f, "single_", &e->single);
+        tp_balance_regime_save(f, "batch_", &e->batch);
     }
     if (fclose(f) == 0) rename(tmp, path); else unlink(tmp);
 }
@@ -883,6 +1059,9 @@ void tp_balance_note(const engine_line *ev) {
         }
         g_tp_balance_run_bound = true;
         g_tp_balance_run_first = true;
+        g_tp_balance_single_first = true;
+        g_tp_balance_batch_first = true;
+        g_tp_balance_run_regime = 0;
         memset(&g_tp_balance_rows_before, 0, sizeof(g_tp_balance_rows_before));
         g_tp_balance_rows_first = true;
     } else if (run_here && (windowed || lifetime)) {
@@ -896,6 +1075,14 @@ void tp_balance_note(const engine_line *ev) {
             const double ffn_us = windowed ? ev->tp_win_ffn_us : ev->tp_bal_ffn_us;
             const bool first = g_tp_balance_run_first;
             const bool same_world = e->world == g_tp_balance_run.world;
+            const bool is_batch = rp >= TP_BATCH_ROWS_PASS_MIN;
+            const bool attn_block_new = g_tp_balance_run.attn_block > 0.0 && e->attn_block <= 0.0;
+            if (is_batch && !e->single.world && e->world && e->share && e->compute_us > 0.0 &&
+                e->ffn_us > 0.0 && !(e->rows_pass >= TP_BATCH_ROWS_PASS_MIN))
+                tp_balance_regime_snapshot(&e->single, e);
+            else if (!is_batch && !e->batch.world && e->world && e->share && e->compute_us > 0.0 &&
+                     e->ffn_us > 0.0 && e->rows_pass >= TP_BATCH_ROWS_PASS_MIN)
+                tp_balance_regime_snapshot(&e->batch, e);
             if (first) {
                 if (!same_world) {
                     e->prev_share = 0;
@@ -913,8 +1100,9 @@ void tp_balance_note(const engine_line *ev) {
             const double launch_frac = g_tp_balance_run.attn_block > 0.0 ?
                 g_tp_balance_run.dense_frac : g_tp_run_dense_frac;
             const double run_frac = win_cut ? (double)win_heads / force->heads_total : launch_frac;
+            const double end_dense = force->heads_total ? (double)force->heads / force->heads_total : launch_frac;
             if (first && same_world) {
-                if (g_tp_balance_run.attn_block > 0.0 && e->attn_block <= 0.0) {
+                if (attn_block_new) {
                     e->prev_dense_frac = 0.0;
                     e->prev_attn_us = 0.0;
                 } else if (e->attn_us > 0.0 && attn_us > 0.0 &&
@@ -922,6 +1110,19 @@ void tp_balance_note(const engine_line *ev) {
                     e->prev_dense_frac = e->dense_frac;
                     e->prev_attn_us = e->attn_us;
                 }
+            }
+            if (is_batch) {
+                tp_balance_regime_note(&e->batch, g_tp_balance_run.world, share_at, compute_us,
+                                       attn_us, ffn_us, run_frac, rp, g_tp_balance_batch_first,
+                                       attn_block_new, force->share, end_dense);
+                g_tp_balance_batch_first = false;
+                g_tp_balance_run_regime = 2;
+            } else {
+                tp_balance_regime_note(&e->single, g_tp_balance_run.world, share_at, compute_us,
+                                       attn_us, ffn_us, run_frac, rp, g_tp_balance_single_first,
+                                       attn_block_new, force->share, end_dense);
+                g_tp_balance_single_first = false;
+                g_tp_balance_run_regime = 1;
             }
             e->n = g_tp_balance_run.n;
             e->topk = g_tp_balance_run.topk;
@@ -938,7 +1139,7 @@ void tp_balance_note(const engine_line *ev) {
             e->attn_block = g_tp_balance_run.attn_block;
             e->end_world = g_tp_balance_run.world;
             e->end_share = force->share;
-            e->end_dense_frac = force->heads_total ? (double)force->heads / force->heads_total : launch_frac;
+            e->end_dense_frac = end_dense;
             tp_balance_save();
             g_tp_balance_run_first = false;
         }
@@ -949,6 +1150,13 @@ void tp_balance_note(const engine_line *ev) {
             e->end_world = g_tp_balance_run.world;
             e->end_share = force->share;
             if (force->heads_total) e->end_dense_frac = (double)force->heads / force->heads_total;
+            tp_balance_regime *reg = g_tp_balance_run_regime == 2 ? &e->batch
+                : g_tp_balance_run_regime == 1 ? &e->single : NULL;
+            if (reg && reg->world == g_tp_balance_run.world) {
+                reg->end_world = g_tp_balance_run.world;
+                reg->end_share = force->share;
+                if (force->heads_total) reg->end_dense_frac = (double)force->heads / force->heads_total;
+            }
             tp_balance_save();
         }
     } else if (g_tp_balance_run_bound && strcmp(g_tp_balance_run.model, model) == 0 &&
@@ -1064,6 +1272,22 @@ bool tp_balance_run_share(const char *model, unsigned *count, unsigned *of) {
     return ok;
 }
 
+static void tp_balance_regime_json(buf *b, const char *p, const tp_balance_regime *r) {
+    if (!r->world || !r->share || !(r->compute_us > 0.0)) return;
+    buf_printf(b, ",\"%sWorld\":%u,\"%sShare\":%u,\"%sPrevShare\":%u,"
+                  "\"%sComputeUs\":%.3f,\"%sPrevComputeUs\":%.3f,"
+                  "\"%sAttnUs\":%.3f,\"%sPrevAttnUs\":%.3f,\"%sFfnUs\":%.3f,"
+                  "\"%sDenseFrac\":%.6f,\"%sPrevDenseFrac\":%.6f,"
+                  "\"%sRowsPass\":%.3f,\"%sPrevRowsPass\":%.3f,"
+                  "\"%sEndWorld\":%u,\"%sEndShare\":%u,\"%sEndDenseFrac\":%.6f",
+               p, r->world, p, r->share, p, r->prev_share,
+               p, r->compute_us, p, r->prev_compute_us,
+               p, r->attn_us, p, r->prev_attn_us, p, r->ffn_us,
+               p, r->dense_frac, p, r->prev_dense_frac,
+               p, r->rows_pass, p, r->prev_rows_pass,
+               p, r->end_world, p, r->end_share, p, r->end_dense_frac);
+}
+
 static void tp_balance_entry_json(buf *b, const tp_balance_entry *e) {
     buf_printf(b, "{\"n\":%u,\"topk\":%u,\"layers\":%u,\"bytes\":%.0f,\"gbps\":%.3f,"
                   "\"share\":%u,\"computeUs\":%.3f,\"tokens\":%.0f,\"prevShare\":%u,"
@@ -1079,7 +1303,7 @@ static void tp_balance_entry_json(buf *b, const tp_balance_entry *e) {
                   "\"rowsPartWaitMs\":%.3f,\"prevRowsExperts\":%u,\"prevRowsFrac\":%.6f,\"prevRowsTotal\":%.0f,"
                   "\"prevRowsHandoffMs\":%.3f,\"prevRowsStageMs\":%.3f,\"prevRowsExpertMs\":%.3f,"
                   "\"rowsLayers\":%u,\"prevRowsLayers\":%u,\"endWorld\":%u,\"endShare\":%u,\"endPfShare\":%u,"
-                  "\"endDenseFrac\":%.6f,\"endRowsFrac\":%.6f}",
+                  "\"endDenseFrac\":%.6f,\"endRowsFrac\":%.6f",
                e->n, e->topk, e->layers, e->bytes, e->gbps, e->share, e->compute_us,
                e->tokens, e->prev_share, e->prev_compute_us, e->plan_bytes, e->plan_ctx,
                e->plan_kv_bytes, e->attn_us, e->ffn_us, e->dense_frac, e->prev_dense_frac, e->prev_attn_us,
@@ -1091,6 +1315,9 @@ static void tp_balance_entry_json(buf *b, const tp_balance_entry *e) {
                e->prev_rows_experts, e->prev_rows_frac, e->prev_rows_total, e->prev_rows_handoff_ms,
                e->prev_rows_stage_ms, e->prev_rows_expert_ms, e->rows_layers, e->prev_rows_layers,
                e->end_world, e->end_share, e->end_pf_share, e->end_dense_frac, e->end_rows_frac);
+    tp_balance_regime_json(b, "single", &e->single);
+    tp_balance_regime_json(b, "batch", &e->batch);
+    buf_putc_write(b, '}');
 }
 
 void payload_tp_balance(buf *b) {
@@ -1152,6 +1379,31 @@ static double tp_size_bytes(const char *raw) {
     if (i < n && (raw[i] == 'b' || raw[i] == 'B')) i++;
     if (i != n) return 0.0;
     return v * ldexp(1.0, shift);
+}
+
+static double tp_balance_prefixed_number(const char *obj, const char *p, const char *field) {
+    char key[48];
+    snprintf(key, sizeof(key), "%s%s", p, field);
+    return tp_balance_number(obj, key);
+}
+
+static void tp_balance_regime_from_json(const char *obj, const char *p, tp_balance_regime *r) {
+    r->world = (unsigned)tp_balance_prefixed_number(obj, p, "World");
+    if (!r->world) return;
+    r->share = (unsigned)tp_balance_prefixed_number(obj, p, "Share");
+    r->prev_share = (unsigned)tp_balance_prefixed_number(obj, p, "PrevShare");
+    r->compute_us = tp_balance_prefixed_number(obj, p, "ComputeUs");
+    r->prev_compute_us = tp_balance_prefixed_number(obj, p, "PrevComputeUs");
+    r->attn_us = tp_balance_prefixed_number(obj, p, "AttnUs");
+    r->prev_attn_us = tp_balance_prefixed_number(obj, p, "PrevAttnUs");
+    r->ffn_us = tp_balance_prefixed_number(obj, p, "FfnUs");
+    r->dense_frac = tp_balance_prefixed_number(obj, p, "DenseFrac");
+    r->prev_dense_frac = tp_balance_prefixed_number(obj, p, "PrevDenseFrac");
+    r->rows_pass = tp_balance_prefixed_number(obj, p, "RowsPass");
+    r->prev_rows_pass = tp_balance_prefixed_number(obj, p, "PrevRowsPass");
+    r->end_world = (unsigned)tp_balance_prefixed_number(obj, p, "EndWorld");
+    r->end_share = (unsigned)tp_balance_prefixed_number(obj, p, "EndShare");
+    r->end_dense_frac = tp_balance_prefixed_number(obj, p, "EndDenseFrac");
 }
 
 static bool tp_balance_from_body(const char *body, const char *model, tp_balance_entry *out,
@@ -1228,6 +1480,8 @@ static bool tp_balance_from_body(const char *body, const char *model, tp_balance
     out->end_pf_share = (unsigned)tp_balance_number(obj, "endPfShare");
     out->end_dense_frac = tp_balance_number(obj, "endDenseFrac");
     out->end_rows_frac = tp_balance_number(obj, "endRowsFrac");
+    tp_balance_regime_from_json(obj, "single", &out->single);
+    tp_balance_regime_from_json(obj, "batch", &out->batch);
     free(obj);
     return out->n && out->share && out->compute_us > 0.0;
 }
@@ -1257,6 +1511,36 @@ static double tp_share_bounded(double want, unsigned at, unsigned step, bool *he
         return (double)at - bound;
     }
     return want;
+}
+
+static void tp_water_fill_box(int world, double n, const double *k, const double *f,
+                              const double *lo_cap, const double *hi_cap, double *c) {
+    double lo = 0.0, hi = 0.0;
+    for (int r = 0; r < world; r++) {
+        const double rlo = f[r] + k[r] * lo_cap[r];
+        const double rhi = f[r] + k[r] * hi_cap[r];
+        if (r == 0 || rlo < lo) lo = rlo;
+        if (r == 0 || rhi > hi) hi = rhi;
+    }
+    for (int it = 0; it < 64; it++) {
+        const double mid = 0.5 * (lo + hi);
+        double s = 0.0;
+        for (int r = 0; r < world; r++) {
+            double v = (mid - f[r]) / k[r];
+            if (v < lo_cap[r]) v = lo_cap[r];
+            if (v > hi_cap[r]) v = hi_cap[r];
+            s += v;
+        }
+        if (s < n) lo = mid;
+        else hi = mid;
+    }
+    const double t = 0.5 * (lo + hi);
+    for (int r = 0; r < world; r++) {
+        double v = (t - f[r]) / k[r];
+        if (v <= lo_cap[r] + 1e-9) v = lo_cap[r];
+        else if (v >= hi_cap[r] - 1e-9) v = hi_cap[r];
+        c[r] = v;
+    }
 }
 
 static void tp_water_fill(int world, double n, const double *k, const double *f,
@@ -1377,7 +1661,61 @@ static bool tp_bench_machines(const jv *r, const char ids[][64], const char name
     return true;
 }
 
-static bool tp_by_rank_measured_faster(const char *model, const char hosts[][160], int world) {
+typedef struct {
+    double target[64];
+    int reqs[64];
+    double sum[64];
+    int n[64];
+    int count;
+} tp_batch_decode;
+
+static void tp_bench_batch_decode(const jv *r, int max_sessions, tp_batch_decode *d) {
+    memset(d, 0, sizeof(*d));
+    const jv *perf = jv_get(r, "performance");
+    const int n_perf = jv_len(perf);
+    for (int i = 0; i < n_perf; i++) {
+        const jv *row = jv_at(perf, i);
+        const double tps = jv_num(jv_get(row, "tokensPerSecond"), 0.0);
+        const double req_d = jv_num(jv_get(row, "requests"), 0.0);
+        if (!isfinite(tps) || !(tps > 0.0) || !isfinite(req_d) || !(req_d >= 2.0) || req_d > 1000000.0) continue;
+        const int req = (int)lround(req_d);
+        if (req < 2 || (max_sessions >= 2 && req > max_sessions)) continue;
+        const double target = jv_num(jv_get(row, "target"), NAN);
+        if (!isfinite(target)) continue;
+        int at = -1;
+        for (int k = 0; k < d->count; k++) {
+            if (d->target[k] == target && d->reqs[k] == req) { at = k; break; }
+        }
+        if (at < 0) {
+            if (d->count >= 64) continue;
+            at = d->count++;
+            d->target[at] = target;
+            d->reqs[at] = req;
+        }
+        d->sum[at] += tps;
+        d->n[at]++;
+    }
+}
+
+static int tp_batch_decode_compare(const tp_batch_decode *by_rank, const jv *single_rec, int max_sessions) {
+    tp_batch_decode single;
+    tp_bench_batch_decode(single_rec, max_sessions, &single);
+    double ma = 0.0, mb = 0.0;
+    int common = 0;
+    for (int i = 0; i < single.count; i++) {
+        for (int k = 0; k < by_rank->count; k++) {
+            if (single.target[i] == by_rank->target[k] && single.reqs[i] == by_rank->reqs[k]) {
+                ma += single.sum[i] / single.n[i];
+                mb += by_rank->sum[k] / by_rank->n[k];
+                common++;
+            }
+        }
+    }
+    if (!common) return 0;
+    return mb / common > ma / common ? 1 : -1;
+}
+
+static int tp_by_rank_measured_faster(const char *model, const char hosts[][160], int world, int sessions) {
     char ids[8][64], names[8][160];
     snprintf(ids[0], sizeof(ids[0]), "%s", g_node.node_id);
     snprintf(names[0], sizeof(names[0]), "%s", g_node.friendly_name);
@@ -1392,8 +1730,9 @@ static bool tp_by_rank_measured_faster(const char *model, const char hosts[][160
     free(snap);
     jv *own;
     const jv *rs = jv_get(bench_results_parsed(&own), "results");
+    const int n_rs = jv_len(rs);
     const jv *single = NULL, *by_rank = NULL;
-    for (int i = 0; i < jv_len(rs); i++) {
+    for (int i = 0; i < n_rs; i++) {
         const jv *r = jv_at(rs, i);
         if (strcmp(jv_s(jv_get(r, "status")), "done") != 0 || strcmp(jv_s(jv_get(r, "modelId")), model) != 0 ||
             !planner_bench_one_at_a_time(r))
@@ -1403,12 +1742,68 @@ static bool tp_by_rank_measured_faster(const char *model, const char hosts[][160
         if (!by_rank && strcmp(strategy, "tensor") == 0 && !jv_is_true(jv_get(r, "decodeLeader")) &&
             tp_bench_machines(r, ids, names, world)) by_rank = r;
     }
-    const bool faster = single && by_rank && planner_decode_faster(by_rank, single);
+    int win = single && by_rank && planner_decode_faster(by_rank, single) ? 1 : 0;
+    if (!win && sessions > 1) {
+        for (int i = 0; i < n_rs && !win; i++) {
+            const jv *r = jv_at(rs, i);
+            if (strcmp(jv_s(jv_get(r, "status")), "done") != 0 || strcmp(jv_s(jv_get(r, "modelId")), model) != 0 ||
+                planner_bench_one_at_a_time(r))
+                continue;
+            if (strcmp(jv_s(jv_get(r, "strategy")), "tensor") != 0 || jv_is_true(jv_get(r, "decodeLeader")) ||
+                !tp_bench_machines(r, ids, names, world))
+                continue;
+            tp_batch_decode b;
+            tp_bench_batch_decode(r, sessions, &b);
+            if (!b.count) continue;
+            for (int j = 0; j < n_rs; j++) {
+                const jv *s = jv_at(rs, j);
+                if (strcmp(jv_s(jv_get(s, "status")), "done") != 0 ||
+                    strcmp(jv_s(jv_get(s, "modelId")), model) != 0 ||
+                    planner_bench_one_at_a_time(s) ||
+                    strcmp(jv_s(jv_get(s, "strategy")), "single") != 0 ||
+                    !tp_bench_machines(s, ids, names, 1))
+                    continue;
+                const int cmp = tp_batch_decode_compare(&b, s, sessions);
+                if (cmp != 0) {
+                    win = cmp > 0 ? 2 : 0;
+                    i = n_rs;
+                    break;
+                }
+            }
+        }
+    }
     jv_free(own);
-    return faster;
+    return win;
 }
 
-bool tp_decode_leader_wanted(const char *model, const char hosts[][160], int world, bool log) {
+static int tp_asked_sessions(const char *model, const placement *pl) {
+    int asked = pl ? atoi(pl->sessions_asked) : 0;
+    if (asked < 1) {
+        char machine[16] = "";
+        engine_setting_copy("batched_session", machine, sizeof(machine));
+        const int m_val = atoi(machine);
+        if (m_val > 0) {
+            asked = m_val;
+        } else if (model && model[0]) {
+            registry reg;
+            if (registry_load(&reg, g_cfg.registry)) {
+                const reg_entry *re = registry_get(&reg, model);
+                const int e_val = re ? atoi(registry_value(re, "batched_session")) : 0;
+                if (e_val > 0) asked = e_val;
+                registry_free(&reg);
+            }
+        }
+    }
+    return asked < 1 ? 1 : asked;
+}
+
+int tp_launch_sessions(const char *model, const placement *pl) {
+    const int asked = tp_asked_sessions(model, pl);
+    const int fit = pl ? atoi(pl->sessions_fit) : 0;
+    return fit > 0 && fit < asked ? fit : asked;
+}
+
+bool tp_decode_leader_wanted_sessions(const char *model, const char hosts[][160], int world, int sessions, bool log) {
     registry reg;
     if (!registry_load(&reg, g_cfg.registry)) return false;
     const reg_entry *re = registry_get(&reg, model);
@@ -1417,11 +1812,21 @@ bool tp_decode_leader_wanted(const char *model, const char hosts[][160], int wor
     registry_free(&reg);
     if (!re) return false;
     if (said[0]) return engine_setting_on(said);
-    if (!tp_by_rank_measured_faster(model, hosts, world)) return true;
-    if (log)
-        log_line("tensor: every machine decodes %s: a stored benchmark of this split decoding by rank beat the "
-                 "leader alone on decode", model);
+    const int win = tp_by_rank_measured_faster(model, hosts, world, sessions);
+    if (!win) return true;
+    if (log) {
+        if (win == 2)
+            log_line("tensor: every machine decodes %s: a stored batched benchmark of this split decoding by rank "
+                     "beat the leader alone on decode", model);
+        else
+            log_line("tensor: every machine decodes %s: a stored benchmark of this split decoding by rank beat the "
+                     "leader alone on decode", model);
+    }
     return false;
+}
+
+bool tp_decode_leader_wanted(const char *model, const char hosts[][160], int world, bool log) {
+    return tp_decode_leader_wanted_sessions(model, hosts, world, 1, log);
 }
 
 static bool tp_arch_keeps_rows_home(const gguf_header *g) {
@@ -1551,6 +1956,119 @@ static uint32_t tp_gguf_shape_array_len(const gguf_header *g, const char *key) {
     return 0;
 }
 
+static int64_t tp_gguf_arch_shape(const gguf_header *g, const char *suffix) {
+    if (!g || !g->arch[0] || !suffix) return 0;
+    if (gguf_arch_is_hy4(g->arch)) {
+        for (uint32_t i = 0; i < g->shape_count; i++) {
+            const char *name = gguf_hy4_shape_name(g, g->shape[i].key);
+            if (name && strcmp(name, suffix) == 0) return g->shape[i].value;
+        }
+        return 0;
+    }
+    char key[96];
+    const int n = snprintf(key, sizeof(key), "%s.%s", g->arch, suffix);
+    if (n <= 0 || (size_t)n >= sizeof(key)) return 0;
+    return tp_gguf_shape(g, key);
+}
+
+static bool tp_gguf_arch_shape_array(const gguf_header *g, const char *suffix,
+                                     const int64_t **vals_out, uint32_t *count_out) {
+    if (!g || !g->arch[0] || !suffix) return false;
+    if (gguf_arch_is_hy4(g->arch)) {
+        for (uint32_t i = 0; i < g->shape_array_count; i++) {
+            const char *name = gguf_hy4_shape_name(g, g->shape_array[i].key);
+            if (name && strcmp(name, suffix) == 0) {
+                *vals_out = g->shape_array[i].value;
+                *count_out = g->shape_array[i].count;
+                return true;
+            }
+        }
+        return false;
+    }
+    char key[96];
+    const int n = snprintf(key, sizeof(key), "%s.%s", g->arch, suffix);
+    if (n <= 0 || (size_t)n >= sizeof(key)) return false;
+    for (uint32_t i = 0; i < g->shape_array_count; i++) {
+        if (strcmp(g->shape_array[i].key, key) == 0) {
+            *vals_out = g->shape_array[i].value;
+            *count_out = g->shape_array[i].count;
+            return true;
+        }
+    }
+    return false;
+}
+
+static double tp_swa_layer_rows(const gguf_header *g, int64_t win, double c) {
+    if (strcmp(g->arch, "muse-spark") == 0) return 2.0 * (double)win;
+    const double cap = c < 2048.0 ? c : 2048.0;
+    const double ring = (double)win + cap;
+    return ring < c ? ring : c;
+}
+
+static double tp_plan_kv_scale(const gguf_header *g, unsigned plan_ctx, unsigned ctx) {
+    if (!plan_ctx || ctx <= plan_ctx) return 1.0;
+    const double linear = (double)ctx / (double)plan_ctx;
+    const int64_t win = tp_gguf_arch_shape(g, "attention.sliding_window");
+    if (win <= 0) return linear;
+    uint32_t n_swa = 0, n_glob = 0;
+    const int64_t *pat = NULL;
+    uint32_t pat_len = 0;
+    if (tp_gguf_arch_shape_array(g, "attention.sliding_window_pattern", &pat, &pat_len) && pat_len > 0) {
+        const uint32_t layers = g->block_count && g->block_count <= pat_len ? g->block_count : pat_len;
+        for (uint32_t il = 0; il < layers; il++) {
+            if (pat[il] != 0) n_swa++;
+            else n_glob++;
+        }
+    } else if (g->block_count > 0) {
+        const int64_t gp = tp_gguf_arch_shape(g, "attention.global_period");
+        if (gp > 1) {
+            for (uint32_t il = 0; il < g->block_count; il++) {
+                if ((uint64_t)(il + 1u) % (uint64_t)gp != 0u) n_swa++;
+                else n_glob++;
+            }
+        }
+    }
+    if (n_swa == 0) return linear;
+    const double c0 = (double)plan_ctx, c1 = (double)ctx;
+    const double rows0 = (double)n_swa * tp_swa_layer_rows(g, win, c0) + (double)n_glob * c0;
+    const double rows1 = (double)n_swa * tp_swa_layer_rows(g, win, c1) + (double)n_glob * c1;
+    if (rows0 <= 0.0 || rows1 <= rows0) return 1.0;
+    const double scale = rows1 / rows0;
+    return scale < linear ? scale : linear;
+}
+
+static double tp_plan_reserve_bytes(const gguf_header *g, const tp_balance_entry *e, int world, unsigned ctx) {
+    double reserve = TP_ROOM_RESERVE_BYTES;
+    if (!ctx) {
+        for (int r = 0; r < world; r++)
+            if (e[r].plan_bytes > reserve) reserve = e[r].plan_bytes;
+        return reserve;
+    }
+    unsigned best_ge = 0, best_lt = 0;
+    for (int r = 0; r < world; r++) {
+        if (e[r].plan_bytes <= 0.0 || !e[r].plan_ctx) continue;
+        if (e[r].plan_ctx >= ctx) {
+            if (!best_ge || e[r].plan_ctx < best_ge) best_ge = e[r].plan_ctx;
+        } else {
+            if (e[r].plan_ctx > best_lt) best_lt = e[r].plan_ctx;
+        }
+    }
+    const unsigned chosen_ctx = best_ge ? best_ge : best_lt;
+    if (!chosen_ctx) return reserve;
+    for (int r = 0; r < world; r++) {
+        if (e[r].plan_bytes <= 0.0 || !e[r].plan_ctx || e[r].plan_ctx > chosen_ctx) continue;
+        double want = e[r].plan_bytes;
+        if (e[r].plan_ctx == chosen_ctx && ctx > e[r].plan_ctx) {
+            const double scale = tp_plan_kv_scale(g, e[r].plan_ctx, ctx);
+            const double kv = e[r].plan_kv_bytes > 0.0 && e[r].plan_kv_bytes <= e[r].plan_bytes
+                ? e[r].plan_kv_bytes : 0.0;
+            want = e[r].plan_bytes + kv * (scale - 1.0);
+        }
+        if (want > reserve) reserve = want;
+    }
+    return reserve;
+}
+
 typedef struct {
     bool on;
     uint32_t layers, lead_dense, embd, head, head_kv, head_dim;
@@ -1559,7 +2077,7 @@ typedef struct {
     bool attn_split, ffn_split, vocab_split, worker_head;
     double expert_bytes, attn_bytes, ffn_dense_bytes, ffn_shared_bytes, head_bytes, replicated_bytes;
     double kv_full_bytes, ws_bytes, tp_bytes;
-    double dspark_bytes;
+    double dspark_bytes, dspark_sess_bytes;
 } tp_ergo_model;
 
 static double tp_ergo_ceiling(double budget, double usable) {
@@ -1568,7 +2086,9 @@ static double tp_ergo_ceiling(double budget, double usable) {
 }
 
 static double tp_ergo_dspark_bytes(const char *dpath, uint32_t target_embd, uint32_t target_vocab,
-                                   uint32_t target_layers, uint32_t ctx, uint32_t cap) {
+                                   uint32_t target_layers, uint32_t ctx, uint32_t cap,
+                                   double *sess_out) {
+    if (sess_out) *sess_out = 0.0;
     if (!dpath || !dpath[0]) return 0.0;
     gguf_header dg;
     memset(&dg, 0, sizeof(dg));
@@ -1610,6 +2130,7 @@ static double tp_ergo_dspark_bytes(const char *dpath, uint32_t target_embd, uint
     sess += B * V * F + 4096.0 + n_partial * 2.0 * F + E * F;
     const double rows = cap < 8u ? (double)cap : 8.0;
     if (rows >= 2.0) sess += 8.0 * rows * V;
+    if (sess_out) *sess_out = sess;
     return (double)dg.file_bytes + sess;
 }
 
@@ -1681,6 +2202,11 @@ static bool tp_ergo_prepare(tp_ergo_model *em, const char *model, const gguf_hea
     em->attn_bytes = (double)em->layers * E * (2.0 * H + 2.0 * HK) * D * 2.0;
     em->ffn_dense_bytes = (double)em->lead_dense * 2.0 * E * (double)em->ff_dense * 2.0;
     em->ffn_shared_bytes = (double)(em->layers - em->lead_dense) * 2.0 * E * (double)em->ff_shared * 2.0;
+    if (g->ergo_attn_bytes && g->ergo_ffn_dense_bytes && g->ergo_ffn_shared_bytes) {
+        em->attn_bytes = (double)g->ergo_attn_bytes;
+        em->ffn_dense_bytes = (double)g->ergo_ffn_dense_bytes;
+        em->ffn_shared_bytes = (double)g->ergo_ffn_shared_bytes;
+    }
     em->head_bytes = E * (double)em->vocab * 2.0;
     const double accounted = em->expert_bytes + em->attn_bytes + em->ffn_dense_bytes +
         em->ffn_shared_bytes + em->head_bytes;
@@ -1705,7 +2231,8 @@ static bool tp_ergo_prepare(tp_ergo_model *em, const char *model, const gguf_hea
         (double)em->embd * sizeof(float);
     const double bounce_one = (em->ffn_split ? 2.0 : 1.0) * (double)em->cap * E * 4.0;
     em->tp_bytes = slab + (world > 2 ? (double)world : 2.0) * bounce_one;
-    em->dspark_bytes = tp_ergo_dspark_bytes(dpath, em->embd, em->vocab, em->layers, em->ctx, em->cap);
+    em->dspark_bytes = tp_ergo_dspark_bytes(dpath, em->embd, em->vocab, em->layers, em->ctx, em->cap,
+                                            &em->dspark_sess_bytes);
     em->on = true;
     return true;
 }
@@ -1741,6 +2268,117 @@ static double tp_ergo_rank_bytes(const tp_ergo_model *em, int world, const uint3
     if (weights_out) *weights_out = weights;
     if (buffers_out) *buffers_out = buffers;
     return weights + buffers;
+}
+
+static double tp_ergo_further_session_bytes(const tp_ergo_model *em, int world, const uint32_t *exp_sh,
+                                            const uint32_t *dense_sh, int r) {
+    const uint32_t *dsh = dense_sh ? dense_sh : exp_sh;
+    uint32_t kv0 = 0u, nkv = em->head_kv;
+    if (em->attn_split)
+        ds4_tp_dense_split_every_inline(dsh, (uint32_t)r, (uint32_t)world, em->head_kv, 1u, &kv0, &nkv);
+    const double kv_r = em->kv_full_bytes * (em->attn_split ? (double)nkv / (double)em->head_kv : 1.0);
+    const double bounce_one = (em->ffn_split ? 2.0 : 1.0) * (double)em->cap * (double)em->embd * 4.0;
+    const double bounce = (world > 2 ? (double)world : 2.0) * bounce_one;
+    return kv_r + (double)em->vocab * 4.0 + bounce + (r == 0 ? em->dspark_sess_bytes : 0.0);
+}
+
+static double tp_ergo_session_eff(const tp_ergo_model *em, const double budget[8], const double usable[8],
+                                  int world, const uint32_t *exp_sh, const uint32_t *dense_sh,
+                                  uint32_t n_exp, int r, int sessions, double reserve0_bytes) {
+    const double lim = tp_ergo_ceiling(budget[r], usable[r]);
+    if (!(lim > 0.0)) return (double)sessions;
+    const double tot1 = tp_ergo_rank_bytes(em, world, exp_sh, dense_sh, n_exp, r, NULL, NULL);
+    if (tot1 > lim) return 0.0;
+    const double reserve = r == 0 ? reserve0_bytes : 0.0;
+    if (tot1 + reserve >= lim) return 1.0;
+    const double further = tp_ergo_further_session_bytes(em, world, exp_sh, dense_sh, r);
+    if (!(further > 0.0)) return (double)sessions;
+    const double eff = 1.0 + (lim - reserve - tot1) / further;
+    return eff < (double)sessions ? eff : (double)sessions;
+}
+
+static int tp_ergo_min_sessions_fit(const tp_ergo_model *em, const double budget[8], const double usable[8],
+                                    int world, const uint32_t *exp_sh, const uint32_t *dense_sh,
+                                    uint32_t n_exp, int sessions) {
+    int fit = sessions;
+    for (int r = 0; r < world; r++) {
+        const double eff = tp_ergo_session_eff(em, budget, usable, world, exp_sh, dense_sh, n_exp, r, sessions, 0.0);
+        const int k = eff < 1.0 ? 0 : (int)floor(eff);
+        if (k < fit) fit = k;
+    }
+    return fit;
+}
+
+static void tp_ergo_rebalance_sessions(const tp_ergo_model *em, const double budget[8], const double usable[8],
+                                       int world, unsigned share[8], const uint32_t *dense_ptr,
+                                       unsigned n, int sessions, double reserve0_bytes) {
+    for (unsigned step = 0; step < n; step++) {
+        int low = -1, cur_tied = 0;
+        double cur_min = (double)sessions + 1.0;
+        double eff_now[8];
+        for (int r = 0; r < world; r++) {
+            eff_now[r] = tp_ergo_session_eff(em, budget, usable, world, share, dense_ptr, n, r,
+                                             sessions, reserve0_bytes);
+            if (eff_now[r] < cur_min) {
+                cur_min = eff_now[r];
+                low = r;
+            }
+        }
+        if (low < 0 || cur_min >= (double)sessions || share[low] <= 1u) break;
+        for (int r = 0; r < world; r++)
+            if (eff_now[r] <= cur_min + 1e-6) cur_tied++;
+        const double tot0_before = reserve0_bytes > 0.0
+            ? tp_ergo_rank_bytes(em, world, share, dense_ptr, n, 0, NULL, NULL) : 0.0;
+        int best_to = -1, best_tied = cur_tied;
+        double best_min = cur_min;
+        double best_to_eff = -1.0;
+        for (int r = 0; r < world; r++) {
+            if (r == low) continue;
+            share[low]--;
+            share[r]++;
+            bool safe = true;
+            int cand_tied = 0;
+            double cand_min = (double)sessions + 1.0;
+            double eff_cand[8];
+            for (int q = 0; q < world; q++) {
+                const double lim_q = tp_ergo_ceiling(budget[q], usable[q]);
+                const double tot_q = lim_q > 0.0
+                    ? tp_ergo_rank_bytes(em, world, share, dense_ptr, n, q, NULL, NULL) : 0.0;
+                if (lim_q > 0.0 && tot_q > lim_q) {
+                    safe = false;
+                    break;
+                }
+                if (q == 0 && reserve0_bytes > 0.0 && lim_q > 0.0 &&
+                    tot_q + reserve0_bytes > lim_q && tot_q > tot0_before) {
+                    safe = false;
+                    break;
+                }
+                eff_cand[q] = tp_ergo_session_eff(em, budget, usable, world, share, dense_ptr, n, q,
+                                                  sessions, reserve0_bytes);
+                if (eff_cand[q] < cand_min) cand_min = eff_cand[q];
+            }
+            if (safe) {
+                for (int q = 0; q < world; q++)
+                    if (eff_cand[q] <= cand_min + 1e-6) cand_tied++;
+            }
+            share[r]--;
+            share[low]++;
+            if (!safe) continue;
+            const bool improves = cand_min > best_min + 1e-6 ||
+                (fabs(cand_min - best_min) <= 1e-6 &&
+                 (cand_tied < best_tied ||
+                  (cand_tied == best_tied && best_to >= 0 && eff_cand[r] > best_to_eff)));
+            if (improves) {
+                best_min = cand_min;
+                best_tied = cand_tied;
+                best_to_eff = eff_cand[r];
+                best_to = r;
+            }
+        }
+        if (best_to < 0) break;
+        share[low]--;
+        share[best_to]++;
+    }
 }
 
 static void tp_format_u32_list(char *out, size_t cap, const uint32_t *vals, int count) {
@@ -1905,16 +2543,78 @@ static bool tp_ergo_resolve_shortfall(const tp_ergo_model *em, const double budg
     return false;
 }
 
+static bool tp_parse_u32_list(const char *s, int world, uint32_t *out) {
+    if (!s || !s[0] || world < 1 || world > (int)DS4_TP_SHARE_SLOTS) return false;
+    const char *p = s;
+    uint64_t sum = 0;
+    for (int r = 0; r < world; r++) {
+        char *end = NULL;
+        const long v = strtol(p, &end, 10);
+        if (end == p || v < 0 || v > 1000000L) return false;
+        out[r] = (uint32_t)v;
+        sum += (uint64_t)out[r];
+        if (r + 1 < world) {
+            if (*end != ',') return false;
+            p = end + 1;
+        } else if (*end != '\0') {
+            return false;
+        }
+    }
+    return sum > 0;
+}
+
+static bool tp_ergo_check_pinned(const tp_ergo_model *em, const double budget[8],
+                                 const double usable[8], const char name[][160],
+                                 int world, unsigned n, const char *pinned_shares,
+                                 const char *pinned_dense, tp_split *sp) {
+    uint32_t pin[DS4_TP_SHARE_SLOTS] = {0}, pin_dense[DS4_TP_SHARE_SLOTS] = {0};
+    if (!tp_parse_u32_list(pinned_shares, world, pin)) return false;
+    const uint32_t *dense_ptr = tp_parse_u32_list(pinned_dense, world, pin_dense) ? pin_dense : NULL;
+    uint64_t pin_sum = 0;
+    for (int r = 0; r < world; r++) pin_sum += (uint64_t)pin[r];
+    uint32_t eff[DS4_TP_SHARE_SLOTS] = {0};
+    const uint32_t per = n / (uint32_t)world;
+    for (int r = 0; r < world; r++)
+        eff[r] = pin_sum == (uint64_t)n ? pin[r]
+               : (r == world - 1 ? n - (uint32_t)r * per : per);
+    const uint32_t *rank_dense = pin_sum == (uint64_t)n ? dense_ptr : (dense_ptr ? dense_ptr : pin);
+    for (int r = 0; r < world; r++) {
+        const double lim = tp_ergo_ceiling(budget[r], usable[r]);
+        if (!(lim > 0.0)) continue;
+        double wr = 0.0, br = 0.0;
+        const double tot = tp_ergo_rank_bytes(em, world, eff, rank_dense, n, r, &wr, &br);
+        if (tot > lim) {
+            sp->sized = false;
+            sp->short_seen = true;
+            sp->short_every = false;
+            sp->short_rank = r;
+            sp->short_need = wr;
+            sp->short_room = lim > br ? lim - br : 0.0;
+            snprintf(sp->short_name, sizeof(sp->short_name), "%s", name[r]);
+            snprintf(sp->short_shares, sizeof(sp->short_shares), "%s", pinned_shares);
+            if (dense_ptr) snprintf(sp->short_dense, sizeof(sp->short_dense), "%s", pinned_dense);
+            else sp->short_dense[0] = '\0';
+            return true;
+        }
+    }
+    for (int r = 0; r < world; r++) sp->cap[r] = (double)pin[r];
+    sp->short_seen = false;
+    return true;
+}
+
 static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t file_bytes,
                              unsigned ctx, const char hosts[][160], const int ports[], int world,
+                             int sessions, int asked_sessions,
+                             const char *pinned_shares, const char *pinned_dense,
                              tp_split *sp, bool log) {
+    const int ergo_sessions = asked_sessions > sessions ? asked_sessions : sessions;
     memset(sp, 0, sizeof(*sp));
     sp->leader_alone_arch = tp_arch_decodes_on_leader(g);
     if (world < 2 || world > 8 || !model || !model[0]) return false;
     tp_balance_entry e[8];
     bool have[8];
     double budget[8], usable[8];
-    double leader_kv_bytes = 0.0;
+    double leader_kv_bytes = 0.0, leader_unwired_slack = 0.0;
     char name[8][160];
     int self_rank = -1;
     char *body = malloc(PEER_SUPERVISOR_BODY);
@@ -1935,7 +2635,8 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             pthread_mutex_unlock(&g_tp_balance_mu);
             host_metrics m;
             host_read_cached(&m);
-            const uint64_t ceiling = memory_ceiling_bytes(&m);
+            uint64_t ceiling = 0, ram_ceiling = 0;
+            memory_ceilings_bytes(&m, &ceiling, &ram_ceiling);
             budget[r] = (double)(ceiling ? ceiling : m.gpu_budget);
             usable[r] = (double)(m.usable ? m.usable : m.physical);
             have[r] = have[r] && e[r].compute_us > 0.0;
@@ -1943,6 +2644,8 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
                 char kv[64] = "";
                 engine_setting_copy("kv_mem_cache", kv, sizeof(kv));
                 leader_kv_bytes = tp_size_bytes(kv);
+                if (ceiling && ram_ceiling > ceiling)
+                    leader_unwired_slack = (double)(ram_ceiling - ceiling);
             }
         } else {
             bool found = false;
@@ -1967,6 +2670,10 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
                     char kv[64] = "";
                     if (tp_balance_string(body, "kvMemCache", kv, sizeof(kv)))
                         leader_kv_bytes = tp_size_bytes(kv);
+                    const double peer_ceil = tp_balance_number(body, "memoryCeilingBytes");
+                    const double peer_ram = tp_balance_number(body, "memoryRamCeilingBytes");
+                    if (peer_ceil > 0.0 && peer_ram > peer_ceil)
+                        leader_unwired_slack = peer_ram - peer_ceil;
                 }
             }
         }
@@ -1997,9 +2704,34 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             usable[r] /= same;
         }
     }
+    if (leader_unwired_slack > 0.0) {
+        if (shared[0] > 1) leader_unwired_slack /= (double)shared[0];
+        if (leader_kv_bytes > leader_unwired_slack)
+            leader_kv_bytes -= leader_unwired_slack;
+        else
+            leader_kv_bytes = 0.0;
+    }
+    if (tp_balance_regime_split_on()) {
+        bool all_batch = true, all_single = true;
+        for (int r = 0; r < world; r++) {
+            if (!e[r].n || !tp_balance_regime_ready(&e[r].batch, (unsigned)world)) all_batch = false;
+            if (!e[r].n || !tp_balance_regime_ready(&e[r].single, (unsigned)world)) all_single = false;
+        }
+        for (int r = 1; all_batch && r < world; r++)
+            if (!tp_rows_pass_match(e[r].batch.rows_pass, e[0].batch.rows_pass)) all_batch = false;
+        const bool use_batch = sessions > 1 && all_batch;
+        const bool use_single = !use_batch && all_single;
+        if (use_batch || use_single) {
+            sp->unmeasured[0] = '\0';
+            for (int r = 0; r < world; r++) {
+                tp_balance_regime_apply(&e[r], use_batch ? &e[r].batch : &e[r].single);
+                have[r] = true;
+            }
+        }
+    }
     const bool follow_wanted = tp_follow_set(model) && tp_arch_moves_experts(g);
-    const bool windows_wanted = follow_wanted ||
-        (sp->leader_alone_arch && tp_decode_leader_wanted(model, hosts, world, false));
+    const bool leader_wanted = sp->leader_alone_arch &&
+        tp_decode_leader_wanted_sessions(model, hosts, world, sessions, false);
     unsigned at_share[8], at_pf[8];
     double at_dense[8], at_rows[8];
     bool ended = false, dense_ended = false;
@@ -2018,6 +2750,14 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
         if (!have[r] || e[r].n != e[0].n || e[r].attn_us < 0.0 || e[r].ffn_us <= 0.0) {
             measured = false;
             if (!sp->unmeasured[0]) snprintf(sp->unmeasured, sizeof(sp->unmeasured), "%s", name[r]);
+        }
+    for (int r = 1; measured && r < world; r++)
+        if (!tp_rows_pass_match(e[r].rows_pass, e[0].rows_pass)) {
+            measured = false;
+            if (!sp->unmeasured[0]) snprintf(sp->unmeasured, sizeof(sp->unmeasured), "%s", name[r]);
+            if (log)
+                log_line("tensor: the machines' measured runs differ in batch size (%.1f vs %.1f rows a pass); "
+                         "waiting for a matched run", e[0].rows_pass, e[r].rows_pass);
         }
     sp->measured = measured;
     const unsigned n = measured ? e[0].n : (g ? g->expert_count : 0);
@@ -2043,15 +2783,7 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
         rest_bytes = whole > experts ? whole - experts : 0.0;
     }
     if (per_expert <= 0.0) return false;
-    double reserve = TP_ROOM_RESERVE_BYTES;
-    for (int r = 0; !em.on && r < world; r++) {
-        if (e[r].plan_bytes <= 0.0 || !e[r].plan_ctx) continue;
-        const double scale = ctx > e[r].plan_ctx ? (double)ctx / e[r].plan_ctx : 1.0;
-        const double kv = e[r].plan_kv_bytes > 0.0 && e[r].plan_kv_bytes <= e[r].plan_bytes
-            ? e[r].plan_kv_bytes : 0.0;
-        const double want = e[r].plan_bytes + kv * (scale - 1.0);
-        if (want > reserve) reserve = want;
-    }
+    const double reserve = em.on ? TP_ROOM_RESERVE_BYTES : tp_plan_reserve_bytes(g, e, world, ctx);
     double capx[8], room[8];
     for (int r = 0; r < world; r++) {
         if (em.on) {
@@ -2080,6 +2812,9 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
     sp->world = world;
     sp->per_expert = per_expert;
     sp->rest_bytes = rest_bytes;
+    if (em.on && pinned_shares && pinned_shares[0] &&
+        tp_ergo_check_pinned(&em, budget, usable, name, world, n, pinned_shares, pinned_dense, sp))
+        return !sp->short_seen;
     double sum_cap = 0.0;
     int least = 0;
     for (int r = 0; r < world; r++) {
@@ -2178,11 +2913,15 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             return false;
         }
     }
+    const bool windows_wanted = follow_wanted || (leader_wanted && capx[0] >= (double)n);
     double k[8], f[8];
     for (int r = 0; r < world; r++) {
         if (!measured) { k[r] = 1.0; f[r] = 0.0; continue; }
+        const double eff_topk = tp_balance_batch_scale_on()
+            ? tp_expected_unique_experts(n, e[r].topk, e[r].rows_pass)
+            : (double)e[r].topk;
         const double read_k = e[r].gbps > 0.0
-            ? (double)e[r].layers * e[r].topk / (double)n * e[r].bytes / (e[r].gbps * 1e3) : 0.0;
+            ? (double)e[r].layers * eff_topk / (double)n * e[r].bytes / (e[r].gbps * 1e3) : 0.0;
         double fit_k = 0.0;
         const bool one_line = e[r].rows_pass > 0.0 && e[r].prev_rows_pass > 0.0 &&
             fabs(e[r].rows_pass - e[r].prev_rows_pass) <=
@@ -2354,7 +3093,16 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
                 const double tot = lim > 0.0 ? tp_ergo_rank_bytes(&em, world, NULL, NULL, n, r, NULL, NULL) : 0.0;
                 if (lim > 0.0 && tot > lim)
                     even_fits = false;
-                else if (r == 0 && leader_kv_bytes > 0.0 && lim > 0.0 && lim - tot < leader_kv_bytes) {
+                else if (ergo_sessions > 1 &&
+                         tp_ergo_session_eff(&em, budget, usable, world, NULL, NULL, n, r,
+                                             ergo_sessions, leader_kv_bytes) < (double)ergo_sessions) {
+                    for (int q = 0; q < world; q++) {
+                        const double q_even = q == world - 1
+                            ? (double)(n - (n / (unsigned)world) * (unsigned)(world - 1))
+                            : (double)(n / (unsigned)world);
+                        if (q != r && capx[q] > q_even) { even_fits = false; break; }
+                    }
+                } else if (r == 0 && leader_kv_bytes > 0.0 && lim > 0.0 && lim - tot < leader_kv_bytes) {
                     for (int q = 1; q < world; q++) {
                         const double q_even = q == world - 1
                             ? (double)(n - (n / (unsigned)world) * (unsigned)(world - 1))
@@ -2398,9 +3146,12 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             if (kv_cap0 < water_cap[0]) water_cap[0] = kv_cap0;
         }
     }
-    double c[8];
+    double c[8], min_cap[8];
     bool held = false, pf_held = false, band = false;
-    tp_water_fill(world, (double)n, k, f, water_cap, c);
+    unsigned decode_step = tp_share_step(n, TP_DECODE_STEP_DIV);
+    for (int r = 0; r < world; r++) min_cap[r] = 1.0;
+    if (measured) tp_water_fill_box(world, (double)n, k, f, min_cap, water_cap, c);
+    else tp_water_fill(world, (double)n, k, f, water_cap, c);
     bool pf_measured = measured;
     for (int r = 0; r < world; r++)
         if (e[r].pf_rows <= 0.0 || e[r].pf_ffn_us <= 0.0 || e[r].pf_attn_us < 0.0 ||
@@ -2444,19 +3195,45 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             if (r == 0 || half > slow) slow = half;
             if (r == 0 || half < fast) fast = half;
         }
-        band = slow - fast < TP_DECODE_DEAD_BAND * 0.5 * (slow + fast);
-        for (int r = 0; r < world; r++) {
-            if (!at_share[r]) continue;
-            c[r] = band ? (double)at_share[r]
-                        : tp_share_bounded(0.5 * (c[r] + (double)at_share[r]), at_share[r],
-                                           tp_share_step(n, TP_DECODE_STEP_DIV), &held);
+        const double mean = 0.5 * (slow + fast);
+        const double spread = mean > 0.0 ? (slow - fast) / mean : 0.0;
+        band = spread < TP_DECODE_DEAD_BAND;
+        const bool fast_jump = !band && spread >= TP_DECODE_JUMP_BAND && tp_balance_fast_jump_on();
+        decode_step = tp_share_step(n, fast_jump ? TP_DECODE_JUMP_DIV : TP_DECODE_STEP_DIV);
+        if (band) {
+            for (int r = 0; r < world; r++)
+                if (at_share[r]) c[r] = (double)at_share[r];
+        } else if (fast_jump) {
+            bool over_step = false;
+            double lo_b[8], hi_b[8], sum_lo = 0.0, sum_hi = 0.0;
+            for (int r = 0; r < world; r++) {
+                if (at_share[r] && fabs(c[r] - (double)at_share[r]) > (double)decode_step + 1e-9)
+                    over_step = true;
+                lo_b[r] = at_share[r] ? fmax(1.0, (double)at_share[r] - (double)decode_step) : 1.0;
+                hi_b[r] = at_share[r] ? fmin(water_cap[r], (double)at_share[r] + (double)decode_step)
+                                      : water_cap[r];
+                if (lo_b[r] > hi_b[r]) lo_b[r] = hi_b[r];
+                sum_lo += lo_b[r];
+                sum_hi += hi_b[r];
+            }
+            if (over_step && sum_lo <= (double)n && sum_hi >= (double)n) {
+                tp_water_fill_box(world, (double)n, k, f, lo_b, hi_b, c);
+                held = true;
+            }
+        } else {
+            for (int r = 0; r < world; r++) {
+                if (!at_share[r]) continue;
+                c[r] = tp_share_bounded(0.5 * (c[r] + (double)at_share[r]), at_share[r],
+                                        decode_step, &held);
+            }
         }
     }
     unsigned share[8], sum = 0;
     for (int r = 0; r < world; r++) {
         double v = c[r] < 1.0 ? 1.0 : c[r];
         if (v > water_cap[r]) v = water_cap[r];
-        share[r] = (unsigned)v;
+        share[r] = (unsigned)(v + 1e-9);
+        if ((double)share[r] > water_cap[r]) share[r] = (unsigned)water_cap[r];
         sum += share[r];
     }
     while (sum != n) {
@@ -2548,6 +3325,21 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
                 if (best_to < 0) break;
                 share[0]--;
                 share[best_to]++;
+            }
+        }
+        if (ergo_sessions > 1) {
+            tp_ergo_rebalance_sessions(&em, budget, usable, world, share, dense_ptr, n, ergo_sessions, leader_kv_bytes);
+            if (ergo_sessions > SESSIONS_BY_DEFAULT && leader_kv_bytes > 0.0) {
+                unsigned phase_a[8];
+                for (int r = 0; r < world; r++) phase_a[r] = share[r];
+                const int fit_a = tp_ergo_min_sessions_fit(&em, budget, usable, world, share, dense_ptr, n, ergo_sessions);
+                if (fit_a < ergo_sessions) {
+                    tp_ergo_rebalance_sessions(&em, budget, usable, world, share, dense_ptr, n, ergo_sessions, 0.0);
+                    const int fit_b = tp_ergo_min_sessions_fit(&em, budget, usable, world, share, dense_ptr, n, ergo_sessions);
+                    if (fit_b <= fit_a) {
+                        for (int r = 0; r < world; r++) share[r] = phase_a[r];
+                    }
+                }
             }
         }
         int still_over = -1, over_count = 0;
@@ -2905,14 +3697,14 @@ static bool tp_balance_solve(const char *model, const gguf_header *g, uint64_t f
             log_line("tensor: the split steps from where the last run ended, not from where it was launched "
                      "(%s)", said_end);
         }
-        if (sp->windowed)
+        if (sp->windowed && follow_wanted)
             log_line("tensor: each machine maps the experts %s so the split can move in the run", sp->windows);
         if (band)
             log_line("tensor: the experts keep the last run's split: the machines' FFN halves are within "
                      "%.0f%% of their mean", TP_DECODE_DEAD_BAND * 100.0);
         if (held)
             log_line("tensor: the experts moved at most %u a machine from the last run's split",
-                     tp_share_step(n, TP_DECODE_STEP_DIV));
+                     decode_step);
         if (pf_held && pf_table && !pf_rank0_owns)
             log_line("tensor: a prompt's prefill moved its experts at most %u a machine from the last "
                      "run's split", tp_share_step(n, TP_PF_STEP_DIV));
@@ -2974,7 +3766,8 @@ bool tp_balance_plan(const char *model, const char *model_path, const placement 
     uint64_t bytes = file_bytes;
     if (!g.readable) (void)here_header(model, &g, &bytes);
     return tp_balance_solve(model, g.readable ? &g : NULL, bytes, ctx, hosts, ports, world,
-                            sp, log);
+                            tp_launch_sessions(model, pl), tp_asked_sessions(model, pl),
+                            pl->tp_shares, pl->tp_dense, sp, log);
 }
 
 void payload_tensor_shares(buf *b, const char *query) {
@@ -3006,9 +3799,12 @@ void payload_tensor_shares(buf *b, const char *query) {
     }
     uint64_t file_bytes = 0;
     unsigned ctx = 0;
-    char ctx_raw[32] = "";
+    char ctx_raw[32] = "", sessions_raw[32] = "";
     query_value(query, "ctx", ctx_raw, sizeof(ctx_raw));
+    query_value(query, "sessions", sessions_raw, sizeof(sessions_raw));
     if (ctx_raw[0]) ctx = (unsigned)strtoul(ctx_raw, NULL, 10);
+    int sessions = sessions_raw[0] ? atoi(sessions_raw) : tp_launch_sessions(model, NULL);
+    if (sessions < 1) sessions = 1;
     char path[MAX_PATH_LEN] = "";
     {
         registry reg;
@@ -3030,7 +3826,7 @@ void payload_tensor_shares(buf *b, const char *query) {
     memset(&sp, 0, sizeof(sp));
     const bool ok = world >= 2 &&
         tp_balance_solve(model, g.readable ? &g : NULL, file_bytes, ctx, hosts, ports, world,
-                         &sp, false);
+                         sessions, sessions, NULL, NULL, &sp, false);
     buf_puts(b, "{\"measured\":");
     buf_puts(b, sp.measured ? "true" : "false");
     if (ok) {
@@ -3085,7 +3881,7 @@ void payload_tensor_shares(buf *b, const char *query) {
     buf_puts(b, "}");
 }
 
-bool plan_tensor_shares(void *ctx, const char *model, const char *ranks, double runCtx, jb *out) {
+bool plan_tensor_shares(void *ctx, const char *model, const char *ranks, double runCtx, int sessions, jb *out) {
     (void)ctx;
     buf q = {0};
     buf_puts(&q, "model=");
@@ -3096,6 +3892,7 @@ bool plan_tensor_shares(void *ctx, const char *model, const char *ranks, double 
     buf_puts(&q, "&ranks=");
     buf_puts(&q, ranks);
     if (runCtx > 0) buf_printf(&q, "&ctx=%.0f", runCtx);
+    if (sessions > 1) buf_printf(&q, "&sessions=%d", sessions);
     buf b = {0};
     payload_tensor_shares(&b, q.ptr);
     buf_free(&q);

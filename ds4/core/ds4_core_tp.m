@@ -6,6 +6,10 @@ bool ds4_tp_slot_copy(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint64_t b
     return ds4_gpu_tensor_copy4(d, off, sv, off, b, 1) != 0;
 }
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #define DS4_TP_COHERENT_BATCH_WORD 8u
 
 static id<MTLComputePipelineState> g_tp_coherent_wait;
@@ -34,6 +38,7 @@ static int ds4_gpu_tp_batch_gate_wait_seq(uint64_t seq, bool coherent, uint32_t 
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             ds4_gpu_end_compute_encoder(g_batch_cb, enc);
         } else {
+            ds4_gpu_close_batch_encoder();
             [g_batch_cb encodeWaitForEvent:g_tp_batch_cpu_event value:seq];
         }
         return 1;
@@ -56,7 +61,7 @@ static int ds4_gpu_tp_batch_gate_wait_seq(uint64_t seq, bool coherent, uint32_t 
 
 #define DS4_TP_PUBLISH_PARTS_MAX 16u
 
-#define DS4_TP_BALANCE_MAX_ROWS 32u
+#define DS4_TP_BALANCE_MAX_ROWS DS4_TP_BATCH_MAX_ROWS
 
 #define DS4_TP_SLOT_MASK_COPIES 1024u
 
@@ -111,6 +116,10 @@ static uint64_t g_tp_stat_gates;
 static uint64_t g_tp_stat_one_row_gates;
 
 static double g_tp_stat_batch_release_ms;
+
+static uint64_t g_tp_stat_batch_coherent_gates;
+
+static uint64_t g_tp_stat_batch_prefetch_count;
 
 static uint64_t g_tp_stat_big_gates[2];
 
@@ -238,8 +247,10 @@ static bool ds4_gpu_tp_coherent_prefetch_on(void) {
 }
 
 static void ds4_gpu_tp_batch_gate_prefetch(uint32_t gate, uint64_t seq, bool coherent, uint32_t role) {
-    if (seq != 0 && coherent && role == DS4_TP_ROLE_BOTH && ds4_gpu_tp_coherent_prefetch_on())
+    if (seq != 0 && coherent && role == DS4_TP_ROLE_BOTH && ds4_gpu_tp_coherent_prefetch_on()) {
+        if (g_tp_prefetch_count[gate] != 0u) g_tp_stat_batch_prefetch_count++;
         (void)ds4_gpu_tp_encode_gate_prefetch(gate, DS4_TP_EXCHANGE_BATCH);
+    }
 }
 
 static uint32_t ds4_gpu_tp_keepalive_tgs_from_env(void) {
@@ -287,6 +298,8 @@ static void *ds4_gpu_tp_keepalive_thread(void *arg) {
 }
 
 static bool g_tp_coherent_gates;
+
+static bool g_tp_batch_coherent_gates;
 
 static id<MTLComputePipelineState> g_tp_coherent_publish;
 
@@ -1125,6 +1138,48 @@ static void ds4_gpu_tp_poll_prev_check(bool profile) {
     }
 }
 
+static uint32_t ds4_gpu_tp_checksum_u32(const volatile uint32_t *payload, uint32_t w0, uint32_t w1) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const uint32_t *p = (const uint32_t *)(uintptr_t)(payload + w0);
+    uint32_t n = w1 > w0 ? w1 - w0 : 0u;
+    uint32_t sum = 0u;
+#if defined(__aarch64__)
+    uint32x4_t s0 = vdupq_n_u32(0u);
+    uint32x4_t s1 = vdupq_n_u32(0u);
+    uint32x4_t s2 = vdupq_n_u32(0u);
+    uint32x4_t s3 = vdupq_n_u32(0u);
+    while (n >= 16u) {
+        s0 = vaddq_u32(s0, vld1q_u32(p));
+        s1 = vaddq_u32(s1, vld1q_u32(p + 4));
+        s2 = vaddq_u32(s2, vld1q_u32(p + 8));
+        s3 = vaddq_u32(s3, vld1q_u32(p + 12));
+        p += 16;
+        n -= 16u;
+    }
+    while (n >= 4u) {
+        s0 = vaddq_u32(s0, vld1q_u32(p));
+        p += 4;
+        n -= 4u;
+    }
+    s0 = vaddq_u32(vaddq_u32(s0, s1), vaddq_u32(s2, s3));
+    sum = vaddvq_u32(s0);
+#else
+    uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+    while (n >= 4u) {
+        a0 += p[0];
+        a1 += p[1];
+        a2 += p[2];
+        a3 += p[3];
+        p += 4;
+        n -= 4u;
+    }
+    sum = a0 + a1 + a2 + a3;
+#endif
+    while (n--) sum += *p++;
+    __asm__ __volatile__("" ::: "memory");
+    return sum;
+}
+
 static void *ds4_gpu_tp_service_thread(void *arg) {
     (void)arg;
     const bool profile = getenv("DS4_TP_GATE_PROFILE") != NULL;
@@ -1218,9 +1273,7 @@ static void *ds4_gpu_tp_service_thread(void *arg) {
                     const uint32_t w1 = w0 + per < words ? w0 + per : words;
                     for (;;) {
                         const uint32_t want = __atomic_load_n(&pc[k], __ATOMIC_ACQUIRE) ^ mix;
-                        uint32_t sum = 0;
-                        for (uint32_t i = w0; i < w1; i++) sum += payload[i];
-                        if (sum == want) break;
+                        if (ds4_gpu_tp_checksum_u32(payload, w0, w1) == want) break;
                         if (++tries > 20000000ull || g_tp_shutdown) {
                             if (!g_tp_failed_flag)
                                 fprintf(stderr, "ds4: TP gate payload part %u never matched its checksum (seq %llu)\n",
@@ -1236,9 +1289,7 @@ static void *ds4_gpu_tp_service_thread(void *arg) {
                 const uint32_t want = __atomic_load_n(
                         &g_tp_check_words[ds4_gpu_tp_check_slot(slot, req.rows > 0 ? req.row0 : 0u)],
                         __ATOMIC_ACQUIRE) ^ mix;
-                uint32_t sum = 0;
-                for (uint32_t i = 0; i < words; i++) sum += payload[i];
-                if (sum == want) break;
+                if (ds4_gpu_tp_checksum_u32(payload, 0u, words) == want) break;
                 if (++tries > 20000000ull || g_tp_shutdown) {
                     if (!g_tp_failed_flag)
                         fprintf(stderr, "ds4: TP gate payload never matched its checksum (seq %llu)\n",
@@ -1677,6 +1728,9 @@ int ds4_gpu_tp_init(uint32_t rank,
         }
     }
     g_tp_coherent_gates = false;
+    g_tp_batch_coherent_gates = false;
+    g_tp_stat_batch_coherent_gates = 0;
+    g_tp_stat_batch_prefetch_count = 0;
     const char *coherent_env = getenv("DS4_TP_COHERENT_GATES");
     const bool want_coherent = coherent_env ? strcmp(coherent_env, "0") != 0 : g_tp_coherent_default;
     if (g_tp_poll_gates && want_coherent) {
@@ -1684,6 +1738,11 @@ int ds4_gpu_tp_init(uint32_t rank,
         fprintf(stderr, "ds4: TP coherent gates: %s\n",
                 g_tp_coherent_gates ? "on" : "unavailable, poll gates stay");
     }
+    const char *batch_coh_env = getenv("DS4_TP_BATCH_COHERENT_GATES");
+    g_tp_batch_coherent_gates = g_tp_coherent_gates &&
+        !(batch_coh_env && batch_coh_env[0] && strcmp(batch_coh_env, "0") == 0);
+    if (g_tp_coherent_gates && !g_tp_batch_coherent_gates)
+        fprintf(stderr, "ds4: TP batch coherent gates: off (DS4_TP_BATCH_COHERENT_GATES=0)\n");
     g_tp_gpu_event = [g_device newSharedEvent];
     g_tp_cpu_event = [g_device newSharedEvent];
     g_tp_batch_gpu_event = [g_device newSharedEvent];
@@ -2044,17 +2103,21 @@ static uint64_t ds4_gpu_tp_batch_gate_publish_rows(uint32_t layer, uint32_t gate
         if (!g_tp_thread_running || !ds4_tp_batch_range_fits(row0, rows) || gate >= DS4_GPU_TP_GATES_PER_LAYER)
             return 0;
         const uint64_t seq = ++g_tp_batch_seq;
-        const bool event_arrival = g_tp_session_batch_mode || !g_tp_flag_gates ||
-            (row0 != 0u && g_tp_flag2_words == NULL);
         const uint32_t slot = layer * DS4_GPU_TP_GATES_PER_LAYER + gate;
         const bool send = role == DS4_TP_ROLE_SEND;
         const bool recv = role == DS4_TP_ROLE_RECV;
         const uint64_t row_bytes = tp_gpu_row_bytes(slot);
-        const bool coherent =
-            !event_arrival && g_tp_poll_gates && g_tp_coherent_gates &&
+        const bool can_coherent =
+            g_tp_flag_gates && g_tp_poll_gates && g_tp_coherent_gates &&
             !g_ssd_streaming_mode && g_tp_check_words != NULL &&
             slot < DS4_TP_POLL_MAX_SLOTS / 2u && row_bytes != 0 &&
-            g_tp_batch_stride != 0;
+            g_tp_batch_stride != 0 &&
+            (row0 == 0u || g_tp_flag2_words != NULL);
+        const bool coherent = can_coherent &&
+            (!g_tp_session_batch_mode || g_tp_batch_coherent_gates);
+        const bool event_arrival =
+            (g_tp_session_batch_mode && !coherent) || !g_tp_flag_gates ||
+            (row0 != 0u && g_tp_flag2_words == NULL);
         uint32_t pub_parts = 1u;
         if (coherent && !recv) {
             const uint32_t value = DS4_TP_BATCH_FLAG_TAG | (uint32_t)seq;
@@ -2093,7 +2156,7 @@ static uint64_t ds4_gpu_tp_batch_gate_publish_rows(uint32_t layer, uint32_t gate
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ds4_gpu_end_compute_encoder(cb, enc);
             ds4_gpu_close_batch_encoder();
-            if (ds4_gpu_tp_coherent_flush_due()) {
+            if (!send && ds4_gpu_tp_coherent_flush_due()) {
                 if (!ds4_gpu_flush_commands()) return 0;
                 if ([g_pending_cbs count] > DS4_TP_POLL_MAX_INFLIGHT) {
                     id<MTLCommandBuffer> old_cb =
@@ -2160,6 +2223,7 @@ static uint64_t ds4_gpu_tp_batch_gate_publish_rows(uint32_t layer, uint32_t gate
         g_tp_queue_count++;
         pthread_cond_signal(&g_tp_cond);
         pthread_mutex_unlock(&g_tp_mutex);
+        if (coherent) g_tp_stat_batch_coherent_gates++;
         *coherent_out = coherent;
         return seq;
     }
@@ -2237,43 +2301,101 @@ int ds4_gpu_warm_command_queue(void) {
 
 static void *ds4_gpu_queue_keepalive_thread(void *arg) {
     (void)arg;
-    id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_core_tp_keepalive");
-    id<MTLBuffer> scratch = [g_device newBufferWithLength:256u * sizeof(float)
-                                                  options:MTLResourceStorageModeShared];
+    id<MTLComputePipelineState> pipeline = nil;
+    id<MTLBuffer> scratch = nil;
+    @autoreleasepool {
+        pipeline = ds4_gpu_get_pipeline("kernel_core_tp_keepalive");
+        scratch = [g_device newBufferWithLength:256u * sizeof(float)
+                                        options:MTLResourceStorageModeShared];
+    }
     if (!pipeline || !scratch) return NULL;
     memset(scratch.contents, 0, 256u * sizeof(float));
     const uint32_t iters = 1u;
-    uint64_t period_ms = ds4_gpu_env_u64("DS4_METAL_QUEUE_KEEPALIVE_MS", 200u, 50u, 10000u);
-    const double keep_warm_ms = 1000.0 * (double)ds4_gpu_env_u64("DS4_METAL_KEEP_WARM_S", 0u, 0u, 86400u);
-    int request_said = 0;
-    while (!g_queue_keepalive_stop) {
-        if (keep_warm_ms > 0.0 && g_last_engine_batch_ms > 0.0 &&
-            ds4_gpu_now_ms() - g_last_engine_batch_ms > keep_warm_ms) {
-            for (uint64_t slept = 0; slept < period_ms && !g_queue_keepalive_stop; slept += 50)
-                usleep(50000);
-            continue;
+    const uint64_t period_ms = ds4_gpu_env_u64("DS4_METAL_QUEUE_KEEPALIVE_MS", 200u, 50u, 10000u);
+    const uint64_t period_ns = period_ms * NSEC_PER_MSEC;
+    const uint64_t renew_ms =
+        ds4_gpu_residency_renew_ms_from_str(getenv("DS4_METAL_RESIDENCY_RENEW_MS"));
+    const uint64_t tick_ms = (renew_ms > 0u && renew_ms < period_ms) ? renew_ms : period_ms;
+    const uint64_t keep_warm_ns =
+        ds4_gpu_env_u64("DS4_METAL_KEEP_WARM_S", 0u, 0u, 86400u) * NSEC_PER_SEC;
+    uint64_t last_renew_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t last_keepwarm_ns = last_renew_ns;
+    int off_queue_said = 0;
+    int solo_renew_said = 0;
+    while (!__atomic_load_n(&g_queue_keepalive_stop, __ATOMIC_ACQUIRE)) {
+        for (uint64_t slept = 0;
+             slept < tick_ms && !__atomic_load_n(&g_queue_keepalive_stop, __ATOMIC_ACQUIRE); ) {
+            const uint64_t step_ms = (tick_ms - slept) < 50u ? (tick_ms - slept) : 50u;
+            usleep((useconds_t)(step_ms * 1000u));
+            slept += step_ms;
         }
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pipeline];
-            [enc setBuffer:scratch offset:0 atIndex:0];
-            [enc setBytes:&iters length:sizeof(iters) atIndex:1];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
-            [cb commit];
-            ds4_gpu_note_commit(cb, "queue keep-warm");
-            if (g_residency_sets_off_queue) {
-                ds4_gpu_residency_sets_request_again();
-                if (!request_said) {
-                    request_said = 1;
+        if (__atomic_load_n(&g_queue_keepalive_stop, __ATOMIC_ACQUIRE)) break;
+        const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const int off_queue = __atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE);
+        const int waiting_or_inflight =
+            __atomic_load_n(&g_engine_gpu_waiting, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_pending_cbs_inflight, __ATOMIC_ACQUIRE);
+        const uint64_t last_ns = __atomic_load_n(&g_last_engine_batch_ns, __ATOMIC_ACQUIRE);
+        const uint64_t idle_ns = (last_ns > 0u && now_ns >= last_ns) ? (now_ns - last_ns) : 0u;
+        const int engine_active = waiting_or_inflight || (last_ns > 0u && idle_ns < period_ns);
+        if (ds4_gpu_residency_should_renew(off_queue, period_ms, renew_ms, now_ns,
+                                           last_renew_ns, engine_active, idle_ns, keep_warm_ns)) {
+            int renewed = 0;
+            @autoreleasepool {
+                renewed = ds4_gpu_residency_sets_request_again();
+            }
+            last_renew_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (off_queue) {
+                if (!off_queue_said) {
+                    off_queue_said = 1;
                     fprintf(stderr, "ds4: Metal residency sets: requested again every %llu ms by the queue's "
                                     "keep-warm tick\n", (unsigned long long)period_ms);
                 }
+            } else if (renewed && !solo_renew_said) {
+                solo_renew_said = 1;
+                fprintf(stderr, "ds4: Metal residency sets: renewed every %llu ms by the queue's "
+                                "keep-warm tick\n", (unsigned long long)renew_ms);
             }
         }
-        for (uint64_t slept = 0; slept < period_ms && !g_queue_keepalive_stop; slept += 50)
-            usleep(50000);
+        if (waiting_or_inflight) continue;
+        if (last_ns > 0u && now_ns >= last_ns) {
+            if (idle_ns < period_ns) continue;
+            if (keep_warm_ns > 0u && idle_ns > keep_warm_ns) {
+                @autoreleasepool {
+                    ds4_gpu_session_residency_commit();
+                }
+                continue;
+            }
+        }
+        if (last_keepwarm_ns > 0u && now_ns >= last_keepwarm_ns &&
+            (now_ns - last_keepwarm_ns) < period_ns) {
+            continue;
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = nil;
+            pthread_mutex_lock(&g_session_residency_mu);
+            ds4_gpu_session_residency_commit_locked();
+            cb = [g_queue commandBuffer];
+            if (cb) {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (enc) {
+                    [enc setComputePipelineState:pipeline];
+                    [enc setBuffer:scratch offset:0 atIndex:0];
+                    [enc setBytes:&iters length:sizeof(iters) atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    __atomic_fetch_add(&g_queue_keepwarm_commits, 1u, __ATOMIC_RELEASE);
+                } else {
+                    cb = nil;
+                }
+            }
+            pthread_mutex_unlock(&g_session_residency_mu);
+            if (!cb) continue;
+            ds4_gpu_note_commit(cb, "queue keep-warm");
+            [cb waitUntilCompleted];
+            last_keepwarm_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        }
     }
     return NULL;
 }
@@ -2281,7 +2403,7 @@ static void *ds4_gpu_queue_keepalive_thread(void *arg) {
 static void ds4_gpu_queue_keepalive_start(void) {
     if (g_queue_keepalive_running) return;
     if (getenv("DS4_METAL_DISABLE_QUEUE_KEEPALIVE")) return;
-    g_queue_keepalive_stop = 0;
+    __atomic_store_n(&g_queue_keepalive_stop, 0, __ATOMIC_RELEASE);
     if (pthread_create(&g_queue_keepalive_thread, NULL, ds4_gpu_queue_keepalive_thread, NULL) == 0)
         g_queue_keepalive_running = 1;
 }
@@ -2331,16 +2453,30 @@ static void ds4_gpu_pipeline_keepalive_idle_loop(void) {
         const uint64_t slot_ns = left_ns < 20 * NSEC_PER_MSEC ? left_ns : 20 * NSEC_PER_MSEC;
         if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, (int64_t)slot_ns)) != 0) continue;
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:g_tp_coherent_keepalive];
-            [enc setBuffer:g_pl_keepalive_stop_buffer offset:0 atIndex:0];
-            [enc setBuffer:g_pl_keepalive_buffer offset:0 atIndex:1];
-            [enc setBytes:&iters length:sizeof(iters) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding];
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; dispatch_semaphore_signal(slots); }];
-            [cb commit];
+            id<MTLCommandBuffer> cb = nil;
+            pthread_mutex_lock(&g_session_residency_mu);
+            ds4_gpu_session_residency_commit_locked();
+            cb = [g_queue commandBuffer];
+            if (cb) {
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (enc) {
+                    [enc setComputePipelineState:g_tp_coherent_keepalive];
+                    [enc setBuffer:g_pl_keepalive_stop_buffer offset:0 atIndex:0];
+                    [enc setBuffer:g_pl_keepalive_buffer offset:0 atIndex:1];
+                    [enc setBytes:&iters length:sizeof(iters) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; dispatch_semaphore_signal(slots); }];
+                    [cb commit];
+                } else {
+                    cb = nil;
+                }
+            }
+            pthread_mutex_unlock(&g_session_residency_mu);
+            if (!cb) {
+                dispatch_semaphore_signal(slots);
+                continue;
+            }
             ds4_gpu_note_commit(cb, "pipeline keep-alive");
         }
     }
@@ -2488,4 +2624,13 @@ static const ds4_gpu_tensor *ds4_gpu_tp_slot_mask(const ds4_gpu_tensor *selected
 const ds4_gpu_tensor *ds4_gpu_tp_slot_masked_ids(const ds4_gpu_tensor *selected, uint32_t n_tokens,
                                                  uint32_t n_used) {
     return ds4_gpu_tp_slot_mask(selected, n_tokens, n_used, 0u);
+}
+
+uint32_t ds4_gpu_test_tp_checksum_u32(const uint32_t *data, uint32_t w0, uint32_t w1) {
+    return ds4_gpu_tp_checksum_u32(data, w0, w1);
+}
+
+void ds4_gpu_test_tp_batch_coherent_stats(uint64_t *coherent_gates, uint64_t *prefetches) {
+    if (coherent_gates) *coherent_gates = g_tp_stat_batch_coherent_gates;
+    if (prefetches) *prefetches = g_tp_stat_batch_prefetch_count;
 }

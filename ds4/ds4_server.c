@@ -13366,11 +13366,13 @@ struct server_slot {
     bool decode_done;
     int decode_token;
     bool decode_greedy_request;
+    bool decode_gpu_argmax;
     bool decode_speculative;
     bool decode_sampled;
     bool decode_drafted;
     server_decode_sampling decode_sampling;
     ds4_decode_mask decode_mask;
+    ds4_decode_mask decode_argmax_mask;
     int decode_accepted[DS4_BATCH_SPEC_MAX_TOKENS];
     int decode_accepted_count;
     int decode_rc;
@@ -18304,7 +18306,9 @@ static bool server_cancel_pending_decode_locked(server *s, server_slot *slot) {
 }
 
 static int server_eval_tokens(server *s, server_slot *slot, int token,
-                              bool greedy_request, bool speculative, const ds4_decode_mask *mask,
+                              bool greedy_request, bool gpu_argmax_ok,
+                              const ds4_decode_mask *argmax_mask,
+                              bool speculative, const ds4_decode_mask *mask,
                               const server_decode_sampling *sampling,
                               int accepted[DS4_BATCH_SPEC_MAX_TOKENS], int *n_accepted,
                               bool *drafted, char *err, size_t errlen) {
@@ -18340,6 +18344,8 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
     }
     slot->decode_token = token;
     slot->decode_greedy_request = greedy_request;
+    slot->decode_gpu_argmax = gpu_argmax_ok;
+    slot->decode_argmax_mask = argmax_mask ? *argmax_mask : (ds4_decode_mask){0};
     slot->decode_speculative = speculative;
     slot->decode_sampled = speculative && sampling != NULL;
     if (slot->decode_sampled) slot->decode_sampling = *sampling;
@@ -18382,10 +18388,12 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
 }
 
 static int server_eval_token(server *s, server_slot *slot, int token,
-                             bool greedy_request, char *err, size_t errlen) {
+                             bool greedy_request, bool gpu_argmax_ok,
+                             const ds4_decode_mask *argmax_mask,
+                             char *err, size_t errlen) {
     int accepted[DS4_BATCH_SPEC_MAX_TOKENS], count;
-    return server_eval_tokens(s, slot, token, greedy_request, false, NULL, NULL,
-                              accepted, &count, NULL, err, errlen);
+    return server_eval_tokens(s, slot, token, greedy_request, gpu_argmax_ok, argmax_mask,
+                              false, NULL, NULL, accepted, &count, NULL, err, errlen);
 }
 
 static long server_decode_coalesce_us(void) {
@@ -18400,13 +18408,17 @@ static long server_decode_coalesce_us(void) {
 }
 
 static int server_batch_join_from(ds4_engine *engine) {
+    (void)engine;
     const char *env = getenv("DS4_SERVER_BATCH_JOIN");
-    if (env && env[0]) return strcmp(env, "1") == 0 ? 2 : 0;
-    if (ds4_engine_is_deepseek41(engine) || ds4_engine_is_glm53(engine) ||
-        ds4_engine_is_muse(engine) || ds4_engine_is_hy4(engine) ||
-        ds4_engine_is_ergo(engine)) return 2;
-    if (ds4_engine_is_qwen4(engine)) return 5;
-    return 0;
+    if (env && env[0]) {
+        if (strcmp(env, "0") == 0) return 0;
+        if (strcmp(env, "1") == 0) return 2;
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && *end == '\0' && v >= 2 && v <= 64) return (int)v;
+        return 0;
+    }
+    return 2;
 }
 
 static void timespec_add_us(struct timespec *ts, long us) {
@@ -18422,18 +18434,58 @@ static void ds4_thread_interactive(void) {
 #endif
 }
 
+enum {
+    SERVER_JOIN_APART = 0,
+    SERVER_JOIN_ROWS = 1,
+    SERVER_JOIN_REFUSED_HOLD = 64,
+    SERVER_JOIN_CALIBRATE = 4,
+    SERVER_JOIN_WINDOW = 5,
+    SERVER_JOIN_PROBE_CYCLES = 2,
+    SERVER_JOIN_ROWS_PROBE_PERIOD = 256,
+    SERVER_JOIN_APART_PROBE_PERIOD = 512,
+};
+
 typedef struct {
     uint32_t cycles;
     uint32_t hold;
+    uint32_t streak[2];
     uint32_t seen[2];
+    uint8_t ring_at[2];
+    uint8_t ring_len[2];
+    float ring_tokens[2][SERVER_JOIN_WINDOW];
+    float ring_ms[2][SERVER_JOIN_WINDOW];
     float tokens[2];
     float ms[2];
 } server_join_width;
 
-enum { SERVER_JOIN_APART = 0, SERVER_JOIN_ROWS = 1, SERVER_JOIN_REFUSED_HOLD = 64 };
-
-static float server_join_ema(float avg, float sample, uint32_t n_prior) {
-    return avg + (sample - avg) / (n_prior < 15u ? (float)(n_prior + 1u) : 16.0f);
+static void server_join_recompute(server_join_width *w, int arm) {
+    const uint32_t n = w->ring_len[arm];
+    if (n == 0u) return;
+    uint32_t drop = UINT32_MAX;
+    if (n >= 3u) {
+        drop = 0u;
+        float worst_tok = w->ring_tokens[arm][0] > 0.0f ? w->ring_tokens[arm][0] : 1.0f;
+        float worst_ms = w->ring_ms[arm][0];
+        for (uint32_t i = 1u; i < n; i++) {
+            const float tok_i = w->ring_tokens[arm][i] > 0.0f ? w->ring_tokens[arm][i] : 1.0f;
+            const float ms_i = w->ring_ms[arm][i];
+            if (ms_i * worst_tok > worst_ms * tok_i) {
+                drop = i;
+                worst_tok = tok_i;
+                worst_ms = ms_i;
+            }
+        }
+    }
+    float sum_tok = 0.0f, sum_ms = 0.0f;
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (i == drop) continue;
+        sum_tok += w->ring_tokens[arm][i];
+        sum_ms += w->ring_ms[arm][i];
+        kept++;
+    }
+    w->tokens[arm] = sum_tok / (float)kept;
+    w->ms[arm] = sum_ms / (float)kept;
 }
 
 static bool server_join_next(server_join_width *w) {
@@ -18441,18 +18493,75 @@ static bool server_join_next(server_join_width *w) {
         w->hold--;
         return false;
     }
-    if (!w->seen[SERVER_JOIN_APART] || !w->seen[SERVER_JOIN_ROWS]) return w->cycles % 32u < 8u;
+    if (w->seen[SERVER_JOIN_ROWS] < SERVER_JOIN_CALIBRATE) return true;
+    if (w->seen[SERVER_JOIN_APART] < SERVER_JOIN_CALIBRATE) return false;
     const bool rows_faster = w->tokens[SERVER_JOIN_ROWS] * w->ms[SERVER_JOIN_APART] >
                              w->tokens[SERVER_JOIN_APART] * w->ms[SERVER_JOIN_ROWS];
-    return rows_faster ? w->cycles % 512u != 0u : w->cycles % 32u < 2u;
+    return rows_faster ? w->cycles % SERVER_JOIN_APART_PROBE_PERIOD >= SERVER_JOIN_PROBE_CYCLES
+                       : w->cycles % SERVER_JOIN_ROWS_PROBE_PERIOD < SERVER_JOIN_PROBE_CYCLES;
 }
 
 static void server_join_note(server_join_width *w, bool rows, int tokens, double ms) {
+    const float sample_ms = (float)(ms > 1e-6 ? ms : 1e-6);
     const int arm = rows ? SERVER_JOIN_ROWS : SERVER_JOIN_APART;
-    w->tokens[arm] = server_join_ema(w->tokens[arm], (float)tokens, w->seen[arm]);
-    w->ms[arm] = server_join_ema(w->ms[arm], (float)ms, w->seen[arm]);
-    if (w->seen[arm] < 16u) w->seen[arm]++;
+    w->streak[1 - arm] = 0;
+    if (w->streak[arm] > 0u) {
+        const uint8_t slot = w->ring_at[arm];
+        w->ring_tokens[arm][slot] = (float)tokens;
+        w->ring_ms[arm][slot] = sample_ms;
+        w->ring_at[arm] = (uint8_t)((slot + 1u) % SERVER_JOIN_WINDOW);
+        if (w->ring_len[arm] < SERVER_JOIN_WINDOW) w->ring_len[arm]++;
+        if (w->seen[arm] < 16u) w->seen[arm]++;
+        server_join_recompute(w, arm);
+    }
+    if (w->streak[arm] < UINT32_MAX) w->streak[arm]++;
     w->cycles++;
+}
+
+static void server_join_reset_streaks(server_join_width *join, int slot_count, int keep_width) {
+    for (int k = 0; k <= slot_count; k++) {
+        if (k == keep_width) continue;
+        join[k].streak[SERVER_JOIN_APART] = 0;
+        join[k].streak[SERVER_JOIN_ROWS] = 0;
+    }
+}
+
+static bool server_batch_spec_eligible(bool batched_mode, bool batch_spec,
+                                       bool qwen4_batch_mtp, bool exact_sampling,
+                                       int remaining_tokens, float temperature,
+                                       bool spec_disabled, bool *sampled_out) {
+    const bool sampled = temperature > 0.0f && (!qwen4_batch_mtp || exact_sampling);
+    if (sampled_out) *sampled_out = sampled;
+    if (!batched_mode || !batch_spec || remaining_tokens < 2 || spec_disabled)
+        return false;
+    return (qwen4_batch_mtp ? (!exact_sampling || temperature <= 0.0f) : temperature <= 0.0f) ||
+           sampled;
+}
+
+static bool server_wide_verify_enabled(void) {
+    const char *verify = getenv("DS4_METAL_SESSION_BATCH_VERIFY");
+    return !verify || strcmp(verify, "0") != 0;
+}
+
+static bool server_batch_spec_sampled_enabled(void) {
+    const char *v = getenv("DS4_BATCH_SPEC_SAMPLED");
+    return !v || strcmp(v, "0") != 0;
+}
+
+static bool server_sampled_drafts_allowed(int decode_pending, int active_generations,
+                                          bool batch_spec_sampled) {
+    return batch_spec_sampled || (decode_pending == 1 && active_generations <= 1);
+}
+
+static bool server_gpu_argmax_eligible(bool greedy_request, bool logits_digest,
+                                       int top_logprobs, int completion,
+                                       int max_tokens, int continued_target) {
+    return greedy_request && !logits_digest && top_logprobs == 0 &&
+           completion + 1 < max_tokens && continued_target == 0;
+}
+
+static bool server_wide_verify_eligible(bool wide_verify, int spec_count) {
+    return wide_verify && spec_count >= 2 && spec_count <= 16;
 }
 
 static void server_idle_link_check(server *s) {
@@ -18483,6 +18592,8 @@ static void *decode_worker_main(void *arg) {
     server *s = arg;
     ds4_decode_item *items = xmalloc((size_t)s->slot_count * sizeof(*items));
     ds4_decode_mask *masks = xmalloc((size_t)s->slot_count * sizeof(*masks));
+    ds4_decode_mask *argmax_masks = xmalloc((size_t)s->slot_count * sizeof(*argmax_masks));
+    ds4_spec_sampling *sampling = xmalloc((size_t)s->slot_count * sizeof(*sampling));
     server_slot **members = xmalloc((size_t)s->slot_count * sizeof(*members));
     int (*accepted)[DS4_BATCH_SPEC_MAX_TOKENS] = xmalloc((size_t)s->slot_count * sizeof(*accepted));
     int *n_accepted = xmalloc((size_t)s->slot_count * sizeof(*n_accepted));
@@ -18493,8 +18604,8 @@ static void *decode_worker_main(void *arg) {
     const char *batch_log_env = getenv("DS4_SERVER_BATCH_LOG");
     const bool log_batches = batch_log_env != NULL;
     const bool log_batches_attached = batch_log_env && strcmp(batch_log_env, "2") == 0;
-    const char *verify = getenv("DS4_METAL_SESSION_BATCH_VERIFY");
-    const bool wide_verify = verify && !strcmp(verify, "1");
+    const bool wide_verify = server_wide_verify_enabled();
+    const bool batch_spec_sampled = server_batch_spec_sampled_enabled();
 
     pthread_mutex_lock(&s->model_mu);
     for (;;) {
@@ -18539,7 +18650,9 @@ static void *decode_worker_main(void *arg) {
         }
         if (s->model_stopping && s->decode_pending == 0) break;
 
-        const bool sampled_drafts = s->decode_pending == 1 && s->active_generations <= 1;
+        const bool sampled_drafts = server_sampled_drafts_allowed(s->decode_pending,
+                                                                  s->active_generations,
+                                                                  batch_spec_sampled);
         const bool wide = s->batch_plain_from > 0 && s->decode_pending >= s->batch_plain_from;
         int count = 0, plain_count = 0;
         for (int speculative = 0; speculative <= 1; speculative++) {
@@ -18554,6 +18667,14 @@ static void *decode_worker_main(void *arg) {
                 items[count].session = slot->session;
                 items[count].token = slot->decode_token;
                 masks[count] = slot->decode_mask;
+                argmax_masks[count] = slot->decode_argmax_mask;
+                sampling[count] = (ds4_spec_sampling){
+                    .temperature = slot->decode_sampling.temperature,
+                    .top_k = slot->decode_sampling.top_k,
+                    .top_p = slot->decode_sampling.top_p,
+                    .min_p = slot->decode_sampling.min_p,
+                    .rng = slot->decode_sampling.rng,
+                };
                 count++;
             }
             if (!speculative) plain_count = count;
@@ -18569,36 +18690,52 @@ static void *decode_worker_main(void *arg) {
         for (int i = 0; i < count; i++)
             ds4_session_set_greedy_request(items[i].session, members[i]->decode_greedy_request);
         const bool decides = s->batch_join_from > 0 && count > plain_count && count >= s->batch_join_from;
+        const bool want_join = decides && server_join_next(&join[count]);
         bool joined = false;
         int rc = 0;
         unsigned native_rows = 0;
         unsigned *native_report = log_batches ? &native_rows : NULL;
         bool verified = false;
         const int spec_count = count - plain_count;
-        if (wide_verify && spec_count > 8 && spec_count <= 16 && !members[plain_count]->decode_sampled) {
-            rc = ds4_sessions_try_batch_verify(items + plain_count, masks + plain_count, spec_count,
-                    accepted + plain_count, n_accepted + plain_count, batch_err, sizeof(batch_err));
-            verified = rc == 0;
-            if (rc == DS4_BATCH_ROWS_REFUSED) rc = 0;
-        }
-        if (!verified && rc == 0 && decides && server_join_next(&join[count])) {
+        if (want_join) {
+            for (int i = 0; i < count; i++)
+                ds4_session_set_batch_gpu_argmax(items[i].session, members[i]->decode_gpu_argmax,
+                                                 &argmax_masks[i]);
             rc = ds4_sessions_eval_batch_report(items, count, true, native_report, batch_err, sizeof(batch_err));
+            for (int i = 0; i < count; i++)
+                ds4_session_set_batch_gpu_argmax(items[i].session, false, NULL);
             joined = rc != DS4_BATCH_ROWS_REFUSED;
             if (!joined) {
                 join[count].hold = SERVER_JOIN_REFUSED_HOLD;
                 rc = 0;
             }
         }
+        if (!joined && rc == 0 && server_wide_verify_eligible(wide_verify, spec_count)) {
+            for (int i = plain_count; i < count; i++)
+                ds4_session_set_spec_sampling(items[i].session,
+                                              members[i]->decode_sampled ? &sampling[i] : NULL);
+            rc = ds4_sessions_try_batch_verify(items + plain_count, masks + plain_count, spec_count,
+                    accepted + plain_count, n_accepted + plain_count, batch_err, sizeof(batch_err));
+            for (int i = plain_count; i < count; i++)
+                ds4_session_set_spec_sampling(items[i].session, NULL);
+            verified = rc == 0;
+            if (rc == DS4_BATCH_ROWS_REFUSED) rc = 0;
+        }
         int row_count = joined ? count : 0;
         if (!joined && plain_count && rc == 0) {
             row_count = plain_count;
+            for (int i = 0; i < plain_count; i++)
+                ds4_session_set_batch_gpu_argmax(items[i].session, members[i]->decode_gpu_argmax,
+                                                 &argmax_masks[i]);
             rc = ds4_sessions_eval_batch_report(items, plain_count, false, native_report, batch_err, sizeof(batch_err));
+            for (int i = 0; i < plain_count; i++)
+                ds4_session_set_batch_gpu_argmax(items[i].session, false, NULL);
         }
         for (int i = 0; i < row_count; i++) {
             accepted[i][0] = items[i].token;
             n_accepted[i] = 1;
         }
-        if (!verified && rc == 0 && count > row_count && members[row_count]->decode_sampled) {
+        if (!verified && rc == 0 && count > row_count && count - row_count == 1 && members[row_count]->decode_sampled) {
             const server_decode_sampling *d = &members[row_count]->decode_sampling;
             n_accepted[row_count] = ds4_session_eval_speculative_masked(
                     items[row_count].session, items[row_count].token, d->max_tokens, &masks[row_count],
@@ -18606,20 +18743,33 @@ static void *decode_worker_main(void *arg) {
                     accepted[row_count], DS4_BATCH_SPEC_MAX_TOKENS, batch_err, sizeof(batch_err));
             if (n_accepted[row_count] <= 0) rc = 1;
         } else if (!verified && rc == 0 && count > row_count) {
+            for (int i = row_count; i < count; i++)
+                ds4_session_set_spec_sampling(items[i].session,
+                                              members[i]->decode_sampled ? &sampling[i] : NULL);
             rc = ds4_sessions_eval_batch_speculative_argmax_wide_masked(items + row_count, masks + row_count,
                     count - row_count, accepted + row_count, n_accepted + row_count,
                     batch_err, sizeof(batch_err));
+            for (int i = row_count; i < count; i++)
+                ds4_session_set_spec_sampling(items[i].session, NULL);
         }
         if (rc != 0)
             for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < count; i++) {
             ds4_session_set_greedy_request(items[i].session, false);
+            ds4_session_set_spec_sampling(items[i].session, NULL);
+            ds4_session_set_batch_gpu_argmax(items[i].session, false, NULL);
+        }
         const double held_ms = (now_sec() - held_t0) * 1000.0;
         pthread_mutex_unlock(&s->inference_mu);
         const double batch_ms = (now_sec() - batch_t0) * 1000.0;
         int batch_tokens = 0;
         for (int i = 0; rc == 0 && i < count; i++) batch_tokens += n_accepted[i];
-        if (decides && !verified && rc == 0) server_join_note(&join[count], joined, batch_tokens, held_ms);
+        if (decides && rc == 0) {
+            server_join_note(&join[count], joined, batch_tokens, held_ms);
+            server_join_reset_streaks(join, s->slot_count, count);
+        } else {
+            server_join_reset_streaks(join, s->slot_count, -1);
+        }
         if (log_batches) {
             char slots[256] = "";
             size_t at = 0;
@@ -18670,6 +18820,8 @@ static void *decode_worker_main(void *arg) {
     free(join);
     free(items);
     free(masks);
+    free(argmax_masks);
+    free(sampling);
     free(accepted);
     free(n_accepted);
     return NULL;
@@ -19854,8 +20006,20 @@ decode_again:
             .budget = max_tokens - completion,
         };
         const bool block_rule_on = !ds4_session_rewinds_in_place(slot->session);
-        const bool sampled = temperature > 0.0f &&
-            (!s->qwen4_batch_mtp || ds4_engine_mtp_exact_sampling(s->engine));
+        bool sampled = false;
+        const bool batch_spec_ok = server_batch_spec_eligible(
+            s->batched_mode, s->batch_spec, s->qwen4_batch_mtp,
+            ds4_engine_mtp_exact_sampling(s->engine), max_tokens - completion,
+            temperature, getenv("DS4_MTP_SPEC_DISABLE") != NULL, &sampled);
+        const bool gpu_argmax_ok = server_gpu_argmax_eligible(
+            greedy_request, j->req.logits_digest, j->req.top_logprobs,
+            completion, max_tokens,
+            kv_cache_slot_continued_target(s, slot, block_start + 1));
+        const ds4_decode_mask argmax_mask = {
+            .exclude_stop = true,
+            .eos_token = eos_token,
+            .think_mode = j->req.think_mode,
+        };
         if (!s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
@@ -19887,13 +20051,7 @@ decode_again:
                 draft_steps++;
                 draft_kept += ntok - 1;
             }
-        } else if (s->batched_mode && s->batch_spec &&
-                   max_tokens - completion >= 2 &&
-                   getenv("DS4_MTP_SPEC_DISABLE") == NULL &&
-                   ((s->qwen4_batch_mtp ?
-                        !j->req.ignore_eos && (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) :
-                        temperature <= 0.0f) ||
-                    sampled)) {
+        } else if (batch_spec_ok) {
             const server_decode_sampling sampling = {
                 .temperature = temperature,
                 .top_k = top_k,
@@ -19910,7 +20068,8 @@ decode_again:
             };
             if (block_rule_on) ds4_session_set_block_limit(slot->session, server_block_limit, &block_rule);
             bool drafted = false;
-            const int batch_rc = server_eval_tokens(s, slot, token, greedy_request, true,
+            const int batch_rc = server_eval_tokens(s, slot, token, greedy_request,
+                                                    gpu_argmax_ok, &argmax_mask, true,
                                                     &mask, sampled ? &sampling : NULL,
                                                     toks, &ntok, &drafted, err, sizeof(err));
             ds4_session_set_block_limit(slot->session, NULL, NULL);
@@ -19921,11 +20080,12 @@ decode_again:
             if (ntok > 0 && drafted) {
                 draft_steps++;
                 draft_kept += ntok - 1;
-            } else if (ntok > 0 && !sampled) {
+            } else if (ntok > 0) {
                 joined_steps++;
             }
         } else {
-            if (server_eval_token(s, slot, token, greedy_request, err, sizeof(err)) != 0) {
+            if (server_eval_token(s, slot, token, greedy_request, gpu_argmax_ok, &argmax_mask,
+                                  err, sizeof(err)) != 0) {
                 finish = "error";
                 break;
             }
@@ -20256,7 +20416,7 @@ decode_again:
             int pos = block_start + kept - (resample ? 1 : 0);
             if (server_generation_rewind(s, slot, &j->req, pos, err, sizeof(err)) != 0 ||
                 (resample && server_eval_token(s, slot, toks[kept - 1], greedy_request,
-                                               err, sizeof(err)) != 0)) {
+                                               false, NULL, err, sizeof(err)) != 0)) {
                 finish = "error";
                 stop_decode = true;
             } else {
@@ -21042,7 +21202,7 @@ static void score_job_inner(server *s, server_slot *slot, job *j) {
         }
         buf_puts(&b, "}");
         if (i + 1 < r->score.len &&
-            server_eval_token(s, slot, tok, false, err, sizeof(err)) != 0) {
+            server_eval_token(s, slot, tok, false, false, NULL, err, sizeof(err)) != 0) {
             if (!err[0]) snprintf(err, sizeof(err), "eval failed at continuation token %d", i);
             break;
         }
@@ -21928,6 +22088,7 @@ typedef struct {
     const char *kv_cache_namespace;
     uint64_t kv_disk_space_mb;
     uint64_t kv_mem_bytes;
+    uint64_t kv_mem_ceiling_bytes;
     uint64_t image_cache_bytes;
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
@@ -22045,6 +22206,70 @@ static uint64_t server_planned_bytes_for_made(uint64_t planned,
     return planned - dropped * per_extra;
 }
 
+static uint64_t server_kv_mem_headroom_floor_bytes(void) {
+    const char *env = getenv("DS4_KV_MEM_HEADROOM_FLOOR_GB");
+    if (env && env[0]) {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long long gb = strtoull(env, &end, 10);
+        if (errno == 0 && end && !*end && env[0] >= '0' && env[0] <= '9') {
+            if (gb == 0) return 0;
+            const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+            return gb <= UINT64_MAX / gib ? (uint64_t)gb * gib : UINT64_MAX;
+        }
+    }
+    return 0;
+}
+
+static uint64_t server_kv_mem_cache_room(uint64_t ceiling,
+                                         uint64_t planned,
+                                         uint64_t floor_bytes) {
+    if (ceiling <= planned) return 0;
+    const uint64_t spare = ceiling - planned;
+    return spare > floor_bytes ? spare - floor_bytes : 0;
+}
+
+static uint64_t server_kv_mem_cache_ceiling(uint64_t engine_ceiling,
+                                            uint64_t kv_ceiling,
+                                            uint64_t override_ceiling) {
+    if (!kv_ceiling) return engine_ceiling;
+    if (override_ceiling && override_ceiling < kv_ceiling) return override_ceiling;
+    return kv_ceiling;
+}
+
+static void server_apply_memory_ceiling(uint64_t *engine_ceiling,
+                                        uint64_t *override_ceiling,
+                                        bool     *saw_engine_ceiling,
+                                        uint64_t  bytes) {
+    if (!bytes) return;
+    if (*saw_engine_ceiling && (!*override_ceiling || bytes < *override_ceiling)) {
+        *override_ceiling = bytes;
+    }
+    if (!*engine_ceiling || bytes < *engine_ceiling) {
+        *engine_ceiling = bytes;
+    }
+    *saw_engine_ceiling = true;
+}
+
+static void server_apply_kv_mem_ceiling(uint64_t *kv_ceiling, uint64_t bytes) {
+    if (!bytes) return;
+    if (!*kv_ceiling || bytes < *kv_ceiling) {
+        *kv_ceiling = bytes;
+    }
+}
+
+static uint64_t parse_ceiling_bytes_arg(const char *arg, const char *v, uint64_t unit) {
+    char *end = NULL;
+    errno = 0;
+    const unsigned long long n = strtoull(v, &end, 10);
+    if (errno != 0 || !end || *end || v[0] < '0' || v[0] > '9' || n == 0 || n > UINT64_MAX / unit) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: %s must be a positive whole number of %s",
+                   arg, unit == 1 ? "bytes" : "MiB");
+        exit(2);
+    }
+    return (uint64_t)n * unit;
+}
+
 static void log_context_memory(ds4_engine *engine, ds4_backend backend, int ctx_size,
                                int session_count) {
     const ds4_context_memory m = ds4_engine_session_memory(engine, ctx_size);
@@ -22147,6 +22372,8 @@ static server_config parse_options(int argc, char **argv) {
     c.kv_cache = kv_cache_default_options();
 
     bool directional_steering_scale_set = false;
+    bool saw_memory_ceiling = false;
+    uint64_t override_memory_ceiling = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
@@ -22318,18 +22545,15 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.ssd_streaming_preload_experts = (uint32_t)v;
         } else if (!strcmp(arg, "--memory-ceiling-mb") || !strcmp(arg, "--memory-ceiling-bytes")) {
             const uint64_t unit = !strcmp(arg, "--memory-ceiling-mb") ? 1024ull * 1024ull : 1u;
-            const char *v = need_arg(&i, argc, argv, arg);
-            char *end = NULL;
-            errno = 0;
-            const unsigned long long n = strtoull(v, &end, 10);
-            if (errno != 0 || !end || *end || v[0] < '0' || v[0] > '9' || n == 0 || n > UINT64_MAX / unit) {
-                server_log(DS4_LOG_DEFAULT, "ds4-server: %s must be a positive whole number of %s",
-                           arg, unit == 1 ? "bytes" : "MiB");
-                exit(2);
-            }
-            const uint64_t bytes = (uint64_t)n * unit;
-            if (!c.engine.memory_ceiling_bytes || bytes < c.engine.memory_ceiling_bytes)
-                c.engine.memory_ceiling_bytes = bytes;
+            const uint64_t bytes = parse_ceiling_bytes_arg(arg, need_arg(&i, argc, argv, arg), unit);
+            server_apply_memory_ceiling(&c.engine.memory_ceiling_bytes,
+                                        &override_memory_ceiling,
+                                        &saw_memory_ceiling,
+                                        bytes);
+        } else if (!strcmp(arg, "--kv-mem-ceiling-mb") || !strcmp(arg, "--kv-mem-ceiling-bytes")) {
+            const uint64_t unit = !strcmp(arg, "--kv-mem-ceiling-mb") ? 1024ull * 1024ull : 1u;
+            const uint64_t bytes = parse_ceiling_bytes_arg(arg, need_arg(&i, argc, argv, arg), unit);
+            server_apply_kv_mem_ceiling(&c.kv_mem_ceiling_bytes, bytes);
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.engine.simulate_used_memory_bytes)) {
@@ -22439,6 +22663,10 @@ static server_config parse_options(int argc, char **argv) {
     }
     const char *exact_env = getenv("DS4_MTP_EXACT_SAMPLING");
     if (exact_env && exact_env[0] && strcmp(exact_env, "0") != 0) c.engine.dspark_exact_sampling = true;
+    if (c.kv_mem_ceiling_bytes) {
+        c.kv_mem_ceiling_bytes = server_kv_mem_cache_ceiling(
+            c.engine.memory_ceiling_bytes, c.kv_mem_ceiling_bytes, override_memory_ceiling);
+    }
     return c;
 }
 
@@ -22785,7 +23013,9 @@ int main(int argc, char **argv) {
     }
     if (warm_defer) ds4_disk_table_warm_flush(true);
 
-    if (cfg.kv_mem_bytes > 0 && cfg.engine.memory_ceiling_bytes > 0) {
+    const uint64_t kv_ceiling =
+        server_kv_mem_cache_ceiling(cfg.engine.memory_ceiling_bytes, cfg.kv_mem_ceiling_bytes, 0);
+    if (cfg.kv_mem_bytes > 0 && kv_ceiling > 0) {
         uint64_t planned = ds4_engine_planned_bytes(engine, cfg.engine.context_size);
         const uint32_t planned_sessions = ds4_engine_session_count(engine);
         if (made > 0 && (uint32_t)made < planned_sessions) {
@@ -22794,15 +23024,29 @@ int main(int argc, char **argv) {
                 server_further_session_bytes(&mem, ds4_engine_shares_session_workspace(engine));
             planned = server_planned_bytes_for_made(planned, planned_sessions, made, per_extra);
         }
-        const uint64_t room = cfg.engine.memory_ceiling_bytes > planned ? cfg.engine.memory_ceiling_bytes - planned : 0;
+        const uint64_t floor_bytes = server_kv_mem_headroom_floor_bytes();
+        const uint64_t room = server_kv_mem_cache_room(kv_ceiling, planned, floor_bytes);
         if (cfg.kv_mem_bytes > room) {
             const double gib = 1024.0 * 1024.0 * 1024.0;
-            server_log(DS4_LOG_DEFAULT,
-                       "ds4-server: KV memory cache: %.2f GiB asked, %.2f GiB fit beside the %.2f GiB this launch "
-                       "plans under its %.2f GiB memory ceiling; %s",
-                       cfg.kv_mem_bytes / gib, room / gib, planned / gib, cfg.engine.memory_ceiling_bytes / gib,
-                       cfg.kv_disk_dir ? "the disk KV cache keeps the checkpoints instead"
-                       : room ? "the RAM KV cache keeps what fits" : "the RAM KV cache is off");
+            const char *ceil_kind =
+                (kv_ceiling != cfg.engine.memory_ceiling_bytes) ? "RAM" : "memory";
+            if (floor_bytes > 0) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: KV memory cache: %.2f GiB asked, %.2f GiB fit beside the %.2f GiB this launch "
+                           "plans and %.2f GiB headroom floor under its %.2f GiB %s ceiling; %s",
+                           cfg.kv_mem_bytes / gib, room / gib, planned / gib, floor_bytes / gib,
+                           kv_ceiling / gib, ceil_kind,
+                           cfg.kv_disk_dir ? "the disk KV cache keeps the checkpoints instead"
+                           : room ? "the RAM KV cache keeps what fits" : "the RAM KV cache is off");
+            } else {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: KV memory cache: %.2f GiB asked, %.2f GiB fit beside the %.2f GiB this launch "
+                           "plans under its %.2f GiB %s ceiling; %s",
+                           cfg.kv_mem_bytes / gib, room / gib, planned / gib,
+                           kv_ceiling / gib, ceil_kind,
+                           cfg.kv_disk_dir ? "the disk KV cache keeps the checkpoints instead"
+                           : room ? "the RAM KV cache keeps what fits" : "the RAM KV cache is off");
+            }
             cfg.kv_mem_bytes = cfg.kv_disk_dir ? 0 : room;
         }
     }
@@ -25986,6 +26230,248 @@ static void test_chat_ignore_eos_contract(void) {
         128, 32768, &r, err, sizeof(err));
     TEST_ASSERT(!ok);
     TEST_ASSERT(!strcmp(err, "invalid JSON request"));
+}
+
+static void test_batch_spec_ignore_eos_eligibility(void) {
+    bool sampled = true;
+    TEST_ASSERT(server_batch_spec_eligible(true, true, true, true, 256, 0.0f, false, &sampled));
+    TEST_ASSERT(!sampled);
+    TEST_ASSERT(server_batch_spec_eligible(true, true, true, false, 2, 0.0f, false, &sampled));
+    TEST_ASSERT(!sampled);
+
+    TEST_ASSERT(server_batch_spec_eligible(true, true, true, true, 16, 0.7f, false, &sampled));
+    TEST_ASSERT(sampled);
+    TEST_ASSERT(server_batch_spec_eligible(true, true, true, false, 16, 0.7f, false, &sampled));
+    TEST_ASSERT(!sampled);
+
+    TEST_ASSERT(server_batch_spec_eligible(true, true, false, true, 16, 0.0f, false, &sampled));
+    TEST_ASSERT(!sampled);
+    TEST_ASSERT(server_batch_spec_eligible(true, true, false, true, 16, 0.8f, false, &sampled));
+    TEST_ASSERT(sampled);
+
+    TEST_ASSERT(!server_batch_spec_eligible(false, true, true, true, 256, 0.0f, false, &sampled));
+    TEST_ASSERT(!server_batch_spec_eligible(true, false, true, true, 256, 0.0f, false, &sampled));
+    TEST_ASSERT(!server_batch_spec_eligible(true, true, true, true, 1, 0.0f, false, &sampled));
+    TEST_ASSERT(!server_batch_spec_eligible(true, true, true, true, 256, 0.0f, true, &sampled));
+}
+
+static void test_server_batch_join_all_families(void) {
+    const char *prev = getenv("DS4_SERVER_BATCH_JOIN");
+    char *saved = prev ? xstrdup(prev) : NULL;
+
+    unsetenv("DS4_SERVER_BATCH_JOIN");
+    TEST_ASSERT(server_batch_join_from(NULL) == 2);
+    setenv("DS4_SERVER_BATCH_JOIN", "1", 1);
+    TEST_ASSERT(server_batch_join_from(NULL) == 2);
+    setenv("DS4_SERVER_BATCH_JOIN", "0", 1);
+    TEST_ASSERT(server_batch_join_from(NULL) == 0);
+    setenv("DS4_SERVER_BATCH_JOIN", "5", 1);
+    TEST_ASSERT(server_batch_join_from(NULL) == 5);
+    setenv("DS4_SERVER_BATCH_JOIN", "off", 1);
+    TEST_ASSERT(server_batch_join_from(NULL) == 0);
+
+    if (saved) {
+        setenv("DS4_SERVER_BATCH_JOIN", saved, 1);
+        free(saved);
+    } else {
+        unsetenv("DS4_SERVER_BATCH_JOIN");
+    }
+}
+
+static void test_server_join_cold_start_and_reprobe(void) {
+    server_join_width w = {0};
+    TEST_ASSERT(server_join_next(&w));
+    server_join_note(&w, true, 8, 90.0);
+    TEST_ASSERT(w.seen[SERVER_JOIN_ROWS] == 0);
+    TEST_ASSERT(w.streak[SERVER_JOIN_ROWS] == 1);
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(server_join_next(&w));
+        server_join_note(&w, true, 8, 35.0);
+    }
+    TEST_ASSERT(w.seen[SERVER_JOIN_ROWS] == SERVER_JOIN_CALIBRATE);
+    TEST_ASSERT(w.ms[SERVER_JOIN_ROWS] > 34.9f && w.ms[SERVER_JOIN_ROWS] < 35.1f);
+    TEST_ASSERT(w.seen[SERVER_JOIN_APART] == 0);
+    TEST_ASSERT(w.streak[SERVER_JOIN_APART] == 0);
+
+    TEST_ASSERT(!server_join_next(&w));
+    server_join_note(&w, false, 8, 43.0);
+    TEST_ASSERT(w.seen[SERVER_JOIN_APART] == 0);
+    TEST_ASSERT(w.streak[SERVER_JOIN_APART] == 1);
+    TEST_ASSERT(w.streak[SERVER_JOIN_ROWS] == 0);
+
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(!server_join_next(&w));
+        server_join_note(&w, false, 15, 58.0);
+    }
+    TEST_ASSERT(w.seen[SERVER_JOIN_APART] == SERVER_JOIN_CALIBRATE);
+    TEST_ASSERT(w.tokens[SERVER_JOIN_APART] > 14.9f && w.tokens[SERVER_JOIN_APART] < 15.1f);
+    TEST_ASSERT(w.ms[SERVER_JOIN_APART] > 57.9f && w.ms[SERVER_JOIN_APART] < 58.1f);
+
+    while (w.cycles < SERVER_JOIN_ROWS_PROBE_PERIOD) {
+        TEST_ASSERT(!server_join_next(&w));
+        server_join_note(&w, false, 15, 58.0);
+    }
+    const float rows_ms_before = w.ms[SERVER_JOIN_ROWS];
+    TEST_ASSERT(server_join_next(&w));
+    server_join_note(&w, true, 8, 90.0);
+    TEST_ASSERT(w.ms[SERVER_JOIN_ROWS] == rows_ms_before);
+    TEST_ASSERT(w.streak[SERVER_JOIN_APART] == 0);
+    TEST_ASSERT(w.streak[SERVER_JOIN_ROWS] == 1);
+    TEST_ASSERT(server_join_next(&w));
+    server_join_note(&w, true, 8, 25.0);
+    TEST_ASSERT(w.ms[SERVER_JOIN_ROWS] < rows_ms_before);
+
+    const float apart_tok_before = w.tokens[SERVER_JOIN_APART];
+    const float apart_ms_before = w.ms[SERVER_JOIN_APART];
+    TEST_ASSERT(!server_join_next(&w));
+    server_join_note(&w, false, 8, 43.0);
+    TEST_ASSERT(w.tokens[SERVER_JOIN_APART] == apart_tok_before);
+    TEST_ASSERT(w.ms[SERVER_JOIN_APART] == apart_ms_before);
+    TEST_ASSERT(!server_join_next(&w));
+    server_join_note(&w, false, 15, 58.0);
+
+    server_join_width r = {0};
+    TEST_ASSERT(server_join_next(&r));
+    server_join_note(&r, true, 8, 80.0);
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(server_join_next(&r));
+        server_join_note(&r, true, 8, 20.0);
+    }
+    TEST_ASSERT(!server_join_next(&r));
+    server_join_note(&r, false, 8, 43.0);
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(!server_join_next(&r));
+        server_join_note(&r, false, 14, 50.0);
+    }
+    while (r.cycles < SERVER_JOIN_APART_PROBE_PERIOD) {
+        TEST_ASSERT(server_join_next(&r));
+        server_join_note(&r, true, 8, 20.0);
+    }
+    const float slow_tok = r.tokens[SERVER_JOIN_APART];
+    TEST_ASSERT(!server_join_next(&r));
+    server_join_note(&r, false, 8, 43.0);
+    TEST_ASSERT(r.tokens[SERVER_JOIN_APART] == slow_tok);
+    TEST_ASSERT(!server_join_next(&r));
+    server_join_note(&r, false, 18, 30.0);
+    TEST_ASSERT(r.tokens[SERVER_JOIN_APART] > slow_tok);
+
+    server_join_width h = {0};
+    TEST_ASSERT(server_join_next(&h));
+    h.hold = SERVER_JOIN_REFUSED_HOLD;
+    server_join_note(&h, false, 8, 43.0);
+    for (int i = 0; i < SERVER_JOIN_REFUSED_HOLD; i++) {
+        TEST_ASSERT(!server_join_next(&h));
+        server_join_note(&h, false, 15, 58.0);
+    }
+    TEST_ASSERT(server_join_next(&h));
+
+    server_join_width widths[33] = {0};
+    widths[2].streak[SERVER_JOIN_ROWS] = 3;
+    widths[4].streak[SERVER_JOIN_APART] = 5;
+    widths[16].streak[SERVER_JOIN_ROWS] = 4;
+    widths[32].streak[SERVER_JOIN_APART] = 2;
+    server_join_reset_streaks(widths, 32, 16);
+    TEST_ASSERT(widths[2].streak[SERVER_JOIN_ROWS] == 0);
+    TEST_ASSERT(widths[4].streak[SERVER_JOIN_APART] == 0);
+    TEST_ASSERT(widths[16].streak[SERVER_JOIN_ROWS] == 4);
+    TEST_ASSERT(widths[32].streak[SERVER_JOIN_APART] == 0);
+    server_join_reset_streaks(widths, 32, -1);
+    TEST_ASSERT(widths[16].streak[SERVER_JOIN_ROWS] == 0);
+
+    server_join_width w16 = {0};
+    TEST_ASSERT(server_join_next(&w16));
+    server_join_note(&w16, true, 16, 120.0);
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(server_join_next(&w16));
+        server_join_note(&w16, true, 16, 30.0);
+    }
+    TEST_ASSERT(!server_join_next(&w16));
+    server_join_note(&w16, false, 16, 95.0);
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(!server_join_next(&w16));
+        server_join_note(&w16, false, 24, 70.0);
+    }
+    TEST_ASSERT(server_join_next(&w16));
+    TEST_ASSERT(w16.seen[SERVER_JOIN_ROWS] == SERVER_JOIN_CALIBRATE);
+    TEST_ASSERT(w16.seen[SERVER_JOIN_APART] == SERVER_JOIN_CALIBRATE);
+
+    server_join_width spike = {0};
+    TEST_ASSERT(server_join_next(&spike));
+    server_join_note(&spike, true, 8, 33.16);
+    const double rows_samples[SERVER_JOIN_CALIBRATE] = { 29.96, 29.79, 902.71, 27.40 };
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(server_join_next(&spike));
+        server_join_note(&spike, true, 8, rows_samples[i]);
+    }
+    TEST_ASSERT(spike.seen[SERVER_JOIN_ROWS] == SERVER_JOIN_CALIBRATE);
+    TEST_ASSERT(spike.ms[SERVER_JOIN_ROWS] > 28.9f && spike.ms[SERVER_JOIN_ROWS] < 29.2f);
+    TEST_ASSERT(!server_join_next(&spike));
+    server_join_note(&spike, false, 15, 84.0);
+    const double apart_samples[SERVER_JOIN_CALIBRATE] = { 83.5, 82.9, 84.1, 83.2 };
+    for (int i = 0; i < SERVER_JOIN_CALIBRATE; i++) {
+        TEST_ASSERT(!server_join_next(&spike));
+        server_join_note(&spike, false, 15, apart_samples[i]);
+    }
+    TEST_ASSERT(server_join_next(&spike));
+}
+
+static void test_server_gpu_argmax_eligibility(void) {
+    TEST_ASSERT(server_gpu_argmax_eligible(true, false, 0, 0, 128, 0));
+    TEST_ASSERT(server_gpu_argmax_eligible(true, false, 0, 126, 128, 0));
+    TEST_ASSERT(!server_gpu_argmax_eligible(false, false, 0, 0, 128, 0));
+    TEST_ASSERT(!server_gpu_argmax_eligible(true, true, 0, 0, 128, 0));
+    TEST_ASSERT(!server_gpu_argmax_eligible(true, false, 1, 0, 128, 0));
+    TEST_ASSERT(!server_gpu_argmax_eligible(true, false, 0, 127, 128, 0));
+    TEST_ASSERT(!server_gpu_argmax_eligible(true, false, 0, 128, 128, 0));
+    TEST_ASSERT(!server_gpu_argmax_eligible(true, false, 0, 0, 128, 256));
+}
+
+static void test_batch_verify_and_sampled_draft_gates(void) {
+    const char *prev_verify = getenv("DS4_METAL_SESSION_BATCH_VERIFY");
+    char *saved_verify = prev_verify ? xstrdup(prev_verify) : NULL;
+    const char *prev_sampled = getenv("DS4_BATCH_SPEC_SAMPLED");
+    char *saved_sampled = prev_sampled ? xstrdup(prev_sampled) : NULL;
+
+    unsetenv("DS4_METAL_SESSION_BATCH_VERIFY");
+    TEST_ASSERT(server_wide_verify_enabled());
+    setenv("DS4_METAL_SESSION_BATCH_VERIFY", "1", 1);
+    TEST_ASSERT(server_wide_verify_enabled());
+    setenv("DS4_METAL_SESSION_BATCH_VERIFY", "0", 1);
+    TEST_ASSERT(!server_wide_verify_enabled());
+
+    unsetenv("DS4_BATCH_SPEC_SAMPLED");
+    TEST_ASSERT(server_batch_spec_sampled_enabled());
+    setenv("DS4_BATCH_SPEC_SAMPLED", "1", 1);
+    TEST_ASSERT(server_batch_spec_sampled_enabled());
+    setenv("DS4_BATCH_SPEC_SAMPLED", "0", 1);
+    TEST_ASSERT(!server_batch_spec_sampled_enabled());
+
+    if (saved_verify) setenv("DS4_METAL_SESSION_BATCH_VERIFY", saved_verify, 1);
+    else unsetenv("DS4_METAL_SESSION_BATCH_VERIFY");
+    if (saved_sampled) setenv("DS4_BATCH_SPEC_SAMPLED", saved_sampled, 1);
+    else unsetenv("DS4_BATCH_SPEC_SAMPLED");
+    free(saved_verify);
+    free(saved_sampled);
+
+    TEST_ASSERT(!server_wide_verify_eligible(true, 0));
+    TEST_ASSERT(!server_wide_verify_eligible(true, 1));
+    TEST_ASSERT(server_wide_verify_eligible(true, 2));
+    TEST_ASSERT(server_wide_verify_eligible(true, 4));
+    TEST_ASSERT(server_wide_verify_eligible(true, 8));
+    TEST_ASSERT(server_wide_verify_eligible(true, 9));
+    TEST_ASSERT(server_wide_verify_eligible(true, 16));
+    TEST_ASSERT(!server_wide_verify_eligible(true, 17));
+    TEST_ASSERT(!server_wide_verify_eligible(false, 8));
+
+    TEST_ASSERT(server_sampled_drafts_allowed(1, 1, true));
+    TEST_ASSERT(server_sampled_drafts_allowed(2, 2, true));
+    TEST_ASSERT(server_sampled_drafts_allowed(8, 8, true));
+    TEST_ASSERT(server_sampled_drafts_allowed(16, 16, true));
+    TEST_ASSERT(server_sampled_drafts_allowed(1, 1, false));
+    TEST_ASSERT(server_sampled_drafts_allowed(1, 0, false));
+    TEST_ASSERT(!server_sampled_drafts_allowed(1, 2, false));
+    TEST_ASSERT(!server_sampled_drafts_allowed(2, 2, false));
+    TEST_ASSERT(!server_sampled_drafts_allowed(8, 8, false));
 }
 
 static void test_score_token_witness(void) {
@@ -36746,6 +37232,124 @@ static void test_kv_memory_cache_planned_bytes_for_made(void) {
     TEST_ASSERT(server_planned_bytes_for_made(base, 3, 1, (UINT64_MAX / 2ULL) + 1ULL) == base);
 }
 
+static void test_kv_memory_cache_headroom_floor(void) {
+    const uint64_t mib = 1024ULL * 1024ULL;
+    const uint64_t gib = 1024ULL * mib;
+    unsetenv("DS4_KV_MEM_HEADROOM_FLOOR_GB");
+
+    const uint64_t floor_default = server_kv_mem_headroom_floor_bytes();
+    TEST_ASSERT(floor_default == 0);
+
+    const uint64_t ergo_ceiling = 240568ULL * mib;
+    const uint64_t ergo_planned = 238817ULL * mib;
+    TEST_ASSERT(server_kv_mem_cache_room(ergo_ceiling, ergo_planned, floor_default) == 1751ULL * mib);
+    TEST_ASSERT(server_kv_mem_cache_room(235ULL * gib, 230ULL * gib, floor_default) == 5ULL * gib);
+    TEST_ASSERT(server_kv_mem_cache_room(115ULL * gib, 111ULL * gib, floor_default) == 4ULL * gib);
+    TEST_ASSERT(server_kv_mem_cache_room(100ULL * gib, 120ULL * gib, floor_default) == 0);
+
+    setenv("DS4_KV_MEM_HEADROOM_FLOOR_GB", "0", 1);
+    TEST_ASSERT(server_kv_mem_headroom_floor_bytes() == 0);
+    TEST_ASSERT(server_kv_mem_cache_room(235ULL * gib, 230ULL * gib,
+                                         server_kv_mem_headroom_floor_bytes()) == 5ULL * gib);
+
+    setenv("DS4_KV_MEM_HEADROOM_FLOOR_GB", "6", 1);
+    TEST_ASSERT(server_kv_mem_headroom_floor_bytes() == 6ULL * gib);
+    TEST_ASSERT(server_kv_mem_cache_room(235ULL * gib, 230ULL * gib,
+                                         server_kv_mem_headroom_floor_bytes()) == 0);
+    TEST_ASSERT(server_kv_mem_cache_room(235ULL * gib, 229ULL * gib,
+                                         server_kv_mem_headroom_floor_bytes()) == 0);
+    TEST_ASSERT(server_kv_mem_cache_room(235ULL * gib, 220ULL * gib,
+                                         server_kv_mem_headroom_floor_bytes()) == 9ULL * gib);
+
+    setenv("DS4_KV_MEM_HEADROOM_FLOOR_GB", "8", 1);
+    TEST_ASSERT(server_kv_mem_headroom_floor_bytes() == 8ULL * gib);
+    TEST_ASSERT(server_kv_mem_cache_room(115ULL * gib, 105ULL * gib,
+                                         server_kv_mem_headroom_floor_bytes()) == 2ULL * gib);
+
+    setenv("DS4_KV_MEM_HEADROOM_FLOOR_GB", "-1", 1);
+    TEST_ASSERT(server_kv_mem_headroom_floor_bytes() == 0);
+    unsetenv("DS4_KV_MEM_HEADROOM_FLOOR_GB");
+
+    uint64_t eng = 0, kvc = 0, ovr = 0;
+    bool saw = false;
+    const uint64_t m5_gpu = 239375ULL * mib;
+    const uint64_t m5_ram = 247060ULL * mib;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, m5_gpu);
+    server_apply_kv_mem_ceiling(&kvc, m5_ram);
+    TEST_ASSERT(eng == m5_gpu && kvc == m5_ram && ovr == 0);
+    TEST_ASSERT(server_kv_mem_cache_ceiling(eng, kvc, ovr) == m5_ram);
+    TEST_ASSERT(server_kv_mem_cache_room(server_kv_mem_cache_ceiling(eng, kvc, ovr),
+                                         ergo_planned, 0) == (m5_ram - ergo_planned));
+
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 300000ULL * mib);
+    server_apply_kv_mem_ceiling(&kvc, 300000ULL * mib);
+    TEST_ASSERT(eng == m5_gpu && server_kv_mem_cache_ceiling(eng, kvc, ovr) == m5_ram);
+
+    server_apply_kv_mem_ceiling(&kvc, 242000ULL * mib);
+    TEST_ASSERT(eng == m5_gpu && server_kv_mem_cache_ceiling(eng, kvc, ovr) == 242000ULL * mib);
+
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 240500ULL * mib);
+    TEST_ASSERT(eng == m5_gpu && server_kv_mem_cache_ceiling(eng, kvc, ovr) == 240500ULL * mib);
+
+    server_apply_memory_ceiling(&eng, &ovr, &saw, m5_gpu);
+    TEST_ASSERT(eng == m5_gpu && server_kv_mem_cache_ceiling(eng, kvc, ovr) == m5_gpu);
+
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 100000ULL * mib);
+    server_apply_kv_mem_ceiling(&kvc, 200000ULL * mib);
+    TEST_ASSERT(eng == 100000ULL * mib &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 100000ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 240000ULL * mib);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 100000ULL * mib);
+    server_apply_kv_mem_ceiling(&kvc, 200000ULL * mib);
+    TEST_ASSERT(eng == 100000ULL * mib &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 100000ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 200000ULL * mib);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 300000ULL * mib);
+    server_apply_kv_mem_ceiling(&kvc, 250000ULL * mib);
+    TEST_ASSERT(eng == 200000ULL * mib &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 250000ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 200000ULL * mib);
+    server_apply_kv_mem_ceiling(&kvc, 250000ULL * mib);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 300000ULL * mib);
+    TEST_ASSERT(eng == 200000ULL * mib &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 250000ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, m5_gpu);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 240500ULL * mib);
+    server_apply_kv_mem_ceiling(&kvc, m5_ram);
+    TEST_ASSERT(eng == m5_gpu &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 240500ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, m5_gpu);
+    server_apply_kv_mem_ceiling(&kvc, m5_ram);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 240500ULL * mib);
+    TEST_ASSERT(eng == m5_gpu &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 240500ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 200000ULL * mib);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, 300000ULL * mib);
+    TEST_ASSERT(eng == 200000ULL * mib &&
+                server_kv_mem_cache_ceiling(eng, kvc, ovr) == 200000ULL * mib);
+
+    eng = 0; kvc = 0; ovr = 0; saw = false;
+    server_apply_kv_mem_ceiling(&kvc, m5_ram);
+    server_apply_memory_ceiling(&eng, &ovr, &saw, m5_gpu);
+    TEST_ASSERT(eng == m5_gpu && server_kv_mem_cache_ceiling(eng, kvc, ovr) == m5_ram);
+
+    TEST_ASSERT(server_kv_mem_cache_ceiling(m5_gpu, 0, 0) == m5_gpu);
+    TEST_ASSERT(server_kv_mem_cache_ceiling(0, m5_ram, 0) == m5_ram);
+    TEST_ASSERT(server_kv_mem_cache_ceiling(0, 0, 0) == 0);
+}
+
 static void hy4_test_markers_load(void) {
     FILE *fp = fopen("tests/hy4_marker_texts.txt", "rb");
     TEST_ASSERT(fp != NULL);
@@ -36798,6 +37402,11 @@ static void ds4_server_unit_tests_run(void) {
     test_dispatch_routes_alien_request_to_empty_slot();
     test_request_defaults_use_min_p_filtering();
     test_chat_ignore_eos_contract();
+    test_batch_spec_ignore_eos_eligibility();
+    test_server_batch_join_all_families();
+    test_server_join_cold_start_and_reprobe();
+    test_server_gpu_argmax_eligibility();
+    test_batch_verify_and_sampled_draft_gates();
     test_score_token_witness();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
@@ -37034,6 +37643,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_image_text_tells_pixels_apart();
     test_kv_memory_cache_writes_no_files();
     test_kv_memory_cache_planned_bytes_for_made();
+    test_kv_memory_cache_headroom_floor();
     test_kv_tool_map_restores_from_memory();
     test_request_stats_records_prompt_cache_and_decode_step();
     ds4_marker_list_free(&hy4_marker_list);

@@ -13,6 +13,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern void ds4_ergo_batch_stats(uint64_t *grouped_layers, uint64_t *fast_layers,
+                                 uint64_t *fence_layers, uint64_t *tp_steps);
+extern bool ds4_ergo_batch_gpu_argmax_set(ds4_session *s, bool allow);
+
 static const char *g_self_exe;
 
 static uint16_t pick_tcp_port(void) {
@@ -935,6 +939,400 @@ done:
     return ok;
 }
 
+static int check_batch_fast16(const char *path, const ds4_tokens *toks, const float *ref, int vocab) {
+    enum { N_MAX = 16 };
+    ds4_engine_options opt = { .model_path = path, .backend = DS4_BACKEND_METAL, .prefill_chunk = 20 };
+    ds4_engine *e = NULL;
+    ds4_session *ss[N_MAX];
+    memset(ss, 0, sizeof(ss));
+    float *out = calloc((size_t)vocab, sizeof(float));
+    char err[256] = "";
+    const char *stage = "open";
+    int ok = 0;
+
+    if (!out || ds4_engine_open(&e, &opt)) goto done;
+    for (int i = 0; i < N_MAX; i++) {
+        if (ds4_session_create(&ss[i], e, 32)) goto done;
+    }
+
+    const int widths[2] = { 12, 16 };
+    int pos[N_MAX];
+    for (int wi = 0; wi < 2; wi++) {
+        const int bn = widths[wi];
+        stage = "sync";
+        for (int i = 0; i < bn; i++) {
+            pos[i] = wi == 0 ? (2 + (i % 5)) : (10 + (i % 6));
+            ds4_tokens p = { .v = toks->v, .len = pos[i] };
+            if (ds4_session_sync(ss[i], &p, err, sizeof(err))) goto done;
+        }
+        ds4_decode_item items[N_MAX];
+        for (int i = 0; i < bn; i++) items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+
+        stage = "fast16-grouped";
+        unsetenv("DS4_ERGO_BATCH_FAST16");
+        unsetenv("DS4_ERGO_MOE_GROUPED_NAX");
+        uint64_t g0 = 0, f0 = 0, s0 = 0, g1 = 0, f1 = 0, s1 = 0;
+        ds4_ergo_batch_stats(&g0, &f0, &s0, NULL);
+        if (ds4_sessions_eval_batch(items, bn, err, sizeof(err))) goto done;
+        ds4_ergo_batch_stats(&g1, &f1, &s1, NULL);
+        if (g1 - g0 != (uint64_t)(ERGO_FIX_LAYERS - ERGO_FIX_LEAD_DENSE) || f1 != f0 || s1 != s0) {
+            snprintf(err, sizeof(err), "B=%d grouped stats mismatch: g=%llu f=%llu fence=%llu",
+                     bn, (unsigned long long)(g1 - g0), (unsigned long long)(f1 - f0),
+                     (unsigned long long)(s1 - s0));
+            goto done;
+        }
+        for (int i = 0; i < bn; i++) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "fast16-grouped B=%d i=%d pos=%d", bn, i, pos[i]);
+            if (ds4_session_copy_logits(ss[i], out, vocab) != vocab ||
+                !compare_logits_tol(out, ref + (size_t)pos[i] * vocab, vocab, 0.9998, 0.05, lbl))
+                goto done;
+            pos[i]++;
+        }
+
+        stage = "fast16-resident-fast";
+        for (int i = 0; i < bn; i++) items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+        setenv("DS4_ERGO_MOE_GROUPED_NAX", "0", 1);
+        ds4_ergo_batch_stats(&g0, &f0, &s0, NULL);
+        if (ds4_sessions_eval_batch(items, bn, err, sizeof(err))) goto done;
+        ds4_ergo_batch_stats(&g1, &f1, &s1, NULL);
+        unsetenv("DS4_ERGO_MOE_GROUPED_NAX");
+        if (g1 != g0 || f1 - f0 != (uint64_t)(ERGO_FIX_LAYERS - ERGO_FIX_LEAD_DENSE) || s1 != s0) {
+            snprintf(err, sizeof(err), "B=%d fast16 stats mismatch: g=%llu f=%llu fence=%llu",
+                     bn, (unsigned long long)(g1 - g0), (unsigned long long)(f1 - f0),
+                     (unsigned long long)(s1 - s0));
+            goto done;
+        }
+        for (int i = 0; i < bn; i++) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "fast16-resident-fast B=%d i=%d pos=%d", bn, i, pos[i]);
+            if (ds4_session_copy_logits(ss[i], out, vocab) != vocab ||
+                !compare_logits(out, ref + (size_t)pos[i] * vocab, vocab, lbl))
+                goto done;
+            pos[i]++;
+        }
+
+        stage = "fast16-rollback";
+        for (int i = 0; i < bn; i++) items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+        setenv("DS4_ERGO_BATCH_FAST16", "0", 1);
+        ds4_ergo_batch_stats(&g0, &f0, &s0, NULL);
+        if (ds4_sessions_eval_batch(items, bn, err, sizeof(err))) goto done;
+        ds4_ergo_batch_stats(&g1, &f1, &s1, NULL);
+        unsetenv("DS4_ERGO_BATCH_FAST16");
+        if (g1 != g0 || f1 != f0 || s1 - s0 != (uint64_t)(ERGO_FIX_LAYERS - ERGO_FIX_LEAD_DENSE)) {
+            snprintf(err, sizeof(err), "B=%d rollback stats mismatch: g=%llu f=%llu fence=%llu",
+                     bn, (unsigned long long)(g1 - g0), (unsigned long long)(f1 - f0),
+                     (unsigned long long)(s1 - s0));
+            goto done;
+        }
+        for (int i = 0; i < bn; i++) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "fast16-rollback B=%d i=%d pos=%d", bn, i, pos[i]);
+            if (ds4_session_copy_logits(ss[i], out, vocab) != vocab ||
+                !compare_logits(out, ref + (size_t)pos[i] * vocab, vocab, lbl))
+                goto done;
+            pos[i]++;
+        }
+    }
+
+    stage = "dup-refusal";
+    {
+        ds4_decode_item dup[2] = { { ss[0], toks->v[pos[0]] }, { ss[0], toks->v[pos[0]] } };
+        char rerr[128] = "";
+        if (ds4_sessions_eval_batch_rows(dup, 2, rerr, sizeof(rerr)) == 0) {
+            snprintf(err, sizeof(err), "repeated session batch was not refused");
+            goto done;
+        }
+    }
+
+    ok = 1;
+    puts("Ergo B=12/16 fence-free grouped NAX, fast16 fallback, and DS4_ERGO_BATCH_FAST16=0 rollback: ok");
+done:
+    unsetenv("DS4_ERGO_BATCH_FAST16");
+    unsetenv("DS4_ERGO_MOE_GROUPED_NAX");
+    if (!ok) fprintf(stderr, "batch fast16 check failed at %s: %s\n", stage, err);
+    for (int i = 0; i < N_MAX; i++) ds4_session_free(ss[i]);
+    ds4_engine_close(e);
+    free(out);
+    return ok;
+}
+
+static int check_batch_opt_and_rollback_n(const char *path, const ds4_tokens *toks,
+                                          const float *ref, int vocab, int B) {
+    enum { N_MAX = 16 };
+    static const char *const flags[] = {
+        "DS4_ERGO_MOE_TILED",
+        "DS4_ERGO_ATTN_BATCH",
+        "DS4_ERGO_QKV_FUSED",
+        "DS4_ERGO_BF16_MV_WIDE",
+        "DS4_ERGO_BATCH_FLUSH",
+    };
+    if (B < 2 || B > N_MAX) return 0;
+    ds4_engine_options opt = { .model_path = path, .backend = DS4_BACKEND_METAL, .prefill_chunk = 20u };
+    ds4_engine *e = NULL;
+    ds4_session *ss[N_MAX];
+    memset(ss, 0, sizeof(ss));
+    float *out_opt = calloc((size_t)B * (size_t)vocab, sizeof(float));
+    float *out_rb = calloc((size_t)B * (size_t)vocab, sizeof(float));
+    char err[256] = "";
+    int ok = 0;
+    if (!out_opt || !out_rb || ds4_engine_open(&e, &opt)) goto done;
+    for (int i = 0; i < B; i++) {
+        if (ds4_session_create(&ss[i], e, 32)) goto done;
+    }
+    static const int pos_tab[N_MAX] = { 2, 4, 6, 8, 10, 3, 5, 7, 11, 12, 13, 14, 15, 3, 5, 7 };
+    int pos[N_MAX];
+    if (B > 8) setenv("DS4_ERGO_MOE_GROUPED_NAX", "0", 1);
+    for (int mode = 0; mode < 2; mode++) {
+        for (size_t fi = 0; fi < sizeof(flags) / sizeof(flags[0]); fi++) {
+            if (mode == 0) unsetenv(flags[fi]);
+            else setenv(flags[fi], "0", 1);
+        }
+        for (int i = 0; i < B; i++) {
+            pos[i] = pos_tab[i];
+            ds4_tokens p = { .v = toks->v, .len = pos[i] };
+            if (ds4_session_sync(ss[i], &p, err, sizeof(err))) goto done;
+        }
+        ds4_decode_item items[N_MAX];
+        for (int i = 0; i < B; i++) items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+        if (ds4_sessions_eval_batch(items, B, err, sizeof(err))) goto done;
+        float *dst = mode == 0 ? out_opt : out_rb;
+        for (int i = 0; i < B; i++) {
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "b%d-%s i=%d pos=%d", B, mode == 0 ? "opt" : "rollback", i, pos[i]);
+            if (ds4_session_copy_logits(ss[i], dst + (size_t)i * (size_t)vocab, vocab) != vocab ||
+                !compare_logits(dst + (size_t)i * (size_t)vocab, ref + (size_t)pos[i] * (size_t)vocab, vocab, lbl))
+                goto done;
+        }
+    }
+    for (int i = 0; i < B; i++) {
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "b%d-opt-vs-rollback i=%d", B, i);
+        if (!compare_logits_tol(out_opt + (size_t)i * (size_t)vocab,
+                                out_rb + (size_t)i * (size_t)vocab, vocab, 0.99999, 1e-3, lbl))
+            goto done;
+    }
+    for (size_t fi = 0; fi < sizeof(flags) / sizeof(flags[0]); fi++) unsetenv(flags[fi]);
+    if (ds4_ergo_batch_gpu_argmax_set(ss[0], true)) {
+        ds4_decode_item items[N_MAX];
+        for (int i = 0; i < B; i++) {
+            ds4_tokens p = { .v = toks->v, .len = pos[i] };
+            if (ds4_session_sync(ss[i], &p, err, sizeof(err))) goto done;
+            (void)ds4_ergo_batch_gpu_argmax_set(ss[i], true);
+            items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+        }
+        if (ds4_sessions_eval_batch(items, B, err, sizeof(err))) goto done;
+        for (int i = 0; i < B; i++) {
+            const float *orow = out_opt + (size_t)i * (size_t)vocab;
+            const float *rrow = ref + (size_t)pos[i] * (size_t)vocab;
+            int opt_best = 0, ref_best = 0;
+            for (int v = 1; v < vocab; v++) {
+                if (orow[v] > orow[opt_best]) opt_best = v;
+                if (rrow[v] > rrow[ref_best]) ref_best = v;
+            }
+            const int got_best = ds4_session_argmax(ss[i]);
+            if (got_best != opt_best || got_best != ref_best) {
+                snprintf(err, sizeof(err), "B=%d GPU argmax mismatch item %d (pos=%d): got %d opt %d ref %d",
+                         B, i, pos[i], got_best, opt_best, ref_best);
+                goto done;
+            }
+            (void)ds4_ergo_batch_gpu_argmax_set(ss[i], false);
+        }
+    }
+    ok = 1;
+    printf("Ergo B=%d batch optimizations (tiled MoE, batch attn, bf16 wide, argmax) + rollback parity: ok\n", B);
+done:
+    for (size_t fi = 0; fi < sizeof(flags) / sizeof(flags[0]); fi++) unsetenv(flags[fi]);
+    unsetenv("DS4_ERGO_MOE_GROUPED_NAX");
+    if (!ok) fprintf(stderr, "batch b%d opt/rollback check failed: %s\n", B, err);
+    for (int i = 0; i < B; i++) ds4_session_free(ss[i]);
+    ds4_engine_close(e);
+    free(out_rb);
+    free(out_opt);
+    return ok;
+}
+
+static int check_batch_b8_opt_and_rollback(const char *path, const ds4_tokens *toks,
+                                           const float *ref, int vocab) {
+    return check_batch_opt_and_rollback_n(path, toks, ref, vocab, 8) &&
+           check_batch_opt_and_rollback_n(path, toks, ref, vocab, 16);
+}
+
+static int check_tp_batch(const char *path, const ds4_tokens *toks, const float *ref, int vocab,
+                          int world, const char *shares, int attn_split, int ffn_split, int vocab_split,
+                          int bf16_gates, int batch_n, int grouped_nax) {
+    enum { N_MAX = 16 };
+    const uint16_t leader_port = pick_tcp_port();
+    pid_t pids[2] = { -1, -1 };
+    setenv("DS4_TP_EXPERT_SHARES", shares, 1);
+    setenv("DS4_ERGO_TP_ATTN_SPLIT", attn_split ? "1" : "0", 1);
+    setenv("DS4_ERGO_TP_FFN_SPLIT", ffn_split ? "1" : "0", 1);
+    setenv("DS4_ERGO_TP_VOCAB_SPLIT", vocab_split ? "1" : "0", 1);
+    setenv("DS4_ERGO_TP_BIG_GATE_BF16", bf16_gates ? "1" : "0", 1);
+    setenv("DS4_ERGO_MOE_GROUPED_NAX", grouped_nax ? "1" : "0", 1);
+    setenv("DS4_TP_DECODE_LEADER", "0", 1);
+    setenv("DS4_TEST_ERGO_PREFILL_CHUNK", "20", 1);
+    unsetenv("DS4_ERGO_TP_BATCH");
+    unsetenv("DS4_ERGO_BATCH_FAST16");
+    unsetenv("DS4_TEST_ERGO_MAX_WORKER_BYTES");
+
+    ds4_engine_options lopt = { .model_path = path, .backend = DS4_BACKEND_METAL, .prefill_chunk = 20u };
+    lopt.tp.role = DS4_TP_LEADER;
+    lopt.tp.transport = DS4_TP_TRANSPORT_TCP;
+    lopt.tp.listen_host = "127.0.0.1";
+    lopt.tp.listen_port = leader_port;
+    lopt.tp.workers = (uint32_t)world;
+
+    ds4_engine *le = NULL;
+    ds4_tp *tp = NULL;
+    ds4_session *ss[N_MAX];
+    memset(ss, 0, sizeof(ss));
+    float *out = calloc((size_t)vocab, sizeof(float));
+    char err[256] = "";
+    int ok = 0;
+
+    if (!out || batch_n < 2 || batch_n > N_MAX || ds4_engine_open(&le, &lopt)) goto done;
+
+    for (int w = 1; w < world; w++) {
+        pid_t pid = fork();
+        if (pid < 0) abort();
+        if (pid == 0) {
+            char lock[64], pbuf[16], rbuf[16], wbuf[16];
+            snprintf(lock, sizeof(lock), "/tmp/ds4-ergo-tb-%d-%d.lock", (int)getpid(), w);
+            setenv("DS4_LOCK_FILE", lock, 1);
+            snprintf(pbuf, sizeof(pbuf), "%u", (unsigned)leader_port);
+            snprintf(rbuf, sizeof(rbuf), "%d", w);
+            snprintf(wbuf, sizeof(wbuf), "%d", world);
+            char *argv_w[] = { (char *)g_self_exe, "--tp-worker", (char *)path, pbuf, rbuf, wbuf, NULL };
+            execv(g_self_exe, argv_w);
+            _exit(127);
+        }
+        pids[w - 1] = pid;
+    }
+
+    ds4_tp_identity id = {
+        .gguf_bytes = ds4_engine_model_bytes(le),
+        .model_id = (uint32_t)ds4_engine_model_id(le),
+        .n_layer = (uint32_t)ds4_engine_tp_layer_count(le),
+        .n_embd = (uint32_t)ds4_engine_embd_dim(le),
+        .n_vocab = (uint32_t)ds4_engine_vocab_size(le),
+        .quant_bits = (uint32_t)ds4_engine_routed_quant_bits(le),
+        .ctx_size = 32,
+    };
+    ds4_engine_tp_gate_schedule(le, &id.gate_slot_start, &id.gate_slot_step, &id.gates_per_token, id.gate_slot_mask);
+    if (!ds4_tp_create(&tp, &lopt.tp, &id, err, sizeof(err)) ||
+        !ds4_engine_tp_bind(le, tp, err, sizeof(err)))
+        goto done;
+
+    int pos[N_MAX];
+    for (int i = 0; i < batch_n; i++) {
+        pos[i] = 3 + (i % 4);
+        ds4_tokens prefix = { .v = toks->v, .len = pos[i] };
+        if (ds4_session_create(&ss[i], le, 32) || ds4_session_sync(ss[i], &prefix, err, sizeof(err)))
+            goto done;
+    }
+
+    const double cos_lim = bf16_gates ? 0.9998 : 0.9999;
+    const double tol = bf16_gates ? 0.08 : (batch_n > 8 ? 0.05 : 0.04);
+    const uint64_t moe_layers = (uint64_t)(ERGO_FIX_LAYERS - ERGO_FIX_LEAD_DENSE);
+    for (int step = 0; step < 2; step++) {
+        ds4_decode_item items[N_MAX];
+        for (int i = 0; i < batch_n; i++) items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+        uint64_t g0 = 0, f0 = 0, s0 = 0, t0 = 0, g1 = 0, f1 = 0, s1 = 0, t1 = 0;
+        ds4_ergo_batch_stats(&g0, &f0, &s0, &t0);
+        if (ds4_sessions_eval_batch(items, batch_n, err, sizeof(err))) goto done;
+        ds4_ergo_batch_stats(&g1, &f1, &s1, &t1);
+        const uint64_t expect_g = batch_n > 8 && grouped_nax ? moe_layers : 0u;
+        const uint64_t expect_f = batch_n <= 8 || !grouped_nax ? moe_layers : 0u;
+        if (t1 - t0 != 1u || g1 - g0 != expect_g || f1 - f0 != expect_f || s1 != s0) {
+            snprintf(err, sizeof(err), "step %d TP batch stats mismatch: tp=%llu g=%llu f=%llu fence=%llu",
+                     step, (unsigned long long)(t1 - t0), (unsigned long long)(g1 - g0),
+                     (unsigned long long)(f1 - f0), (unsigned long long)(s1 - s0));
+            goto done;
+        }
+        int step_ok = 1;
+        for (int i = 0; i < batch_n; i++) {
+            if (vocab_split) {
+                const float *rrow = ref + (size_t)pos[i] * vocab;
+                int ref_best = 0;
+                for (int v = 1; v < vocab; v++)
+                    if (rrow[v] > rrow[ref_best]) ref_best = v;
+                const int got_best = ds4_session_argmax(ss[i]);
+                if (got_best != ref_best) {
+                    snprintf(err, sizeof(err), "TP batch vocab-split argmax mismatch item %d: got %d ref %d",
+                             i, got_best, ref_best);
+                    goto done;
+                }
+            }
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "tp-batch B=%d step=%d i=%d pos=%d", batch_n, step, i, pos[i]);
+            if (ds4_session_copy_logits(ss[i], out, vocab) != vocab) goto done;
+            if (!compare_logits_tol(out, ref + (size_t)pos[i] * vocab, vocab, cos_lim, tol, lbl))
+                step_ok = 0;
+            pos[i]++;
+        }
+        if (!step_ok) goto done;
+    }
+
+    if ((batch_n <= 8 || (batch_n == 16 && !grouped_nax)) && !vocab_split && attn_split && ffn_split) {
+        ds4_decode_item items[N_MAX];
+        for (int i = 0; i < batch_n; i++) items[i] = (ds4_decode_item){ ss[i], toks->v[pos[i]] };
+        setenv("DS4_ERGO_TP_BATCH", "0", 1);
+        uint64_t t0 = 0, t1 = 0;
+        ds4_ergo_batch_stats(NULL, NULL, NULL, &t0);
+        if (ds4_sessions_eval_batch(items, batch_n, err, sizeof(err))) goto done;
+        ds4_ergo_batch_stats(NULL, NULL, NULL, &t1);
+        unsetenv("DS4_ERGO_TP_BATCH");
+        if (t1 != t0) {
+            snprintf(err, sizeof(err), "DS4_ERGO_TP_BATCH=0 still ran native TP batch (delta=%llu)",
+                     (unsigned long long)(t1 - t0));
+            goto done;
+        }
+        for (int i = 0; i < batch_n; i++) {
+            if (ds4_session_copy_logits(ss[i], out, vocab) != vocab ||
+                !compare_logits_tol(out, ref + (size_t)pos[i] * vocab, vocab, cos_lim, tol, "tp-batch-rollback"))
+                goto done;
+            pos[i]++;
+        }
+    }
+
+    ok = 1;
+    printf("Ergo TP native batch N=%d B=%d shares=%s attn=%d ffn=%d vocab=%d bf16=%d nax=%d: ok\n",
+           world, batch_n, shares, attn_split, ffn_split, vocab_split, bf16_gates, grouped_nax);
+done:
+    if (!ok) fprintf(stderr, "TP batch N=%d B=%d shares=%s attn=%d ffn=%d vocab=%d bf16=%d nax=%d failed: %s\n",
+                     world, batch_n, shares, attn_split, ffn_split, vocab_split, bf16_gates, grouped_nax, err);
+    if (tp) (void)ds4_tp_send_stop(tp);
+    for (int i = 0; i < N_MAX; i++) ds4_session_free(ss[i]);
+    ds4_engine_close(le);
+    ds4_tp_free(tp);
+    for (int i = 0; i < world - 1; i++) {
+        if (pids[i] > 0) {
+            int st = 0;
+            waitpid(pids[i], &st, 0);
+            if (ok && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+                fprintf(stderr, "TP batch worker %d exited abnormally (status=%d)\n", i + 1, st);
+                ok = 0;
+            }
+            char lock[64];
+            snprintf(lock, sizeof(lock), "/tmp/ds4-ergo-tb-%d-%d.lock", (int)pids[i], i + 1);
+            unlink(lock);
+        }
+    }
+    unsetenv("DS4_TP_EXPERT_SHARES");
+    unsetenv("DS4_ERGO_TP_ATTN_SPLIT");
+    unsetenv("DS4_ERGO_TP_FFN_SPLIT");
+    unsetenv("DS4_ERGO_TP_VOCAB_SPLIT");
+    unsetenv("DS4_ERGO_TP_BIG_GATE_BF16");
+    unsetenv("DS4_ERGO_MOE_GROUPED_NAX");
+    unsetenv("DS4_TP_DECODE_LEADER");
+    unsetenv("DS4_TEST_ERGO_PREFILL_CHUNK");
+    unsetenv("DS4_ERGO_TP_BATCH");
+    unsetenv("DS4_ERGO_BATCH_FAST16");
+    free(out);
+    return ok;
+}
+
 static int check_tp(const char *path, const ds4_tokens *toks, const float *ref, int vocab,
                     int world, const char *shares, int attn_split, int ffn_split, int vocab_split,
                     uint64_t *leader_bytes_out) {
@@ -1499,6 +1897,74 @@ done:
     return ok;
 }
 
+static int check_q8_dense_mode(const ds4_tokens *toks, int vocab, int dense_mode, const char *label) {
+    char path[] = "/tmp/ds4-ergo-q8-dense-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return 0;
+    close(fd);
+    int mv = 0;
+    if (!ergo_fix_write_gguf_dense(path, &mv, DS4Q_TYPE_IQ2_XXS, DS4Q_TYPE_Q2_K, dense_mode) || mv != vocab) {
+        unlink(path);
+        return 0;
+    }
+    ref_gguf rg;
+    ref_gguf_load(&rg, path);
+    unsigned dense_q8 = 0, dense_bf16 = 0;
+    for (size_t i = 0; i < rg.nt; i++) {
+        const char *role = strncmp(rg.t[i].name, "blk.", 4) == 0 ? strchr(rg.t[i].name + 4, '.') : NULL;
+        if (!role || (strcmp(role, ".attn_qkv.weight") != 0 && strcmp(role, ".attn_output.weight") != 0 &&
+                      strcmp(role, ".ffn_up.weight") != 0 && strcmp(role, ".ffn_down.weight") != 0 &&
+                      strcmp(role, ".ffn_up_shexp.weight") != 0 && strcmp(role, ".ffn_down_shexp.weight") != 0))
+            continue;
+        if (rg.t[i].qtype == DS4Q_TYPE_Q8_0) dense_q8++;
+        else if (rg.t[i].qtype == DS4Q_TYPE_BF16) dense_bf16++;
+    }
+    const unsigned dense_all = 4u * ERGO_FIX_LAYERS;
+    if (dense_q8 + dense_bf16 != dense_all || (dense_mode == 1 ? dense_bf16 != 0u : dense_q8 == 0u || dense_bf16 == 0u)) {
+        fprintf(stderr, "Q8_0 dense %s fixture holds %u Q8_0 and %u BF16 dense tensors of %u\n", label,
+                dense_q8, dense_bf16, dense_all);
+        ref_gguf_free(&rg);
+        unlink(path);
+        return 0;
+    }
+    float *ref = calloc((size_t)toks->len * (size_t)vocab, sizeof(float));
+    if (!ref) abort();
+    ref_forward(&rg, toks->v, toks->len, vocab, ref);
+    ref_gguf_free(&rg);
+
+    uint64_t off_bytes = 0, split_bytes = 0;
+    int ok = check_single_resident_and_batch(path, toks, ref, vocab, 2) &&
+             check_batch_fast16(path, toks, ref, vocab) &&
+             check_ssd_streaming_and_retry(path, toks, ref, vocab) &&
+             check_pipeline(path, toks, ref, vocab, 2) &&
+             check_tp(path, toks, ref, vocab, 2, "5,3", 0, 0, 0, &off_bytes) &&
+             check_tp(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, &split_bytes) &&
+             split_bytes < off_bytes &&
+             check_tp(path, toks, ref, vocab, 3, "4,2,2", 1, 1, 0, NULL) &&
+             check_tp(path, toks, ref, vocab, 2, "5,3", 1, 1, 1, NULL) &&
+             check_tp_batch(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 4, 1) &&
+             check_tp_batch(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, 1, 10, 1) &&
+             check_tp_ex(path, toks, ref, vocab, 2, "5,3", 1, 0, 0, 20u, 1, 1, 18, NULL) &&
+             check_tp_ex(path, toks, ref, vocab, 2, "5,3", 0, 1, 0, 20u, 1, 1, 18, NULL) &&
+             check_tp_ex(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, 20u, 1, 1, 18, NULL) &&
+             check_tp_ex(path, toks, ref, vocab, 3, "4,2,2", 1, 1, 0, 19u, 1, 1, 18, NULL);
+    if (ok && dense_mode == 1) ok = check_dspark_all(path, toks, vocab);
+    if (off_bytes && split_bytes >= off_bytes)
+        fprintf(stderr, "Q8_0 dense %s TP N=2 attn+ffn split bytes %llu not < unsplit %llu\n", label,
+                (unsigned long long)split_bytes, (unsigned long long)off_bytes);
+    if (ok) printf("Ergo Q8_0 dense %s (resident, SSD streaming, pipeline, TP N=2/N=3%s): ok\n", label,
+                   dense_mode == 1 ? ", DSpark" : "");
+    free(ref);
+    unlink(path);
+    return ok;
+}
+
+static int check_q8_dense_all(const ds4_tokens *toks, int vocab) {
+    return check_q8_dense_mode(toks, vocab, 1, "all") &&
+           check_q8_dense_mode(toks, vocab, 2, "mixed odd") &&
+           check_q8_dense_mode(toks, vocab, 3, "mixed even");
+}
+
 static int check_mxfp4_all(const ds4_tokens *toks, int vocab) {
     char path[] = "/tmp/ds4-ergo-mxfp4-XXXXXX";
     int fd = mkstemp(path);
@@ -1517,11 +1983,14 @@ static int check_mxfp4_all(const ds4_tokens *toks, int vocab) {
     ref_gguf_free(&rg);
 
     const int ok = check_single_resident_and_batch(path, toks, ref, vocab, 4) &&
+                   check_batch_fast16(path, toks, ref, vocab) &&
                    check_ssd_streaming_and_retry(path, toks, ref, vocab) &&
                    check_tp(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, NULL) &&
                    check_tp(path, toks, ref, vocab, 3, "4,2,2", 1, 1, 0, NULL) &&
                    check_tp_ex(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, 20u, 1, 1, 18, NULL) &&
-                   check_tp_ex(path, toks, ref, vocab, 3, "4,2,2", 1, 1, 0, 20u, 1, 1, 18, NULL);
+                   check_tp_ex(path, toks, ref, vocab, 3, "4,2,2", 1, 1, 0, 20u, 1, 1, 18, NULL) &&
+                   check_tp_batch(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 4, 1) &&
+                   check_tp_batch(path, toks, ref, vocab, 2, "5,3", 1, 1, 0, 1, 10, 1);
     if (ok) printf("Ergo MXFP4 (resident, SSD streaming, Asymmetric TP N=2/N=3): ok\n");
     free(ref);
     unlink(path);
@@ -1632,6 +2101,8 @@ int main(int argc, char **argv) {
 
     uint64_t tp_off_bytes = 0, tp_split_bytes = 0, tp_n3_off_bytes = 0, tp_n3_split_bytes = 0;
     int ok = check_single_resident_and_batch(model_path, &toks, ref, vocab, 2) &&
+             check_batch_fast16(model_path, &toks, ref, vocab) &&
+             check_batch_b8_opt_and_rollback(model_path, &toks, ref, vocab) &&
              check_ssd_streaming_and_retry(model_path, &toks, ref, vocab) &&
              check_coprefill(model_path, &toks, ref, vocab) &&
              check_pipeline(model_path, &toks, ref, vocab, 2) &&
@@ -1644,6 +2115,20 @@ int main(int argc, char **argv) {
              tp_n3_split_bytes < tp_n3_off_bytes &&
              check_tp(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 1, NULL) &&
              check_tp(model_path, &toks, ref, vocab, 3, "4,2,2", 1, 1, 1, NULL) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 4, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 8, 0) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 10, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 1, 10, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 10, 0) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 0, 0, 0, 0, 4, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 0, 0, 1, 10, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 1, 0, 4, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 3, "4,2,2", 1, 1, 0, 1, 4, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 3, "4,2,2", 1, 1, 0, 1, 10, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 0, 16, 0) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 1, 0, 16, 0) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 1, 16, 1) &&
+             check_tp_batch(model_path, &toks, ref, vocab, 3, "4,2,2", 1, 1, 1, 0, 16, 0) &&
              check_tp_ex(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 20u, 0, 0, 18, NULL) &&
              check_tp_ex(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 20u, 0, 1, 18, NULL) &&
              check_tp_ex(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 20u, 1, 0, 18, NULL) &&
@@ -1660,7 +2145,8 @@ int main(int argc, char **argv) {
              check_tp_ex(model_path, &toks, ref, vocab, 3, "4,2,2", 1, 1, 0, 20u, 1, 1, 18, NULL) &&
              check_tp_ex(model_path, &toks, ref, vocab, 3, "4,2,2", 0, 0, 0, 20u, 1, 1, 18, NULL) &&
              check_dspark_all(model_path, &toks, vocab) &&
-             check_mxfp4_all(&toks, vocab);
+             check_mxfp4_all(&toks, vocab) &&
+             check_q8_dense_all(&toks, vocab);
     if (ok) {
         setenv("DS4_ERGO_MOE_GROUPED_NAX", "0", 1);
         ok = check_tp_ex(model_path, &toks, ref, vocab, 2, "5,3", 1, 1, 0, 20u, 1, 1, 18, NULL) &&

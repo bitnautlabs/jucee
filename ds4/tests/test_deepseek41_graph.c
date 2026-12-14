@@ -12,12 +12,14 @@
 
 static int check_batch_admission(void) {
     int rc = 1;
+    enum { SOLO_MAX = DS41_SESSION_MAX_ROWS, TP_MAX = DS4_TP_BATCH_MAX_ROWS,
+           CAP = (SOLO_MAX > TP_MAX ? SOLO_MAX : TP_MAX) + 1 };
     ds4_engine engine = {.backend = DS4_BACKEND_METAL};
-    ds4_session *sessions = calloc(8, sizeof(*sessions));
-    ds4_decode_item items[8] = {0};
+    ds4_session *sessions = calloc(CAP, sizeof(*sessions));
+    ds4_decode_item items[CAP] = {0};
     REQUIRE(sessions);
     REQUIRE(setenv("DS4_METAL_V41_SESSION_BATCH", "1", 1) == 0);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < CAP; i++) {
         sessions[i].engine = &engine;
         sessions[i].ds41_graph_ready = sessions[i].checkpoint_valid = true;
         sessions[i].ds41_graph.valid = true;
@@ -27,7 +29,7 @@ static int check_batch_admission(void) {
     }
     REQUIRE(!ds41_sessions_batch_supported(NULL, 2, &engine));
     REQUIRE(!ds41_sessions_batch_supported(items, 1, &engine));
-    REQUIRE(!ds41_sessions_batch_supported(items, 9, &engine));
+    REQUIRE(!ds41_sessions_batch_supported(items, SOLO_MAX + 1, &engine));
     REQUIRE(!ds41_sessions_batch_supported(items, 2, &engine));
     sessions[1].ds41_graph.prefill_cap = 2;
     REQUIRE(ds41_sessions_batch_supported(items, 2, &engine));
@@ -41,6 +43,11 @@ static int check_batch_admission(void) {
     REQUIRE(!ds41_sessions_batch_supported(items, 8, &engine));
     sessions[7].ds41_graph.prefill_cap = 8;
     REQUIRE(ds41_sessions_batch_supported(items, 8, &engine));
+    REQUIRE(!ds41_sessions_batch_supported(items, SOLO_MAX, &engine));
+    sessions[SOLO_MAX - 1].ds41_graph.prefill_cap = SOLO_MAX;
+    REQUIRE(ds41_sessions_batch_supported(items, SOLO_MAX, &engine));
+    sessions[SOLO_MAX].ds41_graph.prefill_cap = SOLO_MAX + 1;
+    REQUIRE(!ds41_sessions_batch_supported(items, SOLO_MAX + 1, &engine));
     sessions[1].ds41_graph.tp_world = 2;
     REQUIRE(!ds41_sessions_batch_supported(items, 2, &engine));
     sessions[0].ds41_graph.tp_world = 2;
@@ -81,9 +88,86 @@ static int check_batch_admission(void) {
     REQUIRE(ds41_sessions_batch_supported(items, 8, &engine));
     REQUIRE(unsetenv("DS4_METAL_V41_SESSION_BATCH") == 0);
     items[1].session = &sessions[1];
-    for (int i = 0; i < 3; i++) sessions[i].ds41_graph.tp_world = 2;
+    unsetenv("DS4_V41_TP_SESSION_ROWS");
+    for (int i = 0; i < CAP; i++) {
+        sessions[i].ds41_graph.tp_world = 2;
+        sessions[i].ds41_graph.tp_rank = 0;
+        sessions[i].ds41_graph.tp_head0 = 0;
+        sessions[i].ds41_graph.tp_heads = 32;
+        sessions[i].ds41_graph.tp_head_unread = false;
+        sessions[i].ds41_graph.tp_logits_half = NULL;
+    }
+    sessions[TP_MAX - 1].ds41_graph.prefill_cap = TP_MAX;
+    sessions[TP_MAX].ds41_graph.prefill_cap = TP_MAX + 1;
+    REQUIRE(ds41_sessions_batch_supported(items, 2, &engine));
+    REQUIRE(ds41_sessions_batch_supported(items, 3, &engine));
+    REQUIRE(ds41_sessions_batch_supported(items, TP_MAX, &engine));
+    REQUIRE(!ds41_sessions_batch_supported(items, TP_MAX + 1, &engine));
+    REQUIRE(setenv("DS4_METAL_V41_SESSION_BATCH", "0", 1) == 0);
+    REQUIRE(!ds41_sessions_batch_supported(items, 2, &engine));
     REQUIRE(!ds41_sessions_batch_supported(items, 3, &engine));
+    REQUIRE(!ds41_sessions_batch_supported(items, TP_MAX, &engine));
     for (int i = 0; i < 3; i++) sessions[i].ds41_graph.tp_world = 1;
+    REQUIRE(ds41_sessions_batch_supported(items, 3, &engine));
+    for (int i = 0; i < 3; i++) sessions[i].ds41_graph.tp_world = 2;
+    REQUIRE(unsetenv("DS4_METAL_V41_SESSION_BATCH") == 0);
+    REQUIRE(setenv("DS4_METAL_V41_SESSION_TURNS", "1", 1) == 0);
+    REQUIRE(!ds41_sessions_batch_supported(items, 3, &engine));
+    REQUIRE(unsetenv("DS4_METAL_V41_SESSION_TURNS") == 0);
+    engine.support_kind = DS4_SUPPORT_DFLASH;
+    REQUIRE(ds41_sessions_batch_supported(items, 2, &engine));
+    REQUIRE(ds41_sessions_batch_supported(items, TP_MAX, &engine));
+    REQUIRE(!ds41_sessions_batch_supported(items, TP_MAX + 1, &engine));
+    REQUIRE(setenv("DS4_V41_TP_SESSION_ROWS", "0", 1) == 0);
+    REQUIRE(!ds41_sessions_batch_supported(items, 2, &engine));
+    REQUIRE(unsetenv("DS4_V41_TP_SESSION_ROWS") == 0);
+    REQUIRE(setenv("DS4_METAL_DISABLE_V41_SESSION_ROWS", "1", 1) == 0);
+    REQUIRE(!ds41_sessions_batch_supported(items, 2, &engine));
+    REQUIRE(unsetenv("DS4_METAL_DISABLE_V41_SESSION_ROWS") == 0);
+    items[1].session = &sessions[0];
+    REQUIRE(!ds41_sessions_batch_supported(items, 2, &engine));
+    items[1].session = &sessions[1];
+    engine.support_kind = DS4_SUPPORT_NONE;
+
+    ds41_gpu_graph *tp_graphs[4] = {
+        &sessions[0].ds41_graph, &sessions[1].ds41_graph, &sessions[2].ds41_graph, &sessions[3].ds41_graph
+    };
+    ds41_gpu_graph *same_tp[4] = {
+        &sessions[0].ds41_graph, &sessions[0].ds41_graph, &sessions[0].ds41_graph, &sessions[0].ds41_graph
+    };
+    REQUIRE(ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    REQUIRE(ds41_step_batch_uses_session_rows(tp_graphs, 4, 1u, false));
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 2u, false));
+    REQUIRE(ds41_step_batch_uses_session_rows(same_tp, 4, 4u, true));
+    REQUIRE(setenv("DS4_V41_TP_SESSION_ROWS", "0", 1) == 0);
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 1u, false));
+    REQUIRE(ds41_step_batch_uses_session_rows(same_tp, 4, 4u, true));
+    REQUIRE(unsetenv("DS4_V41_TP_SESSION_ROWS") == 0);
+    REQUIRE(setenv("DS4_METAL_DISABLE_V41_SESSION_ROWS", "1", 1) == 0);
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    REQUIRE(!ds41_step_batch_uses_session_rows(same_tp, 4, 4u, true));
+    REQUIRE(unsetenv("DS4_METAL_DISABLE_V41_SESSION_ROWS") == 0);
+    sessions[2].ds41_graph.tp_heads = 16;
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    sessions[2].ds41_graph.tp_heads = 32;
+    sessions[2].ds41_graph.tp_head_unread = true;
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    for (int i = 0; i < 4; i++) sessions[i].ds41_graph.tp_head_unread = true;
+    REQUIRE(ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    {
+        const ds4_batch_paths worker_paths = {.decode_logits = DS4_BATCH_LOGITS_MISSING};
+        REQUIRE(ds41_family_batch_read_logits(items, 2, &engine, NULL, &worker_paths));
+    }
+    for (int i = 0; i < 4; i++) sessions[i].ds41_graph.tp_head_unread = false;
+    sessions[1].ds41_graph.tp_logits_half = (ds4_gpu_tensor *)(uintptr_t)1;
+    REQUIRE(!ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    sessions[1].ds41_graph.tp_logits_half = NULL;
+    for (int i = 0; i < CAP; i++) sessions[i].ds41_graph.tp_world = 1;
+    REQUIRE(setenv("DS4_V41_TP_SESSION_ROWS", "0", 1) == 0);
+    REQUIRE(ds41_step_batch_uses_session_rows(tp_graphs, 4, 0u, false));
+    REQUIRE(unsetenv("DS4_V41_TP_SESSION_ROWS") == 0);
+
     REQUIRE(setenv("DS4_METAL_V41_SESSION_BATCH", "1", 1) == 0);
     ds41_gpu_graph *graphs[] = {&sessions[0].ds41_graph, &sessions[1].ds41_graph};
     graphs[0]->prefill_cap = graphs[1]->prefill_cap = 8192;
@@ -97,6 +181,7 @@ static int check_batch_admission(void) {
     puts("V4.1 native batch admission and bounded-workspace fallback: PASS");
     rc = 0;
 done:
+    unsetenv("DS4_V41_TP_SESSION_ROWS");
     unsetenv("DS4_METAL_DISABLE_V41_SESSION_BATCH");
     unsetenv("DS4_METAL_V41_SESSION_BATCH");
     unsetenv("DS4_METAL_V41_SESSION_TURNS");
@@ -806,7 +891,7 @@ static bool grouped_row_create(ds4_decode_item *item, ds4_engine *engine, int ct
 }
 
 static int check_grouped_session_rows(const char *path) {
-    enum { max_rows = 16, max_ctx = 128 };
+    enum { max_rows = 2 * DS4_TP_BATCH_MAX_ROWS, single_rows = DS41_SESSION_MAX_ROWS, max_ctx = 128 };
     ds4_engine *engine = NULL;
     ds4_session *single = NULL;
     ds4_decode_item items[max_rows] = {0};
@@ -827,10 +912,14 @@ static int check_grouped_session_rows(const char *path) {
     first_group_logits = malloc(logit_bytes);
     REQUIRE(solo && first_group_logits);
     REQUIRE(unsetenv("DS4_METAL_DISABLE_V41_BATCH_HEAD") == 0);
-    const struct { int count, ctx; } shapes[] = {{9, 8}, {max_rows, 8}, {max_rows, max_ctx}};
+    const struct { int count, ctx; } shapes[] = {
+        {DS4_TP_BATCH_MAX_ROWS + 1, DS4_TP_BATCH_MAX_ROWS},
+        {max_rows, DS4_TP_BATCH_MAX_ROWS},
+        {single_rows, max_ctx},
+    };
     for (size_t w = 0; w < sizeof(shapes) / sizeof(shapes[0]); w++) {
         const int count = shapes[w].count, ctx = shapes[w].ctx;
-        const bool single_pass = ctx >= count;
+        const bool single_pass = count <= single_rows && ctx >= count;
         REQUIRE(ds4_session_create(&single, engine, ctx) == 0);
         for (int i = 0; i < count; i++) {
             for (int j = 0; j < 3; j++) prefix_ids[i][j] = 100 + 3 * i + j;
@@ -881,8 +970,8 @@ static int check_grouped_session_rows(const char *path) {
                 REQUIRE(grouped_row_create(&items[i], engine, ctx, &start[i], err, sizeof(err)));
             REQUIRE(setenv("DS4_METAL_SESSION_BATCH_GROUPS", "1", 1) == 0);
         } else {
-            REQUIRE(ds4_gpu_tensor_bytes(engine->ds41_shared_workspace->batch.mid) >=
-                    (size_t)split * logit_bytes);
+            REQUIRE(ds41_batch_logits_storage(engine->ds41_shared_workspace,
+                                              (size_t)split * logit_bytes) != NULL);
         }
 
         ds41_gpu_graph *last = &items[count - 1].session->ds41_graph;
@@ -925,31 +1014,31 @@ static int check_grouped_session_rows(const char *path) {
                     solo + (size_t)i * DS4_N_VOCAB, s->logits, DS4_N_VOCAB));
             }
         }
-        if (count == max_rows) {
+        if (count == max_rows || single_pass) {
             memcpy(first_group_logits, items[0].session->logits, logit_bytes);
             float *tail_logits = solo;
             for (int ordered = 0; ordered < 2; ordered++) {
-                for (int i = 0; i < max_rows; i++) {
+                for (int i = 0; i < count; i++) {
                     ds4_session *s = items[i].session;
                     REQUIRE(ds4_session_load_snapshot(s, &start[i], err, sizeof(err)) == 0);
-                    if (i >= max_rows / 2)
+                    if (i >= split)
                         memcpy(tail_logits + (size_t)i * DS4_N_VOCAB, s->logits, logit_bytes);
                 }
-                ds4_engram_table *table = &items[max_rows - 1].session->ds41_graph.table[0];
+                ds4_engram_table *table = &items[count - 1].session->ds41_graph.table[0];
                 const int fd = table->fd;
                 REQUIRE(fd >= 0 && !table->remote);
                 const uint64_t before = ds4_test_ds41_batch_count();
                 err[0] = '\0';
                 table->fd = -1;
-                const int failed = ordered ? ds4_sessions_eval_batch(items, max_rows, err, sizeof(err)) :
-                                             ds4_sessions_eval_batch_rows(items, max_rows, err, sizeof(err));
+                const int failed = ordered ? ds4_sessions_eval_batch(items, count, err, sizeof(err)) :
+                                             ds4_sessions_eval_batch_rows(items, count, err, sizeof(err));
                 table->fd = fd;
                 REQUIRE(failed != 0 && failed != DS4_BATCH_ROWS_REFUSED && err[0]);
                 REQUIRE(ds4_test_ds41_batch_count() == before + (single_pass ? 0u : 1u));
-                for (int i = 0; i < max_rows; i++) {
+                for (int i = 0; i < count; i++) {
                     ds4_session *s = items[i].session;
                     REQUIRE(!ds4_session_checkpoint_valid(s) && ds4_session_pos(s) == 0 && s->ds41_graph.pos == 0);
-                    if (!single_pass && i >= max_rows / 2)
+                    if (!single_pass && i >= split)
                         REQUIRE(!memcmp(s->logits, tail_logits + (size_t)i * DS4_N_VOCAB, logit_bytes));
                 }
                 if (!single_pass) REQUIRE(!memcmp(items[0].session->logits, first_group_logits, logit_bytes));
@@ -960,7 +1049,8 @@ static int check_grouped_session_rows(const char *path) {
             items[i].session = NULL;
         }
     }
-    puts("V4.1 plain decode: grouped 9/16-row and single-pass 16-row parity, nonmutating refusal and late failure PASS");
+    printf("V4.1 plain decode: grouped %d/%d-row and single-pass %d-row parity, nonmutating refusal and late failure PASS\n",
+           DS4_TP_BATCH_MAX_ROWS + 1, max_rows, single_rows);
     rc = 0;
 done:
     if (rc && err[0]) fprintf(stderr, "V4.1 plain batch error: %s\n", err);
@@ -1327,8 +1417,12 @@ static int check_packed_dspark_width(ds4_engine *engine, const ds4_tokens *promp
         REQUIRE(grouped_dspark_state(s, &expected[stage][row], false, &scratch, features, err, sizeof(err)));
     }
     const uint64_t native_before = g_ds41_wide_native_groups;
+    REQUIRE(ds4_sessions_try_batch_verify(items, NULL, 1, accepted, n_accepted, err, sizeof(err)) ==
+            DS4_BATCH_ROWS_REFUSED);
+    REQUIRE(setenv("DS4_V41_SPEC_WIDE_SMALL", "0", 1) == 0);
     REQUIRE(ds4_sessions_try_batch_verify(items, NULL, 8, accepted, n_accepted, err, sizeof(err)) ==
             DS4_BATCH_ROWS_REFUSED);
+    REQUIRE(unsetenv("DS4_V41_SPEC_WIDE_SMALL") == 0);
     masks[count - 1].exclude_stop = true;
     masks[count - 1].eos_token = items[count - 1].token;
     REQUIRE(ds4_sessions_try_batch_verify(items, masks, count, accepted, n_accepted, err, sizeof(err)) ==
@@ -1350,10 +1444,11 @@ static int check_packed_dspark_width(ds4_engine *engine, const ds4_tokens *promp
         const bool cold = stage == dspark_join_target, wrap = stage == dspark_join_resume;
         const uint64_t groups = g_ds41_wide_native_groups, proposals = g_ds41_wide_native_proposals;
         const uint64_t native_kept = g_ds41_wide_native_kept;
-        const uint64_t split_forwards = items[3].session->spec_window.forwards;
+        uint64_t forwards_before[dspark_join_max_rows];
         for (row = 0; row < count; row++) {
             ds4_session *s = items[row].session;
             ds41_dspark_state *ds = s->ds41_graph.dspark;
+            forwards_before[row] = s->spec_window.forwards;
             positions[row] = s->ds41_graph.pos;
             drafted[row] = ds->drafted;
             kept[row] = ds->kept;
@@ -1390,10 +1485,17 @@ static int check_packed_dspark_width(ds4_engine *engine, const ds4_tokens *promp
         const int result = ds4_sessions_try_batch_verify(items, masks, count, accepted, n_accepted, err, sizeof(err));
         for (row = 0; row < count; row++)
             if (limits[row].keep) ds4_session_set_block_limit(items[row].session, NULL, NULL);
-        REQUIRE(result == 0 && g_ds41_wide_native_groups >= groups + 2u);
-        if (cold) REQUIRE(g_ds41_wide_native_proposals == proposals && g_ds41_wide_native_groups == groups + 2u);
+        const uint64_t min_groups = cold && count <= DS4_TP_BATCH_MAX_ROWS ? 1u : 2u;
+        REQUIRE(result == 0 && g_ds41_wide_native_groups >= groups + min_groups);
+        if (cold) REQUIRE(g_ds41_wide_native_proposals == proposals && g_ds41_wide_native_groups == groups + min_groups);
         else REQUIRE(g_ds41_wide_native_proposals > proposals);
-        if (wrap) REQUIRE(items[3].session->spec_window.forwards == split_forwards + 2u);
+        if (wrap) {
+            bool saw_split = false;
+            for (row = 0; row < count; row++) {
+                if (items[row].session->spec_window.forwards == forwards_before[row] + 2u) saw_split = true;
+            }
+            REQUIRE(saw_split);
+        }
         for (row = 0; row < count; row++) {
             ds4_session *s = items[row].session;
             const ds41_gpu_graph *g = &s->ds41_graph;
@@ -1469,6 +1571,7 @@ static int check_packed_dspark_width(ds4_engine *engine, const ds4_tokens *promp
            "stop/budget and scalar full-logit replay PASS\n", count);
     rc = 0;
 done:
+    unsetenv("DS4_V41_SPEC_WIDE_SMALL");
     if (rc) fprintf(stderr, "V4.1 DSpark packed verify: %d members, row %d, stage %d: %s\n", count, row, stage, err);
     for (int i = 0; i < count; i++) {
         ds4_session_free(items[i].session);
@@ -3544,11 +3647,691 @@ done:
 #endif
 }
 
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static void engram_u32(FILE *f, uint32_t v) { assert(fwrite(&v, 4, 1, f) == 1); }
+static void engram_u64(FILE *f, uint64_t v) { assert(fwrite(&v, 8, 1, f) == 1); }
+static void engram_str(FILE *f, const char *s) {
+    engram_u64(f, strlen(s));
+    assert(fwrite(s, strlen(s), 1, f) == 1);
+}
+
+static int check_engram_batch_overlap_tables(void) {
+    char p1[256] = {0}, p2[256] = {0};
+    int fd1 = -1, fd2 = -1, rc = 1;
+    enum { T0_ROWS = 16, T1_ROWS = 24, COLS = DS4_ENGRAM_COLS, DIM = DS4_ENGRAM_DIM, ROW_B = DS4_ENGRAM_ROW_BYTES };
+    const uint64_t t0_off = 4096u, t1_off = t0_off + (uint64_t)T0_ROWS * ROW_B;
+    const uint64_t fbytes = t1_off + (uint64_t)T1_ROWS * ROW_B;
+    uint8_t *buf = calloc(1, (size_t)fbytes);
+    ds41_gpu_graph g0 = {0}, g1 = {0};
+    g0.table[0].fd = g0.table[1].fd = g1.table[0].fd = g1.table[1].fd = -1;
+    ds4_engram_reader *reader = NULL;
+    float *got0 = NULL, *got1 = NULL, *want0 = NULL, *want1 = NULL;
+    REQUIRE(buf);
+    for (uint32_t r = 0; r < T0_ROWS + T1_ROWS; r++) {
+        uint8_t *dst = buf + t0_off + (uint64_t)r * ROW_B;
+        for (uint32_t j = 0; j < DIM; j++) dst[j] = (uint8_t)((r * 13u + j * 5u) & 0x7eu);
+        for (uint32_t b = 0; b < DIM / 32u; b++) dst[DIM + b] = (uint8_t)(124u + ((r + b) & 3u));
+    }
+    const char *tmp = getenv("TMPDIR");
+    const char *dir = tmp && tmp[0] ? tmp : "/tmp";
+    snprintf(p1, sizeof(p1), "%s/ds4-v41-engram-ov1-XXXXXX", dir);
+    snprintf(p2, sizeof(p2), "%s/ds4-v41-engram-ov2-XXXXXX", dir);
+    fd1 = mkstemp(p1);
+    fd2 = mkstemp(p2);
+    REQUIRE(fd1 >= 0 && fd2 >= 0);
+    REQUIRE(pwrite(fd1, buf, (size_t)fbytes, 0) == (ssize_t)fbytes);
+    REQUIRE(pwrite(fd2, buf, (size_t)fbytes, 0) == (ssize_t)fbytes);
+    close(fd1); fd1 = -1;
+    close(fd2); fd2 = -1;
+
+    REQUIRE(ds4_engram_table_open(&g0.table[0], p1, t0_off, T0_ROWS));
+    REQUIRE(ds4_engram_table_open(&g0.table[1], p1, t1_off, T1_ROWS));
+    REQUIRE(ds4_engram_table_open(&g1.table[0], p1, t0_off, T0_ROWS));
+    REQUIRE(ds4_engram_table_open(&g1.table[1], p1, t1_off, T1_ROWS));
+    REQUIRE(g0.table[0].fd != g1.table[0].fd && g0.table[1].fd != g1.table[1].fd);
+
+    ds41_gpu_graph *pair[2] = {&g0, &g1};
+    bool same_gpu[2] = {false, false}, same_cpu[2] = {false, false};
+    unsetenv("DS4_V41_ENGRAM_BATCH_OVERLAP");
+    ds41_engram_batch_tables_match(pair, 2, same_gpu, same_cpu);
+    REQUIRE(same_gpu[0] && same_gpu[1] && same_cpu[0] && same_cpu[1]);
+
+    setenv("DS4_V41_ENGRAM_BATCH_OVERLAP", "0", 1);
+    ds41_engram_batch_tables_match(pair, 2, same_gpu, same_cpu);
+    REQUIRE(same_gpu[0] && same_gpu[1] && !same_cpu[0] && !same_cpu[1]);
+    ds41_gpu_graph *self_pair[2] = {&g0, &g0};
+    ds41_engram_batch_tables_match(self_pair, 2, same_gpu, same_cpu);
+    REQUIRE(same_gpu[0] && same_gpu[1] && same_cpu[0] && same_cpu[1]);
+    unsetenv("DS4_V41_ENGRAM_BATCH_OVERLAP");
+
+    ds4_engram_table_close(&g1.table[1]);
+    REQUIRE(ds4_engram_table_open(&g1.table[1], p2, t1_off, T1_ROWS));
+    ds41_engram_batch_tables_match(pair, 2, same_gpu, same_cpu);
+    REQUIRE(same_gpu[0] && !same_gpu[1] && same_cpu[0] && !same_cpu[1]);
+
+    ds4_engram_table_close(&g1.table[1]);
+    REQUIRE(ds4_engram_table_open(&g1.table[1], p1, t1_off, T1_ROWS));
+    reader = ds4_engram_reader_create();
+    const size_t row_floats = (size_t)COLS * DIM;
+    got0 = calloc(2u * row_floats, sizeof(float));
+    got1 = calloc(2u * row_floats, sizeof(float));
+    want0 = calloc(2u * row_floats, sizeof(float));
+    want1 = calloc(2u * row_floats, sizeof(float));
+    REQUIRE(reader && got0 && got1 && want0 && want1);
+    uint32_t ids0[2 * COLS], ids1[2 * COLS];
+    for (uint32_t i = 0; i < 2u * COLS; i++) {
+        ids0[i] = (i * 5u + 1u) % T0_ROWS;
+        ids1[i] = (i * 7u + 3u) % T1_ROWS;
+    }
+    const bool owned[2] = {true, true};
+    const uint32_t *const idp[2] = {ids0, ids1};
+    float *const outp[2] = {got0, got1};
+    REQUIRE(ds4_engram_reader_start(reader, g0.table, owned, idp, 2u, outp));
+    REQUIRE(ds4_engram_reader_wait(reader, 0u));
+    REQUIRE(ds4_engram_reader_wait(reader, 1u));
+    REQUIRE(ds4_engram_reader_join(reader));
+    REQUIRE(ds4_engram_read_batch(&g0.table[0], ids0, 1u, COLS, want0));
+    REQUIRE(ds4_engram_read_batch(&g1.table[0], ids0 + COLS, 1u, COLS, want0 + row_floats));
+    REQUIRE(ds4_engram_read_batch(&g0.table[1], ids1, 1u, COLS, want1));
+    REQUIRE(ds4_engram_read_batch(&g1.table[1], ids1 + COLS, 1u, COLS, want1 + row_floats));
+    REQUIRE(!memcmp(got0, want0, 2u * row_floats * sizeof(float)));
+    REQUIRE(!memcmp(got1, want1, 2u * row_floats * sizeof(float)));
+
+    ds4_engram_table_close(&g0.table[0]);
+    ds4_engram_table_close(&g1.table[0]);
+    ds4_disk_rows_client *fake_remote = (ds4_disk_rows_client *)(uintptr_t)0x1234u;
+    REQUIRE(ds4_engram_table_open_remote(&g0.table[0], fake_remote, 0u, T0_ROWS));
+    REQUIRE(ds4_engram_table_open_remote(&g1.table[0], fake_remote, 0u, T0_ROWS));
+    ds41_engram_batch_tables_match(pair, 2, same_gpu, same_cpu);
+    REQUIRE(!same_gpu[0] && same_gpu[1] && same_cpu[0] && same_cpu[1]);
+
+    puts("V4.1 multi-session CPU Engram batch overlap table identity and async parity: PASS");
+    rc = 0;
+done:
+    unsetenv("DS4_V41_ENGRAM_BATCH_OVERLAP");
+    ds4_engram_reader_free(reader);
+    ds4_engram_table_close(&g0.table[0]);
+    ds4_engram_table_close(&g0.table[1]);
+    ds4_engram_table_close(&g1.table[0]);
+    ds4_engram_table_close(&g1.table[1]);
+    if (fd1 >= 0) close(fd1);
+    if (fd2 >= 0) close(fd2);
+    if (p1[0]) unlink(p1);
+    if (p2[0]) unlink(p2);
+    free(buf); free(got0); free(got1); free(want0); free(want1);
+    return rc;
+}
+
+static int check_engram_gpu_residency(void) {
+    enum { T0_ROWS = 64, T1_ROWS = 48, ROW_B = DS4_ENGRAM_ROW_BYTES, COLS = DS4_ENGRAM_COLS, DIM = DS4_ENGRAM_DIM };
+    int rc = 1;
+    const uint64_t page = (uint64_t)getpagesize();
+    char path[256] = {0};
+    ds4_model model = {.fd = -1};
+    ds41_gpu_graph g = {.table = {{.fd = -1}, {.fd = -1}}};
+    ds4_gpu_tensor *out0 = NULL, *out1 = NULL;
+    float *host_want = NULL, *gpu_got = NULL;
+    uint8_t *t0_raw = NULL, *t1_raw = NULL;
+    uint64_t t0_abs = 0, t1_abs = 0;
+
+    {
+        const uint64_t gib = UINT64_C(1073741824);
+        const uint64_t t94 = (uint64_t)(94.4 * (double)gib);
+        const uint64_t both[2] = {t94, t94};
+        uint64_t budget = 0;
+        REQUIRE(ds41_engram_gpu_admit_tables(both, 167u * gib, 400u * gib, &budget) == 3u);
+        REQUIRE(budget == 2u * t94);
+        REQUIRE(ds41_engram_gpu_admit_tables(both, 265u * gib, 400u * gib, &budget) == 1u);
+        REQUIRE(budget == t94);
+        REQUIRE(ds41_engram_gpu_admit_tables(both, 167u * gib, 220u * gib, &budget) == 0u);
+        REQUIRE(budget == 0u);
+        REQUIRE(ds41_engram_gpu_admit_tables(both, 91u * gib, 220u * gib, &budget) == 1u);
+        REQUIRE(budget == t94);
+        const uint64_t t1_only[2] = {0u, t94};
+        REQUIRE(ds41_engram_gpu_admit_tables(t1_only, 105u * gib, 220u * gib, &budget) == 2u);
+        REQUIRE(budget == t94);
+        const uint64_t exact[2] = {100u, 200u};
+        REQUIRE(ds41_engram_gpu_admit_tables(exact, 50u, 150u, &budget) == 1u && budget == 100u);
+        REQUIRE(ds41_engram_gpu_admit_tables(exact, 50u, 149u, &budget) == 0u && budget == 0u);
+        REQUIRE(ds41_engram_gpu_admit_tables(exact, 50u, 350u, &budget) == 3u && budget == 300u);
+        REQUIRE(ds41_engram_gpu_admit_tables(exact, 50u, 349u, &budget) == 1u && budget == 100u);
+        REQUIRE(ds41_engram_gpu_admit_tables(exact, 50u, 0u, &budget) == 0u && budget == 0u);
+        REQUIRE(ds41_engram_gpu_admit_tables(exact, UINT64_MAX - 10u, UINT64_MAX, &budget) == 0u && budget == 0u);
+    }
+
+    const char *tmp = getenv("TMPDIR");
+    snprintf(path, sizeof(path), "%s/ds4-v41-engram-res-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+    int fd = mkstemp(path);
+    REQUIRE(fd >= 0);
+    close(fd);
+
+    t0_raw = malloc((size_t)T0_ROWS * ROW_B);
+    t1_raw = malloc((size_t)T1_ROWS * ROW_B);
+    REQUIRE(t0_raw && t1_raw);
+    uint64_t rng = UINT64_C(0xbb67ae8584caa73b);
+    for (uint32_t r = 0; r < T0_ROWS; r++) {
+        uint8_t *row = t0_raw + (size_t)r * ROW_B;
+        for (uint32_t b = 0; b < 8u; b++) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; row[DIM + b] = (uint8_t)(80u + rng % 90u); }
+        for (uint32_t j = 0; j < DIM; j++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            uint8_t c = (uint8_t)(rng & 0xffu);
+            if ((c & 0x7fu) == 0x7fu) c ^= 1u;
+            row[j] = c;
+        }
+    }
+    for (uint32_t r = 0; r < T1_ROWS; r++) {
+        uint8_t *row = t1_raw + (size_t)r * ROW_B;
+        for (uint32_t b = 0; b < 8u; b++) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; row[DIM + b] = (uint8_t)(40u + rng % 150u); }
+        for (uint32_t j = 0; j < DIM; j++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            uint8_t c = (uint8_t)(rng & 0xffu);
+            if ((c & 0x7fu) == 0x7fu) c ^= 1u;
+            row[j] = c;
+        }
+    }
+
+    {
+        FILE *f = fopen(path, "wb");
+        REQUIRE(f);
+        REQUIRE(fwrite("GGUF", 4, 1, f) == 1);
+        engram_u32(f, 3);
+        engram_u64(f, 3);
+        engram_u64(f, 2);
+        engram_str(f, "general.architecture"); engram_u32(f, 8); engram_str(f, "deepseek41");
+        engram_str(f, "deepseek41.engram.encoding"); engram_u32(f, 8); engram_str(f, "e4m3_e8m0_32_row264");
+        engram_str(f, "token_embd.weight"); engram_u32(f, 2); engram_u64(f, 16); engram_u64(f, 1); engram_u32(f, 0); engram_u64(f, 0);
+        engram_str(f, "blk.1.engram_embd.weight"); engram_u32(f, 2); engram_u64(f, ROW_B); engram_u64(f, T0_ROWS); engram_u32(f, 24);
+        const long t0_off_pos = ftell(f);
+        engram_u64(f, 0);
+        engram_str(f, "blk.14.engram_embd.weight"); engram_u32(f, 2); engram_u64(f, ROW_B); engram_u64(f, T1_ROWS); engram_u32(f, 24);
+        const long t1_off_pos = ftell(f);
+        engram_u64(f, 0);
+        const uint64_t data_pos = ((uint64_t)ftell(f) + 31u) & ~UINT64_C(31);
+        t0_abs = page + 96u;
+        t1_abs = ((t0_abs + (uint64_t)T0_ROWS * ROW_B + page - 1u) & ~(page - 1u)) + 160u;
+        REQUIRE(t0_abs >= data_pos + 64u);
+        REQUIRE(fseek(f, t0_off_pos, SEEK_SET) == 0);
+        engram_u64(f, t0_abs - data_pos);
+        REQUIRE(fseek(f, t1_off_pos, SEEK_SET) == 0);
+        engram_u64(f, t1_abs - data_pos);
+        REQUIRE(fseek(f, (long)data_pos, SEEK_SET) == 0);
+        const float one = 1.0f;
+        for (int i = 0; i < 16; i++) REQUIRE(fwrite(&one, 4, 1, f) == 1);
+        REQUIRE(fseek(f, (long)t0_abs, SEEK_SET) == 0);
+        REQUIRE(fwrite(t0_raw, 1, (size_t)T0_ROWS * ROW_B, f) == (size_t)T0_ROWS * ROW_B);
+        REQUIRE(fseek(f, (long)t1_abs, SEEK_SET) == 0);
+        REQUIRE(fwrite(t1_raw, 1, (size_t)T1_ROWS * ROW_B, f) == (size_t)T1_ROWS * ROW_B);
+        REQUIRE(fclose(f) == 0);
+    }
+
+    ds41_engram_gpu_reset();
+    unsetenv("DS4_V41_ENGRAM_GPU");
+    g_ds41_engram_gpu_switch = -1;
+    model_open(&model, path, false, false);
+    REQUIRE(model.size == t0_abs);
+    REQUIRE(ds4_engram_table_open(&g.table[0], path, t0_abs, T0_ROWS));
+    REQUIRE(ds4_engram_table_open(&g.table[1], path, t1_abs, T1_ROWS));
+    g.layer_start = 0u;
+    g.layer_end = 39u;
+
+    ds4_gpu_model_residency_skip(0);
+    ds4_gpu_set_memory_ceiling(0);
+    REQUIRE(ds4_gpu_init());
+    REQUIRE(ds4_gpu_set_model_map_range(model.map, model.size, model.tensor_data_pos,
+                                        model.size - model.tensor_data_pos, model.max_tensor_bytes));
+
+    const uint64_t m0 = ds41_engram_map_bytes(t0_abs, T0_ROWS);
+    const uint64_t m1 = ds41_engram_map_bytes(t1_abs, T1_ROWS);
+    REQUIRE(m0 > 0u && m1 > 0u && (m0 % page) == 0u && (m1 % page) == 0u);
+
+    ds4_engine eng;
+    memset(&eng, 0, sizeof(eng));
+    eng.backend = DS4_BACKEND_METAL;
+    eng.model = model;
+    eng.startup_model_span_bytes = model.size - model.tensor_data_pos;
+    eng.launch_session_bytes = page * 16u;
+    eng.weights.bound_layer_start = 0u;
+    eng.weights.bound_layer_end = 39u;
+
+    if (ds4_gpu_model_residency_planned()) {
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == m0 + m1);
+        eng.weights.bound_layer_end = 13u;
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == m0);
+        eng.weights.bound_layer_start = 14u;
+        eng.weights.bound_layer_end = 39u;
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == m1);
+        eng.weights.bound_layer_start = 0u;
+        eng.gpu_table_refused = true;
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == 0u);
+        eng.gpu_table_refused = false;
+        eng.ssd_streaming = true;
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == 0u);
+        eng.ssd_streaming = false;
+        eng.backend = DS4_BACKEND_CPU;
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == 0u);
+        eng.backend = DS4_BACKEND_METAL;
+        setenv("DS4_V41_ENGRAM_GPU", "0", 1);
+        g_ds41_engram_gpu_switch = -1;
+        REQUIRE(ds41_family_gpu_table_bytes(&eng) == 0u);
+        unsetenv("DS4_V41_ENGRAM_GPU");
+        g_ds41_engram_gpu_switch = -1;
+
+        REQUIRE(!ds41_engram_gpu_ready_for(&model, &g.table[0], 0u));
+        REQUIRE(!ds41_engram_gpu_ready_for(&model, &g.table[1], 1u));
+        REQUIRE(ds41_engram_gpu_for(&model, &g.table[0], 0u, 0u, false) == NULL);
+        REQUIRE(ds41_engram_gpu_for(&model, &g.table[1], 1u, 0u, false) == NULL);
+
+        ds41_engram_gpu_prepare_model(&eng);
+        REQUIRE(ds41_engram_gpu_ready_for(&model, &g.table[0], 0u));
+        REQUIRE(ds41_engram_gpu_ready_for(&model, &g.table[1], 1u));
+        ds41_engram_gpu_reset();
+
+        ds41_engram_gpu_prepare_engine(&eng, &g);
+        REQUIRE(ds41_engram_gpu_ready_for(&model, &g.table[0], 0u));
+        REQUIRE(ds41_engram_gpu_ready_for(&model, &g.table[1], 1u));
+        const ds41_engram_gpu_table *slot0 = ds41_engram_gpu_for(&model, &g.table[0], 0u, 0u, false);
+        const ds41_engram_gpu_table *slot1 = ds41_engram_gpu_for(&model, &g.table[1], 1u, 0u, false);
+        REQUIRE(slot0 && slot1 && slot0->delta == (t0_abs % page) && slot1->delta == (t1_abs % page));
+        REQUIRE(slot0->delta != 0u && slot1->delta != 0u);
+
+        g.engram_kv = ds4_gpu_tensor_alloc(2u * (uint64_t)DS41_ENGRAM_IDS_SLOT_BYTES);
+        g.engram_inv = ds4_gpu_tensor_alloc_managed(sizeof(uint32_t));
+        const uint64_t max_bytes = (uint64_t)DS41_SESSION_MAX_ROWS * COLS * DIM * sizeof(float);
+        out0 = ds4_gpu_tensor_alloc(max_bytes);
+        out1 = ds4_gpu_tensor_alloc(max_bytes);
+        host_want = malloc((size_t)max_bytes);
+        gpu_got = malloc((size_t)max_bytes);
+        REQUIRE(g.engram_kv && g.engram_inv && out0 && out1 && host_want && gpu_got);
+        REQUIRE(ds41_engram_gpu_scratch_ok(&g));
+
+        const uint64_t calls0_before = g_ds41_engram_gpu_calls[0];
+        const uint64_t calls1_before = g_ds41_engram_gpu_calls[1];
+        const uint32_t widths[2] = {1u, DS41_SESSION_MAX_ROWS};
+        for (size_t wi = 0; wi < 2u; wi++) {
+            const uint32_t R = widths[wi];
+            uint32_t ids0[DS41_SESSION_MAX_ROWS * COLS], ids1[DS41_SESSION_MAX_ROWS * COLS];
+            for (uint32_t i = 0; i < R * COLS; i++) {
+                ids0[i] = (i * 7u + wi * 3u) % T0_ROWS;
+                ids1[i] = (i * 11u + wi * 5u) % T1_ROWS;
+            }
+            ids0[R * COLS - 1u] = T0_ROWS - 1u;
+            ids1[R * COLS - 1u] = T1_ROWS - 1u;
+            const uint32_t zero = 0u;
+            REQUIRE(ds4_gpu_tensor_write(g.engram_inv, 0, &zero, sizeof(zero)));
+            REQUIRE(ds4_gpu_tensor_write(g.engram_kv, 0, ids0, (uint64_t)R * COLS * sizeof(uint32_t)));
+            REQUIRE(ds4_gpu_tensor_write(g.engram_kv, DS41_ENGRAM_IDS_SLOT_BYTES,
+                                         ids1, (uint64_t)R * COLS * sizeof(uint32_t)));
+            REQUIRE(ds4_gpu_begin_commands());
+            REQUIRE(ds41_engram_gpu_dispatch(out0, g.engram_inv, g.engram_kv, 0u, slot0, R));
+            REQUIRE(ds41_engram_gpu_dispatch(out1, g.engram_inv, g.engram_kv, 1u, slot1, R));
+            REQUIRE(ds4_gpu_end_commands());
+            REQUIRE(ds41_engram_gpu_bad_ok(&g));
+
+            const uint64_t row_bytes = (uint64_t)R * COLS * DIM * sizeof(float);
+            REQUIRE(ds4_engram_read_batch(&g.table[0], ids0, R, COLS, host_want));
+            REQUIRE(ds4_gpu_tensor_read(out0, 0, gpu_got, row_bytes));
+            REQUIRE(!memcmp(host_want, gpu_got, (size_t)row_bytes));
+
+            REQUIRE(ds4_engram_read_batch(&g.table[1], ids1, R, COLS, host_want));
+            REQUIRE(ds4_gpu_tensor_read(out1, 0, gpu_got, row_bytes));
+            REQUIRE(!memcmp(host_want, gpu_got, (size_t)row_bytes));
+        }
+        REQUIRE(g_ds41_engram_gpu_calls[0] == calls0_before + 2u);
+        REQUIRE(g_ds41_engram_gpu_calls[1] == calls1_before + 2u);
+
+        {
+            const uint32_t victim = 5u;
+            const off_t scale_off = (off_t)(t1_abs + (uint64_t)victim * ROW_B + DIM);
+            const uint8_t orig_scale = t1_raw[(size_t)victim * ROW_B + DIM];
+            const uint8_t bad_scale = 255u;
+            int wfd = open(path, O_WRONLY);
+            REQUIRE(wfd >= 0);
+            REQUIRE(pwrite(wfd, &bad_scale, 1, scale_off) == 1);
+            uint32_t ids1[COLS];
+            for (uint32_t i = 0; i < COLS; i++) ids1[i] = victim;
+            const uint32_t zero = 0u;
+            REQUIRE(ds4_gpu_tensor_write(g.engram_inv, 0, &zero, sizeof(zero)));
+            REQUIRE(ds4_gpu_tensor_write(g.engram_kv, DS41_ENGRAM_IDS_SLOT_BYTES, ids1, sizeof(ids1)));
+            REQUIRE(ds4_gpu_begin_commands());
+            REQUIRE(ds41_engram_gpu_dispatch(out1, g.engram_inv, g.engram_kv, 1u, slot1, 1u));
+            REQUIRE(ds4_gpu_end_commands());
+            REQUIRE(!ds41_engram_gpu_bad_ok(&g));
+            REQUIRE(pwrite(wfd, &orig_scale, 1, scale_off) == 1);
+            close(wfd);
+            REQUIRE(ds4_gpu_tensor_write(g.engram_inv, 0, &zero, sizeof(zero)));
+            REQUIRE(ds4_gpu_begin_commands());
+            REQUIRE(ds41_engram_gpu_dispatch(out1, g.engram_inv, g.engram_kv, 1u, slot1, 1u));
+            REQUIRE(ds4_gpu_end_commands());
+            REQUIRE(ds41_engram_gpu_bad_ok(&g));
+        }
+
+        setenv("DS4_V41_ENGRAM_GPU", "0", 1);
+        g_ds41_engram_gpu_switch = -1;
+        REQUIRE(ds41_engram_gpu_for(&model, &g.table[0], 0u, 0u, true) == NULL);
+        unsetenv("DS4_V41_ENGRAM_GPU");
+        g_ds41_engram_gpu_switch = -1;
+        ds4_engram_table remote_tbl = {.fd = -1, .rows = T0_ROWS, .remote = (ds4_disk_rows_client *)(uintptr_t)1};
+        REQUIRE(ds41_engram_gpu_for(&model, &remote_tbl, 0u, 0u, true) == NULL);
+
+        ds4_gpu_tensor_free(out0); out0 = NULL;
+        ds4_gpu_tensor_free(out1); out1 = NULL;
+        ds4_gpu_tensor_free(g.engram_kv); g.engram_kv = NULL;
+        ds4_gpu_tensor_free(g.engram_inv); g.engram_inv = NULL;
+        ds4_gpu_cleanup();
+        ds41_engram_gpu_reset();
+        ds4_gpu_set_memory_ceiling(page);
+        REQUIRE(ds4_gpu_init());
+        REQUIRE(ds4_gpu_set_model_map_range(model.map, model.size, model.tensor_data_pos,
+                                            model.size - model.tensor_data_pos, model.max_tensor_bytes));
+        REQUIRE(ds41_engram_gpu_for(&model, &g.table[0], 0u, 0u, true) == NULL);
+        REQUIRE(!ds41_engram_gpu_ready_for(&model, &g.table[0], 0u));
+        REQUIRE(g_ds41_engram_gpu[0].tried && !g_ds41_engram_gpu[0].resident && g_ds41_engram_gpu[0].map == NULL);
+        ds4_gpu_set_memory_ceiling(0);
+    }
+
+    puts("V4.1 Engram GPU residency admission, pin/gather parity, bad-flag, and refusal fallback: PASS");
+    rc = 0;
+done:
+    ds4_gpu_set_memory_ceiling(0);
+    ds4_gpu_tensor_free(out0);
+    ds4_gpu_tensor_free(out1);
+    ds4_gpu_tensor_free(g.engram_kv);
+    ds4_gpu_tensor_free(g.engram_inv);
+    ds4_engram_table_close(&g.table[0]);
+    ds4_engram_table_close(&g.table[1]);
+    ds4_gpu_cleanup();
+    ds41_engram_gpu_reset();
+    model_close(&model);
+    if (path[0]) unlink(path);
+    free(host_want);
+    free(gpu_got);
+    free(t0_raw);
+    free(t1_raw);
+    unsetenv("DS4_V41_ENGRAM_GPU");
+    g_ds41_engram_gpu_switch = -1;
+    return rc;
+}
+#else
+static int check_engram_batch_overlap_tables(void) { return 0; }
+static int check_engram_gpu_residency(void) { return 0; }
+#endif
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static int check_spec_wide_admission(void) {
+    int rc = 1;
+    enum { N = DS41_WIDE_MEMBERS, R = DS4_TP_BATCH_MAX_ROWS };
+    ds4_session *sessions = NULL;
+    ds41_dspark_state *dspark = NULL;
+    ds41_dfly_state *dfly = NULL;
+    ds4_gpu_tensor *mid = NULL;
+    ds4_decode_item items[N + 1] = {0};
+
+    g_ds4_shape = DS4_SHAPE_FLASH41;
+    g_ds4_family = ds4_family_for_shape(&g_ds4_shape);
+    ds4_gpu_model_residency_skip(1);
+    REQUIRE(ds4_gpu_init());
+    const uint64_t logits_bytes = (uint64_t)R * (uint64_t)DS4_N_VOCAB * sizeof(float);
+    mid = ds4_gpu_tensor_alloc(logits_bytes);
+    sessions = calloc(N, sizeof(*sessions));
+    dspark = calloc(N, sizeof(*dspark));
+    dfly = calloc(N, sizeof(*dfly));
+    REQUIRE(mid && sessions && dspark && dfly);
+
+    ds4_engine engine = {0};
+    engine.backend = DS4_BACKEND_METAL;
+    engine.support_kind = DS4_SUPPORT_DFLASH;
+    engine.dflash = true;
+    engine.ds41_dfly.ready = true;
+    engine.ds41_dfly.block_size = 6u;
+    for (int i = 0; i < N; i++) {
+        ds4_session *s = &sessions[i];
+        ds41_gpu_graph *g = &s->ds41_graph;
+        s->engine = &engine;
+        s->ds41_graph_ready = s->checkpoint_valid = true;
+        s->checkpoint.len = 4;
+        g->valid = true;
+        g->pos = 4;
+        g->ctx = 64;
+        g->prefill_cap = R;
+        g->layer_start = 0u;
+        g->layer_end = DS4_N_LAYER - 1u;
+        g->tp_world = 1u;
+        g->tp_heads = DS4_N_HEAD;
+        g->dspark = &dspark[i];
+        g->dfly = &dfly[i];
+        dfly[i].block = 6u;
+        g->batch.mid = mid;
+        items[i].session = s;
+        items[i].token = 10 + i;
+    }
+    items[N] = items[0];
+
+    unsetenv("DS4_V41_SPEC_WIDE");
+    unsetenv("DS4_V41_SPEC_WIDE_SMALL");
+    unsetenv("DS4_V41_DFLY_HELD");
+    unsetenv("DS4_METAL_DISABLE_V41_SESSION_BATCH");
+    unsetenv("DS4_METAL_DISABLE_V41_SESSION_ROWS");
+    unsetenv("DS4_METAL_DISABLE_V41_BATCH_HEAD");
+    unsetenv("DS4_METAL_V41_SESSION_TURNS");
+    unsetenv("DS4_METAL_V41_SESSION_BATCH");
+
+    ds4_gpu_tensor *got_base = NULL;
+    REQUIRE(!ds41_spec_wide_admit(items, 1, &engine, &got_base));
+    const int ok_counts[] = {2, 3, 4, 5, 7, 8, 9, 12, 15, R, R + 1, N};
+    for (size_t k = 0; k < sizeof(ok_counts) / sizeof(ok_counts[0]); k++) {
+        got_base = NULL;
+        REQUIRE(ds41_spec_wide_admit(items, ok_counts[k], &engine, &got_base) && got_base == mid);
+    }
+    REQUIRE(!ds41_spec_wide_admit(items, N + 1, &engine, &got_base));
+
+    REQUIRE(setenv("DS4_V41_SPEC_WIDE_SMALL", "0", 1) == 0);
+    for (int c = 2; c <= R; c++) REQUIRE(!ds41_spec_wide_admit(items, c, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, R + 1, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, N, &engine, &got_base));
+    REQUIRE(unsetenv("DS4_V41_SPEC_WIDE_SMALL") == 0);
+
+    REQUIRE(setenv("DS4_V41_SPEC_WIDE", "0", 1) == 0);
+    REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+    REQUIRE(!ds41_spec_wide_admit(items, R + 1, &engine, &got_base));
+    REQUIRE(unsetenv("DS4_V41_SPEC_WIDE") == 0);
+
+    items[R].session = items[0].session;
+    REQUIRE(!ds41_spec_wide_admit(items, R + 1, &engine, &got_base));
+    items[R].session = &sessions[R];
+
+    uint32_t got_limit = 0u;
+    sessions[0].ds41_graph.prefill_cap = 5u;
+    REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+    sessions[0].ds41_graph.prefill_cap = 16u;
+    REQUIRE(ds41_spec_wide_admit_ex(items, 2, &engine, &got_base, &got_limit) &&
+            got_base == mid && got_limit == 16u);
+    sessions[0].ds41_graph.prefill_cap = R - 1u;
+    REQUIRE(ds41_spec_wide_admit_ex(items, 2, &engine, &got_base, &got_limit) &&
+            got_base == mid && got_limit == R - 1u);
+    sessions[0].ds41_graph.prefill_cap = R;
+
+    ds4_spec_sampling sp = {.temperature = 0.7f};
+    sessions[1].spec_sampling = &sp;
+    REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+    sessions[1].spec_sampling = NULL;
+
+    REQUIRE(setenv("DS4_V41_DFLY_HELD", "1", 1) == 0);
+    REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+    REQUIRE(unsetenv("DS4_V41_DFLY_HELD") == 0);
+
+    engine.tp.bound = true;
+    engine.tp.active = true;
+    engine.tp.planned_world = 2;
+    engine.tp.rank = 0;
+    for (int i = 0; i < N; i++) {
+        sessions[i].ds41_graph.tp_world = 2u;
+        sessions[i].ds41_graph.tp_rank = 0u;
+        sessions[i].ds41_graph.tp_head0 = 0u;
+        sessions[i].ds41_graph.tp_heads = DS4_N_HEAD / 2u;
+    }
+    REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+    REQUIRE(!ds41_spec_wide_admit(items, R + 1, &engine, &got_base));
+    {
+        ds4_tp *const saved_block_ctx = g_tp_block_ctx;
+        uint64_t dummy_tp_mem[64] = {0};
+        ds4_tp *dummy_tp = (ds4_tp *)(void *)dummy_tp_mem;
+        ds4_gpu_tensor *dummy_views[1] = { mid };
+        engine.tp.ctx = dummy_tp;
+        g_tp_block_ctx = dummy_tp;
+        for (int i = 0; i < N; i++) {
+            sessions[i].tp_session_id = (uint64_t)(i + 1);
+            sessions[i].ds41_graph.tp_batch_out = dummy_views;
+            sessions[i].ds41_graph.tp_batch_in = dummy_views;
+        }
+        REQUIRE(ds41_spec_wide_admit_ex(items, 2, &engine, &got_base, &got_limit) &&
+                got_base == mid && got_limit == R);
+        REQUIRE(ds41_spec_wide_admit(items, 8, &engine, &got_base));
+        REQUIRE(ds41_spec_wide_admit(items, 16, &engine, &got_base));
+        REQUIRE(ds41_spec_wide_admit(items, R, &engine, &got_base));
+        sessions[0].tp_workers_behind = true;
+        REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+        sessions[0].tp_workers_behind = false;
+        engine.tp.vocab_split = true;
+        REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+        engine.tp.vocab_split = false;
+
+        engine.tp.rank = 1;
+        for (int i = 0; i < 4; i++) sessions[i].ds41_graph.tp_rank = 1u;
+        ds4_decode_item worker_spans[5] = {
+            { &sessions[0], 11 }, { &sessions[0], 12 }, { &sessions[0], 13 },
+            { &sessions[1], 21 }, { &sessions[1], 22 },
+        };
+        ds4_decode_item non_contig[3] = {
+            { &sessions[0], 11 }, { &sessions[1], 21 }, { &sessions[0], 12 },
+        };
+        REQUIRE(ds41_sessions_batch_supported(worker_spans, 5, &engine));
+        REQUIRE(!ds41_sessions_batch_supported(non_contig, 3, &engine));
+        engine.tp.rank = 0;
+        for (int i = 0; i < 4; i++) sessions[i].ds41_graph.tp_rank = 0u;
+        REQUIRE(!ds41_sessions_batch_supported(worker_spans, 5, &engine));
+
+        for (int i = 0; i < N; i++) {
+            sessions[i].tp_session_id = 0;
+            sessions[i].ds41_graph.tp_batch_out = NULL;
+            sessions[i].ds41_graph.tp_batch_in = NULL;
+        }
+        engine.tp.ctx = NULL;
+        g_tp_block_ctx = saved_block_ctx;
+    }
+    for (int i = 0; i < N; i++) REQUIRE(ds41_family_tp_leader_alone(&sessions[i], true));
+    engine.tp.active = false;
+    REQUIRE(ds41_spec_wide_admit(items, 2, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, 4, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, 8, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, R, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, R + 1, &engine, &got_base));
+    REQUIRE(ds41_spec_wide_admit(items, N, &engine, &got_base));
+    engine.tp.active = true;
+    for (int i = 0; i < N; i++) {
+        REQUIRE(ds41_family_tp_leader_alone(&sessions[i], false));
+        REQUIRE(sessions[i].ds41_graph.tp_world == 2u && sessions[i].ds41_graph.tp_heads == DS4_N_HEAD / 2u &&
+                sessions[i].ds41_graph.tp_bound_world == 0u);
+    }
+    REQUIRE(!ds41_spec_wide_admit(items, 2, &engine, &got_base));
+
+    const uint32_t patterns[][16] = {
+        {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+        {8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8},
+        {8, 1, 1, 8, 1, 8, 1, 1, 8, 1, 8, 1, 1, 8, 1, 8},
+        {1, 8, 8, 1, 7, 2, 6, 3, 5, 4, 8, 1, 1, 7, 2, 8},
+        {7, 2, 8, 1, 6, 3, 5, 4, 2, 7, 1, 8, 4, 5, 3, 6},
+    };
+    for (size_t p = 0; p < sizeof(patterns) / sizeof(patterns[0]); p++) {
+        for (int c = 2; c <= N; c++) {
+            ds41_wide_member members[N] = {0};
+            uint32_t remaining = 0, total = 0;
+            for (int i = 0; i < c; i++) {
+                const uint32_t w = patterns[p][i % 16];
+                members[i].round.rows = w;
+                remaining += w;
+            }
+            uint32_t groups = 0;
+            for (int first = 0; first < c;) {
+                ds41_wide_span spans[R];
+                uint32_t n = 0;
+                const uint32_t rows = ds41_wide_pack_group(members, first, c, remaining, spans, &n, NULL);
+                REQUIRE(n >= 1u && n <= R && rows >= 2u && rows <= R && rows <= remaining);
+                for (uint32_t j = 0; j < n; j++) {
+                    REQUIRE(spans[j].rows >= 1u && spans[j].member->done + spans[j].rows <= spans[j].member->round.rows);
+                    spans[j].member->done += spans[j].rows;
+                }
+                remaining -= rows;
+                total += rows;
+                groups++;
+                while (first < c && members[first].done == members[first].round.rows) first++;
+            }
+            REQUIRE(remaining == 0u && groups >= 1u);
+            uint32_t expect = 0;
+            for (int i = 0; i < c; i++) {
+                REQUIRE(members[i].done == members[i].round.rows);
+                expect += members[i].round.rows;
+            }
+            REQUIRE(total == expect);
+        }
+    }
+    for (size_t p = 0; p < sizeof(patterns) / sizeof(patterns[0]); p++) {
+        for (int c = 2; c <= N; c++) {
+            ds41_wide_member members[N] = {0};
+            uint32_t remaining = 0, total = 0;
+            for (int i = 0; i < c; i++) {
+                const uint32_t w = patterns[p][i % 16];
+                members[i].round.rows = w;
+                remaining += w;
+            }
+            uint32_t groups = 0;
+            for (int first = 0; first < c;) {
+                ds41_wide_span spans[R];
+                uint32_t n = 0;
+                const uint32_t rows = ds41_wide_pack_group_ex(members, first, c, remaining, R, true, spans, &n, NULL);
+                REQUIRE(n >= 1u && n <= R && rows >= 2u && rows <= R && rows <= remaining);
+                for (uint32_t j = 0; j < n; j++) {
+                    REQUIRE(spans[j].rows == spans[j].member->round.rows && spans[j].member->done == 0u);
+                    spans[j].member->done += spans[j].rows;
+                }
+                remaining -= rows;
+                total += rows;
+                groups++;
+                while (first < c && members[first].done == members[first].round.rows) first++;
+            }
+            REQUIRE(remaining == 0u && groups >= 1u);
+            uint32_t expect = 0;
+            for (int i = 0; i < c; i++) expect += members[i].round.rows;
+            REQUIRE(total == expect);
+        }
+    }
+
+    printf("V4.1 spec_wide C=2..%d admission, decodeLeader tp_alone, rollback, and group packing: PASS\n", N);
+    rc = 0;
+done:
+    unsetenv("DS4_V41_SPEC_WIDE");
+    unsetenv("DS4_V41_SPEC_WIDE_SMALL");
+    unsetenv("DS4_V41_DFLY_HELD");
+    ds4_gpu_tensor_free(mid);
+    ds4_gpu_cleanup();
+    free(sessions);
+    free(dspark);
+    free(dfly);
+    return rc;
+}
+#else
+static int check_spec_wide_admission(void) { return 0; }
+#endif
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--engram-gpu"))
+        return check_engram_gpu_residency();
+    if (argc == 2 && !strcmp(argv[1], "--spec-wide-admission"))
+        return check_spec_wide_admission();
     if (argc == 2 && !strcmp(argv[1], "--dfly2-draft"))
         return check_dfly2_draft();
     if (argc == 2 && !strcmp(argv[1], "--batch-admission"))
-        return check_batch_admission() || check_dfly2_draft();
+        return check_batch_admission() || check_spec_wide_admission() ||
+            check_dfly2_draft() || check_engram_batch_overlap_tables() || check_engram_gpu_residency();
     if (argc == 3 && !strcmp(argv[2], "--batch-admission"))
         return check_grouped_session_rows(argv[1]);
     if (argc == 4 && !strcmp(argv[2], "--batch-admission"))

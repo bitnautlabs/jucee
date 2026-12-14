@@ -1660,7 +1660,7 @@ static __attribute__((noinline)) void glm_attention_indexed_decode_split_group8_
 
     const bool valid_head = assume_valid_heads || head < args.n_head;
     const uint safe_head = valid_head ? head : 0u;
-    const uint kv_vecs = args.kv_lora_dim >> 2;
+    constexpr uint kv_vecs = 128u;
     const uint rope_vecs = args.qk_rope >> 2;
     const uint qk_dim = args.qk_nope + args.qk_rope;
     const uint block_start = block * args.block_rows;
@@ -1712,69 +1712,78 @@ static __attribute__((noinline)) void glm_attention_indexed_decode_split_group8_
     for (uint base = block_start; base < block_end; base += stage_rows) {
         const uint rows = min(stage_rows, block_end - base);
         for (uint off = tid; off < rows * kv_vecs; off += 256u) {
-            const uint rr = off / kv_vecs;
-            const uint vv = off - rr * kv_vecs;
+            const uint rr = off >> 7u;
+            const uint vv = off & 127u;
             const uint row = selected[base + rr];
             const bool valid_row = assume_valid_rows || row < args.cache_cap;
             if (valid_row) {
                 device const half4 *src =
                     (device const half4 *)((device const half *)kv_lora_cache +
-                        (uint64_t)row * args.kv_lora_dim);
+                        ((uint64_t)row << 9u));
                 kv_shared[off] = src[vv];
             } else {
                 kv_shared[off] = half4(half(0.0f));
             }
         }
-        for (uint off = tid; off < rows * rope_vecs; off += 256u) {
-            const uint rr = off / rope_vecs;
-            const uint vv = off - rr * rope_vecs;
-            const uint r = vv * 4u;
-            const uint row = selected[base + rr];
-            const bool valid_row = assume_valid_rows || row < args.cache_cap;
-            if (valid_row) {
-                const uint64_t rope_base = (uint64_t)row * args.qk_rope;
-                const float2 y0 =
-                    glm_cache_load_rotated_rope_pair_f16_only(k_rope_cache,
-                                                              rope_base,
-                                                              r,
-                                                              row,
-                                                              args.qk_rope,
-                                                              args.freq_base,
-                                                              args.freq_scale,
-                                                              args.ext_factor,
-                                                              args.attn_factor,
-                                                              corr_dims[0],
-                                                              corr_dims[1]);
-                const float2 y1 =
-                    glm_cache_load_rotated_rope_pair_f16_only(k_rope_cache,
-                                                              rope_base,
-                                                              r + 2u,
-                                                              row,
-                                                              args.qk_rope,
-                                                              args.freq_base,
-                                                              args.freq_scale,
-                                                              args.ext_factor,
-                                                              args.attn_factor,
-                                                              corr_dims[0],
-                                                              corr_dims[1]);
-                rope_shared[off] = float4(y0.x, y0.y, y1.x, y1.y);
-            } else {
-                rope_shared[off] = float4(0.0f);
+        if (rope_vecs != 0u) {
+            for (uint off = tid; off < rows * rope_vecs; off += 256u) {
+                const uint rr = off / rope_vecs;
+                const uint vv = off - rr * rope_vecs;
+                const uint r = vv * 4u;
+                const uint row = selected[base + rr];
+                const bool valid_row = assume_valid_rows || row < args.cache_cap;
+                if (valid_row) {
+                    const uint64_t rope_base = (uint64_t)row * args.qk_rope;
+                    const float2 y0 =
+                        glm_cache_load_rotated_rope_pair_f16_only(k_rope_cache,
+                                                                  rope_base,
+                                                                  r,
+                                                                  row,
+                                                                  args.qk_rope,
+                                                                  args.freq_base,
+                                                                  args.freq_scale,
+                                                                  args.ext_factor,
+                                                                  args.attn_factor,
+                                                                  corr_dims[0],
+                                                                  corr_dims[1]);
+                    const float2 y1 =
+                        glm_cache_load_rotated_rope_pair_f16_only(k_rope_cache,
+                                                                  rope_base,
+                                                                  r + 2u,
+                                                                  row,
+                                                                  args.qk_rope,
+                                                                  args.freq_base,
+                                                                  args.freq_scale,
+                                                                  args.ext_factor,
+                                                                  args.attn_factor,
+                                                                  corr_dims[0],
+                                                                  corr_dims[1]);
+                    rope_shared[off] = float4(y0.x, y0.y, y1.x, y1.y);
+                } else {
+                    rope_shared[off] = float4(0.0f);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint rr = 0u; rr < rows; rr++) {
-            const uint row = selected[base + rr];
-            const bool valid_row = assume_valid_rows || row < args.cache_cap;
+            const bool valid_row = assume_valid_rows ? true : (selected[base + rr] < args.cache_cap);
             threadgroup const half4 *kv_row = kv_shared + rr * kv_vecs;
             threadgroup const float4 *rope_row = rope_shared + rr * rope_vecs;
+            float4 k0 = 0.0f;
+            float4 k1 = 0.0f;
+            float4 k2 = 0.0f;
+            float4 k3 = 0.0f;
             float partial = 0.0f;
             if (valid_head && valid_row) {
-                partial += dot(low0, (float4)kv_row[lane + 0u]);
-                partial += dot(low1, (float4)kv_row[lane + 32u]);
-                partial += dot(low2, (float4)kv_row[lane + 64u]);
-                partial += dot(low3, (float4)kv_row[lane + 96u]);
+                k0 = (float4)kv_row[lane + 0u];
+                k1 = (float4)kv_row[lane + 32u];
+                k2 = (float4)kv_row[lane + 64u];
+                k3 = (float4)kv_row[lane + 96u];
+                partial += dot(low0, k0);
+                partial += dot(low1, k1);
+                partial += dot(low2, k2);
+                partial += dot(low3, k3);
                 if (lane < rope_vecs) {
                     partial += dot(qrope, rope_row[lane]);
                 }
@@ -1783,15 +1792,22 @@ static __attribute__((noinline)) void glm_attention_indexed_decode_split_group8_
             const float score =
                 (valid_head && valid_row) ? sum * args.scale : -FLT_MAX / 2.0f;
             if (valid_head && valid_row) {
-                const float new_m = max(M, score);
-                const float old_scale = exp(M - new_m);
-                const float row_scale = exp(score - new_m);
-                o0 = o0 * old_scale + (float4)kv_row[lane + 0u] * row_scale;
-                o1 = o1 * old_scale + (float4)kv_row[lane + 32u] * row_scale;
-                o2 = o2 * old_scale + (float4)kv_row[lane + 64u] * row_scale;
-                o3 = o3 * old_scale + (float4)kv_row[lane + 96u] * row_scale;
-                S = S * old_scale + row_scale;
-                M = new_m;
+                if (score > M) {
+                    const float old_scale = exp(M - score);
+                    o0 = o0 * old_scale + k0;
+                    o1 = o1 * old_scale + k1;
+                    o2 = o2 * old_scale + k2;
+                    o3 = o3 * old_scale + k3;
+                    S = S * old_scale + 1.0f;
+                    M = score;
+                } else {
+                    const float row_scale = exp(score - M);
+                    o0 += k0 * row_scale;
+                    o1 += k1 * row_scale;
+                    o2 += k2 * row_scale;
+                    o3 += k3 * row_scale;
+                    S += row_scale;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2722,6 +2738,138 @@ kernel void kernel_glm_attention_value_rows(
         }
     }
 }
+
+struct ds4_metal_args_glm_attention_value_tile {
+    uint32_t n_head;
+    uint32_t kv_lora_dim;
+    uint32_t value_dim;
+    uint32_t value_row_bytes;
+    uint32_t value_type;
+    uint32_t mode;
+    uint32_t d_per_tg;
+    uint32_t pad0;
+    uint32_t row_map[8];
+};
+
+/* layer: own: low-rank attention over GLM's compact latent cache */
+template <uint TILE>
+kernel void kernel_glm_attention_value_rows_tile_impl(
+        constant ds4_metal_args_glm_attention_value_tile & args,
+        device const char *lora,
+        device const char *value_weight,
+        device char *heads,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg_u [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    const uint head = tgpig.y;
+    const uint d0 = tgpig.x * args.d_per_tg;
+    if (head >= args.n_head || d0 >= args.value_dim) return;
+    const uint d1 = min(d0 + args.d_per_tg, args.value_dim);
+    const uint nth = ntg_u.x;
+    const uint kv_dim = args.kv_lora_dim;
+    FOR_UNROLL (uint t = 0; t < TILE; t++) {
+        device const float *src = (device const float *)(lora +
+            ((uint64_t)args.row_map[t] * args.n_head + head) * kv_dim * sizeof(float));
+        threadgroup float *dst = scratch + t * kv_dim;
+        for (uint j = tid; j < kv_dim; j += nth) dst[j] = src[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (args.mode == 1u) {
+        const uint vp_sg = tid >> 5u;
+        const uint vp_lane = tid & 31u;
+        const uint vp_nsg = nth >> 5u;
+        const uint ix = vp_lane >> 2u;
+        const uint il = vp_lane & 3u;
+        const uint nb = kv_dim >> 5u;
+        for (uint d = d0 + vp_sg; d < d1; d += vp_nsg) {
+            device const block_q8_0 *xb = (device const block_q8_0 *)(
+                value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes);
+            float acc[TILE];
+            FOR_UNROLL (uint t = 0; t < TILE; t++) acc[t] = 0.0f;
+            for (uint b = ix; b < nb; b += 8u) {
+                float4 q0, q1;
+                float sc;
+                glm_q8_0_lane_load_halfblock(xb + b, il, q0, q1, sc);
+                const uint col = (b << 5u) + (il << 3u);
+                FOR_UNROLL (uint t = 0; t < TILE; t++) {
+                    threadgroup const float4 *x4 = (threadgroup const float4 *)(scratch + t * kv_dim + col);
+                    acc[t] += glm_q8_0_lane_halfblock_dot_f32(q0, q1, sc, x4[0], x4[1]);
+                }
+            }
+            FOR_UNROLL (uint t = 0; t < TILE; t++) {
+                const float sum = simd_sum(acc[t]);
+                if (vp_lane == 0u) {
+                    device float *out = (device float *)(heads +
+                        ((uint64_t)args.row_map[t] * args.n_head + head) * args.value_dim * sizeof(float));
+                    out[d] = sum;
+                }
+            }
+        }
+    } else if (args.mode == 2u) {
+        const uint vp_sg = tid >> 5u;
+        const uint vp_lane = tid & 31u;
+        const uint vp_nsg = nth >> 5u;
+        const uint nblocks = kv_dim >> 8u;
+        for (uint d = d0 + vp_sg; d < d1; d += vp_nsg) {
+            device const char *vrow =
+                value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes;
+            float acc[TILE];
+            FOR_UNROLL (uint t = 0; t < TILE; t++) acc[t] = 0.0f;
+            for (uint b = 0; b < nblocks; b++) {
+                device const char *block_base = vrow + (uint64_t)b * 144u;
+                const float sc = (float)(*((device const half *)(block_base + 0u)));
+                const float dmin = (float)(*((device const half *)(block_base + 2u)));
+                device const uchar *scales = (device const uchar *)(block_base + 4u);
+                device const uchar *qs = (device const uchar *)(block_base + 16u);
+                FOR_UNROLL (uint g = 0; g < 8u; g++) {
+                    const uchar2 sm = ds4_dense_q4_K_scale_min((int)g, 0, scales);
+                    const uint byte_off = (g >> 1u) * 32u + vp_lane;
+                    const uint shift = (g & 1u) * 4u;
+                    const uint q = ((uint)qs[byte_off] >> shift) & 0x0fu;
+                    const float w = sc * (float)sm.x * (float)q - dmin * (float)sm.y;
+                    const uint col = (b << 8u) + (g << 5u) + vp_lane;
+                    FOR_UNROLL (uint t = 0; t < TILE; t++) {
+                        acc[t] += w * scratch[t * kv_dim + col];
+                    }
+                }
+            }
+            FOR_UNROLL (uint t = 0; t < TILE; t++) {
+                const float sum = simd_sum(acc[t]);
+                if (vp_lane == 0u) {
+                    device float *out = (device float *)(heads +
+                        ((uint64_t)args.row_map[t] * args.n_head + head) * args.value_dim * sizeof(float));
+                    out[d] = sum;
+                }
+            }
+        }
+    } else {
+        for (uint d = d0 + tid; d < d1; d += nth) {
+            device const char *vrow =
+                value_weight + ((uint64_t)head * args.value_dim + d) * args.value_row_bytes;
+            FOR_UNROLL (uint t = 0; t < TILE; t++) {
+                device float *out = (device float *)(heads +
+                    ((uint64_t)args.row_map[t] * args.n_head + head) * args.value_dim * sizeof(float));
+                out[d] = glm_quant_dot_row_tg_f32(args.value_type, vrow, scratch + t * kv_dim, kv_dim);
+            }
+        }
+    }
+}
+
+#define GLM_ATTN_VAL_TILE_INSTANCE(NAME, TILE) \
+template [[host_name(NAME)]] kernel void kernel_glm_attention_value_rows_tile_impl<TILE>( \
+        constant ds4_metal_args_glm_attention_value_tile &, device const char *, device const char *, device char *, \
+        threadgroup float *, uint, ushort3, uint3);
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t1", 1u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t2", 2u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t3", 3u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t4", 4u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t5", 5u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t6", 6u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t7", 7u)
+GLM_ATTN_VAL_TILE_INSTANCE("kernel_glm_attention_value_rows_t8", 8u)
+#undef GLM_ATTN_VAL_TILE_INSTANCE
 
 kernel void kernel_glm_attention_indexed_batch(
         constant ds4_metal_args_glm_attention_indexed_batch & args,

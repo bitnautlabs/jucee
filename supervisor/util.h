@@ -34,6 +34,7 @@ void state_file(const char *dir, const char *name, char *out, size_t cap);
 void state_dir_ensure(void);
 bool role_is_slice(const char *role);
 bool placement_can_slice(const placement *pl);
+bool placement_can_stream_slice(const placement *pl);
 double now_sec(void);
 int json_bool(const char *body, const char *key);
 const char *json_next_true(const char *from, const char *key);

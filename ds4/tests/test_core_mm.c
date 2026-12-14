@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #include "ds4.h"
 #include "ds4_gpu.h"
@@ -825,6 +826,365 @@ static void row_count_case(void) {
     free(c);
 }
 
+static double mm_now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int mm_cmp_dbl(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static uint16_t f32_to_bf16_u16(float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static float bf16_u16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+enum {
+    SN_Q8_0 = 8,
+    SN_Q2_K = 10,
+    SN_Q4_K = 12,
+    SN_Q6_K = 14,
+    SN_IQ2_XXS = 16,
+    SN_BF16 = 30,
+    SN_MXFP4 = 39,
+    SN_F16 = 1000,
+};
+
+typedef struct {
+    const char *name;
+    uint32_t type, block_values, block_bytes;
+} sn_fmt;
+
+static const sn_fmt g_sn_fmts[] = {
+    {"Q8_0",    SN_Q8_0,    32,  34},
+    {"Q4_K",    SN_Q4_K,    256, 144},
+    {"Q6_K",    SN_Q6_K,    256, 210},
+    {"Q2_K",    SN_Q2_K,    256, 84},
+    {"IQ2_XXS", SN_IQ2_XXS, 256, 66},
+    {"MXFP4",   SN_MXFP4,   32,  17},
+    {"BF16",    SN_BF16,    1,   2},
+    {"F16",     SN_F16,     1,   2},
+};
+
+static void sn_fill_weights(const sn_fmt *f, uint8_t *w, uint32_t in_dim, uint32_t out_dim) {
+    const uint64_t rb = (uint64_t)(in_dim / f->block_values) * f->block_bytes;
+    const uint64_t bytes = rb * out_dim;
+    for (uint64_t i = 0; i < bytes; i++) w[i] = (uint8_t)rnd32();
+    const float sc = 1.0f / sqrtf((float)in_dim);
+    for (uint64_t b = 0; b < bytes; b += f->block_bytes) {
+        uint8_t *blk = w + b;
+        const uint16_t d = f32_to_f16(sc * (0.02f + 0.01f * (float)(rnd32() % 8)));
+        const uint16_t dm = f32_to_f16(sc * 0.01f);
+        if (f->type == SN_Q8_0 || f->type == SN_IQ2_XXS) memcpy(blk, &d, 2);
+        else if (f->type == SN_Q4_K) { memcpy(blk, &d, 2); memcpy(blk + 2, &dm, 2); }
+        else if (f->type == SN_Q6_K) memcpy(blk + 208, &d, 2);
+        else if (f->type == SN_Q2_K) { memcpy(blk + 80, &d, 2); memcpy(blk + 82, &dm, 2); }
+        else if (f->type == SN_MXFP4) blk[0] = (uint8_t)(118u + (rnd32() % 5u));
+        else if (f->type == SN_BF16) { const uint16_t v = f32_to_bf16_u16(rndf() * sc * 1.7f); memcpy(blk, &v, 2); }
+        else if (f->type == SN_F16) { const uint16_t v = f32_to_f16(rndf() * sc * 1.7f); memcpy(blk, &v, 2); }
+    }
+}
+
+static int sn_dispatch(uint32_t type, ds4_gpu_tensor *to, const void *map, uint64_t mbytes, uint64_t off,
+                       uint32_t in_dim, uint32_t out_dim, const ds4_gpu_tensor *tx, uint32_t rows) {
+    if (type == SN_Q8_0) return ds4_gpu_matmul_q8_0_tensor(to, map, mbytes, off, in_dim, out_dim, tx, rows);
+    if (type == SN_F16) return ds4_gpu_matmul_f16_tensor(to, map, mbytes, off, in_dim, out_dim, tx, rows);
+    if (type == SN_BF16) return ds4_gpu_core_matmul_bf16(to, map, mbytes, off, in_dim, out_dim, tx, rows);
+    return ds4_gpu_matmul_quant_tensor(to, map, mbytes, off, type, in_dim, out_dim, tx, rows);
+}
+
+static void small_nax_suite(void) {
+    const uint32_t P_IN = 512u, P_OUT = 256u, B_IN = 4096u, B_OUT = 4096u, MAX_T = 64u;
+    const size_t NF = sizeof(g_sn_fmts) / sizeof(g_sn_fmts[0]);
+    uint64_t poff[8], boff[8], total = 0;
+    for (size_t fi = 0; fi < NF; fi++) {
+        const uint64_t prb = (uint64_t)(P_IN / g_sn_fmts[fi].block_values) * g_sn_fmts[fi].block_bytes;
+        poff[fi] = total;
+        total += (prb * P_OUT + 16383ull) & ~16383ull;
+        const uint64_t brb = (uint64_t)(B_IN / g_sn_fmts[fi].block_values) * g_sn_fmts[fi].block_bytes;
+        boff[fi] = total;
+        total += (brb * B_OUT + 16383ull) & ~16383ull;
+    }
+    uint8_t *smap = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (smap == MAP_FAILED) { perror("mmap"); g_failures++; return; }
+    for (size_t fi = 0; fi < NF; fi++) {
+        sn_fill_weights(&g_sn_fmts[fi], smap + poff[fi], P_IN, P_OUT);
+        sn_fill_weights(&g_sn_fmts[fi], smap + boff[fi], B_IN, B_OUT);
+    }
+    if (!ds4_gpu_add_weight_map(smap, total)) { printf("FAIL small_nax: add_weight_map\n"); g_failures++; munmap(smap, total); return; }
+
+    float *hx = malloc((uint64_t)MAX_T * B_IN * sizeof(float));
+    float *hpad = calloc((uint64_t)MAX_T * P_IN, sizeof(float));
+    float *got = malloc(((uint64_t)MAX_T * B_OUT + SENTINEL_FLOATS) * sizeof(float));
+    float *ref = malloc(((uint64_t)MAX_T * P_OUT + SENTINEL_FLOATS) * sizeof(float));
+    float *pad = malloc(((uint64_t)MAX_T * P_OUT + SENTINEL_FLOATS) * sizeof(float));
+    ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)MAX_T * B_IN * sizeof(float));
+    ds4_gpu_tensor *to = ds4_gpu_tensor_alloc(((uint64_t)MAX_T * B_OUT + SENTINEL_FLOATS) * sizeof(float));
+    if (!hx || !hpad || !got || !ref || !pad || !tx || !to) {
+        printf("FAIL small_nax: alloc\n"); g_failures++;
+        ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(to);
+        free(hx); free(hpad); free(got); free(ref); free(pad);
+        ds4_gpu_cleanup();
+        munmap(smap, total);
+        return;
+    }
+    for (uint64_t i = 0; i < (uint64_t)MAX_T * B_IN; i++) hx[i] = rndf() * 1.75f;
+
+    unsetenv("DS4_CORE_MM_STAGED_SMALL");
+    unsetenv("DS4_CORE_MM_SPLITK");
+    unsetenv("DS4_CORE_MM_KERNEL");
+    unsetenv("DS4_CORE_MM_TAIL");
+    unsetenv("DS4_CORE_NAX_MIN_ROWS");
+
+    const uint32_t ts[] = {7, 8, 9, 12, 13, 16, 17, 20, 24, 31, 32, 33, 47, 48};
+    const bool mpp = ds4_gpu_device_is_m5_apple_silicon() != 0;
+    uint32_t checked = 0;
+    for (size_t fi = 0; fi < NF; fi++) {
+        const sn_fmt *fm = &g_sn_fmts[fi];
+        for (size_t ti = 0; ti < sizeof(ts) / sizeof(ts[0]); ti++) {
+            const uint32_t T = ts[ti];
+            const uint64_t on = (uint64_t)T * P_OUT;
+            const uint32_t poison = 0x7fc0dead; float pf; memcpy(&pf, &poison, 4);
+
+            for (uint64_t i = 0; i < on; i++) ref[i] = pf;
+            for (uint32_t i = 0; i < SENTINEL_FLOATS; i++) ref[on + i] = SENTINEL;
+            ds4_gpu_set_quality(true);
+            setenv("DS4_CORE_NAX_MIN_ROWS", "64", 1);
+            int ok_ref = ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)T * P_IN * sizeof(float)) &&
+                         ds4_gpu_tensor_write(to, 0, ref, (on + SENTINEL_FLOATS) * sizeof(float)) &&
+                         sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, T) &&
+                         ds4_gpu_tensor_read(to, 0, ref, (on + SENTINEL_FLOATS) * sizeof(float));
+            ds4_gpu_set_quality(false);
+            unsetenv("DS4_CORE_NAX_MIN_ROWS");
+
+            for (uint64_t i = 0; i < on; i++) got[i] = pf;
+            for (uint32_t i = 0; i < SENTINEL_FLOATS; i++) got[on + i] = SENTINEL;
+            int ok_got = ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)T * P_IN * sizeof(float)) &&
+                         ds4_gpu_tensor_write(to, 0, got, (on + SENTINEL_FLOATS) * sizeof(float)) &&
+                         sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, T) &&
+                         ds4_gpu_tensor_read(to, 0, got, (on + SENTINEL_FLOATS) * sizeof(float));
+            if (!ok_ref || !ok_got) {
+                printf("FAIL small_nax %s T=%u: dispatch failed (ref=%d got=%d)\n", fm->name, T, ok_ref, ok_got);
+                g_failures++;
+                continue;
+            }
+            for (uint32_t i = 0; i < SENTINEL_FLOATS; i++) {
+                if (got[on + i] != SENTINEL) {
+                    printf("FAIL small_nax %s T=%u: sentinel overrun at +%u\n", fm->name, T, i);
+                    g_failures++;
+                    break;
+                }
+            }
+            if (T == 7u) {
+                if (memcmp(got, ref, on * sizeof(float)) != 0) {
+                    printf("FAIL small_nax %s T=7: below default min_rows=8 took NAX\n", fm->name);
+                    g_failures++;
+                }
+                checked++;
+                continue;
+            }
+            const bool simt_default = ((fm->type == SN_Q8_0 || fm->type == SN_BF16) && T <= 16u) ||
+                                      (fm->type == SN_Q6_K && T <= 8u);
+            if (simt_default) {
+                if (memcmp(got, ref, on * sizeof(float)) != 0) {
+                    printf("FAIL small_nax %s T=%u: default path broke 0-ULP SIMT contract\n", fm->name, T);
+                    g_failures++;
+                }
+                for (uint64_t i = 0; i < on; i++) got[i] = pf;
+                for (uint32_t i = 0; i < SENTINEL_FLOATS; i++) got[on + i] = SENTINEL;
+                setenv("DS4_CORE_NAX_MIN_ROWS", "8", 1);
+                ok_got = ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)T * P_IN * sizeof(float)) &&
+                         ds4_gpu_tensor_write(to, 0, got, (on + SENTINEL_FLOATS) * sizeof(float)) &&
+                         sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, T) &&
+                         ds4_gpu_tensor_read(to, 0, got, (on + SENTINEL_FLOATS) * sizeof(float));
+                unsetenv("DS4_CORE_NAX_MIN_ROWS");
+                if (!ok_got) {
+                    printf("FAIL small_nax %s T=%u: forced min_rows=8 dispatch failed\n", fm->name, T);
+                    g_failures++;
+                    continue;
+                }
+                for (uint32_t i = 0; i < SENTINEL_FLOATS; i++) {
+                    if (got[on + i] != SENTINEL) {
+                        printf("FAIL small_nax %s T=%u: forced min_rows=8 sentinel overrun at +%u\n", fm->name, T, i);
+                        g_failures++;
+                        break;
+                    }
+                }
+            }
+            if (fm->type == SN_BF16 && T < 32u) {
+                const uint16_t *bw = (const uint16_t *)(smap + poff[fi]);
+                for (uint32_t r = 0; r < T; r++) {
+                    for (uint32_t o = 0; o < P_OUT; o++) {
+                        double dot = 0.0, mag = 0.0;
+                        for (uint32_t k = 0; k < P_IN; k++) {
+                            const double term = (double)bf16_u16_to_f32(bw[(uint64_t)o * P_IN + k]) *
+                                                (double)hx[(uint64_t)r * P_IN + k];
+                            dot += term;
+                            mag += fabs(term);
+                        }
+                        const float gv = got[(uint64_t)r * P_OUT + o];
+                        if (!isfinite(gv) || fabs((double)gv - dot) > 1.0e-5 * mag + 1.0e-6) {
+                            printf("FAIL small_nax BF16 T=%u row %u col %u: got %.9g fp64 %.9g\n",
+                                   T, r, o, gv, dot);
+                            g_failures++;
+                            r = T;
+                            break;
+                        }
+                    }
+                }
+                if (mpp) {
+                    setenv("DS4_CORE_NAX_MIN_ROWS", "64", 1);
+                    int ok_g = ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)T * P_IN * sizeof(float)) &&
+                               sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, T) &&
+                               ds4_gpu_tensor_read(to, 0, pad, on * sizeof(float));
+                    unsetenv("DS4_CORE_NAX_MIN_ROWS");
+                    if (!ok_g || memcmp(pad, ref, on * sizeof(float)) != 0) {
+                        printf("FAIL small_nax BF16 T=%u: DS4_CORE_NAX_MIN_ROWS=64 did not match SIMT ref\n", T);
+                        g_failures++;
+                    }
+                }
+            } else {
+                for (uint32_t r = 0; r < T; r++) {
+                    double mag = 0.0;
+                    for (uint32_t o = 0; o < P_OUT; o++) mag = fmax(mag, fabs((double)ref[(uint64_t)r * P_OUT + o]));
+                    for (uint32_t o = 0; o < P_OUT; o++) {
+                        const float gv = got[(uint64_t)r * P_OUT + o], rv = ref[(uint64_t)r * P_OUT + o];
+                        if (!isfinite(gv) || !isfinite(rv) || fabs((double)gv - rv) > mag / 512.0 + 1.0e-5) {
+                            printf("FAIL small_nax %s T=%u row %u col %u: got %.9g ref %.9g\n",
+                                   fm->name, T, r, o, gv, rv);
+                            g_failures++;
+                            r = T;
+                            break;
+                        }
+                    }
+                }
+                if (mpp) {
+                    setenv("DS4_CORE_MM_SPLITK", "0", 1);
+                    if (simt_default) setenv("DS4_CORE_NAX_MIN_ROWS", "8", 1);
+                    memset(hpad, 0, (uint64_t)MAX_T * P_IN * sizeof(float));
+                    memcpy(hpad, hx, (uint64_t)T * P_IN * sizeof(float));
+                    int ok_ns = ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)T * P_IN * sizeof(float)) &&
+                                sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, T) &&
+                                ds4_gpu_tensor_read(to, 0, got, on * sizeof(float));
+                    int ok_p = ds4_gpu_tensor_write(tx, 0, hpad, (uint64_t)MAX_T * P_IN * sizeof(float)) &&
+                               sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, MAX_T) &&
+                               ds4_gpu_tensor_read(to, 0, pad, on * sizeof(float));
+                    if (simt_default) unsetenv("DS4_CORE_NAX_MIN_ROWS");
+                    unsetenv("DS4_CORE_MM_SPLITK");
+                    if (!ok_ns || !ok_p || memcmp(got, pad, on * sizeof(float)) != 0) {
+                        printf("FAIL small_nax %s T=%u: 0-ULP mismatch against 64-row NAX\n", fm->name, T);
+                        g_failures++;
+                    }
+                    setenv("DS4_CORE_NAX_MIN_ROWS", "64", 1);
+                    int ok_g = ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)T * P_IN * sizeof(float)) &&
+                               sn_dispatch(fm->type, to, smap, total, poff[fi], P_IN, P_OUT, tx, T) &&
+                               ds4_gpu_tensor_read(to, 0, pad, on * sizeof(float));
+                    unsetenv("DS4_CORE_NAX_MIN_ROWS");
+                    if (!ok_g || memcmp(pad, ref, on * sizeof(float)) != 0) {
+                        printf("FAIL small_nax %s T=%u: DS4_CORE_NAX_MIN_ROWS=64 did not match SIMT ref\n",
+                               fm->name, T);
+                        g_failures++;
+                    }
+                }
+            }
+            checked++;
+        }
+    }
+    attn_out_case(8);
+    attn_out_case(16);
+    attn_out_case(24);
+    attn_out_q4k_case(8);
+    attn_out_q4k_case(16);
+    attn_out_q4k_case(24);
+    printf("small_nax_suite: %u format x row checks across Q8_0 Q4_K Q6_K Q2_K IQ2_XXS MXFP4 BF16 F16 + grouped attn_out: %s\n",
+           checked, g_failures ? "FAIL" : "ok");
+
+    const uint32_t bts[] = {8, 16, 24, 32, 48};
+    ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)48u * B_IN * sizeof(float));
+    for (size_t fi = 0; fi < NF; fi++) {
+        const sn_fmt *fm = &g_sn_fmts[fi];
+        printf("dense_nax_bench %-7s (%u->%u):", fm->name, B_IN, B_OUT);
+        for (size_t bi = 0; bi < sizeof(bts) / sizeof(bts[0]); bi++) {
+            const uint32_t T = bts[bi];
+            double t_before[5], t_after[5];
+            for (int arm = 0; arm < 2; arm++) {
+                if (arm == 0) setenv("DS4_CORE_NAX_MIN_ROWS", "64", 1);
+                else unsetenv("DS4_CORE_NAX_MIN_ROWS");
+                for (int w = 0; w < 2; w++) sn_dispatch(fm->type, to, smap, total, boff[fi], B_IN, B_OUT, tx, T);
+                ds4_gpu_synchronize();
+                for (int b = 0; b < 5; b++) {
+                    ds4_gpu_begin_commands();
+                    const double t0 = mm_now_s();
+                    for (int it = 0; it < 10; it++)
+                        sn_dispatch(fm->type, to, smap, total, boff[fi], B_IN, B_OUT, tx, T);
+                    ds4_gpu_end_commands();
+                    ds4_gpu_synchronize();
+                    const double us = (mm_now_s() - t0) * 1e6 / 10.0;
+                    if (arm == 0) t_before[b] = us;
+                    else t_after[b] = us;
+                }
+            }
+            unsetenv("DS4_CORE_NAX_MIN_ROWS");
+            qsort(t_before, 5, sizeof(double), mm_cmp_dbl);
+            qsort(t_after, 5, sizeof(double), mm_cmp_dbl);
+            printf(" T=%u %.1f->%.1fus(%.2fx)", T, t_before[2], t_after[2], t_before[2] / t_after[2]);
+        }
+        printf("\n");
+        fflush(stdout);
+        if (fm->type == SN_Q8_0 || fm->type == SN_Q6_K) {
+            printf("dense_nax_min8  %-7s (%u->%u):", fm->name, B_IN, B_OUT);
+            for (size_t bi = 0; bi < sizeof(bts) / sizeof(bts[0]); bi++) {
+                const uint32_t T = bts[bi];
+                double t_before[5], t_after[5];
+                for (int arm = 0; arm < 2; arm++) {
+                    setenv("DS4_CORE_NAX_MIN_ROWS", arm == 0 ? "64" : "8", 1);
+                    for (int w = 0; w < 2; w++) sn_dispatch(fm->type, to, smap, total, boff[fi], B_IN, B_OUT, tx, T);
+                    ds4_gpu_synchronize();
+                    for (int b = 0; b < 5; b++) {
+                        ds4_gpu_begin_commands();
+                        const double t0 = mm_now_s();
+                        for (int it = 0; it < 10; it++)
+                            sn_dispatch(fm->type, to, smap, total, boff[fi], B_IN, B_OUT, tx, T);
+                        ds4_gpu_end_commands();
+                        ds4_gpu_synchronize();
+                        const double us = (mm_now_s() - t0) * 1e6 / 10.0;
+                        if (arm == 0) t_before[b] = us;
+                        else t_after[b] = us;
+                    }
+                }
+                unsetenv("DS4_CORE_NAX_MIN_ROWS");
+                qsort(t_before, 5, sizeof(double), mm_cmp_dbl);
+                qsort(t_after, 5, sizeof(double), mm_cmp_dbl);
+                printf(" T=%u %.1f->%.1fus(%.2fx)", T, t_before[2], t_after[2], t_before[2] / t_after[2]);
+            }
+            printf("\n");
+            fflush(stdout);
+        }
+    }
+
+    ds4_gpu_tensor_free(tx);
+    ds4_gpu_tensor_free(to);
+    free(hx);
+    free(hpad);
+    free(got);
+    free(ref);
+    free(pad);
+    ds4_gpu_cleanup();
+    munmap(smap, total);
+}
+
 int main(void) {
     build();
     if (!ds4_gpu_init() || !ds4_gpu_set_model_map(g_map, g_map_bytes)) { printf("FAIL: GPU init\n"); return 1; }
@@ -921,8 +1281,10 @@ int main(void) {
         unsetenv("DS4_CORE_MM_SPLITK");
     }
     row_count_case();
+    ds4_gpu_tensor_free(g_tx); g_tx = NULL;
+    ds4_gpu_tensor_free(g_to); g_to = NULL;
+    small_nax_suite();
     printf("%s: %u cases (%u through the tile kernel), %u of %u tensor-path cases round differently from the simdgroup kernel, 3 k-slices, 4 grouped outputs, 2 same-input sequences, 3 producer copies, 3 F32 cases, %u tail cases, %u staged-tile cases\n",
            g_failures ? "FAILED" : "ok", cases, tile_cases, aligned_differ, aligned, g_tail_cases, g_staged_cases);
-    ds4_gpu_tensor_free(g_tx); ds4_gpu_tensor_free(g_to);
     return g_failures ? 1 : 0;
 }

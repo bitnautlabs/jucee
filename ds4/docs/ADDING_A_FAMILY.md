@@ -9,7 +9,7 @@ Onboarding contract and optimization parity checklist for adding a new model arc
 3. **Contract checks (enforced by CI):**
    - `make -C ds4 test-family-contract` verifies mandatory `ds4_family_ops` hooks (`validate_config`, `decode`, `prefill`, `release`, `weights.*`), paired `stage`/`session` payload hooks, unique non-zero `stage.payload_shape->tag`, and `tp.coherent_gates = true` on release families.
    - `python3 scripts/repo-lint.py` enforces parity across `ds4_families[]`, `supervisor/gguf.h` (`gguf_arch_supported`), `scripts/gate_reach.py`, `scripts/quality-gate.py` (`RELEASE_FAMILIES` / `NONRELEASE_DIRS`), `supervisor/defaults.tsv`, `scripts/defaults-check.py`, `ds4/ds4_unity.c`, `ds4/Makefile`, `scripts/layer-guard.sh`, `SUPPORT_MATRIX.md`, and `ds4/docs/MODELS.md`.
-   - Also wire planner/supervisor support in `supervisor/engine_ds4.c`, `supervisor/planner.c`, `supervisor/tensor.c`, `supervisor/settings.c`, `console/app.js`, and `ds4/tests/<family>_graph_bytes.c` -> `tests/<family>_graph_bytes.json`.
+   - Also wire planner/supervisor support in `supervisor/engine_ds4.c`, `supervisor/planner.c`, `supervisor/tensor.c`, `supervisor/catalog_meta.c`, `supervisor/settings.c`, `console/app.js`, and `ds4/tests/<family>_graph_bytes.c` -> `tests/<family>_graph_bytes.json`.
 
 ## Engine Optimization Parity checklist
 

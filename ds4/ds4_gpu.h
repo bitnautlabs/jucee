@@ -35,6 +35,7 @@ typedef struct {
 
 int ds4_gpu_init(void);
 void ds4_gpu_cleanup(void);
+void ds4_gpu_set_cleanup_test_hook(void (*fn)(void));
 enum {
     DS4_GPU_CLASS_TENSOR_UNITS = 1u,
     DS4_GPU_CLASS_HC_FOLD = 2u,
@@ -246,6 +247,11 @@ int ds4_gpu_build_derived_artifacts_shard(const void *model_map, uint64_t model_
 int ds4_gpu_model_range_replaced(const void *model_map, uint64_t offset,
                                  uint64_t bytes);
 int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes);
+int ds4_gpu_model_residency_can_append(int incremental_enabled, int has_residency_set, uint32_t existing_view_count, const void *primary_map, const void *incoming_map, int incoming_map_already_viewed);
+uint64_t ds4_gpu_residency_renew_ms_from_str(const char *env_val);
+int ds4_gpu_residency_should_renew(int off_queue, uint64_t period_ms, uint64_t renew_ms,
+                                   uint64_t now_ns, uint64_t last_renew_ns,
+                                   int engine_active, uint64_t idle_ns, uint64_t keep_warm_ns);
 int ds4_gpu_add_weight_map(const void *map, uint64_t size);
 enum { DS4_GPU_KEEP_RESIDENT = 1, DS4_GPU_KEEP_TOO_BIG = 0, DS4_GPU_KEEP_NO_SET = -1, DS4_GPU_KEEP_NO_VIEW = -2 };
 int ds4_gpu_keep_weight_map_resident(const void *map, uint64_t size, uint64_t reserve_bytes,
@@ -410,6 +416,17 @@ uint64_t ds4_gpu_current_allocated_size(void);
 void ds4_gpu_set_memory_ceiling(uint64_t bytes);
 uint64_t ds4_gpu_memory_ceiling(void);
 uint64_t ds4_gpu_memory_limit(void);
+uint64_t ds4_gpu_streaming_budget_compute(
+        uint64_t working_set,
+        uint64_t memory_ceiling,
+        uint64_t physical,
+        uint64_t usable,
+        bool     has_mte,
+        uint64_t user_wire_limit,
+        uint64_t global_user_wire_limit,
+        uint64_t global_no_user_wire,
+        uint64_t system_wired);
+uint64_t ds4_gpu_streaming_memory_limit(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
 typedef struct ds4_gpu_stream_expert_table {
@@ -5261,6 +5278,7 @@ int ds4_gpu_core_moe_mv_down_direct_tensor(
         uint32_t ff_dim, uint32_t out_dim,
         uint64_t shared_down_offset, uint32_t shared_type);
 bool ds4_gpu_core_moe_mv_tiled_enabled(void);
+uint64_t ds4_gpu_core_moe_mv_tiled_shared_fast_calls(void);
 bool ds4_gpu_core_moe_mv_tiled_supported(
         uint32_t gate_type, uint32_t down_type, uint32_t n_total_expert,
         uint32_t n_tokens, uint32_t n_slots, uint32_t in_dim, uint32_t ff_dim);

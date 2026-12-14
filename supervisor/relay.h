@@ -43,5 +43,6 @@ bool models_own_fetch(char *body, size_t cap);
 bool v1_component_arch(const char *arch);
 bool v1_running_model(const char *model, char *mode, size_t mode_cap);
 void answer_v1_models(int fd, const char *query);
+char *strip_top_keys(const char *json, const char *const *keys, size_t nkeys);
 
 #endif

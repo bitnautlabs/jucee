@@ -12,7 +12,7 @@ ARR = 9
 
 
 def kv_u32s(key, values, kind=U32):
-    pack = "<I" if kind == U32 else "<Q"
+    pack = "<B" if kind in (U8, BOOL) else "<I" if kind == U32 else "<Q"
     return (struct.pack("<Q", len(key)) + key.encode() + struct.pack("<I", ARR) +
             struct.pack("<I", kind) + struct.pack("<Q", len(values)) + b"".join(struct.pack(pack, v) for v in values))
 
@@ -109,16 +109,20 @@ def gguf(path, arch, name, blocks, ctx, tensors=487, size=0, truncate=False,
 
 
 def moe(path, arch="glm5-next", name="GLM 5.3 MoE", blocks=4, ctx=8192,
-        experts=256, dense=4 << 30, expert_bytes=40 << 30, count_key="expert_count"):
+        experts=256, dense=4 << 30, expert_bytes=40 << 30, count_key="expert_count", extra=None):
     body = kv("general.architecture", STR, arch)
     body += kv("general.name", STR, name)
     body += kv(arch + ".block_count", U32, blocks)
     body += kv(arch + ".context_length", U32, ctx)
     body += kv(arch + "." + count_key, U32, experts)
     body += kv("general.alignment", U32, 32)
+    pairs = 6
+    if extra is not None:
+        body += extra[0]
+        pairs += extra[1]
     table = tensor("blk.0.attn_q.weight", [64, 64], 1, 0)
     table += tensor("blk.0.ffn_gate_exps.weight", [experts, 64, 64], 0, dense)
-    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 2) + struct.pack("<Q", 6)
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 2) + struct.pack("<Q", pairs)
     data = head + body + table
     start = (len(data) + 31) // 32 * 32
     with open(path, "wb") as f:
@@ -217,7 +221,7 @@ def hy4(path, *, arch="hy_v4_flash", namespace="hy_v4_flash", conflicting=False)
         f.truncate(start + HY4_DATA_BYTES)
     return path
 
-def ergo(path, up_qt=16, down_qt=10):
+def ergo(path, up_qt=16, down_qt=10, dense_qt=30):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ergo_graph_bytes.json")) as f:
         shape = json.load(f)["shape"]
     vocab_n = shape["tokens"]
@@ -242,6 +246,8 @@ def ergo(path, up_qt=16, down_qt=10):
             n = 1
             for d in dims: n *= d
             return n * 2
+        if qtype == 8:
+            return (dims[0] // 32) * 34 * dims[1] * (dims[2] if len(dims) > 2 else 1)
         if qtype == 16:
             return (dims[0] // 256) * 66 * dims[1] * (dims[2] if len(dims) > 2 else 1)
         if qtype == 10:
@@ -257,20 +263,20 @@ def ergo(path, up_qt=16, down_qt=10):
     for i in range(shape["block_count"]):
         for nm in ("attn_norm", "post_attn_norm", "attn_residual", "ffn_norm", "post_ffn_norm", "ffn_residual"):
             entries.append((f"blk.{i}.{nm}.weight", [dim], 0))
-        entries.append((f"blk.{i}.attn_qkv.weight", [dim, (nq + 2 * nkv) * head], 30))
-        entries.append((f"blk.{i}.attn_output.weight", [nq * head, dim], 30))
+        entries.append((f"blk.{i}.attn_qkv.weight", [dim, (nq + 2 * nkv) * head], dense_qt))
+        entries.append((f"blk.{i}.attn_output.weight", [nq * head, dim], dense_qt))
         entries.append((f"blk.{i}.attn_q_norm.weight", [head], 0))
         entries.append((f"blk.{i}.attn_k_norm.weight", [head], 0))
         if i < shape["leading_dense_block_count"]:
-            entries.append((f"blk.{i}.ffn_up.weight", [dim, dense], 30))
-            entries.append((f"blk.{i}.ffn_down.weight", [dense, dim], 30))
+            entries.append((f"blk.{i}.ffn_up.weight", [dim, dense], dense_qt))
+            entries.append((f"blk.{i}.ffn_down.weight", [dense, dim], dense_qt))
         else:
             entries.append((f"blk.{i}.ffn_gate_inp.weight", [dim, nexp], 30))
             entries.append((f"blk.{i}.exp_probs_b.weight", [nexp], 0))
             entries.append((f"blk.{i}.ffn_exp_norm.weight", [dim, nexp], 0))
             entries.append((f"blk.{i}.ffn_shexp_norm.weight", [dim], 0))
-            entries.append((f"blk.{i}.ffn_up_shexp.weight", [dim, shared], 30))
-            entries.append((f"blk.{i}.ffn_down_shexp.weight", [shared, dim], 30))
+            entries.append((f"blk.{i}.ffn_up_shexp.weight", [dim, shared], dense_qt))
+            entries.append((f"blk.{i}.ffn_down_shexp.weight", [shared, dim], dense_qt))
             routed.append((f"blk.{i}.ffn_up_exps.weight", [dim, mid, nexp], up_qt))
             routed.append((f"blk.{i}.ffn_down_exps.weight", [mid, dim, nexp], down_qt))
     all_t = entries + routed

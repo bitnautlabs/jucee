@@ -79,7 +79,9 @@ API, never by a launcher (CONTRIBUTING.md, "Every model runs through the app"). 
                                      unfinished is removed first and said so, a run that is stopped removes its own,
                                      and kt-clean removes it. Refused with less than 5 GiB free on this Mac's disk
   kt-clean BRANCH                    remove BRANCH's kernel-test build folder; refused while a kt-run of it runs
-  kt-wait NAME [SECONDS]             wait for kt's job NAME to end (3600 s); its PASS and FAIL lines and its exit
+  kt-wait NAME [SECONDS]             wait for any queued job NAME (kt, studio-test, arms, install, or gate) to end
+                                     (default 3600 s), printing its PASS/FAIL lines and exit; run in the background
+                                     instead of polling with timers or sleep loops
   kt-check BRANCH                    whether every kernel and model test BRANCH's change reaches has a standing pass:
                                      a pass, on this Mac for a kernel test and on the Studio for a model test, at a
                                      commit whose difference to BRANCH's tip does not reach that test, given no
@@ -87,6 +89,10 @@ API, never by a launcher (CONTRIBUTING.md, "Every model runs through the app"). 
                                      the line says so when it is the only pass). Also fails on a ds4/tests/test_*.c
                                      the branch adds or changes that no test-* target builds, and on a model test
                                      whose rule the branch adds or changes that names no family
+  gate-check BRANCH [--msg FILE]     whether every long-path and speed gate model BRANCH's change reaches has a
+                                     standing pass in ~/.jucee/gate-passes.json covering BRANCH's tip; honors
+                                     Gates: none - REASON in FILE only when no kernel files changed and no gate
+                                     passes were already recorded on the branch
   studio-test TARGET ... [VAR=VALUE ...]
                                      the tests that load a model, as a queue job holding the studio lane, from a
                                      branch's own worktree, committed: export the commit's ds4/ and scripts/ (git
@@ -102,6 +108,17 @@ API, never by a launcher (CONTRIBUTING.md, "Every model runs through the app"). 
                                      each VAR=VALUE given but DS4_TEST_MODEL: a run given any is not the target's
                                      standing pass). Refused while the Studio holds a model or has less free memory
                                      than the largest model's resident bytes
+  studio-recipe NAME.sh NEED_GIB [VAR=VALUE ...]
+                                     a recipe that builds a model file, run on the Studio as a queue job holding the
+                                     studio lane, from a branch's own worktree, committed: export the commit's
+                                     recipes/ and ds4/gguf-tools/ (git archive), copy them to the Studio, and run
+                                     sh NAME.sh in that recipes/ folder with each VAR=VALUE in its environment (a
+                                     value starting ~/ is under the Studio's home), its output in the job's log;
+                                     then remove both copies. NAME.sh is a file directly in the commit's recipes/.
+                                     Refused while the Studio holds a model, and when writing NEED_GIB more would
+                                     leave its models disk under the free space the app keeps. Stopped after
+                                     JW_STUDIO_RECIPE_TIMEOUT seconds (6 h), and when the job is stopped. A recipe
+                                     is no test: nothing is kept in ~/.jucee/kt-passes.json
   reach FILE ...                     per family and gate, which of FILEs reach it (scripts/gate_reach.py), then the
                                      kernel tests and the model tests on the Studio they reach
   profile ID PROMPTFILE OUTDIR TAG [OUT] [SECONDS] [N]
@@ -170,9 +187,10 @@ JW_WORKER_ADDR dials the worker at that address instead of its route; JW_TRANSPO
 transport; JW_TP_SHARES, JW_TP_DENSE, JW_TP_PREFILL and JW_TP_PREFILL_DENSE pin its split, and
 JW_ALLOW_UNPINNED=1 lets a world above two ranks through without one.
 """
-import fcntl, hashlib, inspect, json, os, plistlib, pwd, re, shlex, shutil, signal, socket, statistics, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+import fcntl, hashlib, importlib.util, inspect, json, os, plistlib, pwd, re, shlex, shutil, signal, socket, statistics, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 MBP = "127.0.0.1"
@@ -385,7 +403,10 @@ SETTING_KEYS = ["model","ctx","vision","specPrefill","specPrefillModel","specPre
                 "extraEnv",
                 "temperature","top_p","top_k","min_p","maxTokens","ngramTables","ttl",
                 "role","layers","coordinator","listen","transport","tensorParallel","tpDecodeLeader","tpRowsHome"]
-ARM_KEYS = {"label", "settings", "body", "bench", "timeout", "textsEqual", "textsCompare", "remeasure", "expectBuild"}
+ARM_KEYS = {"label", "settings", "body", "bench", "timeout", "textsEqual", "textsCompare", "remeasure", "expectBuild", "workerMemoryGuard"}
+DRAFTER_ARM_SETTINGS = frozenset({"mtp", "mtpModel", "mtpDraft", "dflash", "dspark"})
+MEMORY_GUARD_SYNC_WAIT_SECONDS = 15.0
+MEMORY_GUARD_RESTORE_TRIES = 3
 BENCH_CANCEL_SECONDS = 300
 BENCH_TEXTS_A_LENGTH = 2
 BENCH_LOAD_AND_WARM_SECONDS = 2400
@@ -1285,6 +1306,8 @@ def load_arms(path):
             problem = "gives remeasure no reason"
         elif "expectBuild" in arm and not (isinstance(arm["expectBuild"], str) and arm["expectBuild"].strip()):
             problem = "gives expectBuild no build hash"
+        elif "workerMemoryGuard" in arm and arm["workerMemoryGuard"] not in ("aggressive", "balanced"):
+            problem = "gives workerMemoryGuard something other than aggressive or balanced"
         else:
             for mid, kv in (arm.get("settings") or {}).items():
                 bad = [k for k in (kv if isinstance(kv, dict) else {}) if k not in SETTING_KEYS]
@@ -1449,7 +1472,125 @@ def write_arm_settings(label, settings):
     return True
 
 
-def run_arm(arm, running, finished):
+def engine_memory_guard(host):
+    s, d = call(host, "/engine", timeout=10, tries=1)
+    if s != 200 or not isinstance(d, dict):
+        return False, None, None
+    raw = d.get("memoryGuardAggressive")
+    return True, dict(d), "" if raw is None else str(raw)
+
+
+def write_engine_memory_guard(host, value, fallback_engine=None):
+    s, cur = call(host, "/engine", timeout=10, tries=1)
+    base = dict(cur) if s == 200 and isinstance(cur, dict) else (dict(fallback_engine) if isinstance(fallback_engine, dict) else None)
+    if base is None:
+        return False, s
+    body = dict(base)
+    body["memoryGuardAggressive"] = value
+    ps, pd = call(host, "/engine", body, timeout=10, tries=1)
+    if ps != 200:
+        return False, ps
+    if isinstance(pd, dict) and "memoryGuardAggressive" in pd:
+        return str(pd.get("memoryGuardAggressive") or "") == str(value), ps
+    ok, _, now_val = engine_memory_guard(host)
+    return (ok and now_val == str(value)), ps
+
+
+def restore_engine_memory_guard(host, orig_val, orig_engine):
+    for attempt in range(MEMORY_GUARD_RESTORE_TRIES):
+        if attempt:
+            time.sleep(5)
+        wrote, _ = write_engine_memory_guard(host, orig_val, fallback_engine=orig_engine)
+        if wrote:
+            return True
+    return False
+
+
+def wait_peer_memory_guard(lead, worker_node, want_guard):
+    if not lead or not worker_node:
+        return
+    deadline = time.time() + MEMORY_GUARD_SYNC_WAIT_SECONDS
+    while True:
+        s, d = call(lead, "/peers", timeout=10, tries=1)
+        peer_rows = (d or {}).get("peers") if s == 200 and isinstance(d, dict) else None
+        if not isinstance(peer_rows, list):
+            return
+        row = next((p for p in peer_rows if isinstance(p, dict) and p.get("nodeId") == worker_node), None)
+        if not isinstance(row, dict):
+            return
+        probe = row.get("probe")
+        sup = probe.get("supervisor") if isinstance(probe, dict) else None
+        hinfo = sup.get("host") if isinstance(sup, dict) else None
+        if not isinstance(hinfo, dict):
+            hinfo = row.get("host") if isinstance(row.get("host"), dict) else None
+        guard = hinfo.get("memoryGuard") if isinstance(hinfo, dict) else None
+        if guard not in ("aggressive", "balanced") or guard == want_guard:
+            return
+        if time.time() >= deadline:
+            return
+        time.sleep(0.5)
+
+
+def apply_worker_memory_guard(label, lead, body, want_guard, sup_cache, saved_guards):
+    want_aggressive = want_guard == "aggressive"
+    target_val = "true" if want_aggressive else "false"
+    seen = set()
+    for m in body.get("machines") or []:
+        if not isinstance(m, dict):
+            continue
+        wh = m.get("host")
+        if not wh or wh == lead or wh in seen:
+            continue
+        seen.add(wh)
+        ok, orig_engine, orig_val = engine_memory_guard(wh)
+        if not ok:
+            print(f"FAIL {label}: {wh} did not answer /engine")
+            return False
+        cur_aggressive = orig_val.strip().lower() in ("true", "1")
+        if cur_aggressive == want_aggressive:
+            continue
+        saved_guards.append((wh, orig_val, orig_engine))
+        wrote, ps = write_engine_memory_guard(wh, target_val, fallback_engine=orig_engine)
+        if not wrote:
+            if ps not in (0, 200):
+                ok_now, _, now_val = engine_memory_guard(wh)
+                if ok_now and now_val == orig_val:
+                    saved_guards.pop()
+            print(f"FAIL {label}: {wh} refused memoryGuard={want_guard} (HTTP {ps})")
+            return False
+        print(f"{label}: temporarily set {wh} memoryGuard={want_guard} (was {orig_val or 'balanced'}; will restore)", flush=True)
+        s_sup, d_sup = call(wh, "/supervisor", timeout=10, tries=1)
+        if s_sup == 200 and isinstance(d_sup, dict):
+            sup_cache[wh] = d_sup
+        wait_peer_memory_guard(lead, m.get("nodeId"), want_guard)
+    return True
+
+
+def restore_worker_memory_guards(label, saved_guards):
+    ok = True
+    for wh, orig_val, orig_engine in reversed(saved_guards):
+        if restore_engine_memory_guard(wh, orig_val, orig_engine):
+            print(f"{label}: restored {wh} memoryGuard to {orig_val or 'balanced'}", flush=True)
+        else:
+            print(f"FAIL {label}: {wh} memoryGuard could not be restored to {orig_val or 'balanced'}")
+            ok = False
+    saved_guards.clear()
+    return ok
+
+
+def run_arm(arm, running, finished, saved_guards=None):
+    if saved_guards is None:
+        local_guards = []
+        ok = False
+        try:
+            ok = _run_arm_inner(arm, running, finished, local_guards)
+        finally:
+            guards_back = restore_worker_memory_guards(arm["label"], local_guards)
+        return ok and guards_back
+    return _run_arm_inner(arm, running, finished, saved_guards)
+
+
+def _run_arm_inner(arm, running, finished, saved_guards):
     label = arm["label"]
     hosts = machine_hosts()
     body = arm.get("_body") or benchmark_body(*arm["bench"], say=stderr_say)
@@ -1484,6 +1625,9 @@ def run_arm(arm, running, finished):
               f"start it"))
         return False
     if not write_arm_settings(label, arm.get("settings") or {}): return False
+    if arm.get("workerMemoryGuard"):
+        if not apply_worker_memory_guard(label, lead, body, arm["workerMemoryGuard"], sup_cache, saved_guards):
+            return False
     launch = body.get("launch") or {}
     if not check_launch_fit(lead, launch, strategy=body.get("strategy"), machines=body.get("machines"),
                             label=label, sup_cache=sup_cache,
@@ -1588,12 +1732,20 @@ def build_matches_installed(build, installed):
     return bool(re.fullmatch(r"[0-9a-f]{9,64}", sup)) and installed.startswith(sup)
 
 
+def arm_non_drafter_settings(arm):
+    return {
+        mid: {k: v for k, v in kv.items() if k not in DRAFTER_ARM_SETTINGS}
+        for mid, kv in (arm.get("settings") or {}).items()
+        if isinstance(kv, dict) and any(k not in DRAFTER_ARM_SETTINGS for k in kv)
+    }
+
+
 def arm_score_capture(arm, body, configured, installed, build, *, allow_pair=False, all_builds=None):
     strategy = body.get("strategy")
     is_tensor = allow_pair and strategy == "tensor"
     if (body.get("performance") is not None or (strategy != "single" and not is_tensor) or
-            body.get("blend") is not None or arm.get("textsEqual") or arm.get("textsCompare") or arm.get("settings") or
-            body["modelId"] in configured):
+            body.get("blend") is not None or arm.get("textsEqual") or arm.get("textsCompare") or
+            arm_non_drafter_settings(arm) or body["modelId"] in configured):
         return False
     launch = body["launch"]
     sessions = launch.get("batchedSessions")
@@ -1677,7 +1829,7 @@ def arm_perf_only(body):
 
 
 def arms_quality_baselines(arms):
-    configured = {mid for arm in arms for mid, kv in (arm.get("settings") or {}).items() if kv}
+    configured = {mid for arm in arms for mid in arm_non_drafter_settings(arm)}
     builds, experiments, controls, required = {}, {}, {}, set()
     source = None
     pair_only = None
@@ -1951,18 +2103,21 @@ def run_arms(arms, arm_job):
     finished = {}
     for arm in arms:
         running = {"host": None, "id": None}
+        saved_guards = []
         ok = False
         try:
-            ok = run_arm(arm, running, finished)
+            ok = run_arm(arm, running, finished, saved_guards=saved_guards)
         except Exception as e:
             print(f"FAIL {arm['label']}: {e!r}")
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             cancel_running(running)
             back = cmd_settings_restore(arm_job)
+            guards_back = restore_worker_memory_guards(arm["label"], saved_guards)
             signal.signal(signal.SIGTERM, stop_on_term)
-        if not back:
-            print(f"FAIL {arm['label']}: its settings did not all come back")
+        if not back or not guards_back:
+            if not back:
+                print(f"FAIL {arm['label']}: its settings did not all come back")
             return False
         if not ok: return False
     print(f"arms: {len(arms)} ran, 0 failed", flush=True)
@@ -2090,6 +2245,9 @@ def cmd_wait_build(want="", seconds="900"):
 
 
 KT_PASSES = os.path.expanduser("~/.jucee/kt-passes.json")
+LONG_PATH_STORE = os.path.expanduser("~/.jucee/long-path-gate.json")
+SPEED_STORE = os.path.expanduser("~/.jucee/speed-gate.json")
+GATE_RELEASE_FAMILIES_FALLBACK = {"dsv41", "glm53", "qwen4", "muse", "hy4", "ergo"}
 QUEUE = os.path.expanduser("~/jucee-work/queue")
 KT_ENGINE = re.compile(r"(core|models)/|ds4[^/]*\.[chm]$")
 KT_LOOSE_ENGINE = re.compile(r"\.(c|h|m|metal|inc)$|^Makefile$|(^|/)(core|models)/")
@@ -2102,8 +2260,15 @@ KT_EXPORTED = ".kt-commit"
 KT_EXPORT_FILES_MAX = 2000
 KT_MIN_FREE_BYTES = 5 * 1024 ** 3
 KT_PARALLEL = 3
+KT_GPU_PARALLEL = 1
 KT_TEST_TIMEOUT = 600
+KT_TERM_GRACE = 20
+KT_STUCK_EXIT_RE = re.compile(r"^(?:test_|ds4(?:$|[-_]))")
+KT_STUCK_RECHECK_DELAY = 0.3
 STUDIO_TEST_TIMEOUT = 1800
+STUDIO_RECIPE_BUILDS = os.path.expanduser("~/jucee-work/studio-recipe")
+STUDIO_RECIPE_PATHS = ("recipes", "ds4/gguf-tools")
+STUDIO_RECIPE_TIMEOUT = 21600
 FAMILIES = sorted(set(gate_reach.FAMILY_OF_ARCH.values()))
 
 
@@ -2475,9 +2640,63 @@ def kt_timeout(env_key, default):
     return float(default)
 
 
-def kt_make_target(ds4, target, timeout=None):
+def kt_is_gpu_target(target, graph):
+    low = target.lower()
+    if "metal" in low or "gpu" in low:
+        return True
+    deps = {target} | set(graph["closure"].get(target, ()))
+    if "ds4_metal.o" in deps:
+        return True
+    recipes = graph.get("recipes") or {}
+    return any("METAL_LDLIBS" in recipes.get(d, "") or "-framework Metal" in recipes.get(d, "") for d in deps)
+
+
+def parse_stuck_exiting_gpu_procs(ps_text):
+    found = []
+    for line in (ps_text or "").splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid, stat, comm = parts
+        if "E" not in stat:
+            continue
+        name = os.path.basename(comm.strip().strip("()"))
+        if KT_STUCK_EXIT_RE.match(name):
+            found.append((pid, stat, comm.strip()))
+    return found
+
+
+def read_ps_exiting():
+    res = subprocess.run(["ps", "-axo", "pid=,stat=,comm="], capture_output=True, text=True)
+    return res.stdout if res.returncode == 0 else ""
+
+
+def stuck_exiting_gpu_procs(ps_text=None):
+    if ps_text is not None:
+        return parse_stuck_exiting_gpu_procs(ps_text)
+    first = parse_stuck_exiting_gpu_procs(read_ps_exiting())
+    if not first:
+        return []
+    if KT_STUCK_RECHECK_DELAY > 0:
+        time.sleep(KT_STUCK_RECHECK_DELAY)
+    second = {pid: row for pid, stat, comm in parse_stuck_exiting_gpu_procs(read_ps_exiting())
+              for row in ((pid, stat, comm),)}
+    return [second[pid] for pid, _, _ in first if pid in second]
+
+
+def format_stuck_procs(rows):
+    return ", ".join(f"PID {pid} ({comm}, {stat})" for pid, stat, comm in rows)
+
+
+def kt_make_target(ds4, target, timeout=None, cpu_only=False):
     limit = kt_timeout("JW_KT_TEST_TIMEOUT", KT_TEST_TIMEOUT) if timeout is None else float(timeout)
-    proc = subprocess.Popen(["make", "-C", ds4, target], start_new_session=True)
+    grace = kt_timeout("JW_KT_TERM_GRACE", KT_TERM_GRACE)
+    env = dict(os.environ)
+    if cpu_only:
+        env["JW_KT_CPU_ONLY"] = "1"
+    else:
+        env.pop("JW_KT_CPU_ONLY", None)
+    proc = subprocess.Popen(["make", "-C", ds4, target], start_new_session=True, env=env)
     try:
         return target, proc.wait(timeout=limit) == 0
     except subprocess.TimeoutExpired:
@@ -2486,7 +2705,7 @@ def kt_make_target(ds4, target, timeout=None):
         except OSError:
             proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             pass
         try:
@@ -2498,7 +2717,12 @@ def kt_make_target(ds4, target, timeout=None):
                 pass
         if proc.poll() is None:
             proc.wait()
-        print(f"FAIL {target}: timed out after {limit:.0f} s", flush=True)
+        stuck = stuck_exiting_gpu_procs()
+        if stuck:
+            print(f"FAIL {target}: timed out after {limit:.0f} s; REBOOT REQUIRED: "
+                  f"{format_stuck_procs(stuck)} wedged in macOS kernel exit (?E)", flush=True)
+        else:
+            print(f"FAIL {target}: timed out after {limit:.0f} s", flush=True)
         return target, False
 
 
@@ -2508,6 +2732,11 @@ def cmd_kt_run(commit, *targets):
     branch = git_text(root, "rev-parse", "--abbrev-ref", "HEAD") if root else None
     if not head or not branch:
         print(f"FAIL kt-run runs from a branch's worktree of this repository, and {commit} must be one of its commits")
+        return False
+    stuck = stuck_exiting_gpu_procs()
+    if stuck:
+        print(f"FAIL REBOOT REQUIRED: {format_stuck_procs(stuck)} wedged in macOS kernel exit (?E) "
+              f"and cannot be killed: nothing exported or built", flush=True)
         return False
     folder = kt_build_folder(branch)
     os.makedirs(os.path.dirname(folder), exist_ok=True)
@@ -2539,11 +2768,25 @@ def cmd_kt_run(commit, *targets):
             with open(os.path.join(folder, KT_EXPORTED), "w") as f: f.write(head + "\n")
             finished = True
             return False
+        cpu_targets = [t for t in targets if not kt_is_gpu_target(t, graph)]
+        gpu_targets = [t for t in targets if kt_is_gpu_target(t, graph)]
+        gpu_width = max(1, int(KT_GPU_PARALLEL))
+        waves = [(cpu_targets[i:i + KT_PARALLEL], True) for i in range(0, len(cpu_targets), KT_PARALLEL)]
+        waves += [(gpu_targets[i:i + gpu_width], False) for i in range(0, len(gpu_targets), gpu_width)]
         ok = True
-        for i in range(0, len(targets), KT_PARALLEL):
-            wave = list(targets[i:i + KT_PARALLEL])
-            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
-                rows = list(pool.map(lambda t: kt_make_target(ds4, t), wave))
+        for wave, cpu_only in waves:
+            if not cpu_only:
+                stuck = stuck_exiting_gpu_procs()
+                if stuck:
+                    print(f"FAIL REBOOT REQUIRED: {format_stuck_procs(stuck)} wedged in macOS kernel exit (?E); "
+                          f"stopping remaining GPU targets", flush=True)
+                    ok = False
+                    break
+            if len(wave) == 1:
+                rows = [kt_make_target(ds4, wave[0], cpu_only=cpu_only)]
+            else:
+                with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                    rows = list(pool.map(lambda t: kt_make_target(ds4, t, cpu_only=cpu_only), wave))
             for t, passed in rows:
                 kt_record({"target": t, "commit": head, "tree": tree, "ok": passed, "at": int(time.time()),
                            "where": "mbp", "model": None})
@@ -2552,6 +2795,13 @@ def cmd_kt_run(commit, *targets):
                     ok = False
             if not ok:
                 break
+            if not cpu_only:
+                stuck = stuck_exiting_gpu_procs()
+                if stuck:
+                    print(f"FAIL REBOOT REQUIRED: {format_stuck_procs(stuck)} wedged in macOS kernel exit (?E); "
+                          f"stopping remaining GPU targets", flush=True)
+                    ok = False
+                    break
         with open(os.path.join(folder, KT_EXPORTED), "w") as f: f.write(head + "\n")
         finished = True
         return ok
@@ -2664,6 +2914,226 @@ def cmd_kt_check(branch):
     return True
 
 
+def load_gate_store(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return None, str(e)
+    if not isinstance(data, dict) or not data:
+        return None, "empty or invalid JSON object"
+    return data, None
+
+
+def load_quality_gate_module(root):
+    qg_path = os.path.join(root, "scripts", "quality-gate.py")
+    if not os.path.exists(qg_path):
+        qg_path = os.path.join(this_repo_root(), "scripts", "quality-gate.py")
+    if not os.path.exists(qg_path):
+        return None
+    scripts_dir = os.path.dirname(qg_path)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    spec = importlib.util.spec_from_file_location("_jucee_quality_gate_check", qg_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def gate_kernel_paths(root, base, tip):
+    mod = load_quality_gate_module(root)
+    if mod is not None:
+        return list(mod.kernel_paths(Path(root), base, tip))
+    diff = (git_text(root, "diff", "--name-only", base, tip) or "").splitlines()
+    return [f for f in diff if f.startswith("ds4/") and not f.startswith(("ds4/tests/", "ds4/gguf-tools/", "ds4/docs/"))
+            and f.endswith((".c", ".h", ".m", ".metal", ".inc"))]
+
+
+def gate_release_families(root):
+    mod = load_quality_gate_module(root)
+    if mod is not None and hasattr(mod, "RELEASE_FAMILIES"):
+        return set(mod.RELEASE_FAMILIES)
+    return set(GATE_RELEASE_FAMILIES_FALLBACK)
+
+
+def gate_model_archs(needed):
+    archs = {}
+    if not needed:
+        return archs
+    hosts_to_check = []
+    if _PEERS:
+        rows = _PEERS[0]
+    else:
+        s, d = call(MBP, "/peers", timeout=5, tries=1)
+        rows = [p for p in d.get("peers") or [] if isinstance(p, dict)] if s == 200 and isinstance(d, dict) else None
+    if rows is not None:
+        others = [p for p in rows if not p.get("self")]
+        hits = [p for p in others if "studio" in (p.get("name") or "").lower()]
+        if not hits and len(others) == 1:
+            hits = others
+        if len(hits) == 1:
+            addr = peer_addr(hits[0])
+            if addr:
+                hosts_to_check.append(addr)
+        for p in others:
+            addr = peer_addr(p)
+            if addr and addr not in hosts_to_check:
+                hosts_to_check.append(addr)
+    for host in hosts_to_check:
+        s, d = call(host, "/models", timeout=5, tries=1)
+        if s == 200 and isinstance(d, dict):
+            for m in d.get("models") or ():
+                if isinstance(m, dict) and m.get("id"):
+                    arch = (m.get("gguf") or {}).get("arch")
+                    if arch and m["id"] not in archs:
+                        archs[m["id"]] = arch
+        if needed <= archs.keys():
+            return archs
+    if not (needed <= archs.keys()):
+        s, d = call(MBP, "/models", timeout=5, tries=1)
+        if s == 200 and isinstance(d, dict):
+            for m in d.get("models") or ():
+                if isinstance(m, dict) and m.get("id"):
+                    arch = (m.get("gguf") or {}).get("arch")
+                    if arch and m["id"] not in archs:
+                        archs[m["id"]] = arch
+    return archs
+
+
+def cmd_gate_check(branch, *args):
+    msg_path = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--msg" and i + 1 < len(args):
+            msg_path = args[i + 1]
+            i += 2
+        else:
+            print(f"FAIL unknown gate-check option: {args[i]}")
+            return False
+    root = this_repo_root()
+    listing = git_text(root, "worktree", "list", "--porcelain") or ""
+    for block in listing.split("\n\n"):
+        if f"branch refs/heads/{branch}" in block.splitlines():
+            root = block.splitlines()[0][len("worktree "):]
+    tip_full = git_text(root, "rev-parse", "--verify", f"{branch}^{{commit}}")
+    tip = git_text(root, "rev-parse", "--short", tip_full) if tip_full else None
+    base = git_text(root, "merge-base", "main", tip_full) if tip_full else None
+    raw = git_text(root, "diff", "--name-only", base, tip_full) if base else None
+    if raw is None or not tip:
+        print(f"FAIL {branch}'s difference to main could not be read")
+        return False
+    files = gate_reach.without_test_only_makefile(raw.splitlines(), root, base, tip_full)
+    reaches_lp = any(gate_reach.reaches(f, None, "long-path") for f in files)
+    reaches_sp = any(gate_reach.reaches(f, None, "speed") for f in files)
+    if not reaches_lp and not reaches_sp:
+        print(f"long-path and speed gates: none reached at {tip}")
+        return True
+    if msg_path is not None:
+        try:
+            with open(msg_path) as f:
+                msg_text = f.read()
+        except OSError as e:
+            print(f"FAIL {msg_path} could not be read: {e}")
+            return False
+        if gate_reach.GATES_NONE.search(msg_text):
+            kpaths = gate_kernel_paths(root, base, tip_full)
+            if kpaths:
+                sample = ", ".join(kpaths[:5]) + (f" (+{len(kpaths) - 5} more)" if len(kpaths) > 5 else "")
+                print(f"FAIL Gates: none cannot waive long-path or speed gates when kernel files changed: {sample}")
+                return False
+            ran = gate_reach.branch_gate_passes(base, tip_full, where=root)
+            if ran:
+                sample = ", ".join(ran[:5]) + (f" (+{len(ran) - 5} more)" if len(ran) > 5 else "")
+                print(f"FAIL Gates: none refused: gate runs already exist on this branch ({sample}); pass every owed model instead of waiving gates")
+                return False
+            print(f"long-path and speed gates: waived by Gates: none at {tip}")
+            return True
+    fails = []
+    lp_store, sp_store = {}, {}
+    if reaches_lp:
+        lp_store, err = load_gate_store(LONG_PATH_STORE)
+        if err:
+            fails.append(f"FAIL long-path gate store {LONG_PATH_STORE} could not be read ({err}); cannot verify owed long-path gates")
+            lp_store = {}
+    if reaches_sp:
+        sp_store, err = load_gate_store(SPEED_STORE)
+        if err:
+            fails.append(f"FAIL speed gate store {SPEED_STORE} could not be read ({err}); cannot verify owed speed gates")
+            sp_store = {}
+    lp_all = reaches_lp and all(any(gate_reach.reaches(f, fam, "long-path") for f in files) for fam in FAMILIES)
+    sp_all = reaches_sp and all(any(gate_reach.reaches(f, fam, "speed") for f in files) for fam in FAMILIES)
+    needed = {m.partition(":")[0] for m in (*lp_store, *sp_store)}
+    archs = gate_model_archs(needed)
+    owed_lp, unknown_lp = [], []
+    if reaches_lp and lp_store:
+        for mid in sorted(lp_store):
+            arch = archs.get(mid)
+            if lp_all:
+                owed_lp.append((mid, arch))
+            elif not arch or not gate_reach.family_of(arch):
+                unknown_lp.append(mid)
+            elif gate_reach.reached(files, arch, "long-path"):
+                owed_lp.append((mid, arch))
+        if unknown_lp:
+            fails.append(f"FAIL long-path gate: could not read architecture from supervisor for {', '.join(unknown_lp)} to check family reach")
+        elif not lp_all:
+            covered_lp = {gate_reach.family_of(arch) for _, arch in owed_lp if arch}
+            missing_rel = sorted((gate_reach.direct_families(files) & gate_release_families(root)) - covered_lp)
+            if missing_rel:
+                fails.append(f"FAIL long-path gate: no model in {LONG_PATH_STORE} covers touched release family(ies): {', '.join(missing_rel)}")
+    owed_sp, unknown_sp = [], []
+    if reaches_sp and sp_store:
+        for name in sorted(sp_store):
+            arch = archs.get(name.partition(":")[0])
+            if sp_all:
+                owed_sp.append((name, arch))
+            elif not arch or not gate_reach.family_of(arch):
+                unknown_sp.append(name)
+            elif gate_reach.reached(files, arch, "speed"):
+                owed_sp.append((name, arch))
+        if unknown_sp:
+            fails.append(f"FAIL speed gate: could not read architecture from supervisor for {', '.join(unknown_sp)} to check family reach")
+    passes = gate_reach.load_passes()
+    missing_lp = []
+    notes = []
+    for mid, arch in owed_lp:
+        ok, why = gate_reach.pass_covers("long-path check", "long-path", mid, arch, tip_full, where=root, passes=passes)
+        if not ok:
+            missing_lp.append((mid, why))
+        else:
+            note = gate_reach.pass_disclosure("long-path check", mid, passes=passes)
+            if note:
+                notes.append(f"long-path {mid}: {note}")
+    missing_sp = []
+    for name, arch in owed_sp:
+        ok, why = gate_reach.pass_covers("speed check", "speed", name, arch, tip_full, where=root, passes=passes)
+        if not ok:
+            missing_sp.append((name, why))
+        else:
+            note = gate_reach.pass_disclosure("speed check", name, passes=passes)
+            if note:
+                notes.append(f"speed {name}: {note}")
+    if missing_lp:
+        said = [f"{mid} ({why})" for mid, why in missing_lp]
+        models_arg = " ".join(mid for mid, _ in missing_lp)
+        fails.append(f"FAIL long-path gate not passed at {tip}: {', '.join(said)}")
+        fails.append(f"  run: python3 scripts/long-path-gate.py check {models_arg} --leader $(python3 clients/jw.py host studio)")
+    if missing_sp:
+        said = [f"{name} ({why})" for name, why in missing_sp]
+        models_arg = " ".join(name for name, _ in missing_sp)
+        fails.append(f"FAIL speed gate not passed at {tip}: {', '.join(said)}")
+        fails.append(f"  run: python3 scripts/speed-gate.py check {models_arg} --leader $(python3 clients/jw.py host studio)")
+    if fails:
+        for line in notes:
+            print(f"  note: {line}")
+        print("\n".join(fails))
+        return False
+    print(f"long-path and speed gates: {len(owed_lp)} long-path and {len(owed_sp)} speed model(s) reached at {tip}, each with a standing pass")
+    for line in notes:
+        print(f"  note: {line}")
+    return True
+
+
 def lane_held(lane, run):
     try:
         with open(os.path.join(QUEUE, "running", f".{lane}.run")) as f: return f.read().strip() == run
@@ -2767,7 +3237,7 @@ def cmd_studio_test(*args):
             print(f"{host}: {remote} could not be removed; the next studio-test of {commit} replaces it", flush=True)
 
 
-def studio_remote_cmd(remote, recipe, limit):
+def studio_remote_cmd(remote, recipe, limit, folder="ds4"):
     runner = (
         "import os,signal,subprocess,sys\n"
         "p=subprocess.Popen(['/bin/bash','-c',sys.argv[1]],start_new_session=True)\n"
@@ -2785,8 +3255,117 @@ def studio_remote_cmd(remote, recipe, limit):
         "    sys.exit(124)\n"
         "sys.exit(rc)\n"
     )
-    return (f"cd {shlex.quote(remote)}/ds4 && python3 -c {shlex.quote(runner)} "
+    return (f"cd {shlex.quote(remote)}/{folder} && python3 -c {shlex.quote(runner)} "
             f"{shlex.quote(recipe)} {shlex.quote(f'{limit:.3f}')}")
+
+
+def studio_stop_remote(host, remote):
+    qf = shlex.quote(f"{remote}/.pgid")
+    on_host(host, f"p=$(cat {qf} 2>/dev/null); [ -n \"$p\" ] && kill -TERM -- -\"$p\" 2>/dev/null; "
+                  f"sleep 2; [ -n \"$p\" ] && kill -KILL -- -\"$p\" 2>/dev/null; rm -f {qf}", 30)
+
+
+def recipe_assign(text):
+    name, eq, value = text.partition("=")
+    if not eq or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name) or not value or "\n" in value:
+        return None
+    if value.startswith("~/"):
+        return f'{name}="$HOME"/{shlex.quote(value[2:])}'
+    return f"{name}={shlex.quote(value)}"
+
+
+def cmd_studio_recipe(*args):
+    if len(args) < 2:
+        print(__doc__)
+        return False
+    name, need, assigns = args[0], args[1], args[2:]
+    root = git_text(os.getcwd(), "rev-parse", "--show-toplevel")
+    if not root or os.path.realpath(root) == os.path.realpath(os.path.dirname(repo_common_dir(root))):
+        print("FAIL studio-recipe runs from a branch's own worktree, never the main checkout")
+        return False
+    if git_text(root, "status", "--porcelain"):
+        print("FAIL commit first: the Studio runs the commit's recipe, not this folder's files")
+        return False
+    run = os.environ.get("JW_JOB", "").split("/")[0]
+    if not run or not lane_held("studio", run):
+        print("FAIL studio-recipe runs inside a queue job that holds the studio lane")
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.sh", name) or \
+            git_text(root, "ls-tree", "--name-only", "HEAD", f"recipes/{name}") != f"recipes/{name}":
+        print(f"FAIL not a recipe of this commit: recipes/{name} (a .sh file directly in recipes/)")
+        return False
+    try:
+        need_bytes = float(need) * 1024 ** 3
+    except ValueError:
+        need_bytes = -1.0
+    if not 0 <= need_bytes < float("inf"):
+        print(f"FAIL NEED_GIB is the GiB the recipe writes on the Studio, a number: {need}")
+        return False
+    sets = [recipe_assign(a) for a in assigns]
+    if None in sets:
+        print(f"FAIL not VAR=VALUE (an upper-case name, a value on one line): {assigns[sets.index(None)]}")
+        return False
+    host = studio()
+    s, d = call(host, "/instance", timeout=5, tries=1)
+    state = d.get("state") if s == 200 and isinstance(d, dict) else None
+    if state not in ("off", "failed"):
+        print(f"FAIL the Studio is {state or 'unreachable'}: a recipe reads and writes whole model files only on a "
+              f"Studio that holds no model")
+        return False
+    _, sup = call(host, "/supervisor", timeout=10, tries=1)
+    disk = (sup.get("host") or {}) if isinstance(sup, dict) else {}
+    free, floor = disk.get("modelsDiskFreeBytes"), disk.get("modelsDiskFloorBytes") or 0
+    if not isinstance(free, (int, float)) or not isinstance(floor, (int, float)):
+        print("FAIL the Studio's free models disk space could not be read")
+        return False
+    if free - need_bytes < floor:
+        print(f"FAIL the recipe writes {need_bytes / 1024 ** 3:.1f} GiB and the Studio's models disk has "
+              f"{free / 1024 ** 3:.1f} GiB free, {floor / 1024 ** 3:.1f} GiB of which the app keeps free")
+        return False
+    commit = git_text(root, "rev-parse", "--short", "HEAD")
+    build = os.path.join(STUDIO_RECIPE_BUILDS, f"{commit}-{os.getpid()}")
+    remote = f"jucee-work/studio-recipe/{commit}"
+    os.makedirs(build, exist_ok=True)
+    signal.signal(signal.SIGTERM, stop_on_term)
+    ended = False
+    try:
+        ok = studio_recipe_run(root, build, remote, commit, host, name, sets)
+        ended = True
+        return ok
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        shutil.rmtree(build, ignore_errors=True)
+        if not ended: studio_stop_remote(host, remote)
+        gone = shlex.quote(remote)
+        if on_host(host, f"rm -rf {gone} || rm -rf {gone}", 120).returncode != 0:
+            print(f"{host}: {remote} could not be removed; the next studio-recipe of {commit} replaces it", flush=True)
+
+
+def studio_recipe_run(root, build, remote, commit, host, name, sets):
+    archive = subprocess.Popen(["git", "-C", root, "archive", "HEAD", *STUDIO_RECIPE_PATHS], stdout=subprocess.PIPE)
+    unpacked = subprocess.run(["tar", "-x", "-C", build], stdin=archive.stdout)
+    archive.stdout.close()
+    if archive.wait() != 0 or unpacked.returncode != 0:
+        print(f"FAIL {commit}'s {' and '.join(STUDIO_RECIPE_PATHS)} could not be exported to {build}")
+        return False
+    ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_name(host)]
+    made = shlex.quote(remote)
+    if on_host(host, f"mkdir -p {made} && rm -f {made}/.pgid", 20).returncode != 0 or subprocess.run(
+            ["rsync", "-a", "--delete", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=10", build + "/",
+             f"{ssh_name(host)}:{remote}/"]).returncode != 0:
+        print(f"FAIL the recipes at {commit} were not copied to the Studio")
+        return False
+    limit = kt_timeout("JW_STUDIO_RECIPE_TIMEOUT", STUDIO_RECIPE_TIMEOUT)
+    recipe = " ".join(["PYTHONUNBUFFERED=1", *sets, "sh", shlex.quote(name)])
+    print(f"studio recipes/{name}: {recipe}", flush=True)
+    try:
+        rc = subprocess.run([*ssh, studio_remote_cmd(remote, recipe, limit, "recipes")], timeout=limit + 30).returncode
+    except subprocess.TimeoutExpired:
+        studio_stop_remote(host, remote)
+        rc = 124
+    why = "" if rc == 0 else f": timed out after {limit:.0f} s" if rc == 124 else f": exit {rc}"
+    print(f"{'PASS' if rc == 0 else 'FAIL'} recipes/{name} on the Studio at {commit}{why}", flush=True)
+    return rc == 0
 
 
 def studio_test_run(root, build, remote, commit, head, tree, host, targets, assigns, graph, chosen, rows, given):
@@ -2817,7 +3396,6 @@ def studio_test_run(root, build, remote, commit, head, tree, host, targets, assi
         return False
     ok = True
     limit = kt_timeout("JW_STUDIO_TEST_TIMEOUT", STUDIO_TEST_TIMEOUT)
-    pgid_file = f"{remote}/.pgid"
     for t, recipe in zip(targets, recipes):
         clamped = gate_reach.gpu_clamped_error(call, host)
         if clamped:
@@ -2834,9 +3412,7 @@ def studio_test_run(root, build, remote, commit, head, tree, host, targets, assi
             ok = rc == 0
         except subprocess.TimeoutExpired:
             print(f"FAIL {t} on the Studio: timed out after {limit:.0f} s", flush=True)
-            qf = shlex.quote(pgid_file)
-            on_host(host, f"p=$(cat {qf} 2>/dev/null); [ -n \"$p\" ] && kill -TERM -- -\"$p\" 2>/dev/null; "
-                          f"sleep 2; [ -n \"$p\" ] && kill -KILL -- -\"$p\" 2>/dev/null; rm -f {qf}", 30)
+            studio_stop_remote(host, remote)
             ok = False
         kt_record({"target": t, "commit": head, "tree": tree, "ok": ok, "at": int(time.time()), "where": "studio",
                    "model": model, "assigns": [a for a in assigns if not a.startswith("DS4_TEST_MODEL=")]})
@@ -2867,9 +3443,12 @@ def cmd_reach(*files):
         return False
     root = git_text(os.getcwd(), "rev-parse", "--show-toplevel") or this_repo_root()
     files = [os.path.relpath(os.path.abspath(f), root) if os.path.isabs(f) or os.path.exists(f) else f for f in files]
+    any_gpu_gate = False
     for family in FAMILIES:
         for gate in gate_reach.GATE_READS:
             hit = [f for f in files if gate_reach.reaches(f, family, gate)]
+            if hit:
+                any_gpu_gate = True
             print(f"{family} {gate} gate: {'reached by ' + ', '.join(hit) if hit else 'not reached'}")
     graph = kt_graph(root)
     base = git_text(root, "merge-base", "main", "HEAD")
@@ -2881,6 +3460,8 @@ def cmd_reach(*files):
     print(f"model tests on the Studio ({len(model)}): {', '.join(model) or 'none'}")
     console_hits = gate_reach.console_ui_reached(files)
     print(f"console UI fixtures: {'reached by ' + ', '.join(console_hits) if console_hits else 'not reached'}")
+    if any_gpu_gate and not kernel and not model and not any(f.startswith("ds4/") for f in files):
+        print("note: 0 kernel files reached; if this change is copy/UI/plumbing-only (no engine, launch, or split math changes), confirm with your reviewer and use 'Gates: none - <reason>' instead of running GPU gates")
     return True
 
 
@@ -5003,6 +5584,60 @@ def cmd_gpu_check(who=""):
         if b: detail += f" build={b}"
         print(f"PASS {h}: GPU unclamped ({detail})")
     return ok
+
+
+def cmd_download(host, mid, body_path=""):
+    addr = host_of(host)
+    if body_path:
+        with open(body_path) as f:
+            payload = json.load(f)
+        if not payload.get("id"):
+            payload["id"] = mid
+    else:
+        payload = {"id": mid}
+    s, d = call(addr, "/models/download", payload, timeout=60, tries=5)
+    if s not in (200, 202):
+        print(f"FAIL POST /models/download on {host}: HTTP {s} {d}", file=sys.stderr)
+        return False
+    print(f"started download {mid} on {host}: HTTP {s} {d}", flush=True)
+    last_log = 0.0
+    deadline = time.time() + 14400
+    while time.time() < deadline:
+        time.sleep(5)
+        st, cur = call(addr, "/models/download", timeout=30, tries=5)
+        if st != 200 or not isinstance(cur, dict):
+            continue
+        state = cur.get("state") or ""
+        active = bool(cur.get("active"))
+        pct = cur.get("percent")
+        stage = cur.get("stage") or ""
+        err = cur.get("error") or ""
+        now = time.time()
+        if now - last_log >= 30 or not active:
+            print(f"download {mid} on {host}: state={state} active={active} pct={pct} stage={stage!r} err={err!r}", flush=True)
+            last_log = now
+        if state in ("done", "complete") and not active:
+            if err:
+                print(f"FAIL download {mid} on {host}: {err}", file=sys.stderr)
+                return False
+            print(f"PASS download {mid} on {host} complete", flush=True)
+            return True
+        if state in ("failed", "error", "cancelled", "idle") and not active:
+            print(f"FAIL download {mid} on {host}: state={state} err={err}", file=sys.stderr)
+            return False
+    print(f"FAIL download {mid} on {host}: timed out", file=sys.stderr)
+    return False
+
+
+def cmd_delete_model(host, mid, filename=""):
+    addr = host_of(host)
+    q = f"?file={urllib.parse.quote(filename)}" if filename else "?file=1"
+    s, d = call(addr, f"/models/{urllib.parse.quote(mid)}{q}", method="DELETE", timeout=60, tries=5)
+    if s != 200:
+        print(f"FAIL DELETE /models/{mid}{q} on {host}: HTTP {s} {d}", file=sys.stderr)
+        return False
+    print(f"PASS deleted {mid} on {host}: {d}", flush=True)
+    return True
 
 
 def cmd_host(name):

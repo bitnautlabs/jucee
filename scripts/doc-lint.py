@@ -36,6 +36,7 @@ RULE_DOCS = (
     "docs/ENGINE.md",
     "docs/NODE_LOSS.md",
     "docs/PROXY.md",
+    "docs/SPLIT_DOWNLOADS.md",
     "docs/STATES.md",
     "docs/TOPOLOGY.md",
     "supervisor/README.md",

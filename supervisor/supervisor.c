@@ -85,6 +85,7 @@
 #include "restore.h"
 
 #include "settings.h"
+#include "share.h"
 
 #include "setup.h"
 
@@ -95,6 +96,19 @@
 #include "update.h"
 
 #include "util.h"
+
+static bool setting_present_in(const jv *obj, const setting_def *d) {
+    if (!jv_is_obj(obj)) return false;
+    if (jv_get(obj, d->body) || jv_get(obj, d->key)) return true;
+    const jv *nested = jv_get(obj, "settings");
+    return jv_is_obj(nested) && (jv_get(nested, d->body) || jv_get(nested, d->key));
+}
+
+static bool key_in_settings(const char *key) {
+    for (int k = 0; k < SETTING_COUNT; k++)
+        if (strcmp(g_settings[k].key, key) == 0) return true;
+    return false;
+}
 
 config g_cfg = {.log_rotate_bytes = LOG_ROTATE_BYTES};
 
@@ -611,7 +625,7 @@ static void *client_thread(void *arg) {
                 if (!id[0]) {
                     respond_error(fd, 400, "no_id", "No target given.");
                 } else {
-                    int status = start_download(id, json_download_override(body), why, sizeof(why));
+                    int status = start_download_body(id, body, why, sizeof(why));
                     if (status == 202) {
                         buf b = {0};
                         payload_download(&b);
@@ -637,8 +651,10 @@ static void *client_thread(void *arg) {
                 pthread_mutex_lock(&g_dl.mu);
                 for (int q = 0; q < g_dl.queue_n; q++) {
                     if (!strcmp(g_dl.queue[q], want)) {
-                        for (int r = q; r + 1 < g_dl.queue_n; r++)
+                        for (int r = q; r + 1 < g_dl.queue_n; r++) {
                             snprintf(g_dl.queue[r], sizeof(g_dl.queue[0]), "%s", g_dl.queue[r + 1]);
+                            snprintf(g_dl.queue_body[r], sizeof(g_dl.queue_body[0]), "%s", g_dl.queue_body[r + 1]);
+                        }
                         g_dl.queue_n--;
                         dropped = true;
                         break;
@@ -671,12 +687,32 @@ static void *client_thread(void *arg) {
             respond_error(fd, 403, "read_only", "This Jucee is read-only.");
         } else {
             pthread_mutex_lock(&g_dl.mu);
-            const pid_t pid = g_dl.active ? g_dl.pid : 0;
+            const bool active = g_dl.active;
+            const bool is_split = g_dl.split;
+            const pid_t pid = active ? g_dl.pid : 0;
+            const bool pause = strstr(body, "true") != NULL;
+            if (active && is_split) g_dl.paused = pause;
             pthread_mutex_unlock(&g_dl.mu);
-            if (pid <= 0) {
+            if (!active) {
+                char why[256] = "";
+                const int hst = split_handoff_pause(pause, why, sizeof(why));
+                if (hst == 200) {
+                    buf b = {0};
+                    payload_download(&b);
+                    respond_json(fd, 200, &b);
+                    buf_free(&b);
+                } else {
+                    respond_error(fd, hst, hst == 409 ? "no_fetch" : "signal_failed",
+                                  why[0] ? why : "No download is running.");
+                }
+            } else if (!is_split && pid <= 0) {
                 respond_error(fd, 409, "no_fetch", "No download is running.");
+            } else if (is_split) {
+                buf b = {0};
+                payload_download(&b);
+                respond_json(fd, 200, &b);
+                buf_free(&b);
             } else {
-                const bool pause = strstr(body, "true") != NULL;
                 const int stop = pause ? SIGSTOP : SIGCONT;
                 if (kill(-pid, stop) != 0 && kill(pid, stop) != 0) {
                     respond_error(fd, 500, "signal_failed",
@@ -699,10 +735,36 @@ static void *client_thread(void *arg) {
                 char file[512] = "", why[640] = "";
                 query_value(query, "file", file, sizeof(file));
                 const int status = partial_remove(file, why, sizeof(why));
-                if (status == 200) { buf b = {0}; payload_partials(&b); respond_json(fd, 200, &b); buf_free(&b); }
-                else respond_error(fd, status, status == 409 ? "busy" : "refused", why);
+                if (status == 200) {
+                    buf b = {0};
+                    payload_partials(&b);
+                    if (why[0] && b.len > 0 && b.ptr[b.len - 1] == '}') {
+                        b.len--;
+                        buf_puts(&b, ",\"note\":");
+                        json_escape(&b, why);
+                        buf_putc_write(&b, '}');
+                    }
+                    respond_json(fd, 200, &b);
+                    buf_free(&b);
+                } else respond_error(fd, status, status == 409 ? "busy" : "refused", why);
             }
         } else respond_error(fd, 405, "method", "GET, DELETE");
+    } else if (strcmp(path, "/models/split/spans") == 0) {
+        if (strcmp(method, "POST") != 0) respond_error(fd, 405, "method", "POST");
+        else if (!g_cfg.allow_control) respond_error(fd, 403, "read_only", "This Jucee is read-only.");
+        else serve_split_spans(fd, body);
+    } else if (strcmp(path, "/models/split/fetch") == 0) {
+        if (strcmp(method, "POST") != 0) respond_error(fd, 405, "method", "POST");
+        else if (!g_cfg.allow_control) respond_error(fd, 403, "read_only", "This Jucee is read-only.");
+        else serve_split_fetch(fd, body);
+    } else if (strcmp(path, "/models/split/finish") == 0) {
+        if (strcmp(method, "POST") != 0) respond_error(fd, 405, "method", "POST");
+        else if (!g_cfg.allow_control) respond_error(fd, 403, "read_only", "This Jucee is read-only.");
+        else serve_split_finish(fd, body);
+    } else if (strcmp(path, "/models/split/topup") == 0) {
+        if (strcmp(method, "POST") != 0) respond_error(fd, 405, "method", "POST");
+        else if (!g_cfg.allow_control) respond_error(fd, 403, "read_only", "This Jucee is read-only.");
+        else serve_split_topup(fd, body);
     } else if (strcmp(path, "/models/file/meta") == 0) {
         if (strcmp(method, "GET") == 0) serve_model_metadata(fd, query);
         else respond_error(fd, 405, "method", "GET");
@@ -1186,17 +1248,19 @@ static void *client_thread(void *arg) {
             if (!g_cfg.allow_control) {
                 respond_error(fd, 403, "read_only", "This Jucee is read-only.");
             } else {
-                char model[256] = "", layers[256] = "", why[512] = "";
+                char model[256] = "", layers[256] = "", ident_raw[SLICE_IDENTITY_SIZE * 2] = "", ident[SLICE_IDENTITY_SIZE] = "", why[512] = "";
                 query_value(query, "model", model, sizeof(model));
                 query_value(query, "layers", layers, sizeof(layers));
-                const int st = slices_delete(model, layers, why, sizeof(why));
+                query_value(query, "identity", ident_raw, sizeof(ident_raw));
+                query_decode(ident_raw, ident, sizeof(ident));
+                const int st = slices_delete_identity(model, layers, ident, why, sizeof(why));
                 if (st == 200) {
                     buf b = {0};
                     payload_slices(&b);
                     respond_json(fd, 200, &b);
                     buf_free(&b);
                 } else {
-                    respond_error(fd, st, st == 409 ? "slice_in_use" : st == 404 ? "no_slice" : "bad_request", why);
+                    respond_error(fd, st, st == 409 ? "slice_in_use" : st == 412 ? "identity_mismatch" : st == 404 ? "no_slice" : "bad_request", why);
                 }
             }
         } else {
@@ -1244,11 +1308,11 @@ static void *client_thread(void *arg) {
                 char host[256] = "", file[256] = "", id[128] = "", why[512] = "";
                 int port = 0;
                 log_line("pull request: %zu bytes of body: %.120s", blen, body);
-                json_field(body, "host", host, sizeof(host));
-                json_field(body, "file", file, sizeof(file));
-                json_field(body, "id", id, sizeof(id));
+                json_top_field(body, "host", host, sizeof(host));
+                json_top_field(body, "file", file, sizeof(file));
+                json_top_field(body, "id", id, sizeof(id));
                 char port_text[16] = "";
-                json_field(body, "port", port_text, sizeof(port_text));
+                json_top_field(body, "port", port_text, sizeof(port_text));
                 port = atoi(port_text);
                 const char *base = strrchr(file, '/');
                 base = base ? base + 1 : file;
@@ -1287,10 +1351,23 @@ static void *client_thread(void *arg) {
                     if (!model_mutation_lock(existing)) {
                         snprintf(why, sizeof(why), "A pending launch needs this model.");
                     } else {
+                        const bool have_slice_now = base[0] && slice_present(existing);
+                        const bool already_now = base[0] && !have_slice_now &&
+                                                 stat(existing, &st_existing) == 0 &&
+                                                 S_ISREG(st_existing.st_mode) && st_existing.st_size > 0 &&
+                                                 file_has_gguf(existing);
                         if (guarded && pull_epoch != transfer_epoch()) {
                             status = 422;
                             snprintf(why, sizeof(why), "The launch was stopped before its files arrived.");
-                        } else if (have_slice && !want_slice && slice_in_use(existing)) {
+                        } else if (already_now) {
+                            if (file_only && !model_export_readable(base, existing)) {
+                                status = 422;
+                                snprintf(why, sizeof(why), "The local copy is not an exportable model file.");
+                            } else {
+                                if (id[0]) (void)register_model(id, existing, body);
+                                status = 200;
+                            }
+                        } else if (have_slice_now && !want_slice && slice_in_use(existing)) {
                             status = 422;
                             snprintf(why, sizeof(why), "The running slice cannot be replaced with the whole model.");
                         } else {
@@ -1298,10 +1375,10 @@ static void *client_thread(void *arg) {
                         }
                         model_mutation_unlock();
                     }
-                    if (status == 202) {
+                    if (status == 200 || status == 202) {
                         buf b = {0};
                         payload_pull(&b);
-                        respond_json(fd, 202, &b);
+                        respond_json(fd, status, &b);
                         buf_free(&b);
                     } else {
                         respond_error(fd, status, status == 409 ? "transfer_busy" : "pull_refused", why);
@@ -1501,7 +1578,8 @@ static void *client_thread(void *arg) {
                     respond_json(fd, 202, &reply);
                 } else if (reply.len && (status == 404 ||
                            (status == 409 && (json_top_bool(reply.ptr, "mainPreparing") == 1 ||
-                                              json_top_bool(reply.ptr, "loadHeld") == 1)))) {
+                                              json_top_bool(reply.ptr, "loadHeld") == 1 ||
+                                              json_top_bool(reply.ptr, "memoryGuard") == 1)))) {
                     buf b = {0};
                     buf_printf(&b, "{\"error\":{\"code\":\"%s\",\"message\":",
                                status == 404 ? "unknown_model" : "launch_refused");
@@ -1673,30 +1751,12 @@ static void *client_thread(void *arg) {
         if (!g_cfg.allow_control) {
             respond_error(fd, 403, "read_only", "This Jucee is read-only.");
         } else {
-            char id[128] = "", why[512] = "";
+            char id[128] = "", why[512] = "", model_in[MAX_PATH_LEN] = "";
             json_field(body, "id", id, sizeof(id));
-
-            char (*values)[MAX_PATH_LEN] = calloc(SETTING_COUNT + 4, MAX_PATH_LEN);
-            reg_pair *pairs = calloc(SETTING_COUNT + 4, sizeof(reg_pair));
-            int n = 0;
-            if (values && pairs) {
-                for (int k = 0; k < SETTING_COUNT; k++) {
-                    const setting_def *d = &g_settings[k];
-                    char v[MAX_PATH_LEN];
-                    setting_value(body, d, v, sizeof(v));
-                    if (!v[0] && k != 0) continue;
-                    snprintf(values[n], MAX_PATH_LEN, "%s", v);
-                    pairs[n].key = (char *)d->key;
-                    pairs[n].value = values[n];
-                    pairs[n].next = NULL;
-                    if (n > 0) pairs[n - 1].next = &pairs[n];
-                    n++;
-                }
-            }
-            const char *model = (n > 0) ? pairs[0].value : "";
+            setting_value(body, &g_settings[0], model_in, sizeof(model_in));
             if (!id[0]) {
-                const char *base = strrchr(model, '/');
-                base = base ? base + 1 : model;
+                const char *base = strrchr(model_in, '/');
+                base = base ? base + 1 : model_in;
                 snprintf(id, sizeof(id), "%s", base);
                 char *dot = strstr(id, ".gguf");
                 if (!dot) dot = strstr(id, ".GGUF");
@@ -1714,41 +1774,99 @@ static void *client_thread(void *arg) {
                 if ((unsigned char)*c < 0x20 || *c == 0x7f) title_bad = true;
             char title[REG_TITLE_MAX + 1] = "";
             if (!title_bad) snprintf(title, sizeof(title), "%s", typed);
-            jv_free(treq);
-            bool read_ok = true;
-            if (pairs && n > 0 && id[0]) {
-                registry known;
+
+            bool read_ok = true, known_loaded = false;
+            registry known = {0};
+            const reg_entry *was = NULL;
+            if (id[0]) {
                 if (!registry_load(&known, g_cfg.registry)) {
                     read_ok = false;
                 } else {
-                    const reg_entry *was = registry_get(&known, id);
-                    const bool same_file = strcmp(base_name(kv(was, "model")), base_name(pairs[0].value)) == 0;
-                    const char *const carried[][2] = {
-                        { "name", same_file ? registry_value(was, "name") : "" },
-                        { "title", titled ? title : same_file ? registry_value(was, "title") : "" },
-                    };
-                    for (size_t k = 0; k < sizeof(carried) / sizeof(carried[0]); k++) {
-                        if (!carried[k][1][0]) continue;
-                        snprintf(values[n], MAX_PATH_LEN, "%s", carried[k][1]);
-                        pairs[n].key = (char *)carried[k][0];
-                        pairs[n].value = values[n];
-                        pairs[n].next = NULL;
-                        pairs[n - 1].next = &pairs[n];
-                        n++;
-                    }
-                    registry_free(&known);
+                    known_loaded = true;
+                    was = registry_get(&known, id);
                 }
             }
-            if (pairs && n > 0) {
-                rev_now(values[n], MAX_PATH_LEN);
-                pairs[n].key = (char *)"rev";
-                pairs[n].value = values[n];
-                pairs[n].next = NULL;
-                pairs[n - 1].next = &pairs[n];
-                n++;
+            const bool same_file = was && strcmp(base_name(kv(was, "model")), base_name(model_in)) == 0;
+            size_t extra_cap = 0;
+            if (same_file) {
+                for (const reg_pair *p = was->pairs; p; p = p->next) {
+                    if (!p->key || !p->key[0] || !p->value || !p->value[0]) continue;
+                    if (strcmp(p->key, "title") == 0 || strcmp(p->key, "rev") == 0 ||
+                        key_in_settings(p->key)) continue;
+                    extra_cap++;
+                }
             }
+
+            const size_t pair_cap = (size_t)SETTING_COUNT + extra_cap + 4;
+            char (*values)[MAX_PATH_LEN] = calloc(pair_cap, MAX_PATH_LEN);
+            reg_pair *pairs = calloc(pair_cap, sizeof(reg_pair));
+            char **owned_keys = extra_cap ? calloc(extra_cap, sizeof(char *)) : NULL;
+            size_t n_owned = 0;
+            int n = 0;
+            if (values && pairs && (!extra_cap || owned_keys)) {
+                for (int k = 0; k < SETTING_COUNT; k++) {
+                    const setting_def *d = &g_settings[k];
+                    char v[MAX_PATH_LEN];
+                    if (k == 0) {
+                        snprintf(v, sizeof(v), "%s", model_in);
+                    } else if (!treq || setting_present_in(treq, d)) {
+                        setting_value(body, d, v, sizeof(v));
+                    } else if (same_file) {
+                        snprintf(v, sizeof(v), "%s", registry_value(was, d->key));
+                    } else {
+                        v[0] = '\0';
+                    }
+                    if (!v[0] && k != 0) continue;
+                    snprintf(values[n], MAX_PATH_LEN, "%s", v);
+                    pairs[n].key = (char *)d->key;
+                    pairs[n].value = values[n];
+                    pairs[n].next = NULL;
+                    if (n > 0) pairs[n - 1].next = &pairs[n];
+                    n++;
+                }
+                const char *keep_title = titled ? title : same_file ? registry_value(was, "title") : "";
+                if (keep_title[0]) {
+                    snprintf(values[n], MAX_PATH_LEN, "%s", keep_title);
+                    pairs[n].key = (char *)"title";
+                    pairs[n].value = values[n];
+                    pairs[n].next = NULL;
+                    if (n > 0) pairs[n - 1].next = &pairs[n];
+                    n++;
+                }
+                if (same_file) {
+                    for (const reg_pair *p = was->pairs; p; p = p->next) {
+                        if (!p->key || !p->key[0] || !p->value || !p->value[0]) continue;
+                        if (strcmp(p->key, "title") == 0 || strcmp(p->key, "rev") == 0 ||
+                            key_in_settings(p->key)) continue;
+                        bool seen = false;
+                        for (int i = 0; i < n; i++)
+                            if (strcmp(pairs[i].key, p->key) == 0) { seen = true; break; }
+                        if (seen) continue;
+                        char *kdup = strdup(p->key);
+                        if (!kdup) continue;
+                        owned_keys[n_owned++] = kdup;
+                        snprintf(values[n], MAX_PATH_LEN, "%s", p->value);
+                        pairs[n].key = kdup;
+                        pairs[n].value = values[n];
+                        pairs[n].next = NULL;
+                        if (n > 0) pairs[n - 1].next = &pairs[n];
+                        n++;
+                    }
+                }
+                if (n > 0) {
+                    rev_now(values[n], MAX_PATH_LEN);
+                    pairs[n].key = (char *)"rev";
+                    pairs[n].value = values[n];
+                    pairs[n].next = NULL;
+                    pairs[n - 1].next = &pairs[n];
+                    n++;
+                }
+            }
+            if (known_loaded) registry_free(&known);
+            jv_free(treq);
+            const char *model = (n > 0) ? pairs[0].value : "";
             pthread_mutex_lock(&g_sync_mu);
-            if (!id[0] || !pairs) {
+            if (!id[0] || !pairs || !values || (extra_cap && !owned_keys)) {
                 respond_error(fd, 400, "no_id", "No id given.");
             } else if (!read_ok) {
                 respond_error(fd, 500, "read_failed", "The models list could not be read.");
@@ -1846,6 +1964,8 @@ static void *client_thread(void *arg) {
                 }
             }
             pthread_mutex_unlock(&g_sync_mu);
+            for (size_t i = 0; i < n_owned; i++) free(owned_keys[i]);
+            free(owned_keys);
             free(values);
             free(pairs);
         }
@@ -2051,6 +2171,10 @@ static void *client_thread(void *arg) {
                         sampling_canonical(value, g_engine_settings[i].shape == 2,
                                            num, sizeof(num));
                         snprintf(value, sizeof(value), "%s", num);
+                    } else if (strcmp(g_engine_settings[i].key, "community_upload") == 0) {
+                        const bool off = json_top_has(body, blen, g_engine_settings[i].body)
+                            ? community_upload_off(value) : community_upload_off(g_engine_values[i]);
+                        snprintf(value, sizeof(value), "%s", off ? "false" : "");
                     } else if (strcmp(g_engine_settings[i].key, "kv_disk_dir") == 0 &&
                                value[0] == '~' && (value[1] == '/' || value[1] == '\0')) {
                         char expanded[MAX_PATH_LEN];
@@ -2427,6 +2551,7 @@ int main(int argc, char **argv) {
     pthread_t thunderbolt_thread;
     if (pthread_create(&thunderbolt_thread, NULL, thunderbolt_check_loop, NULL) == 0)
         pthread_detach(thunderbolt_thread);
+    share_sweep_start();
     app_token_write();
     {
         const char *slash = strrchr(g_cfg.log_path, '/');

@@ -56,10 +56,11 @@ int ds4_gpu_held_commit(ds4_gpu_held *held) {
     if (g_held_encoding || g_seg_n) return 0;
     if (g_batch_cb && g_batch_has_work && !ds4_gpu_flush_commands()) return 0;
     g_last_commit_ms = ds4_gpu_now_ms();
+    ds4_gpu_note_engine_activity();
     [h.cb commit];
     g_engine_commits++;
     g_batch_nowait_outstanding = YES;
-    [g_pending_cbs addObject:h.cb];
+    ds4_gpu_track_pending_cb(h.cb);
     ds4_gpu_note_commit(h.cb, "held round");
     if (h.transients) [g_transient_buffers addObjectsFromArray:h.transients];
     return 1;

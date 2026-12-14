@@ -1695,6 +1695,21 @@ int ds4_gpu_glm_fill_selected_range_sessions(
     }
 }
 
+static bool glm53_attn_weight_once_enabled(void) {
+    const char *v = getenv("DS4_GLM53_ATTN_WEIGHT_ONCE");
+    return !(v && v[0] && strcmp(v, "0") == 0);
+}
+
+static id<MTLComputePipelineState> glm53_attention_value_tile_pipeline(uint32_t tile) {
+    if (tile < 1u || tile > 8u) return nil;
+    if (!g_glm_attention_value_tile_pipelines[tile]) {
+        char name[64];
+        snprintf(name, sizeof(name), "kernel_glm_attention_value_rows_t%u", tile);
+        g_glm_attention_value_tile_pipelines[tile] = ds4_gpu_get_pipeline(name);
+    }
+    return g_glm_attention_value_tile_pipelines[tile];
+}
+
 static int glm_qk_lowrank_dispatch(
         ds4_gpu_tensor       *qk_low,
         const ds4_gpu_tensor *q,
@@ -1764,14 +1779,28 @@ static int glm_qk_lowrank_dispatch(
             getenv("DS4_METAL_DISABLE_GLM_QKLOW_SG") == NULL &&
             ds4_gpu_hot_pipeline(g_glm_qk_lowrank_glm52_sg_pipeline,
                                  "kernel_glm_qk_lowrank_q8_0_glm52_sg") != nil;
+        const bool use_core_sg =
+            weight_type == DS4_METAL_TENSOR_Q8_0 &&
+            (qk_nope % 32u) == 0u &&
+            (n_rows == 1u || session_rows || use_glm52_sg) &&
+            (ds4_gpu_tensor_offset(q) % sizeof(float)) == 0u &&
+            (ds4_gpu_tensor_offset(qk_low) % sizeof(float)) == 0u &&
+            (weight_offset % sizeof(uint16_t)) == 0u &&
+            getenv("DS4_METAL_DISABLE_GLM_QKLOW_SG") == NULL &&
+            glm53_attn_weight_once_enabled();
         if (getenv("DS4_METAL_GLM_QKLOW_DEBUG")) {
             static int printed = 0;
             if (!printed) {
                 printed = 1;
-                fprintf(stderr, "ds4: qk_lowrank decode path: use_glm52=%d sg=%d n_head=%u kv=%u nope=%u dim=%u rb=%llu type=%u\n",
-                        use_glm52, use_glm52_sg, n_head, kv_lora_dim, qk_nope, qk_dim,
+                fprintf(stderr, "ds4: qk_lowrank decode path: use_glm52=%d sg=%d core_sg=%d n_head=%u kv=%u nope=%u dim=%u rb=%llu type=%u\n",
+                        use_glm52, use_glm52_sg, use_core_sg ? 1 : 0, n_head, kv_lora_dim, qk_nope, qk_dim,
                         (unsigned long long)row_bytes, weight_type);
             }
+        }
+        if (use_core_sg) {
+            return ds4_gpu_core_head_rowdot_rows_tensor(
+                qk_low, q, model_map, model_size, weight_offset, weight_type,
+                n_head, n_head, 0u, qk_nope, qk_dim, kv_lora_dim, n_rows);
         }
         const bool generic_rows = session_rows && n_rows > 1u && !use_glm52_sg && !use_glm52;
         if (n_rows > 1u && !use_glm52_sg && !generic_rows) return 0;
@@ -1793,6 +1822,7 @@ static int glm_qk_lowrank_dispatch(
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
 
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         ds4_gpu_glm_qk_lowrank_args args = {
             .n_head = n_head,
             .kv_lora_dim = kv_lora_dim,
@@ -1803,8 +1833,6 @@ static int glm_qk_lowrank_dispatch(
             .q_row_floats = n_rows > 1u ? n_head * qk_dim : 0u,
             .out_row_floats = n_rows > 1u ? n_head * kv_lora_dim : 0u,
         };
-
-        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:pipeline];
         [enc setBytes:&args length:sizeof(args) atIndex:0];
         [enc setBuffer:weightbuf offset:(NSUInteger)weight_inner atIndex:1];
@@ -1947,6 +1975,22 @@ int ds4_gpu_glm_qk_lowrank_typed_batch_tensor(
         if (weight_offset > model_size || weight_bytes > model_size - weight_offset) {
             fprintf(stderr, "ds4: Metal GLM batch qk lowrank range is outside the mapped model\n");
             return 0;
+        }
+
+        if (n_tokens < 32u &&
+            weight_type == DS4_METAL_TENSOR_Q8_0 &&
+            (qk_nope % 32u) == 0u &&
+            (ds4_gpu_tensor_offset(q) % sizeof(float)) == 0u &&
+            (ds4_gpu_tensor_offset(qk_low) % sizeof(float)) == 0u &&
+            (weight_offset % sizeof(uint16_t)) == 0u &&
+            getenv("DS4_METAL_DISABLE_GLM_QKLOW_SG") == NULL &&
+            glm53_attn_weight_once_enabled()) {
+            uint32_t head_base = 0;
+            uint32_t head_count = n_head;
+            ds4_gpu_tp_attn_head_range(n_head, 8u, &head_base, &head_count);
+            return ds4_gpu_core_head_rowdot_rows_tensor(
+                qk_low, q, model_map, model_size, weight_offset, weight_type,
+                head_count, n_head, head_base, qk_nope, qk_dim, kv_lora_dim, n_tokens);
         }
 
         uint64_t weight_inner = 0;
@@ -3137,6 +3181,18 @@ int ds4_gpu_glm_attention_indexed_decode_lora_sessions(
 }
 
 typedef struct {
+    uint32_t n_head;
+    uint32_t kv_lora_dim;
+    uint32_t value_dim;
+    uint32_t value_row_bytes;
+    uint32_t value_type;
+    uint32_t mode;
+    uint32_t d_per_tg;
+    uint32_t pad0;
+    uint32_t row_map[8];
+} ds4_gpu_glm_attention_value_tile_args;
+
+typedef struct {
     uint32_t n_rows;
     uint32_t n_head;
     uint32_t kv_lora_dim;
@@ -3208,36 +3264,91 @@ int ds4_gpu_glm_attention_value_rows_typed_tensor(
         const bool lane_q8_0 = value_weight_type == DS4_METAL_TENSOR_Q8_0 &&
                                (kv_lora_dim & 31u) == 0u;
         uint64_t lane_rows = 0;
+        uint32_t lane_idx[64], tg_idx[64];
+        uint32_t n_lane = 0, n_tg = 0;
         for (uint32_t r = 0; r < n_rows; r++) {
             if ((lane_q4k && (row_split[r] || !cache_f16)) ||
                 (lane_q8_0 && row_split[r])) {
                 lane_rows |= 1ull << r;
+                lane_idx[n_lane++] = r;
+            } else {
+                tg_idx[n_tg++] = r;
             }
         }
-        ds4_gpu_glm_attention_value_rows_args args = {
-            .n_rows = n_rows,
-            .n_head = n_head,
-            .kv_lora_dim = kv_lora_dim,
-            .value_dim = value_dim,
-            .value_row_bytes = (uint32_t)value_row_bytes,
-            .value_type = value_weight_type,
-            .lane_rows_lo = (uint32_t)lane_rows,
-            .lane_rows_hi = (uint32_t)(lane_rows >> 32),
-        };
+        bool use_tile = n_rows >= 2u && kv_lora_dim <= 512u && glm53_attn_weight_once_enabled() &&
+                        (n_lane >= 2u || n_tg >= 2u);
+        for (int g = 0; use_tile && g < 2; g++) {
+            const uint32_t cnt = g == 0 ? n_lane : n_tg;
+            for (uint32_t off = 0; off < cnt; ) {
+                const uint32_t rem = cnt - off;
+                const uint32_t chunk = rem <= 8u ? rem : (rem <= 16u ? (rem + 1u) / 2u : 8u);
+                if (glm53_attention_value_tile_pipeline(chunk) == nil) use_tile = false;
+                off += chunk;
+            }
+        }
 
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:lorabuf offset:ds4_gpu_tensor_offset(lora) atIndex:1];
-        [enc setBuffer:valuebuf offset:(NSUInteger)value_inner atIndex:2];
-        [enc setBuffer:headsbuf offset:ds4_gpu_tensor_offset(heads) atIndex:3];
-        [enc setThreadgroupMemoryLength:ds4_gpu_align_up_ns(
-                (NSUInteger)kv_lora_dim * sizeof(float), 16u) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_rows, (NSUInteger)n_head, 1)
-             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (use_tile) {
+            for (int g = 0; g < 2; g++) {
+                const uint32_t *idx = g == 0 ? lane_idx : tg_idx;
+                const uint32_t cnt = g == 0 ? n_lane : n_tg;
+                if (cnt == 0u) continue;
+                const uint32_t mode = g == 0 ? (lane_q8_0 ? 1u : 2u) : 0u;
+                const uint32_t d_per_tg = 64u;
+                const NSUInteger nth = mode == 0u ? 64u : 256u;
+                const NSUInteger d_tiles = (NSUInteger)((value_dim + d_per_tg - 1u) / d_per_tg);
+                for (uint32_t off = 0; off < cnt; ) {
+                    const uint32_t rem = cnt - off;
+                    const uint32_t chunk = rem <= 8u ? rem : (rem <= 16u ? (rem + 1u) / 2u : 8u);
+                    id<MTLComputePipelineState> tpipe = glm53_attention_value_tile_pipeline(chunk);
+                    ds4_gpu_glm_attention_value_tile_args targs = {
+                        .n_head = n_head,
+                        .kv_lora_dim = kv_lora_dim,
+                        .value_dim = value_dim,
+                        .value_row_bytes = (uint32_t)value_row_bytes,
+                        .value_type = value_weight_type,
+                        .mode = mode,
+                        .d_per_tg = d_per_tg,
+                        .pad0 = 0u,
+                        .row_map = {0},
+                    };
+                    for (uint32_t t = 0; t < chunk; t++) targs.row_map[t] = idx[off + t];
+                    [enc setComputePipelineState:tpipe];
+                    [enc setBytes:&targs length:sizeof(targs) atIndex:0];
+                    [enc setBuffer:lorabuf offset:ds4_gpu_tensor_offset(lora) atIndex:1];
+                    [enc setBuffer:valuebuf offset:(NSUInteger)value_inner atIndex:2];
+                    [enc setBuffer:headsbuf offset:ds4_gpu_tensor_offset(heads) atIndex:3];
+                    [enc setThreadgroupMemoryLength:ds4_gpu_align_up_ns(
+                            (NSUInteger)chunk * kv_lora_dim * sizeof(float), 16u) atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(d_tiles, (NSUInteger)n_head, 1)
+                         threadsPerThreadgroup:MTLSizeMake(nth, 1, 1)];
+                    off += chunk;
+                }
+            }
+        } else {
+            ds4_gpu_glm_attention_value_rows_args args = {
+                .n_rows = n_rows,
+                .n_head = n_head,
+                .kv_lora_dim = kv_lora_dim,
+                .value_dim = value_dim,
+                .value_row_bytes = (uint32_t)value_row_bytes,
+                .value_type = value_weight_type,
+                .lane_rows_lo = (uint32_t)lane_rows,
+                .lane_rows_hi = (uint32_t)(lane_rows >> 32),
+            };
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:lorabuf offset:ds4_gpu_tensor_offset(lora) atIndex:1];
+            [enc setBuffer:valuebuf offset:(NSUInteger)value_inner atIndex:2];
+            [enc setBuffer:headsbuf offset:ds4_gpu_tensor_offset(heads) atIndex:3];
+            [enc setThreadgroupMemoryLength:ds4_gpu_align_up_ns(
+                    (NSUInteger)kv_lora_dim * sizeof(float), 16u) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_rows, (NSUInteger)n_head, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "GLM attention value rows")) return 0;
     }

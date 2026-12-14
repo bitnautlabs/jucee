@@ -1,4 +1,5 @@
 #include "ds4_gpu.h"
+#include "ds4_tp.h"
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <stdio.h>
@@ -184,6 +185,217 @@ done:
 }
 
 extern int ds4_gpu_test_metal_encode_caches(void);
+extern int ds4_gpu_test_session_residency_ceiling(void);
+extern int ds4_gpu_test_companion_residency_incremental(void);
+extern int ds4_gpu_test_solo_residency_renewal(void);
+extern uint32_t ds4_gpu_test_tp_checksum_u32(const uint32_t *data, uint32_t w0, uint32_t w1);
+extern void ds4_gpu_test_tp_batch_coherent_stats(uint64_t *coherent_gates, uint64_t *prefetches);
+
+typedef struct {
+    uint64_t seq;
+    uint8_t *slab_base;
+    uint64_t batch_out_off;
+    uint64_t batch_in_off;
+    uint64_t slot_stride;
+    uint64_t row_bytes;
+    uint32_t max_rows;
+} tp_batch_loopback_ctx;
+
+static int batch_loopback_exchange(void *ud, uint32_t bslot, uint32_t row0, uint32_t rows, uint64_t seq) {
+    tp_batch_loopback_ctx *ctx = (tp_batch_loopback_ctx *)ud;
+    if (seq != __atomic_add_fetch(&ctx->seq, 1, __ATOMIC_RELAXED)) return 0;
+    if (!rows || rows > ctx->max_rows || row0 > ctx->max_rows - rows) return 0;
+    const uint64_t off = (uint64_t)bslot * ctx->slot_stride + (uint64_t)row0 * ctx->row_bytes;
+    const float *src = (const float *)(ctx->slab_base + ctx->batch_out_off + off);
+    float *dst = (float *)(ctx->slab_base + ctx->batch_in_off + off);
+    const uint64_t count = (uint64_t)rows * (ctx->row_bytes / sizeof(float));
+    for (uint64_t i = 0; i < count; i++) dst[i] = src[i] + 1.5f;
+    return 1;
+}
+
+static int check_tp_checksum(void) {
+    const uint32_t cap = 262160u;
+    uint32_t *buf = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+    int rc = 1;
+    CHECK(buf != NULL);
+    for (uint32_t i = 0; i < cap; i++) buf[i] = i * 2654435761u ^ 0xA5A55A5Au;
+    const uint32_t offsets[] = {0u, 1u, 3u, 7u};
+    const uint32_t lens[] = {0u, 1u, 2u, 3u, 4u, 5u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 255u, 2048u, 32768u, 65536u, 131072u, 262144u};
+    for (size_t oi = 0; oi < sizeof(offsets) / sizeof(offsets[0]); oi++) {
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            const uint32_t w0 = offsets[oi];
+            const uint32_t w1 = w0 + lens[li];
+            uint32_t want = 0u;
+            for (uint32_t i = w0; i < w1; i++) want += buf[i];
+            const uint32_t got = ds4_gpu_test_tp_checksum_u32(buf, w0, w1);
+            CHECK(got == want);
+        }
+    }
+    rc = 0;
+done:
+    free(buf);
+    return rc;
+}
+
+static int check_tp_batch_coherent_pass(uint32_t vec_floats, int enable_batch_coherent) {
+    const uint32_t layers = vec_floats > 4096u ? 4u : 8u;
+    const uint32_t gates_per_layer = (uint32_t)DS4_TP_GATES_PER_LAYER;
+    const uint32_t max_rows = (uint32_t)DS4_TP_BATCH_MAX_ROWS;
+    const uint32_t n_slots = layers * gates_per_layer;
+    const uint64_t row_bytes = (uint64_t)vec_floats * sizeof(float);
+    const uint64_t slot_stride = (uint64_t)max_rows * row_bytes;
+    const uint64_t flags_off = 0u;
+    const uint64_t one_out_off = 4096u;
+    const uint64_t batch_out_off = one_out_off + (uint64_t)n_slots * row_bytes;
+    const uint64_t batch_in_off = batch_out_off + (uint64_t)n_slots * slot_stride;
+    const uint64_t slab_bytes = batch_in_off + (uint64_t)n_slots * slot_stride;
+    const uint64_t map_bytes = 256ull * 1024ull;
+    ds4_gpu_tensor *src = NULL, *slab = NULL, *res = NULL;
+    float *input = NULL, *output = NULL;
+    void *map = MAP_FAILED;
+    int rc = 1;
+    if (enable_batch_coherent) unsetenv("DS4_TP_BATCH_COHERENT_GATES");
+    else setenv("DS4_TP_BATCH_COHERENT_GATES", "0", 1);
+    map = mmap(NULL, (size_t)map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(map != MAP_FAILED);
+    memset(map, 0x5A, (size_t)map_bytes);
+    CHECK(ds4_gpu_init());
+    CHECK(ds4_gpu_set_model_map_range(map, map_bytes, 0, map_bytes, map_bytes));
+    src = ds4_gpu_tensor_alloc(slot_stride);
+    res = ds4_gpu_tensor_alloc(slot_stride);
+    slab = ds4_gpu_tensor_alloc(slab_bytes);
+    input = (float *)malloc((size_t)slot_stride);
+    output = (float *)malloc((size_t)slot_stride);
+    CHECK(src && res && slab && input && output);
+    memset(ds4_gpu_tensor_contents(slab), 0, (size_t)slab_bytes);
+    tp_batch_loopback_ctx lctx = {
+        .seq = 0,
+        .slab_base = (uint8_t *)ds4_gpu_tensor_contents(slab),
+        .batch_out_off = batch_out_off,
+        .batch_in_off = batch_in_off,
+        .slot_stride = slot_stride,
+        .row_bytes = row_bytes,
+        .max_rows = max_rows,
+    };
+    ds4_gpu_tp_prefer_coherent_gates(1);
+    CHECK(ds4_gpu_tp_init(0, 2, slab, flags_off, one_out_off, row_bytes, exchange, &lctx));
+    ds4_gpu_tp_set_batch_slots(batch_out_off, slot_stride);
+    ds4_gpu_tp_set_batch_exchange(batch_loopback_exchange);
+    ds4_gpu_tp_set_session_batch_mode(1);
+    uint32_t row_cases[6];
+    uint32_t n_cases = 0;
+    row_cases[n_cases++] = 1u;
+    if (max_rows >= 2u) row_cases[n_cases++] = 2u;
+    if (max_rows >= 4u) row_cases[n_cases++] = 4u;
+    if (max_rows / 2u > 4u) row_cases[n_cases++] = max_rows / 2u;
+    if (max_rows > 4u) row_cases[n_cases++] = max_rows - 1u;
+    if (max_rows > 1u) row_cases[n_cases++] = max_rows;
+    const uint32_t rounds = n_cases * 3u;
+    uint64_t expected_gates = 0;
+    for (uint32_t round = 0; round < rounds; round++) {
+        const uint32_t rows = row_cases[round % n_cases];
+        const uint32_t elems = rows * vec_floats;
+        for (uint32_t j = 0; j < elems; j++) input[j] = (float)((round * 31u + j) % 251u) * 0.25f;
+        CHECK(ds4_gpu_tensor_write(src, 0, input, (uint64_t)elems * sizeof(float)));
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t il = 0; il < layers; il++) {
+            const uint32_t slot0 = il * gates_per_layer + 0u;
+            const uint32_t slot1 = il * gates_per_layer + 1u;
+            const uint64_t bytes = (uint64_t)rows * row_bytes;
+            ds4_gpu_tensor *out0 = ds4_gpu_tensor_view(slab, batch_out_off + (uint64_t)slot0 * slot_stride, bytes);
+            ds4_gpu_tensor *in0 = ds4_gpu_tensor_view(slab, batch_in_off + (uint64_t)slot0 * slot_stride, bytes);
+            const uint64_t p_off = 0u, p_len = 65536u;
+            int step_ok = out0 && in0 &&
+                ds4_gpu_add_tensor(out0, src, src, elems) &&
+                ds4_gpu_tp_gate_prefetch_plan(0u, map, map_bytes, &p_off, &p_len, 1u) &&
+                ds4_gpu_tp_batch_gate_encode(il, 0u, rows) &&
+                ds4_gpu_add_tensor(res, out0, in0, elems);
+            ds4_gpu_tensor_free(out0);
+            ds4_gpu_tensor_free(in0);
+            CHECK(step_ok);
+            expected_gates++;
+            if (rows == max_rows && max_rows >= 2u) {
+                const uint32_t half = max_rows / 2u;
+                const uint32_t tail = max_rows - half;
+                const uint64_t hbytes = (uint64_t)half * row_bytes;
+                const uint64_t tbytes = (uint64_t)tail * row_bytes;
+                ds4_gpu_tensor *oa = ds4_gpu_tensor_view(slab, batch_out_off + (uint64_t)slot1 * slot_stride, hbytes);
+                ds4_gpu_tensor *ia = ds4_gpu_tensor_view(slab, batch_in_off + (uint64_t)slot1 * slot_stride, hbytes);
+                ds4_gpu_tensor *ob = ds4_gpu_tensor_view(slab, batch_out_off + (uint64_t)slot1 * slot_stride + hbytes, tbytes);
+                ds4_gpu_tensor *ib = ds4_gpu_tensor_view(slab, batch_in_off + (uint64_t)slot1 * slot_stride + hbytes, tbytes);
+                ds4_gpu_tensor *sa = ds4_gpu_tensor_view(src, 0, hbytes);
+                ds4_gpu_tensor *sb = ds4_gpu_tensor_view(src, hbytes, tbytes);
+                ds4_gpu_tensor *ra = ds4_gpu_tensor_view(res, 0, hbytes);
+                ds4_gpu_tensor *rb = ds4_gpu_tensor_view(res, hbytes, tbytes);
+                uint64_t seq_a = 0, seq_b = 0;
+                int split_ok = oa && ia && ob && ib && sa && sb && ra && rb &&
+                    ds4_gpu_add_tensor(oa, sa, sa, half * vec_floats) &&
+                    (seq_a = ds4_gpu_tp_batch_gate_publish(il, 1u, 0u, half)) != 0 &&
+                    ds4_gpu_add_tensor(ob, sb, sb, tail * vec_floats) &&
+                    (seq_b = ds4_gpu_tp_batch_gate_publish(il, 1u, half, tail)) != 0 &&
+                    ds4_gpu_tp_batch_gate_wait(seq_a) &&
+                    ds4_gpu_add_tensor(ra, oa, ia, half * vec_floats) &&
+                    ds4_gpu_tp_batch_gate_wait(seq_b) &&
+                    ds4_gpu_add_tensor(rb, ob, ib, tail * vec_floats);
+                ds4_gpu_tensor_free(oa);
+                ds4_gpu_tensor_free(ia);
+                ds4_gpu_tensor_free(ob);
+                ds4_gpu_tensor_free(ib);
+                ds4_gpu_tensor_free(sa);
+                ds4_gpu_tensor_free(sb);
+                ds4_gpu_tensor_free(ra);
+                ds4_gpu_tensor_free(rb);
+                CHECK(split_ok);
+                expected_gates += 2u;
+            }
+        }
+        CHECK(ds4_gpu_end_commands());
+        CHECK(!ds4_gpu_tp_failed());
+        CHECK(ds4_gpu_tensor_read(res, 0, output, (uint64_t)elems * sizeof(float)));
+        for (uint32_t j = 0; j < elems; j++) {
+            const float want = 4.0f * input[j] + 1.5f;
+            CHECK(output[j] == want);
+        }
+    }
+    CHECK(__atomic_load_n(&lctx.seq, __ATOMIC_RELAXED) == expected_gates);
+    uint64_t coherent_gates = 0, prefetches = 0;
+    ds4_gpu_test_tp_batch_coherent_stats(&coherent_gates, &prefetches);
+    fprintf(stderr, "Metal TP session-batch coherent=%d vec=%u max_rows=%u: gates=%llu coherent=%llu prefetches=%llu\n",
+            enable_batch_coherent, vec_floats, max_rows, (unsigned long long)expected_gates,
+            (unsigned long long)coherent_gates, (unsigned long long)prefetches);
+    if (enable_batch_coherent) {
+        CHECK(coherent_gates == expected_gates);
+        CHECK(prefetches > 0u);
+    } else {
+        CHECK(coherent_gates == 0u);
+        CHECK(prefetches == 0u);
+    }
+    rc = 0;
+done:
+    if (ds4_gpu_commands_active()) ds4_gpu_end_commands();
+    ds4_gpu_tp_shutdown();
+    ds4_gpu_tp_set_batch_slots(0, 0);
+    ds4_gpu_tp_prefer_coherent_gates(0);
+    unsetenv("DS4_TP_BATCH_COHERENT_GATES");
+    free(output);
+    free(input);
+    ds4_gpu_tensor_free(slab);
+    ds4_gpu_tensor_free(res);
+    ds4_gpu_tensor_free(src);
+    ds4_gpu_cleanup();
+    if (map != MAP_FAILED) munmap(map, (size_t)map_bytes);
+    return rc;
+}
+
+static int check_tp_batch_coherent(void) {
+    if (check_tp_checksum()) return 1;
+    if (check_tp_batch_coherent_pass(4096u, 1)) return 1;
+    if (check_tp_batch_coherent_pass(16384u, 1)) return 1;
+    if (check_tp_batch_coherent_pass(256u, 1)) return 1;
+    if (check_tp_batch_coherent_pass(4096u, 0)) return 1;
+    puts("Metal TP session-batch coherent gates, split publish, prefetch and rollback: PASS");
+    return 0;
+}
 
 static int check_encode_caches(void) {
     int rc = 1;
@@ -194,17 +406,47 @@ done:
     return rc;
 }
 
+static int check_session_residency_ceiling(void) {
+    int rc = 1;
+    CHECK(ds4_gpu_test_session_residency_ceiling());
+    puts("Metal session residency budget respects memory ceiling: PASS");
+    rc = 0;
+done:
+    return rc;
+}
+
+static int check_companion_residency_incremental(void) {
+    int rc = 1;
+    CHECK(ds4_gpu_test_companion_residency_incremental());
+    puts("Metal companion residency appends incrementally without clearing primary set: PASS");
+    rc = 0;
+done:
+    return rc;
+}
+
+static int check_solo_residency_renewal(void) {
+    int rc = 1;
+    CHECK(ds4_gpu_test_solo_residency_renewal());
+    puts("Metal solo residency renews without command buffer commits during active batches: PASS");
+    rc = 0;
+done:
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (!strcmp(argv[1], "caches")) return check_encode_caches();
-        if (!strcmp(argv[1], "buffers")) return check_tensor_memory() || check_model_view_overlap() || check_encode_caches();
+        if (!strcmp(argv[1], "residency")) return check_session_residency_ceiling() || check_companion_residency_incremental() || check_solo_residency_renewal();
+        if (!strcmp(argv[1], "buffers")) return check_tensor_memory() || check_model_view_overlap() || check_encode_caches() || check_session_residency_ceiling() || check_companion_residency_incremental() || check_solo_residency_renewal();
         if (!strcmp(argv[1], "overlap")) return check_model_view_overlap();
+        if (!strcmp(argv[1], "batch-coherent")) return check_tp_batch_coherent();
+        if (!strcmp(argv[1], "batch")) return check_tp_memory(2) || check_tp_batch_coherent();
         const char *modes[] = {"row", "session", "batch", "big"};
         for (int i = 0; i < 4; i++)
             if (!strcmp(argv[1], modes[i])) return check_tp_memory(i);
     }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [caches|buffers|overlap|row|session|batch|big]\n", argv[0]);
+        fprintf(stderr, "usage: %s [caches|residency|buffers|overlap|row|session|batch|batch-coherent|big]\n", argv[0]);
         return 2;
     }
     ds4_gpu_tensor *a = NULL, *b = NULL;

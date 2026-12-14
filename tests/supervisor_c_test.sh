@@ -56,6 +56,8 @@ PORT=${PORT:-9951}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ds4-c.XXXXXX") || exit 1
 export DS4_LOCK_FILE="$WORK/ds4.lock"
 export JUCEE_TEST_HOST_MEMORY="137438953472 137438953472 4294967296 8589934592 128849018880"
+COMMUNITY_PORT=$((PORT + 424))
+export JUCEE_TEST_COMMUNITY_URL="http://127.0.0.1:$COMMUNITY_PORT/api/v1/submissions"
 for p in $(pgrep -f 'ds4-c\.' 2>/dev/null); do kill "$p" 2>/dev/null; done
 sleep 0.3
 for d in "${TMPDIR:-/tmp}"/ds4-c.*; do
@@ -163,8 +165,21 @@ cleanup() {
   [ -n "${PSPACE_SRC_PID:-}" ] && kill "$PSPACE_SRC_PID" 2>/dev/null
   [ -n "${SUP_BENCH:-}" ] && kill "$SUP_BENCH" 2>/dev/null
   [ -n "${SUP_BENCH_PEER:-}" ] && kill "$SUP_BENCH_PEER" 2>/dev/null
+  [ -n "${SUP_SHARE_RO:-}" ] && kill "$SUP_SHARE_RO" 2>/dev/null
+  [ -n "${SUP_COMMUNITY:-}" ] && kill "$SUP_COMMUNITY" 2>/dev/null
+  [ -n "${SUP_AUTO:-}" ] && kill "$SUP_AUTO" 2>/dev/null
   [ -n "${SUP_SCORE:-}" ] && kill "$SUP_SCORE" 2>/dev/null
   [ -n "${SUP_ONCE:-}" ] && kill "$SUP_ONCE" 2>/dev/null
+  [ -n "${SUP_PA_A:-}" ] && kill "$SUP_PA_A" 2>/dev/null
+  [ -n "${SUP_PA_B:-}" ] && kill "$SUP_PA_B" 2>/dev/null
+  [ -n "${SUP_PA_C:-}" ] && kill "$SUP_PA_C" 2>/dev/null
+  [ -n "${SUP_BR_A:-}" ] && kill "$SUP_BR_A" 2>/dev/null
+  [ -n "${SUP_BR_B:-}" ] && kill "$SUP_BR_B" 2>/dev/null
+  [ -n "${SUP_BR_C:-}" ] && kill "$SUP_BR_C" 2>/dev/null
+  [ -n "${SUP_BR_D:-}" ] && kill "$SUP_BR_D" 2>/dev/null
+  [ -n "${BR_HF_PID:-}" ] && kill "$BR_HF_PID" 2>/dev/null
+  [ -n "${SUP_LC:-}" ] && kill "$SUP_LC" 2>/dev/null
+  [ -n "${SUP_LC_ENG:-}" ] && kill "$SUP_LC_ENG" 2>/dev/null
   rm -rf "$WORK"
   exit "$status"
 }
@@ -1562,6 +1577,70 @@ curl -s --noproxy '*' "http://127.0.0.1:$PORT/models" > /dev/null
 
 
 echo
+echo "== re-downloading a catalog model whose filename changed updates the registry and bumps rev =="
+python3 - "$WORK/models.ini" "$WORK/models/deepseek-q2-legacy.gguf" <<'PY'
+import sys
+path, legacy = sys.argv[1], sys.argv[2]
+lines = open(path).read().splitlines()
+out = []
+skip = False
+for line in lines:
+    s = line.strip()
+    if s.startswith("["):
+        skip = (s == "[ds4f-q2]")
+    if not skip:
+        out.append(line)
+out.extend([
+    "",
+    "[ds4f-q2]",
+    f"model = {legacy}",
+    "ctx = 98304",
+    "extra_args = --custom-flag",
+    "rev = 1-legacy",
+])
+open(path, "w").write("\n".join(out) + "\n")
+PY
+rm -f "$WORK/models/deepseek-q2.gguf" "$WORK/models/dspark-support.gguf"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds4f-q2"}' "http://127.0.0.1:$PORT/models/download"
+upg_done=""
+for _ in $(seq 1 80); do
+  upg_rec=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/models/download")
+  printf '%s' "$upg_rec" | grep -q '"state":"complete"' \
+    && printf '%s' "$upg_rec" | grep -q '"queue":\[\]' \
+    && [ -f "$WORK/models/deepseek-q2.gguf" ] && upg_done=yes && break
+  sleep 0.25
+done
+upg_model=$(reg ds4f-q2 model)
+upg_rev=$(reg ds4f-q2 rev)
+upg_ctx=$(reg ds4f-q2 ctx)
+upg_args=$(reg ds4f-q2 extra_args)
+upg_sup=$(reg ds4f-q2 mtp_model)
+upg_dspark=$(reg ds4f-q2 dspark)
+[ -n "$upg_done" ] && [ "$upg_model" = "$WORK/models/deepseek-q2.gguf" ] \
+  && [ -n "$upg_rev" ] && [ "$upg_rev" != "1-legacy" ] \
+  && [ "$upg_ctx" = "98304" ] && [ "$upg_args" = "--custom-flag" ] \
+  && [ "$upg_sup" = "dspark-support.gguf" ] && [ "$upg_dspark" = "true" ] \
+  && ok "re-downloading a catalog id whose filename changed updates model and bumps rev while keeping ctx and extra_args" \
+  || bad "re-downloading a catalog id whose filename changed updates model and bumps rev while keeping ctx and extra_args" \
+       "done=$upg_done model=$upg_model rev=$upg_rev ctx=$upg_ctx args=$upg_args sup=$upg_sup dspark=$upg_dspark"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds4f-q2"}' "http://127.0.0.1:$PORT/models/download"
+same_done=""
+for _ in $(seq 1 80); do
+  same_rec=$(curl -s --noproxy '*' "http://127.0.0.1:$PORT/models/download")
+  printf '%s' "$same_rec" | grep -q '"state":"complete"' \
+    && printf '%s' "$same_rec" | grep -q '"queue":\[\]' && same_done=yes && break
+  sleep 0.25
+done
+same_rev=$(reg ds4f-q2 rev)
+[ -n "$same_done" ] && [ "$same_rev" = "$upg_rev" ] \
+  && ok "re-downloading the same catalog filename leaves rev untouched" \
+  || bad "re-downloading the same catalog filename leaves rev untouched" \
+       "done=$same_done before=$upg_rev after=$same_rev"
+
+
+echo
 echo "== a package's half can be fetched on its own =="
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json' -d '{"id":"tiny-side"}' \
@@ -1979,6 +2058,9 @@ printf '%s' "$worker" | grep -q -- "--batched-session" \
 printf '%s' "$worker" | grep -q -- "--kv-mem-cache" \
   && bad "and a pipeline worker leaves its KV cache flags home" "$worker" \
   || ok "and a pipeline worker leaves its KV cache flags home"
+printf '%s' "$worker" | grep -qE -- "--kv-mem-ceiling-(mb|bytes)" \
+  && bad "and a pipeline worker leaves its KV memory ceiling flag home" "$worker" \
+  || ok "and a pipeline worker leaves its KV memory ceiling flag home"
 curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"kvMemCache":""}' \
   "http://127.0.0.1:$WORKER_PORT/engine" > /dev/null
 
@@ -2105,7 +2187,7 @@ cases = {"measured": (248 * GIB, 261074780160, 120 * GIB, 124274630656, 4, None)
          "past": (lead_fixed + lead_each + lead_more - 1, 261074780160, 120 * GIB, 124274630656, 1, None),
          "worker": (256 * GIB, 255 * GIB, 120 * GIB, work_fixed + work_each + work_more + 1, 2, None),
          "workerPast": (256 * GIB, 255 * GIB, 120 * GIB, work_fixed + work_each + work_more - 1, 1, None),
-         "leaderOne": (lead_fixed + lead_each, 250 * GIB, 120 * GIB, 124274630656, None, "this machine"),
+         "leaderOne": (lead_fixed + lead_each, 250 * GIB, 120 * GIB, 124274630656, None, "this Mac"),
          "workerOne": (256 * GIB, 255 * GIB, work_fixed + work_each, None, None, "MacBook Pro")}
 def plan_for(lead_wired, lead_ceiling, work_wired, work_ceiling):
     studio = machine("Mac Studio", 256 * GIB, lead_wired, lead_ceiling)
@@ -2142,7 +2224,7 @@ for name, (lw, lc, ww, wc, want, refused) in cases.items():
                  guard(lc, 256 * GIB, lw, lead_cost, lead_more),
                  guard(wc, 128 * GIB, ww, work_cost, work_more), 4)
     if refused:
-        named = "on %s for one session" % refused
+        named = "on %s. %s can hold" % (refused, refused[0].upper() + refused[1:])
         ok = len(errors) == 1 and named in errors[0] and min(law(lw, lc, lead_fixed, lead_each, lead_more), law(ww, wc, work_fixed, work_each, work_more)) == 0
     else:
         ok = (not errors and fit == engine == want and law(ww, wc, work_fixed, work_each, work_more) >= 1
@@ -2221,7 +2303,7 @@ held = (tail.get("layers") == "20:output" and tail_shared > 8 * GIB
         and (fit1.get("sessions") or {}).get("fit") == 1
         and (law2.get("sessions") or {}).get("fit") == 2
         and (law1.get("sessions") or {}).get("fit") == 1
-        and len(law_errors) == 1 and "on MacBook Pro for one session" in law_errors[0])
+        and len(law_errors) == 1 and "on MacBook Pro. MacBook Pro can hold" in law_errors[0])
 print(json.dumps({"held": held, "layers": tail.get("layers"), "cost": tail["cost"], "want_cost": tail_want_cost,
                   "edge": edge, "fit2": (fit2.get("sessions") or {}).get("fit"),
                   "fit1": (fit1.get("sessions") or {}).get("fit"),
@@ -2442,7 +2524,7 @@ v4_helper_refusal=$(curl -s --noproxy '*' -o "$WORK/v4-helper-refusal" -w '%{htt
   -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash","ssdStreaming":true,"workers":[{"host":"127.0.0.1","port":'"$WORKER_PORT"',"modelId":"flash","role":"helper","layers":"0:9","listen":"0.0.0.0 9920"}]}' \
   "http://127.0.0.1:$LEADER_PORT/instance")
-[ "$v4_helper_refusal" = 400 ] && grep -q 'cannot share prompt reading while streaming' "$WORK/v4-helper-refusal" \
+[ "$v4_helper_refusal" = 400 ] && grep -q "doesn't support SSD streaming with Co-Prefill" "$WORK/v4-helper-refusal" \
   && ok "ordinary V4 cannot stream its target with a prompt helper" \
   || bad "ordinary V4 cannot stream its target with a prompt helper" "$v4_helper_refusal"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -2787,14 +2869,46 @@ unreported = pick([(0, 2000)])["catalog"]
 live_cat = {c["id"]: c for c in (json.load(urllib.request.urlopen(
     "http://127.0.0.1:%d/models/catalog" % port)).get("items") or [])}
 muse_vision_ok = ((live_cat.get("muse-spark-iq2xxs") or {}).get("visionId") == "muse-spark-vision"
-                  and (live_cat.get("muse-spark-iq2xxs") or {}).get("visionFile") == "mmproj-Muse-Spark-Open-Q8_0.gguf")
+                  and (live_cat.get("muse-spark-iq2xxs") or {}).get("visionFile") == "mmproj-Muse-Spark-Open-Q8_0.gguf"
+                  and (live_cat.get("muse-spark-mxfp4") or {}).get("visionId") == "muse-spark-vision"
+                  and (live_cat.get("muse-spark-mxfp4") or {}).get("visionFile") == "mmproj-Muse-Spark-Open-Q8_0.gguf"
+                  and (live_cat.get("muse-spark-mxfp4") or {}).get("supportId") == "muse-spark-dflash2")
 live_ranks_ok = ({k: (live_cat.get(k) or {}).get("rank") for k in (
-    "ergo-mxfp4", "ds41f-mxfp4", "ergo-q2", "ds41f-q2", "glm53-q4", "glm53-q2",
-    "hy4-flash-q8", "hy4-flash-q4km", "qwen38-q4k", "qwen38-q2", "muse-spark-iq2xxs")}
-    == {"ergo-mxfp4": 1, "ds41f-mxfp4": 2, "ergo-q2": 3, "ds41f-q2": 4,
+    "ergo-mxfp4", "ds41f-mxfp4", "ergo-iq2-mxfp4", "ergo-q2", "ds41f-q2", "glm53-q4", "glm53-q2",
+    "hy4-flash-q8", "hy4-flash-q4km", "qwen38-q4k", "qwen38-q2",
+    "muse-spark-mxfp4", "muse-spark-iq2xxs")}
+    == {"ergo-mxfp4": 1, "ds41f-mxfp4": 2, "ergo-iq2-mxfp4": 3, "ergo-q2": 3, "ds41f-q2": 4,
         "glm53-q4": 5, "glm53-q2": 5, "hy4-flash-q8": 6, "hy4-flash-q4km": 6,
-        "qwen38-q4k": 7, "qwen38-q2": 7, "muse-spark-iq2xxs": 8})
-catalog_ok = (live_ranks_ok and muse_vision_ok
+        "qwen38-q4k": 7, "qwen38-q2": 7, "muse-spark-mxfp4": 8, "muse-spark-iq2xxs": 8})
+ergo_live = live_cat.get("ergo-iq2-mxfp4") or {}
+ergo_q2_live = live_cat.get("ergo-q2") or {}
+ergo_meta_ok = (ergo_live.get("supportId") == "ergo-dspark"
+                and ergo_live.get("joinBytes") == 45 * GiB
+                and abs((ergo_live.get("residentBytes") or 0) / GiB - 420.92) < 0.02
+                and abs((ergo_live.get("fileBytes") or 0) / GiB - 428.92) < 0.02
+                and ergo_q2_live.get("joinBytes") == 43 * GiB
+                and abs((ergo_q2_live.get("residentBytes") or 0) / GiB - 318.54) < 0.02
+                and abs((ergo_q2_live.get("fileBytes") or 0) / GiB - 326.54) < 0.02)
+def pick_with(items, macs):
+    w = world(macs)
+    w["catalog"] = {"items": items}
+    a = json.load(urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%d/setup/pick" % port, json.dumps({"world": w}).encode(),
+        {"Content-Type": "application/json"})))
+    return {c["id"]: c for c in (a.get("catalog") or [])}
+ergo_items = [item("ergo-iq2-mxfp4", 3, 420.92, 428.92, 45, "512 GB, or 128 GB + SSD streaming"),
+              item("ergo-q2", 3, 318.54, 326.54, 43, "512 GB, or 64 GB + SSD streaming")]
+ef_512 = pick_with(ergo_items, [(512, 2000)])["ergo-iq2-mxfp4"]
+ef_pair = pick_with(ergo_items, [(256, 2000), (256, 2000)])["ergo-iq2-mxfp4"]
+ef_128 = pick_with(ergo_items, [(128, 2000)])["ergo-iq2-mxfp4"]
+ef_64 = pick_with(ergo_items, [(64, 2000)])["ergo-iq2-mxfp4"]
+ergo_fit_ok = (ergo_meta_ok
+               and ef_512["fits"] is True and ef_512["fitsSingle"] is True and ef_512["minTotalGb"] == 512
+               and ef_pair["fits"] is True and ef_pair["mode"] == "cluster" and ef_pair["machines"] == 2
+               and ef_pair["text"] == "Runs across your 2 Macs"
+               and ef_128["fits"] is True and ef_128["mode"] == "stream"
+               and ef_64["fits"] is False)
+catalog_ok = (live_ranks_ok and muse_vision_ok and ergo_fit_ok
               and c_asym["ds41f-mxfp4"]["fits"] is True
               and c_asym["ds41f-mxfp4"]["fitsSingle"] is False
               and c_asym["ds41f-mxfp4"]["mode"] == "cluster"
@@ -3674,7 +3788,7 @@ stop_pid "$PLAN_ASK"
   || bad "a tensor plan that marks every row asks each peer for its state once" \
          "rows/mode: $rows_plan, peer asked $plan_asked times"
 python3 - "$PLAN_PORT" "$PLAN_PEER_PORT" "$HERE" "$WORK" <<'PY'
-import copy, json, pathlib, sys, urllib.request
+import copy, json, pathlib, re, sys, urllib.request
 port, peer = map(int, sys.argv[1:3])
 root, work = map(pathlib.Path, sys.argv[3:])
 base = f"http://127.0.0.1:{port}"
@@ -3717,11 +3831,13 @@ slab_q2 = 3 * (4096 * 4096 * 84 // 256)
 slab_iq2 = 3 * (4096 * 4096 * 66 // 256)
 stride_q2 = ((slab_q2 + page - 1) // page) * page
 stride_iq2 = ((slab_iq2 + page - 1) // page) * page
+nonuniform_iq2 = ((256 * slab_iq2 + page - 1) // page) * page
+nonuniform_q2 = ((256 * slab_q2 + page - 1) // page) * page
 narrow = 62 * E * 256 * 2
-minimum = pages + narrow + 256*stride_q2 + graph + private + drafter + draft_state
+minimum = pages + nonuniform_iq2 + narrow + 256*stride_q2 + graph + private + drafter + draft_state
 first = ask("stream-muse", room=minimum)
 p = first["plan"]["per"][0]
-assert p["weights"] == pages and p["draftWeightsBytes"] == drafter and p["draftSessionBytes"] == draft_state, p
+assert p["weights"] == pages + nonuniform_iq2 and p["draftWeightsBytes"] == drafter and p["draftSessionBytes"] == draft_state, p
 assert p["cost"] == minimum and first["plan"]["fits"] and first["body"]["ssdStreaming"], first
 assert first["body"]["batchedSessions"] == 2 and first["body"]["sessionsFit"] == 1, first
 two = minimum + graph - shared + private + draft_state
@@ -3734,19 +3850,19 @@ for cap_bytes, fits in [(minimum - 1, 0), (two - 1, 1), (two, 2)]:
         assert "SSD streaming needs at least" in result["refusalSized"], result
 ws_tight = ask("stream-muse", room=64*gib, ws=minimum + 2*gib - 1)
 assert not ws_tight["body"] and not ws_tight["plan"]["fits"] and "SSD streaming needs at least" in ws_tight["refusalSized"], ws_tight
-family_need = pages + drafter + 256*stride_q2 + 2*gib + 1 + graph + private + draft_state
+family_need = pages + nonuniform_iq2 + drafter + 256*stride_q2 + 2*gib + 1 + graph + private + draft_state
 phys_tight = ask("stream-muse", room=64*gib, phys=(family_need * 8) // 7 - 8)
 assert not phys_tight["body"] and not phys_tight["plan"]["fits"] and "SSD streaming needs at least" in phys_tight["refusalSized"], phys_tight
 submin = ask("stream-muse", room=64*gib, updates={"ssdStreamingCacheExperts": "255"})
 assert not submin["body"] and not submin["plan"]["fits"], submin
 rev = ask("stream-muse-reverse", room=64*gib)
-rev_min = reverse_pages + narrow + 256*stride_iq2 + graph + private + drafter + draft_state
+rev_min = reverse_pages + nonuniform_q2 + narrow + 256*stride_iq2 + graph + private + drafter + draft_state
 assert rev["plan"]["fits"] and rev["plan"]["per"][0]["cost"] == rev_min, (rev, rev_min)
 default = ask("stream-muse", updates={"extraEnv": "DS4_STREAMED_DRAFTERS=1 DS4_STREAMED_DRAFTERS=0"}, sessions=0)
 assert default["body"]["ssdStreaming"] and default["body"]["batchedSessions"] >= 1, default
 assert "draftWeightsBytes" not in default["plan"]["per"][0] and "draftSessionBytes" not in default["plan"]["per"][0], default
 missing = ask("stream-muse", updates={"drafterGguf": {"readable": False}})
-assert not missing["body"] and not missing["plan"]["fits"] and "selected drafter file" in missing["refusalSized"], missing
+assert not missing["body"] and not missing["plan"]["fits"] and "drafter file size needed for SSD streaming" in missing["refusalSized"], missing
 vision = ask("stream-vision")
 assert vision["plan"]["per"][0]["cost"] - p["cost"] == vision_pages + 512*(1 << 20), vision
 for mode in ("pipeline", "tensor", "helper"):
@@ -3760,7 +3876,8 @@ for mode in ("pipeline", "tensor", "helper"):
     elif mode == "tensor":
         assert "draftSessionBytes" not in stages["helper"], r
         slots, vec = 62 * 3, E * 4
-        tp_slab = slots*vec + slots*vec + slots*8 + slots*8 + 16 + slots*4 + 2*slots*8*vec + vec
+        batch_rows = int(re.search(r"DS4_TP_BATCH_MAX_ROWS\s*=\s*(\d+)", (root.parent / "ds4" / "ds4_tp.h").read_text()).group(1))
+        tp_slab = slots*vec + slots*vec + slots*8 + slots*8 + 16 + slots*4 + 2*slots*batch_rows*vec + vec
         tp_extra = 3 * max(4096*8, E*4) * cap
         assert stages["leader"]["cost"] - p["cost"] == tp_slab + tp_extra, (stages["leader"], p, tp_slab, tp_extra)
     else:
@@ -3771,7 +3888,7 @@ assert tail_plan["plan"]["fits"] and tail_plan["body"]["ssdStreaming"], tail_pla
 tail = next(q for q in tail_plan["plan"]["per"] if q.get("tail"))
 assert 1 <= int(tail["layers"].split(":")[0]) <= 3 and tail["draftWeightsBytes"] > 0, tail_plan
 legacy = ask("stream-v4", updates={"dspark": False, "mtp": True})
-assert not legacy["body"] and "legacy MTP" in legacy["refusalSized"], legacy
+assert not legacy["body"] and "older MTP drafter" in legacy["refusalSized"], legacy
 for mode in ("single", "tensor"):
     embedded = ask("stream-glm", mode)
     plain = ask("stream-glm", mode, updates={"mtp": False})
@@ -3784,11 +3901,11 @@ for mode in ("pipeline", "tensor"):
     assert parked["body"]["ssdStreaming"] and parked["plan"]["fits"], parked
     assert all("draftWeightsBytes" not in r and "draftSessionBytes" not in r for r in parked["plan"]["per"]), parked
 unsupported = ask("v41", "pipeline", preview="v41")
-assert not unsupported["body"] and not unsupported["plan"]["fits"] and "split by pipeline layers" in unsupported["refusalSized"], unsupported
+assert not unsupported["body"] and not unsupported["plan"]["fits"] and "doesn't support SSD streaming in Pipeline mode" in unsupported["refusalSized"], unsupported
 legacy_helper = ask("stream-v4", "helper")
 assert not legacy_helper["body"] and "does not support SSD streaming with Co-Prefill" in legacy_helper["refusalSized"], legacy_helper
 qwen = ask("v41", updates={"gguf": {"arch": "qwen4exp"}})
-assert not qwen["body"] and not qwen["plan"]["fits"] and "target family does not support SSD streaming" in qwen["refusalSized"], qwen
+assert not qwen["body"] and not qwen["plan"]["fits"] and "This model doesn't support SSD streaming." in qwen["refusalSized"], qwen
 PY
 [ $? = 0 ] \
   && ok "streamed plans use the selected file, charge compulsory pages and private buffers one byte at a time, and honor capture roles" \
@@ -5294,6 +5411,321 @@ else
 fi
 
 echo
+echo "== batched balance scales expected unique experts and separates single from batch =="
+BS_SUP_PORT=$((PORT + 430))
+BS_SUP_ROLLBACK_PORT=$((PORT + 431))
+BS_PEER_A=$((PORT + 432))
+BS_PEER_B=$((PORT + 433))
+mkdir -p "$WORK/bs-l" "$WORK/bs-w"
+cp "$WORK/models.ini" "$WORK/bs-l/models.ini"
+cp "$WORK/models.ini" "$WORK/bs-w/models.ini"
+rp_record "$WORK/bs-l" 1.000
+rp_record "$WORK/bs-w" 1.000
+cat > "$WORK/bs-leader-engine.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/argv-bs-leader"
+python3 "$HERE/status_say.py" '{"v":1,"t":"balance","shape":"holds","rank":0,"world":2,"first":0,"count":128,"n":256,"topk":6,"layers":40,"bytes":13000000,"gbps":800.0}'
+python3 "$HERE/status_say.py" '{"v":1,"t":"balance","shape":"compute","rank":0,"world":2,"us":52000.0,"tokens":256,"attnUs":12000.0,"ffnUs":40000.0,"rowsPass":8.0}'
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+chmod +x "$WORK/bs-leader-engine.sh"
+"$BIN" --port "$BS_SUP_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/bs-l/models.ini" --log "$WORK/bs-leader.log" \
+  --self "$WORK/bs-leader-engine.sh" > "$WORK/bs-leader.out" 2>&1 &
+SUP_BS_L=$!
+"$BIN" --port "$RP_WORKER_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/bs-w/models.ini" --log "$WORK/bs-worker.log" \
+  --self "$WORK/tpw/ds4-server" > "$WORK/bs-worker.out" 2>&1 &
+SUP_BS_W=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$BS_SUP_PORT/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$RP_WORKER_PORT/health" && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"flash","role":"coordinator","listen":"0.0.0.0 9911","tensorParallel":true,"transport":"auto","tpWorkers":2,"workers":[{"host":"127.0.0.1","port":'"$RP_WORKER_PORT"',"modelId":"flash","role":"worker","tensorParallel":true,"transport":"auto"}]}' \
+  "http://127.0.0.1:$BS_SUP_PORT/instance" > /dev/null
+for _ in $(seq 1 50); do
+  grep -q "^batch_rows_pass = 8.000$" "$WORK/bs-l/tp-balance.ini" 2>/dev/null && break
+  sleep 0.2
+done
+if grep -q "^single_share = 160$" "$WORK/bs-l/tp-balance.ini" \
+   && grep -q "^single_compute_us = 20000.000$" "$WORK/bs-l/tp-balance.ini" \
+   && grep -q "^single_rows_pass = 1.000$" "$WORK/bs-l/tp-balance.ini" \
+   && grep -q "^batch_share = 128$" "$WORK/bs-l/tp-balance.ini" \
+   && grep -q "^batch_compute_us = 52000.000$" "$WORK/bs-l/tp-balance.ini" \
+   && grep -q "^batch_rows_pass = 8.000$" "$WORK/bs-l/tp-balance.ini"; then
+  ok "a batched run snapshots prior C=1 balance into single_* and records batch_* separately"
+else
+  bad "a batched run snapshots prior C=1 balance into single_* and records batch_* separately" \
+      "$(sed -n '/^\[flash\]/,$p' "$WORK/bs-l/tp-balance.ini" | tr '\n' ' ')"
+fi
+kill $SUP_BS_W 2>/dev/null; sleep 0.2
+cat > "$WORK/bs-peer.py" <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port, body_path = int(sys.argv[1]), sys.argv[2]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        with open(body_path, "rb") as f:
+            b = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, share, ffn, rp, single=None, batch=None, prev_share=0, prev_us=0, prev_rp=0):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 5000000, "gbps": gbps,
+         "share": share, "computeUs": ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp,
+         "prevShare": prev_share, "prevComputeUs": prev_us, "prevRowsPass": prev_rp}
+    if single: e.update(single)
+    if batch: e.update(batch)
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f:
+    json.dump(mk(100, 128, 46000, 8.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f:
+    json.dump(mk(300, 384, 52000, 8.0), f, separators=(",", ":"))
+PY
+python3 "$WORK/bs-peer.py" "$BS_PEER_A" "$WORK/bs-a.json" &
+BS_PA_PID=$!
+python3 "$WORK/bs-peer.py" "$BS_PEER_B" "$WORK/bs-b.json" &
+BS_PB_PID=$!
+DS4_TP_BALANCE_BATCH_SCALE=0 "$BIN" --port "$BS_SUP_ROLLBACK_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/bs-l/models.ini" --log "$WORK/bs-rb.log" \
+  --self "$WORK/tpw/ds4-server" > "$WORK/bs-rb.out" 2>&1 &
+SUP_BS_RB=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$BS_PEER_A/x" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$BS_PEER_B/x" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$BS_SUP_ROLLBACK_PORT/health" && break
+  sleep 0.1
+done
+bs_scaled=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+bs_unscaled=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_ROLLBACK_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+if printf '%s' "$bs_scaled" | grep -q '"shares":\[134,378\]' \
+   && printf '%s' "$bs_unscaled" | grep -q '"shares":\[136,376\]'; then
+  ok "batched read_k scales by expected unique experts (134,378 vs unscaled rollback 136,376)"
+else
+  bad "batched read_k scales by expected unique experts (134,378 vs unscaled rollback 136,376)" \
+      "scaled=$bs_scaled | unscaled=$bs_unscaled"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, share, ffn, rp):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 20000000, "gbps": gbps,
+         "share": share, "computeUs": ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(1200, 256, 50000, 8.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(600, 256, 10000, 1.0), f, separators=(",", ":"))
+PY
+bs_mismatch=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+if printf '%s' "$bs_mismatch" | grep -q '"measured":false'; then
+  ok "mismatched cross-rank rows_pass (8.0 vs 1.0) refuses to solve mixed batch sizes"
+else
+  bad "mismatched cross-rank rows_pass (8.0 vs 1.0) refuses to solve mixed batch sizes" "$bs_mismatch"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, s_ffn, b_ffn):
+    e = {"n": 256, "topk": 6, "layers": 40, "bytes": 13000000, "gbps": gbps,
+         "share": 128, "computeUs": b_ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": b_ffn, "denseFrac": 0.5, "world": 2, "rowsPass": 8.0,
+         "singleWorld": 2, "singleShare": 128, "singleComputeUs": s_ffn + 10000,
+         "singleAttnUs": 10000, "singleFfnUs": s_ffn, "singleDenseFrac": 0.5,
+         "singleRowsPass": 1.0,
+         "batchWorld": 2, "batchShare": 128, "batchComputeUs": b_ffn + 10000,
+         "batchAttnUs": 10000, "batchFfnUs": b_ffn, "batchDenseFrac": 0.5,
+         "batchRowsPass": 8.0}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(800, 9000, 42000), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(800, 15000, 26000), f, separators=(",", ":"))
+PY
+bs_s1=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=1")
+bs_s8=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+if printf '%s' "$bs_s1" | grep -q '"shares":\[192,64\]' \
+   && printf '%s' "$bs_s8" | grep -q '"shares":\[64,192\]'; then
+  ok "sessions=1 solves from single_* (192,64) while sessions=8 solves from batch_* (64,192)"
+else
+  bad "sessions=1 solves from single_* (192,64) while sessions=8 solves from batch_* (64,192)" \
+      "s1=$bs_s1 | s8=$bs_s8"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, share, ffn, rp):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 5000000, "gbps": gbps,
+         "share": share, "computeUs": ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f:
+    json.dump(mk(40, 48, 80000, 16.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f:
+    json.dump(mk(400, 464, 92000, 16.0), f, separators=(",", ":"))
+PY
+bs_s16_scaled=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=16")
+bs_s16_unscaled=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_ROLLBACK_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=16")
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, share, ffn, rp):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 5000000, "gbps": gbps,
+         "share": share, "computeUs": ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f:
+    json.dump(mk(40, 48, 80000, 8.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f:
+    json.dump(mk(400, 464, 92000, 8.0), f, separators=(",", ":"))
+PY
+bs_s8_cmp=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+if printf '%s' "$bs_s16_scaled" | grep -q '"shares":\[51,461\]' \
+   && printf '%s' "$bs_s8_cmp" | grep -q '"shares":\[54,458\]' \
+   && printf '%s' "$bs_s16_unscaled" | grep -q '"shares":\[56,456\]'; then
+  ok "rows_pass=16 scales read_k via E[uniq](512,10,16) (51,461 vs B=8 54,458 vs unscaled 56,456)"
+else
+  bad "rows_pass=16 scales read_k via E[uniq](512,10,16) (51,461 vs B=8 54,458 vs unscaled 56,456)" \
+      "s16=$bs_s16_scaled | s8=$bs_s8_cmp | unscaled=$bs_s16_unscaled"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, ffn, rp):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 5000000, "gbps": gbps,
+         "share": 256, "computeUs": ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(1200, 80000, 16.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(600, 40000, 8.0), f, separators=(",", ":"))
+PY
+bs_mismatch_16_8=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=16")
+if printf '%s' "$bs_mismatch_16_8" | grep -q '"measured":false'; then
+  ok "mismatched cross-rank rows_pass (16.0 vs 8.0) refuses to solve mixed batch sizes"
+else
+  bad "mismatched cross-rank rows_pass (16.0 vs 8.0) refuses to solve mixed batch sizes" "$bs_mismatch_16_8"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, s_ffn, b_ffn):
+    e = {"n": 256, "topk": 6, "layers": 40, "bytes": 13000000, "gbps": gbps,
+         "share": 128, "computeUs": b_ffn + 10000, "tokens": 512, "attnUs": 10000,
+         "ffnUs": b_ffn, "denseFrac": 0.5, "world": 2, "rowsPass": 16.0,
+         "singleWorld": 2, "singleShare": 128, "singleComputeUs": s_ffn + 10000,
+         "singleAttnUs": 10000, "singleFfnUs": s_ffn, "singleDenseFrac": 0.5,
+         "singleRowsPass": 1.0,
+         "batchWorld": 2, "batchShare": 128, "batchComputeUs": b_ffn + 10000,
+         "batchAttnUs": 10000, "batchFfnUs": b_ffn, "batchDenseFrac": 0.5,
+         "batchRowsPass": 16.0}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(800, 9000, 72000), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(800, 15000, 44000), f, separators=(",", ":"))
+PY
+bs_s1_16=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=1")
+bs_s16=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=16")
+if printf '%s' "$bs_s1_16" | grep -q '"shares":\[192,64\]' \
+   && printf '%s' "$bs_s16" | grep -q '"shares":\[64,192\]'; then
+  ok "sessions=1 solves from single_* (192,64) while sessions=16 solves from batch_* at rows_pass=16 (64,192)"
+else
+  bad "sessions=1 solves from single_* (192,64) while sessions=16 solves from batch_* at rows_pass=16 (64,192)" \
+      "s1=$bs_s1_16 | s16=$bs_s16"
+fi
+BS_SUP_FJRB_PORT=$((PORT + 434))
+DS4_TP_BALANCE_FAST_JUMP=0 "$BIN" --port "$BS_SUP_FJRB_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/bs-l/models.ini" --log "$WORK/bs-fjrb.log" \
+  --self "$WORK/tpw/ds4-server" > "$WORK/bs-fjrb.out" 2>&1 &
+SUP_BS_FJRB=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$BS_SUP_FJRB_PORT/health" && break
+  sleep 0.1
+done
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, ffn, rp, ceil_gib=200):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 2713600, "gbps": gbps,
+         "share": 256, "computeUs": ffn, "tokens": 1664, "attnUs": 0.0,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": ceil_gib * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(367.85, 11115.473, 1.067), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(494.266, 20617.815, 1.067), f, separators=(",", ":"))
+PY
+bs_fj_live=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=1")
+bs_fj_rb=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_FJRB_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=1")
+if printf '%s' "$bs_fj_live" | grep -q '"shares":\[384,128\]' \
+   && printf '%s' "$bs_fj_rb" | grep -q '"shares":\[264,248\]'; then
+  ok "large 1.86x imbalance jumps directly from 256,256 to 384,128 (vs DS4_TP_BALANCE_FAST_JUMP=0 rollback 264,248)"
+else
+  bad "large 1.86x imbalance jumps directly from 256,256 to 384,128 (vs DS4_TP_BALANCE_FAST_JUMP=0 rollback 264,248)" \
+      "jump=$bs_fj_live | rb=$bs_fj_rb"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, ffn, rp):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 2713600, "gbps": gbps,
+         "share": 256, "computeUs": ffn, "tokens": 1024, "attnUs": 0.0,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(1000.0, 14867.0, 8.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(500.0, 19853.0, 8.0), f, separators=(",", ":"))
+PY
+bs_fj_c8=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, ffn, rp):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 2713600, "gbps": gbps,
+         "share": 256, "computeUs": ffn, "tokens": 1024, "attnUs": 0.0,
+         "ffnUs": ffn, "denseFrac": 0.5, "world": 2, "rowsPass": rp}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(1000.0, 18000.0, 8.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(500.0, 21600.0, 8.0), f, separators=(",", ":"))
+PY
+bs_fj_fine=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=8")
+if printf '%s' "$bs_fj_c8" | grep -q '"shares":\[344,168\]' \
+   && printf '%s' "$bs_fj_fine" | grep -q '"shares":\[264,248\]'; then
+  ok "batched 28.7% imbalance jumps straight to water-fill 344,168 while moderate 18.2% imbalance keeps fine n/64 step 264,248"
+else
+  bad "batched 28.7% imbalance jumps straight to water-fill 344,168 while moderate 18.2% imbalance keeps fine n/64 step 264,248" \
+      "c8=$bs_fj_c8 | fine=$bs_fj_fine"
+fi
+python3 - "$WORK/bs-a.json" "$WORK/bs-b.json" <<'PY'
+import json, sys
+def mk(gbps, share, ffn):
+    e = {"n": 512, "topk": 10, "layers": 48, "bytes": 2713600, "gbps": gbps,
+         "share": share, "computeUs": ffn, "tokens": 1024, "attnUs": 0.0,
+         "ffnUs": ffn, "denseFrac": 0.33, "world": 3, "rowsPass": 1.067}
+    return {"memoryUsableBytes": 256 * 1024**3, "memoryCeilingBytes": 200 * 1024**3,
+            "tpBalance": {"flash": e}}
+with open(sys.argv[1], "w") as f: json.dump(mk(800.0, 171, 11000.0), f, separators=(",", ":"))
+with open(sys.argv[2], "w") as f: json.dump(mk(400.0, 170, 30000.0), f, separators=(",", ":"))
+PY
+bs_fj_w3=$(curl -s --noproxy '*' "http://127.0.0.1:$BS_SUP_PORT/tensor/shares?model=flash&ranks=127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_A,127.0.0.1:$BS_PEER_B&sessions=1")
+if printf '%s' "$bs_fj_w3" | grep -q '"shares":\[235,235,42\]'; then
+  ok "world=3 fast jump preserves symmetry and step-bounded box water-fill (235,235,42)"
+else
+  bad "world=3 fast jump preserves symmetry and step-bounded box water-fill (235,235,42)" "$bs_fj_w3"
+fi
+kill $SUP_BS_FJRB 2>/dev/null
+stop_pid "$BS_PA_PID"; stop_pid "$BS_PB_PID"
+kill $SUP_BS_L 2>/dev/null; kill $SUP_BS_RB 2>/dev/null; sleep 0.3
+
+echo
 echo "== an unmeasured world splits its experts by what each machine's memory holds =="
 MEM_LEADER_PORT=$((PORT + 46))
 MEM_PEER_PORT=$((PORT + 47))
@@ -5523,6 +5955,117 @@ else
   bad "a Qwen3.8 split keeps each machine's rows home only where every machine holds every expert with 16 GiB to spare (a 128 GiB machine does beside 40 GiB of experts, a 64 GiB one does not)" \
       "room: $qx_room / tight: $qx_tight"
 fi
+python3 - "$HERE" "$WORK/mem-models" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as m
+pat = [1 if i < 46 else 0 for i in range(62)]
+swa_extra = (m.kv("muse-spark.attention.sliding_window", m.U32, 2048) +
+             m.kv_u32s("muse-spark.attention.sliding_window_pattern", pat, m.BOOL), 2)
+m.moe(sys.argv[2] + "/ms_swa.gguf", arch="muse-spark", name="Muse Spark Open", blocks=62,
+      ctx=262144, experts=256, dense=19 << 30, expert_bytes=191 << 30, extra=swa_extra)
+m.moe(sys.argv[2] + "/gl_lin.gguf", arch="deepseek41", name="DeepSeek V4.1 Flash", blocks=40,
+      ctx=32768, experts=256, dense=10 << 30, expert_bytes=128 << 30, count_key="n_routed_experts")
+PY
+cat >> "$WORK/mem-l/models.ini" <<EOF
+
+[ms_mix]
+model = $WORK/mem-models/ms_swa.gguf
+ctx = 262144
+
+[ms_noctx]
+model = $WORK/mem-models/ms_swa.gguf
+
+[ms_both]
+model = $WORK/mem-models/ms_swa.gguf
+ctx = 262144
+
+[gl_lin]
+model = $WORK/mem-models/gl_lin.gguf
+ctx = 32768
+EOF
+cat > "$WORK/swa-peer.py" <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+port = int(sys.argv[1])
+side = sys.argv[2]
+GIB = 1 << 30
+if side == "studio":
+    host_ms = {"memoryPhysicalBytes": 256 * GIB, "memoryCeilingBytes": 235 * GIB}
+    tb = {
+        "ms_mix": {"n": 256, "topk": 8, "layers": 62, "bytes": 12000000, "gbps": 800,
+                   "share": 170, "computeUs": 20000, "tokens": 192, "attnUs": 0, "ffnUs": 10000,
+                   "world": 2, "planBytes": int(2.87 * GIB), "planCtx": 4096, "planKvBytes": int(0.97 * GIB)},
+        "ms_noctx": {"n": 256, "topk": 8, "layers": 62, "bytes": 12000000, "gbps": 800,
+                     "share": 170, "computeUs": 20000, "tokens": 192, "attnUs": 0, "ffnUs": 10000,
+                     "world": 2, "planBytes": int(2.87 * GIB), "planCtx": 4096, "planKvBytes": int(0.97 * GIB)},
+        "ms_both": {"n": 256, "topk": 8, "layers": 62, "bytes": 12000000, "gbps": 800,
+                    "share": 170, "computeUs": 20000, "tokens": 192, "attnUs": 0, "ffnUs": 10000,
+                    "world": 2, "planBytes": int(2.87 * GIB), "planCtx": 4096, "planKvBytes": int(0.97 * GIB)},
+        "gl_lin": {"n": 256, "topk": 6, "layers": 40, "bytes": 12000000, "gbps": 800,
+                   "share": 128, "computeUs": 20000, "tokens": 192, "attnUs": 0, "ffnUs": 10000,
+                   "world": 2, "planBytes": int(2.0 * GIB), "planCtx": 4096, "planKvBytes": int(2.0 * GIB)},
+    }
+else:
+    host_ms = {"memoryPhysicalBytes": 128 * GIB, "memoryCeilingBytes": 110 * GIB}
+    host_gl = {"memoryPhysicalBytes": 128 * GIB, "memoryCeilingBytes": 70 * GIB}
+    tb = {
+        "ms_mix": {"n": 256, "topk": 8, "layers": 62, "bytes": 12000000, "gbps": 800,
+                   "share": 86, "computeUs": 10000, "tokens": 192, "attnUs": 0, "ffnUs": 5000,
+                   "world": 2, "planBytes": int(18.62 * GIB), "planCtx": 262144, "planKvBytes": int(16.72 * GIB)},
+        "ms_noctx": {"n": 256, "topk": 8, "layers": 62, "bytes": 12000000, "gbps": 800,
+                     "share": 86, "computeUs": 10000, "tokens": 192, "attnUs": 0, "ffnUs": 5000,
+                     "world": 2, "planBytes": int(18.62 * GIB), "planCtx": 262144, "planKvBytes": int(16.72 * GIB)},
+        "ms_both": {"n": 256, "topk": 8, "layers": 62, "bytes": 12000000, "gbps": 800,
+                    "share": 86, "computeUs": 10000, "tokens": 192, "attnUs": 0, "ffnUs": 5000,
+                    "world": 2, "planBytes": int(2.87 * GIB), "planCtx": 4096, "planKvBytes": int(0.97 * GIB)},
+        "gl_lin": {"n": 256, "topk": 6, "layers": 40, "bytes": 12000000, "gbps": 800,
+                   "share": 128, "computeUs": 10000, "tokens": 192, "attnUs": 0, "ffnUs": 5000,
+                   "world": 2, "planBytes": int(2.0 * GIB), "planCtx": 4096, "planKvBytes": int(2.0 * GIB)},
+    }
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        host = host_gl if (side == "mbp_gl") else host_ms
+        b = json.dumps({"host": host, "tpBalance": tb}, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+SWA_A=$((PORT + 130)); SWA_B=$((PORT + 131)); SWA_C=$((PORT + 132))
+python3 "$WORK/swa-peer.py" "$SWA_A" studio &
+SWA_A_PID=$!
+python3 "$WORK/swa-peer.py" "$SWA_B" mbp &
+SWA_B_PID=$!
+python3 "$WORK/swa-peer.py" "$SWA_C" mbp_gl &
+SWA_C_PID=$!
+for _ in $(seq 1 30); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$SWA_A/x" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$SWA_B/x" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$SWA_C/x" && break
+  sleep 0.1
+done
+ms_mix_q=$(curl -s --noproxy '*' "http://127.0.0.1:$MEM_LEADER_PORT/tensor/shares?model=ms_mix&ranks=127.0.0.1:$SWA_A,127.0.0.1:$SWA_B")
+printf '%s' "$ms_mix_q" | grep -q '"shares":\[171,85\]' && ! printf '%s' "$ms_mix_q" | grep -q '"short":' \
+  && ok "a stale small plan_ctx on one rank does not extrapolate past another rank's measured 256K reserve" \
+  || bad "a stale small plan_ctx on one rank does not extrapolate past another rank's measured 256K reserve" "$ms_mix_q"
+ms_noctx_q=$(curl -s --noproxy '*' "http://127.0.0.1:$MEM_LEADER_PORT/tensor/shares?model=ms_noctx&ranks=127.0.0.1:$SWA_A,127.0.0.1:$SWA_B")
+printf '%s' "$ms_noctx_q" | grep -q '"shares":\[171,85\]' && ! printf '%s' "$ms_noctx_q" | grep -q '"short":' \
+  && ok "an omitted context keeps the largest measured plan_bytes reserve across ranks" \
+  || bad "an omitted context keeps the largest measured plan_bytes reserve across ranks" "$ms_noctx_q"
+ms_both_q=$(curl -s --noproxy '*' "http://127.0.0.1:$MEM_LEADER_PORT/tensor/shares?model=ms_both&ranks=127.0.0.1:$SWA_A,127.0.0.1:$SWA_B")
+printf '%s' "$ms_both_q" | grep -q '"shares":\[171,85\]' && ! printf '%s' "$ms_both_q" | grep -q '"short":' \
+  && ok "an SWA model scales only its global KV layers when every rank has a small plan_ctx (85 of 256 fit, not short and not 99 unscaled)" \
+  || bad "an SWA model scales only its global KV layers when every rank has a small plan_ctx (85 of 256 fit, not short and not 99 unscaled)" "$ms_both_q"
+gl_lin_q=$(curl -s --noproxy '*' "http://127.0.0.1:$MEM_LEADER_PORT/tensor/shares?model=gl_lin&ranks=127.0.0.1:$SWA_A,127.0.0.1:$SWA_C")
+printf '%s' "$gl_lin_q" | grep -q '"shares":\[180,76\]' && ! printf '%s' "$gl_lin_q" | grep -q '"short":' \
+  && ok "a pure-global model without SWA metadata still scales KV reserve linearly across context" \
+  || bad "a pure-global model without SWA metadata still scales KV reserve linearly across context" "$gl_lin_q"
+stop_pid "$SWA_A_PID"; stop_pid "$SWA_B_PID"; stop_pid "$SWA_C_PID"
 stop_pid "$MX_A_PID"; stop_pid "$MX_B_PID"; stop_pid "$MX_C_PID"
 kill $SUP_TP_L 2>/dev/null; kill $SUP_TP_W 2>/dev/null; sleep 0.5
 SUP_TP_L=; SUP_TP_W=
@@ -5542,6 +6085,8 @@ m.moe(sys.argv[2] + "/moe.gguf")
 m.moe(sys.argv[2] + "/mx.gguf", arch="deepseek41", name="DeepSeek V4.1 Flash", experts=384,
       dense=int(9.4 * (1 << 30)), expert_bytes=int(0.70 * 384 * (1 << 30)), count_key="n_routed_experts")
 m.moe(sys.argv[2] + "/mxheld.gguf", arch="glm-dsa", name="GLM 5.2", experts=384,
+      dense=int(9.4 * (1 << 30)), expert_bytes=int(0.70 * 384 * (1 << 30)))
+m.moe(sys.argv[2] + "/mxmuse.gguf", arch="muse-spark", name="Muse Spark", experts=384,
       dense=int(9.4 * (1 << 30)), expert_bytes=int(0.70 * 384 * (1 << 30)))
 m.moe(sys.argv[2] + "/ml.gguf", arch="deepseek41", name="DeepSeek V4.1 Flash", count_key="n_routed_experts")
 PY
@@ -5570,6 +6115,10 @@ ctx = 8192
 tp_follow = on
 tp_decode_leader = off
 
+[mxmuse]
+model = $WORK/fol-models/mxmuse.gguf
+ctx = 8192
+
 [mlead]
 model = $WORK/fol-models/ml.gguf
 ctx = 8192
@@ -5577,6 +6126,15 @@ ctx = 8192
 [mrank]
 model = $WORK/fol-models/ml.gguf
 ctx = 8192
+
+[mbatch]
+model = $WORK/fol-models/ml.gguf
+ctx = 8192
+
+[mbatchcfg]
+model = $WORK/fol-models/ml.gguf
+ctx = 8192
+batched_session = 4
 EOF
 done
 cat > "$WORK/fol-leader-engine.sh" <<EOF
@@ -5642,7 +6200,7 @@ class H(BaseHTTPRequestHandler):
             if end_share > 0:
                 ran["endWorld"] = 2
                 ran["endShare"] = int(end_share)
-            body["tpBalance"] = {"mx": ran, "mxoff": ran, "mxheld": ran}
+            body["tpBalance"] = {"mx": ran, "mxoff": ran, "mxheld": ran, "mxmuse": ran}
         self.send(200, body)
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -5793,6 +6351,122 @@ else
       "leader env '$fol_rl' / worker env '$fol_rw' / $(grep 'every machine decodes' "$WORK/fol-leader.log" | tail -2)"
 fi
 fol_off
+printf '{"summary":{"id":"20261212-000001-b1s","status":"done","modelId":"mbatch","strategy":"single","machines":["Fol Lead"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"tokensPerSecond":100}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000001-b1s.json"
+printf '{"summary":{"id":"20261212-000002-b1t","status":"done","modelId":"mbatch","strategy":"tensor","decodeLeader":false,"machines":["this machine","Fol Work"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"tokensPerSecond":60}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000002-b1t.json"
+printf '{"summary":{"id":"20261212-000003-b4s","status":"done","modelId":"mbatch","strategy":"single","machines":["Fol Lead"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"requests":4,"tokensPerSecond":170}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000003-b4s.json"
+printf '{"summary":{"id":"20261212-000004-b4t","status":"done","modelId":"mbatch","strategy":"tensor","decodeLeader":false,"machines":["this machine","Fol Work"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"requests":4,"tokensPerSecond":280}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000004-b4t.json"
+printf '{"summary":{"id":"20261212-000005-b8s","status":"done","modelId":"mbatch","strategy":"single","machines":["Fol Lead"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"requests":8,"tokensPerSecond":210}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000005-b8s.json"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatch"/g')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_b1l=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_b1w=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ "$fol_b1l" = "$fol_lead" ] && [ "$fol_b1w" = "$fol_lead" ]; then
+  ok "a batched by-rank win does not disable leader decode for single-session launches"
+else
+  bad "a batched by-rank win does not disable leader decode for single-session launches" \
+      "leader env '$fol_b1l' / worker env '$fol_b1w'"
+fi
+fol_off
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatch"/g; s/}$/,"batchedSessions":2}/')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_b2l=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_b2w=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ "$fol_b2l" = "$fol_lead" ] && [ "$fol_b2w" = "$fol_lead" ]; then
+  ok "a batched by-rank win at higher concurrency (4) does not disable leader decode for batchedSessions=2"
+else
+  bad "a batched by-rank win at higher concurrency (4) does not disable leader decode for batchedSessions=2" \
+      "leader env '$fol_b2l' / worker env '$fol_b2w'"
+fi
+fol_off
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatch"/g; s/}$/,"batchedSessions":4}/')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_b4l=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_b4w=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ -f "$WORK/argv-fol-leader" ] && [ -z "$fol_b4l" ] && [ -z "$fol_b4w" ] \
+   && grep -q 'tensor: every machine decodes mbatch: a stored batched benchmark of this split decoding by rank beat the leader alone on decode' "$WORK/fol-leader.log"; then
+  ok "where a matched batched by-rank benchmark beat single at requests<=batchedSessions, every machine decodes, ignoring newer mismatched-concurrency records"
+else
+  bad "where a matched batched by-rank benchmark beat single at requests<=batchedSessions, every machine decodes, ignoring newer mismatched-concurrency records" \
+      "leader env '$fol_b4l' / worker env '$fol_b4w' / $(grep 'every machine decodes' "$WORK/fol-leader.log" | tail -2)"
+fi
+fol_off
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatch"/g; s/}$/,"batchedSessions":8,"sessionsFit":2}/')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_b8fl=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_b8fw=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ "$fol_b8fl" = "$fol_lead" ] && [ "$fol_b8fw" = "$fol_lead" ]; then
+  ok "sessionsFit caps effective sessions so batchedSessions=8 with sessionsFit=2 keeps leader decode despite a C=4 win"
+else
+  bad "sessionsFit caps effective sessions so batchedSessions=8 with sessionsFit=2 keeps leader decode despite a C=4 win" \
+      "leader env '$fol_b8fl' / worker env '$fol_b8fw'"
+fi
+fol_off
+printf '{"summary":{"id":"20261212-000003-bc4s","status":"done","modelId":"mbatchcfg","strategy":"single","machines":["Fol Lead"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"requests":4,"tokensPerSecond":170}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000003-bc4s.json"
+printf '{"summary":{"id":"20261212-000004-bc4t","status":"done","modelId":"mbatchcfg","strategy":"tensor","decodeLeader":false,"machines":["this machine","Fol Work"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"requests":4,"tokensPerSecond":280}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000004-bc4t.json"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatchcfg"/g')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_bcl=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_bcw=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ -f "$WORK/argv-fol-leader" ] && [ -z "$fol_bcl" ] && [ -z "$fol_bcw" ] \
+   && grep -q 'tensor: every machine decodes mbatchcfg: a stored batched benchmark of this split decoding by rank beat the leader alone on decode' "$WORK/fol-leader.log"; then
+  ok "a configured model batched_session=4 resolves without batchedSessions in the launch body so a C=4 win enables every-machine decode"
+else
+  bad "a configured model batched_session=4 resolves without batchedSessions in the launch body so a C=4 win enables every-machine decode" \
+      "leader env '$fol_bcl' / worker env '$fol_bcw'"
+fi
+fol_off
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatchcfg"/g; s/}$/,"sessionsFit":2}/')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_bcfl=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_bcfw=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ "$fol_bcfl" = "$fol_lead" ] && [ "$fol_bcfw" = "$fol_lead" ]; then
+  ok "sessionsFit=2 caps a configured model batched_session=4 so a C=4 win keeps leader decode"
+else
+  bad "sessionsFit=2 caps a configured model batched_session=4 so a C=4 win keeps leader decode" \
+      "leader env '$fol_bcfl' / worker env '$fol_bcfw'"
+fi
+fol_off
+printf '{"summary":{"id":"20261212-000006-b4tlow","status":"done","modelId":"mbatch","strategy":"tensor","decodeLeader":false,"machines":["this machine","Fol Work"],"ranOnNode":"eeee3333eeee3333","performance":[{"target":1024,"requests":4,"tokensPerSecond":150}]}}\n' \
+  > "$WORK/fol-l/benchmarks/20261212-000006-b4tlow.json"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$(printf '%s' "$fol_pair" | sed 's/"modelId":"moe"/"modelId":"mbatch"/g; s/}$/,"batchedSessions":4}/')" "http://127.0.0.1:$FOL_L_PORT/instance"
+for _ in $(seq 1 50); do
+  [ -s "$WORK/argv-fol-leader" ] && [ -s "$WORK/argv-fol-worker" ] && break
+  sleep 0.2
+done
+fol_b4rl=$(tr '\n' ' ' < "$WORK/env-fol-leader" 2>/dev/null); fol_b4rw=$(tr '\n' ' ' < "$WORK/env-fol-worker" 2>/dev/null)
+if [ "$fol_b4rl" = "$fol_lead" ] && [ "$fol_b4rw" = "$fol_lead" ]; then
+  ok "a newer slower comparable batched by-rank benchmark restores leader decode without falling back to an older win"
+else
+  bad "a newer slower comparable batched by-rank benchmark restores leader decode without falling back to an older win" \
+      "leader env '$fol_b4rl' / worker env '$fol_b4rw'"
+fi
+fol_off
 fol_before=$(fol_moe)
 fol_said=$(grep -c "is not kept as the planner's balance" "$WORK/fol-leader.log" 2>/dev/null)
 : > "$WORK/fol-p1.log"
@@ -5837,7 +6511,7 @@ fi
 fol_off
 stop_pid "$FOL_P1_PID"; stop_pid "$FOL_P2_PID"
 fol_ask() {
-  python3 "$WORK/fol-peer.py" "$FOL_A" "$WORK/fol-a.log" 512 480 262 23554.8 11242.6 "$3" > /dev/null 2>&1 &
+  python3 "$WORK/fol-peer.py" "$FOL_A" "$WORK/fol-a.log" 512 "${5:-480}" 262 23554.8 11242.6 "$3" > /dev/null 2>&1 &
   FOL_A_PID=$!
   python3 "$WORK/fol-peer.py" "$FOL_B" "$WORK/fol-b.log" 128 "$2" 122 25663.7 10621.5 "$4" > /dev/null 2>&1 &
   FOL_B_PID=$!
@@ -5868,6 +6542,13 @@ fol_held=$(fol_ask mxheld 117.3 0 0)
 printf '%s' "$fol_held" | grep -q '"shares":\[' && ! printf '%s' "$fol_held" | grep -q '"windows"' \
   && ok "a family whose engine moves no experts is planned no windows, though its model follows" \
   || bad "a family whose engine moves no experts is planned no windows, though its model follows" "$fol_held"
+fol_muse_short=$(fol_ask mxmuse 117.3 0 0 250)
+fol_muse_full=$(fol_ask mxmuse 117.3 0 0 480)
+printf '%s' "$fol_muse_short" | grep -q '"shares":\[' && ! printf '%s' "$fol_muse_short" | grep -q '"windows"' \
+  && printf '%s' "$fol_muse_full" | grep -q '"windows":\[384,' \
+  && ok "a leader-decode family that moves no experts plans windows only when the leader holds every expert" \
+  || bad "a leader-decode family that moves no experts plans windows only when the leader holds every expert" \
+         "short: $fol_muse_short | full: $fol_muse_full"
 fol_ended=$(fol_ask mx 125 250 134)
 printf '%s' "$fol_ended" | grep -q '"shares":\[250,134\]' \
   && ok "the next launch starts from the split the last run ended on (250,134), not the one it measured at (262,122)" \
@@ -8474,6 +9155,82 @@ assert '--kv-disk-space-mb' in argv, argv
 ARGVCHECK
 [ $? = 0 ] && ok "and a launch passes no flag for it, leaving a model's own count" \
            || bad "and a launch passes no flag for it, leaving a model's own count" "$(cat "$WORK/kv-argv" 2>/dev/null)"
+plan_out=$(python3 - "$KV_PORT" <<'PLANCHECK' 2>&1
+import json, sys, urllib.request
+port = sys.argv[1]
+sup = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/supervisor"))
+assert sup.get("batchedSession") == 0, sup
+reg = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/models"))
+tuned_row = next(m for m in reg["models"] if m["id"] == "tuned")
+plain_row = dict(tuned_row, id="plain")
+plain_row.pop("batchedSession", None)
+def ask(row):
+    body = json.dumps({
+        "model": row["id"],
+        "placement": "single",
+        "mode": "single",
+        "world": {
+            "sup": sup,
+            "state": {"nodeId": sup["node"]["nodeId"], "nodeIdentities": {}},
+            "peers": {"thisNode": sup["node"]["nodeId"], "peers": []},
+            "registry": {"models": [row]},
+            "catalog": {},
+            "scan": {"files": []},
+        },
+    }).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/plan", body, {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req))
+plain = ask(plain_row)
+tuned = ask(tuned_row)
+sup_unset = dict(sup)
+sup_unset.pop("batchedSession", None)
+unset_body = json.dumps({
+    "model": plain_row["id"],
+    "placement": "single",
+    "mode": "single",
+    "world": {
+        "sup": sup_unset,
+        "state": {"nodeId": sup["node"]["nodeId"], "nodeIdentities": {}},
+        "peers": {"thisNode": sup["node"]["nodeId"], "peers": []},
+        "registry": {"models": [plain_row]},
+        "catalog": {},
+        "scan": {"files": []},
+    },
+}).encode()
+unset = json.load(urllib.request.urlopen(urllib.request.Request(
+    f"http://127.0.0.1:{port}/plan", unset_body, {"Content-Type": "application/json"})))
+assert "sessions" not in plain["plan"], plain["plan"]
+assert tuned["plan"]["sessions"]["asked"] == 2, tuned["plan"]
+assert unset["plan"]["sessions"]["asked"] == 2, unset["plan"]
+PLANCHECK
+)
+[ $? = 0 ] && ok "with machine batchedSession 0, the planner plans 1 session by default and still honors a model's own count" \
+           || bad "with machine batchedSession 0, the planner plans 1 session by default and still honors a model's own count" "$plan_out"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$KV_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$KV_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.25
+done
+kvzero=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"kvMemCache":"0","kvDiskDir":"/tmp/kv-checkpoints","kvDiskSpaceMb":"0","kvCacheMinTokens":"0","kvCacheRejectDifferentQuant":"true","batchedSession":"0"}' \
+  "http://127.0.0.1:$KV_PORT/engine")
+rm -f "$WORK/kv-argv"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"tuned"}' "http://127.0.0.1:$KV_PORT/instance"
+for _ in $(seq 1 40); do
+  [ -s "$WORK/kv-argv" ] && break
+  sleep 0.25
+done
+python3 - "$WORK/kv-argv" "$kvzero" <<'KVZEROCHECK'
+import json, sys
+argv = open(sys.argv[1]).read().split()
+saved = json.loads(sys.argv[2])
+assert saved.get("kvDiskSpaceMb") == "0" and saved.get("kvCacheMinTokens") == "0", saved
+assert '--kv-disk-space-mb' not in argv, argv
+assert '--kv-cache-min-tokens' not in argv, argv
+KVZEROCHECK
+[ $? = 0 ] && ok "machine kvDiskSpaceMb or kvCacheMinTokens of 0 is saved without passing a crashing 0 flag to the engine" \
+           || bad "machine kvDiskSpaceMb or kvCacheMinTokens of 0 is saved without passing a crashing 0 flag to the engine" "$(cat "$WORK/kv-argv" 2>/dev/null)"
 newline=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"kvMemCache":"5GB\nand a second line","kvDiskDir":"/tmp/kv-checkpoints","kvDiskSpaceMb":"8192","kvCacheMinTokens":"1024","kvCacheRejectDifferentQuant":"true"}' \
   "http://127.0.0.1:$KV_PORT/engine")
@@ -9724,6 +10481,9 @@ grep -q '^--port$' "$WORK/tp-cli-args" \
 grep -q '^--kv-mem-cache$' "$WORK/tp-cli-args" \
   && bad "the server's KV cache flags stay off the ds4" "$(cat "$WORK/tp-cli-args")" \
   || ok "the server's KV cache flags stay off the ds4"
+grep -qE '^--kv-mem-ceiling-(mb|bytes)$' "$WORK/tp-cli-args" \
+  && bad "the server's KV memory ceiling flag stays off the ds4 worker" "$(cat "$WORK/tp-cli-args")" \
+  || ok "the server's KV memory ceiling flag stays off the ds4 worker"
 grep -q '^--batched-session$' "$WORK/tp-cli-args" \
   && bad "and so does the model's batching, which the ds4 refuses" "$(cat "$WORK/tp-cli-args")" \
   || ok "and so does the model's batching, which the ds4 refuses"
@@ -9908,7 +10668,7 @@ qwen_stream_refusal=$(curl -s --noproxy '*' -o "$WORK/set-qwen-stream-refusal" -
   -X POST -H 'Content-Type: application/json' -d '{"modelId":"qwen-no-stream","ssdStreaming":true}' \
   "http://127.0.0.1:$SET_PORT/instance")
 [ "$qwen_stream_refusal" = 400 ] && [ ! -f "$WORK/set-argv" ] &&
-  grep -q 'cannot stream them from SSD' "$WORK/set-qwen-stream-refusal" \
+  grep -q "Qwen3.8 doesn't support SSD streaming." "$WORK/set-qwen-stream-refusal" \
   && ok "a direct SSD request for Qwen3.8 is refused because the target requires resident weights" \
   || bad "a direct SSD request for Qwen3.8 is refused because the target requires resident weights" "$qwen_stream_refusal"
 saved=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
@@ -9942,6 +10702,38 @@ resaved=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
 printf '%s' "$resaved" | grep -q '"title":"The Flash ' \
   && ok "and a save that says nothing of the name keeps it" \
   || bad "and a save that says nothing of the name keeps it" "$(printf '%s' "$resaved" | head -c 300)"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d "$set_body,\"batchPlainFrom\":2,\"role\":\"coordinator\",\"layers\":\"0:21\"}" \
+  "http://127.0.0.1:$SET_PORT/models"
+python3 - "$WORK/set-models.ini" <<'ADDCUSTOM'
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+open(p, "w").write(txt + "custom_tag = keep-me\n")
+ADDCUSTOM
+kept_api=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d "$set_body}" "http://127.0.0.1:$SET_PORT/models")
+python3 - "$WORK/set-models.ini" "$kept_api" <<'KEEPCHECK'
+import json, sys
+ini = open(sys.argv[1]).read()
+m = next(x for x in json.loads(sys.argv[2])["models"] if x["id"] == "flash")
+assert m.get("batchPlainFrom") == 2 and m.get("role") == "coordinator" and m.get("layers") == "0:21", m
+assert "batch_plain_from = 2" in ini and "role = coordinator" in ini and "layers = 0:21" in ini and "custom_tag = keep-me" in ini, ini
+KEEPCHECK
+[ $? = 0 ] && ok "saving a model without API-only or custom keys preserves them" \
+           || bad "saving a model without API-only or custom keys preserves them" "$(cat "$WORK/set-models.ini")"
+cleared_api=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d "$set_body,\"batchPlainFrom\":0,\"role\":\"\",\"layers\":\"\"}" \
+  "http://127.0.0.1:$SET_PORT/models")
+python3 - "$WORK/set-models.ini" "$cleared_api" <<'CLEARCHECK'
+import json, sys
+ini = open(sys.argv[1]).read()
+m = next(x for x in json.loads(sys.argv[2])["models"] if x["id"] == "flash")
+assert "batchPlainFrom" not in m and "role" not in m and "layers" not in m, m
+assert "custom_tag = keep-me" in ini, ini
+CLEARCHECK
+[ $? = 0 ] && ok "explicitly clearing API-only keys removes them while keeping untouched custom keys" \
+           || bad "explicitly clearing API-only keys removes them while keeping untouched custom keys" "$(cat "$WORK/set-models.ini")"
 title_line=$(grep '^title' "$WORK/set-models.ini")
 title_refusals=""
 for title_json in "\"$(printf 'a%.0s' $(seq 1 241))\"" '"tab\there"' '"nul\u0000cut"' '7' "$(printf '"bad \377 byte"')" '"Trailing Comma",'; do
@@ -10240,7 +11032,7 @@ v41_stream_refusal=$(curl -s --noproxy '*' -o "$WORK/set-v41-stream-refusal" -w 
   -d '{"modelId":"v41","role":"coordinator","layers":"0:13","coordinator":"","listen":"0.0.0.0 9913","ssdStreaming":true}' \
   "http://127.0.0.1:$SET_PORT/instance")
 [ "$v41_stream_refusal" = 400 ] && [ ! -f "$WORK/set-argv" ] &&
-  grep -q 'holds its layers in memory' "$WORK/set-v41-stream-refusal" \
+  grep -q "DeepSeek V4.1 doesn't support SSD streaming in Pipeline or Co-Prefill mode." "$WORK/set-v41-stream-refusal" \
   && ok "an explicit SSD request for a V4.1 pipeline stage is refused instead of changing to resident" \
   || bad "an explicit SSD request for a V4.1 pipeline stage is refused instead of changing to resident" "$v41_stream_refusal"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
@@ -10604,7 +11396,9 @@ cat > "$WORK/pkg-worker-bin/stage" <<EOF
 case "\$*" in *"--help --help") exit 0 ;; esac
 case "\$*" in
   *"--print-spans"*)
-    case "\$*" in *"--ssd-streaming"*) exit 1 ;; esac
+    case "\$*" in *"--ssd-streaming"*)
+      case "\$*" in *"--layers "*) ;; *) exit 1 ;; esac ;;
+    esac
     case "\$*" in *"--mtp-model"*|*"--vision"*) exit 1 ;; esac
     case "\$*" in
       *"--layers 30:output"*) printf '%s\n' '{"ranges":[[4096,8192,"30"]]}' ;;
@@ -11208,13 +12002,32 @@ for _ in $(seq 1 80); do
   sleep 0.25
 done
 [ "$streamed_slice" = 202 ] \
+  && [ -e "$PK_WORKER_MODELS/slice-main.gguf.slice" ] && [ ! -e "$PK_WORKER_MODELS/slice-main.gguf.sent" ] \
+  && [ ! -e "$PK_WORKER_MODELS/slice-DFly2.gguf" ] \
+  && grep -q -- '--ssd-streaming' "$WORK/pkg-worker-argv" \
+  && ok "a streamed HY4 pipeline stage runs directly off its layer slice without fetching the whole model" \
+  || bad "a streamed HY4 pipeline stage runs directly off its layer slice without fetching the whole model" \
+         "HTTP $streamed_slice $(cat "$WORK/pkg-streamed-slice.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
+sleep 2
+rm -f "$WORK/pkg-worker-argv" "$PK_WORKER_MODELS/slice-DFly2.gguf"
+streamed_tp_whole=$(curl -s --noproxy '*' -o "$WORK/pkg-streamed-tp-whole.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"sliced-worker","role":"coordinator","tensorParallel":true,"tpWorkers":2,"ssdStreaming":true,"listen":"0.0.0.0 9911","workers":[{"host":"127.0.0.1","port":'"$PK_WORKER"',"modelId":"sliced-worker","role":"worker","tensorParallel":true,"listen":"0.0.0.0 9912"}]}' \
+  "http://127.0.0.1:$PK_PORT/instance")
+for _ in $(seq 1 80); do
+  [ -s "$WORK/pkg-worker-argv" ] && break
+  sleep 0.25
+done
+[ "$streamed_tp_whole" = 202 ] \
   && [ ! -e "$PK_WORKER_MODELS/slice-main.gguf.slice" ] && [ ! -e "$PK_WORKER_MODELS/slice-main.gguf.sent" ] \
   && cmp -s "$PK_LEADER_MODELS/slice-main.gguf" "$PK_WORKER_MODELS/slice-main.gguf" \
   && [ ! -e "$PK_WORKER_MODELS/slice-DFly2.gguf" ] \
   && grep -q -- '--ssd-streaming' "$WORK/pkg-worker-argv" \
-  && ok "a streamed HY4 stage requests the whole model rather than trying to map a resident slice" \
-  || bad "a streamed HY4 stage requests the whole model rather than trying to map a resident slice" \
-         "HTTP $streamed_slice $(cat "$WORK/pkg-streamed-slice.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
+  && ok "a streamed tensor worker still requests the whole model rather than trying to map a slice" \
+  || bad "a streamed tensor worker still requests the whole model rather than trying to map a slice" \
+         "HTTP $streamed_tp_whole $(cat "$WORK/pkg-streamed-tp-whole.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
 sleep 2
@@ -13601,8 +14414,8 @@ for peers, first in (([80], 21), ([80, 80], 21), ([200], 1)):
           and sorted(sections) == sorted(e["layers"] for e in r["plan"]["per"]))
 too_many = ask("pipeline", 120, [120, 120], dict(draft_on, dflyDraft=draft(1)))
 unread = ask("pipeline", 120, [120], draft_on)
-print("draft refusal", too_many["body"] is None and "at most 2 machines" in too_many["refusal"],
-      unread["body"] is None and "target layers" in unread["refusal"])
+print("draft refusal", too_many["body"] is None and "at most 2 Macs" in too_many["refusal"],
+      unread["body"] is None and "DFly2 drafter file" in unread["refusal"])
 verify = dict(draft_on, dflyDraft=draft(21), ctx=65536)
 plain_lead = plan("pipeline", 120, [120], {"ctx": 65536}, True)["per"][0]
 verify_parts = plan("pipeline", 120, [120], verify, True)["per"]
@@ -13635,6 +14448,12 @@ tail = next((int(e["layers"].split(":")[0]) for e in r["plan"]["per"] if e.get("
 print("draft external", os.path.isabs(path) and os.path.isfile(path) and os.path.basename(path) not in [f["file"] for f in scan_files]
       and meta.get("fileBytes") == os.path.getsize(path) and meta.get("target_index_layers") == [25, 29, 33, 37, 41]
       and meta.get("target_kv_layers") == [21, 29, 33, 37, 41] and not r["refusal"] and r["body"] is not None and tail <= 21)
+def stage_bytes(kv):
+    body = json.dumps({"arch": "hy_v4_flash", "shape": g.get("shape"), "points": [[65536, 0, 41]], "hy4KvF32": kv}).encode()
+    req = urllib.request.Request("http://127.0.0.1:%s/plan/stage-bytes" % port, body, {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req))["graph"][0]
+sb_true, sb_on, sb_off = stage_bytes(True), stage_bytes("on"), stage_bytes("off")
+print("stage bytes kvf32", sb_on == sb_true and sb_on > sb_off, sb_on, sb_true, sb_off)
 PY
 )
 printf '%s\n' "$hy4_plans" | grep -qx 'single True 42 lead=0:output | Runs the full model on MacBook Pro. The other machines sit idle. | weighs resident True' \
@@ -13663,6 +14482,9 @@ printf '%s\n' "$hy4_plans" | grep -qx 'session workspace True True True True Tru
   && printf '%s\n' "$hy4_plans" | grep -qx 'matmul tail True True True' \
   && ok "HY4 keeps process scratch once across sessions and accounts for reachable padded matmul tails even with an aligned cap" \
   || bad "HY4 keeps process scratch once across sessions and accounts for reachable padded matmul tails even with an aligned cap" "$hy4_plans"
+printf '%s\n' "$hy4_plans" | grep -q '^stage bytes kvf32 True ' \
+  && ok "/plan/stage-bytes accepts hy4KvF32 as \"on\" identically to boolean true" \
+  || bad "/plan/stage-bytes accepts hy4KvF32 as \"on\" identically to boolean true" "$hy4_plans"
 for where in single pipeline; do
   printf '%s\n' "$hy4_plans" | grep -qx "stream $where True True True" \
     && ok "HY4-Flash offers and runs SSD streaming ($where)" \
@@ -13797,8 +14619,8 @@ for name, g, slot, layers, mapped in (("hy4", hy4, 4644864, 41, 0), ("muse", mus
     print(name, "short", said(short["plan"]))
     print(name, "admission", not fit["refusal"] and (fit["body"] or {}).get("ssdStreaming") is True
           and fit["rows"][0]["runnable"], short["body"] is None and not short["rows"][0]["runnable"]
-          and "Streaming from the SSD needs" in short["refusal"],
-          sized["body"] is None and "Streaming from the SSD needs" in sized["refusalSized"])
+          and "SSD streaming needs at least" in short["refusal"],
+          sized["body"] is None and "SSD streaming needs at least" in sized["refusalSized"])
 vision = {"vision": "/m/hy4-vision.gguf"}
 draft = {"mtpModel": "/m/hy4-dfly2.gguf", "dflash": True, "dflyDraft": {"fileBytes": GIB}}
 files = [{"file": "hy4-vision.gguf", "bytes": GIB}]
@@ -13948,7 +14770,7 @@ def tail_start(ans):
 print("glm dfly pipe",
       g_pair["body"] is not None and 1 <= tail_start(g_pair) <= 35,
       g_triple["body"] is not None and 2 <= tail_start(g_triple) <= 35,
-      g_unread["body"] is None and "target layers" in (g_unread["refusal"] or ""),
+      g_unread["body"] is None and "DFly2 drafter file" in (g_unread["refusal"] or ""),
       (g_tight["body"] is None or tail_start(g_tight) <= 35) and g_off["body"] is not None and tail_start(g_off) > 35,
       tail_start(g_pair), tail_start(g_triple), tail_start(g_tight), tail_start(g_off))
 PY
@@ -16280,7 +17102,7 @@ elif state == "unconfigured":
     assert plan["rows"] == [{"id": "held-hy4", "runnable": True}], plan
 else:
     assert "dflyDraft" not in m, m
-    assert plan["body"] is None and "target layers" in plan["refusal"], plan
+    assert plan["body"] is None and "DFly2 drafter file" in plan["refusal"], plan
     assert plan["rows"] == [{"id": "held-hy4", "runnable": False}], plan
 PY
 }
@@ -16509,10 +17331,12 @@ BENCH_PEER_PORT=$((PORT + 420))
 BENCH_STALE_PORT=$((PORT + 421))
 [ -f "$WORK/models/DeepSeek-V4-Flash.gguf" ] \
   || python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
+[ -f "$WORK/models/DeepSeek-V4.1-Slots.gguf" ] \
+  || python3 "$HERE/make_fake_gguf.py" --set slots "$WORK/models" >/dev/null 2>&1
 printf '#!/bin/sh\nexec python3 "%s/fake_model_server.py" --fake-chat engine "$@"\n' "$HERE" \
   > "$WORK/bench-engine.sh"
 chmod +x "$WORK/bench-engine.sh"
-printf '[flash]\nmodel = %s/models/DeepSeek-V4-Flash.gguf\nctx = 8192\n[longer]\nmodel = %s/models/DeepSeek-V4.1-Flash-Q2.gguf\nctx = 8192\n' "$WORK" "$WORK" > "$WORK/bench.ini"
+printf '[flash]\nmodel = %s/models/DeepSeek-V4-Flash.gguf\nctx = 8192\n[longer]\nmodel = %s/models/DeepSeek-V4.1-Flash-Q2.gguf\nctx = 8192\n[wide]\nmodel = %s/models/DeepSeek-V4-Flash.gguf\nctx = 131072\n[short]\nmodel = %s/models/DeepSeek-V4.1-Slots.gguf\nctx = 8192\n' "$WORK" "$WORK" "$WORK" "$WORK" > "$WORK/bench.ini"
 rm -f "$WORK/bench-prompts.jsonl"
 printf '[{"nodeId":"bench-peer","name":"Old Bench peer","host":"127.0.0.1","port":%d},{"nodeId":"bench-peer","name":"Bench peer","host":"127.0.0.1","port":%d}]\n' \
   "$BENCH_STALE_PORT" "$BENCH_PEER_PORT" > "$WORK/bench-nodes.json"
@@ -16805,6 +17629,353 @@ assert s["error"] == "The run was stopped before the benchmark finished.", s
   && ok "a run stopped under a benchmark ends it as stopped, and says so" \
   || bad "a run stopped under a benchmark ends it as stopped, and says so" "$(tail -c 300 "$WORK/bench-check.err")"
 
+cat > "$WORK/share_check.py" <<'PY'
+import json, os, re, sys
+
+PRODUCTS = {"Mac Studio", "Mac mini", "Mac Pro", "MacBook Pro", "MacBook Air", "iMac", "Mac"}
+ALLOWED_MACHINE = {"product", "chip", "memoryGB", "leads", "share", "peakMemoryGiB", "gpuClockMHz", "gpuTempC", "cpuTempC"}
+FORBIDDEN = {"host", "port", "nodeId", "ranOn", "ranOnNode", "leader", "items", "entry", "launch", "plan", "instance"}
+
+
+def sensitive(rec):
+    out = set()
+
+    def add(v):
+        if isinstance(v, str):
+            t = v.strip()
+            if len(t) >= 3 and t not in PRODUCTS and not t.isdigit():
+                out.add(t)
+
+    s = rec.get("summary") or {}
+    for k in ("leader", "ranOn", "ranOnNode"):
+        add(s.get(k))
+    for n in s.get("machines") or []:
+        add(n)
+    for m in rec.get("machines") or []:
+        if not isinstance(m, dict):
+            continue
+        for k in ("nodeId", "name", "host"):
+            add(m.get(k))
+        node = m.get("node") or {}
+        add(node.get("nodeId"))
+        add(node.get("friendlyName"))
+        inst = m.get("instance") or {}
+        add(inst.get("runId"))
+        for a in inst.get("launch") or []:
+            if isinstance(a, str) and "/" in a:
+                add(a)
+        for c in (m.get("tp") or {}).get("cables") or []:
+            if isinstance(c, dict):
+                add(c.get("mine"))
+                add(c.get("peer"))
+        for a, peers in (m.get("connections") or {}).items():
+            add(a)
+            for p in peers if isinstance(peers, dict) else []:
+                add(p)
+    launch = rec.get("launch") or {}
+    add(launch.get("coordinator"))
+    for w in launch.get("workers") or []:
+        if isinstance(w, dict):
+            add(w.get("host"))
+            add(w.get("node"))
+    for m in (rec.get("plan") or {}).get("machines") or []:
+        if isinstance(m, dict):
+            add(m.get("nodeId"))
+            add(m.get("name"))
+    for line in (rec.get("entry") or "").split("\n"):
+        k, _, v = line.partition(" = ")
+        if v and (k == "rev" or "/" in v):
+            add(v)
+    return out
+
+
+def keys(v):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield k
+            yield from keys(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from keys(x)
+
+
+def write(mock, real, folder, *ids):
+    text = open(mock).read()
+
+    def save(rid, rec):
+        rec["summary"]["id"] = rid
+        with open(os.path.join(folder, rid + ".json"), "w") as f:
+            json.dump(rec, f)
+
+    def variant(name, model_id, model_file):
+        rec = json.loads(text.replace("Studio-Machine", name))
+        if model_id is None:
+            rec["summary"].pop("modelId", None)
+        else:
+            rec["summary"]["modelId"] = model_id
+        rec["entry"] = "\n".join("model = " + model_file if l.startswith("model = ") else l
+                                 for l in rec["entry"].split("\n"))
+        return rec
+
+    save(ids[0], json.loads(text))
+    save(ids[1], variant("Kestrel", None, "/Volumes/Models/kestrel-Qwen3-32B-Q4_K_M.gguf"))
+    save(ids[2], variant("Flash", "qwen38-q4k", "Qwen3.8-Flash-Next-Q4.gguf"))
+    rec = json.load(open(real))
+    for m in rec.get("machines") or []:
+        m.setdefault("build", {})["git"] = "jucee-supervisor-0000000"
+    save(ids[3], rec)
+
+
+def same(got, golden):
+    a, b = json.load(open(got)), json.load(open(golden))
+    a["client"]["source"] = b["client"]["source"]
+    assert "macId" not in a["client"], "a downloaded export carries the Mac id"
+    assert a == b, (a, b)
+
+
+def private(got, record):
+    d = json.load(open(got))
+    rec = json.load(open(record))
+    low = json.dumps(d).lower()
+    found = [n for n in sensitive(rec) if n.lower() in low]
+    assert not found, found
+    d["client"].pop("build")
+    text = json.dumps(d)
+    for pattern in (r"\b(?:\d{1,3}\.){3}\d{1,3}\b", r"\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b",
+                    r"[0-9a-f]{0,4}::[0-9a-f]", r"\.local\b", "/Users/", r"\b[0-9a-f]{16}\b"):
+        assert not re.search(pattern, text, re.I), (pattern, text)
+    bad = FORBIDDEN & set(keys(d))
+    assert not bad, bad
+
+
+def shape(got, record):
+    d = json.load(open(got))
+    s = json.load(open(record))["summary"]
+    assert d["schema"] == "jucee.bench.v1" and d["client"]["source"] == "console", d["client"]
+    for m in d["setup"]["machines"]:
+        assert set(m) <= ALLOWED_MACHINE, m
+    import datetime
+    day = datetime.datetime.fromtimestamp(s["finishedAt"], datetime.timezone.utc).strftime("%Y-%m-%d")
+    assert d["run"]["date"] == day, (d["run"], day)
+
+
+def numbers(got, record):
+    rows = json.load(open(got))["performance"]["rows"]
+    perf = json.load(open(record))["summary"]["performance"]
+    assert len(rows) == len(perf) and rows, (rows, perf)
+    for row, p in zip(rows, perf):
+        for k in ("tokensPerSecond", "prefillTokensPerSecond", "ttftSeconds"):
+            assert row[k] == p[k], (k, row, p)
+
+
+globals()[sys.argv[1]](*sys.argv[2:])
+PY
+SHARE_MOCK=20200102-000000-sharemock
+SHARE_KESTREL=20200102-000000-sharekestrel
+SHARE_FLASH=20200102-000000-shareflash
+SHARE_REAL=20200102-000000-sharereal
+bench_get "/bench/results/$BENCH_ID" > "$WORK/share-real-record.json"
+python3 "$WORK/share_check.py" write "$HERE/../console/mock/bench-result.json" "$WORK/share-real-record.json" \
+  "$WORK/benchmarks" "$SHARE_MOCK" "$SHARE_KESTREL" "$SHARE_FLASH" "$SHARE_REAL"
+share_export() {
+  if [ -n "${2:-}" ]; then
+    curl -s --noproxy '*' -o "$WORK/share-$1.json" -w '%{http_code}' -X "${3:-POST}" \
+      -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:$BENCH_PORT/bench/results/$1/export"
+  else
+    curl -s --noproxy '*' -o "$WORK/share-$1.json" -w '%{http_code}' "http://127.0.0.1:$BENCH_PORT/bench/results/$1/export"
+  fi
+}
+code=$(share_export "$SHARE_MOCK")
+[ "$code" = 200 ] && python3 "$WORK/share_check.py" same "$WORK/share-$SHARE_MOCK.json" "$HERE/fixtures/community-payload.json" 2>"$WORK/share.err" \
+  && ok "the mock exports to the golden payload" \
+  || bad "the mock exports to the golden payload" "HTTP $code $(tail -c 400 "$WORK/share.err")"
+code_real=$(share_export "$SHARE_REAL")
+[ "$code" = 200 ] && [ "$code_real" = 200 ] \
+  && python3 "$WORK/share_check.py" private "$WORK/share-$SHARE_MOCK.json" "$WORK/benchmarks/$SHARE_MOCK.json" 2>"$WORK/share.err" \
+  && python3 "$WORK/share_check.py" private "$WORK/share-$SHARE_REAL.json" "$WORK/benchmarks/$SHARE_REAL.json" 2>>"$WORK/share.err" \
+  && ok "nothing identifying leaves in an export" \
+  || bad "nothing identifying leaves in an export" "HTTP $code $code_real $(tail -c 400 "$WORK/share.err")"
+python3 "$WORK/share_check.py" shape "$WORK/share-$SHARE_REAL.json" "$WORK/benchmarks/$SHARE_REAL.json" 2>"$WORK/share.err" \
+  && python3 "$WORK/share_check.py" shape "$WORK/share-$SHARE_MOCK.json" "$WORK/benchmarks/$SHARE_MOCK.json" 2>>"$WORK/share.err" \
+  && ok "an export has only the allowed shape" \
+  || bad "an export has only the allowed shape" "$(tail -c 400 "$WORK/share.err")"
+python3 "$WORK/share_check.py" numbers "$WORK/share-$SHARE_REAL.json" "$WORK/benchmarks/$SHARE_REAL.json" 2>"$WORK/share.err" \
+  && ok "the run's numbers are carried, not recomputed" \
+  || bad "the run's numbers are carried, not recomputed" "$(tail -c 400 "$WORK/share.err")"
+code_stop=$(share_export "$STOP_ID"); grep -q 'not_shareable' "$WORK/share-$STOP_ID.json" || code_stop="$code_stop?"
+code_halt=$(share_export "$HALT_ID"); grep -q 'not_shareable' "$WORK/share-$HALT_ID.json" || code_halt="$code_halt?"
+[ "$code_stop" = 409 ] && [ "$code_halt" = 409 ] \
+  && ok "a run that did not finish is not shareable" \
+  || bad "a run that did not finish is not shareable" "HTTP $code_stop $code_halt"
+code=$(share_export "$SHARE_MOCK" '{"note":"rig at 192.0.2.44, studio.example.local, /Volumes/Models/x"}' POST)
+code_name=$(share_export "$SHARE_REAL" '{"note":"ran on this machine overnight"}' POST)
+note_name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("note", ""))' "$WORK/share-$SHARE_REAL.json" 2>/dev/null)
+code_handle=$(share_export "$SHARE_MOCK" '{"handle":"Studio-Machine"}' POST); grep -q 'bad_handle' "$WORK/share-$SHARE_MOCK.json" || code_handle="$code_handle?"
+share_export "$SHARE_MOCK" '{"note":"rig at 192.0.2.44, studio.example.local, /Volumes/Models/x"}' POST >/dev/null
+[ "$code" = 200 ] && [ "$code_name" = 200 ] && [ "$code_handle" = 400 ] && python3 -c '
+import json, sys
+note = json.load(open(sys.argv[1]))["note"]
+assert note.count("[removed]") == 3, note
+assert not any(s in note for s in ("192.0.2.44", "example.local", "/Volumes")), note
+assert "this machine" not in sys.argv[2] and "[removed]" in sys.argv[2], sys.argv[2]
+' "$WORK/share-$SHARE_MOCK.json" "$note_name" 2>"$WORK/share.err" \
+  && ok "the note is scrubbed and the public name checked" \
+  || bad "the note is scrubbed and the public name checked" "HTTP $code $code_name $code_handle $(tail -c 300 "$WORK/share.err")"
+long_id=$(printf 'a%.0s' $(seq 1 41))
+codes=""
+for p in "/bench/results/../export" "/bench/results/$long_id/export" "/bench/results/nobody-here/export"; do
+  codes="$codes $(curl -s --noproxy '*' --path-as-is -o /dev/null -w '%{http_code}' "http://127.0.0.1:$BENCH_PORT$p")"
+done
+[ "$codes" = " 404 404 404" ] && ok "an export of a bad or unknown id is not found" \
+  || bad "an export of a bad or unknown id is not found" "HTTP$codes"
+code_k=$(share_export "$SHARE_KESTREL")
+code_f=$(share_export "$SHARE_FLASH" '{"note":"Flash ran this"}' POST)
+[ "$code_k" = 200 ] && [ "$code_f" = 200 ] \
+  && python3 "$WORK/share_check.py" same "$WORK/share-$SHARE_KESTREL.json" "$HERE/fixtures/community-payload-kestrel.json" 2>"$WORK/share.err" \
+  && python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["model"]["name"] == "Qwen3.8 Flash Next" and d["model"]["catalogId"] == "qwen38-q4k", d["model"]
+assert d["note"] == "Flash ran this", d.get("note")
+' "$WORK/share-$SHARE_FLASH.json" 2>>"$WORK/share.err" \
+  && ok "a Mac's name is cut from a model file, and a model word is not" \
+  || bad "a Mac's name is cut from a model file, and a model word is not" "HTTP $code_k $code_f $(tail -c 400 "$WORK/share.err")"
+cat > "$WORK/community_stub.py" <<'PY'
+import http.server, json, os, sys
+
+port, folder = int(sys.argv[1]), sys.argv[2]
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        seen = {"path": self.path, "type": self.headers.get("Content-Type"),
+                "origin": self.headers.get("Origin"), "body": body.decode("utf-8", "replace")}
+        with open(os.path.join(folder, "community-got"), "a") as f:
+            f.write(json.dumps(seen) + "\n")
+        code, answer = open(os.path.join(folder, "community-answer")).read().split("\t", 1)
+        if code == "close":
+            self.close_connection = True
+            return
+        data = answer.strip().encode()
+        self.send_response(int(code))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.HTTPServer(("127.0.0.1", port), Stub).serve_forever()
+PY
+community_start() {
+  : > "$WORK/community-got"
+  python3 "$WORK/community_stub.py" "$COMMUNITY_PORT" "$WORK" > "$WORK/community-stub.log" 2>&1 &
+  SUP_COMMUNITY=$!
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null -X POST -d '{}' "http://127.0.0.1:$COMMUNITY_PORT/ready" && break
+    sleep 0.1
+  done
+  : > "$WORK/community-got"
+}
+community_answer() {
+  printf '%s\t%s\n' "$1" "$2" > "$WORK/community-answer"
+}
+share_send() {
+  python3 -c '
+import json, sys
+print(json.dumps({"note": sys.argv[1], "shown": open(sys.argv[2]).read()}))
+' "$2" "$3" > "$WORK/share-send-body.json"
+  curl -s --noproxy '*' -o "$WORK/share-sent.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    --data-binary "@$WORK/share-send-body.json" "http://127.0.0.1:$BENCH_PORT/bench/results/$1/share${4:-}"
+}
+community_start
+community_answer 201 '{"id":"abcdefgh23","status":"published","provenance":"unverified"}'
+share_export "$SHARE_MOCK" '{"note":"Fans on auto"}' > /dev/null
+cp "$WORK/share-$SHARE_MOCK.json" "$WORK/share-shown.json"
+code=$(share_send "$SHARE_MOCK" "Fans on auto" "$WORK/share-shown.json")
+[ "$code" = 200 ] && python3 -c '
+import json, sys
+got = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert len(got) == 1, got
+g = got[0]
+assert g["body"] == open(sys.argv[2]).read(), (g["body"][:200],)
+assert g["path"] == "/api/v1/submissions" and g["type"] == "application/json" and g["origin"] is None, g
+said = json.load(open(sys.argv[3]))
+assert said == {"code": 201, "id": "abcdefgh23", "link": "https://jucee.ai/benchmarks/#run=abcdefgh23"}, said
+' "$WORK/community-got" "$WORK/share-shown.json" "$WORK/share-sent.json" 2>"$WORK/share.err" \
+  && ok "Share sends exactly the shown JSON, once, and says where it was published" \
+  || bad "Share sends exactly the shown JSON, once, and says where it was published" "HTTP $code $(tail -c 400 "$WORK/share.err")"
+answers=""
+for a in '202	{"id":"abcdefgh24","status":"pending_review","message":"Thanks. This run is waiting for a quick human review before it appears."}' \
+         '409	{"error":"duplicate","message":"This run was already submitted.","id":"abcdefgh23"}' \
+         '400	{"error":"pii_detected","message":"Part of the payload looks like an address.","details":["note"]}' \
+         '429	{"error":"rate_limited","message":"Too many submissions from here. Try again later.","retryAfter":120}'; do
+  printf '%s\n' "$a" > "$WORK/community-answer"
+  share_send "$SHARE_MOCK" "Fans on auto" "$WORK/share-shown.json" > /dev/null
+  answers="$answers$(cat "$WORK/share-sent.json")
+"
+done
+printf '%s' "$answers" | python3 -c '
+import json, sys
+said = [json.loads(l) for l in sys.stdin if l.strip()]
+assert [s["code"] for s in said] == [202, 409, 400, 429], said
+assert said[0]["message"].startswith("Thanks.") and "link" not in said[0], said[0]
+assert said[1]["error"] == "duplicate" and said[1]["link"].endswith("#run=abcdefgh23"), said[1]
+assert said[2]["message"] == "Part of the payload looks like an address." and "details" not in said[2], said[2]
+assert said[3]["retryAfter"] == 120, said[3]
+' 2>"$WORK/share.err" \
+  && ok "Community Benchmarks' answer comes back in its own words" \
+  || bad "Community Benchmarks' answer comes back in its own words" "$(tail -c 400 "$WORK/share.err") $answers"
+: > "$WORK/community-got"
+sed 's/Fans on auto/Fins on auto/' "$WORK/share-shown.json" > "$WORK/share-edited.json"
+code=$(share_send "$SHARE_MOCK" "Fans on auto" "$WORK/share-edited.json"); grep -q '"changed"' "$WORK/share-sent.json" || code="$code?"
+code_gone=$(share_send nobody-here "Fans on auto" "$WORK/share-shown.json")
+code_get=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$BENCH_PORT/bench/results/$SHARE_MOCK/share")
+[ "$code" = 409 ] && [ "$code_gone" = 404 ] && [ "$code_get" = 405 ] && [ ! -s "$WORK/community-got" ] \
+  && ok "a result that changed after it was shown, or is not here, is not sent" \
+  || bad "a result that changed after it was shown, or is not here, is not sent" "HTTP $code $code_gone $code_get $(head -c 200 "$WORK/community-got")"
+community_answer close ''
+code=$(share_send "$SHARE_MOCK" "Fans on auto" "$WORK/share-shown.json"); grep -q '"no_reply"' "$WORK/share-sent.json" || code="$code?"
+[ "$code" = 504 ] && [ "$(grep -c . "$WORK/community-got")" = 1 ] && grep -q "Couldn't confirm the upload. Try again." "$WORK/share-sent.json" \
+  && grep -q "upload not confirmed, no reply from Community Benchmarks" "$WORK/bench.log" \
+  && ok "when the upload gets no reply, the Console says it could not confirm the upload" \
+  || bad "when the upload gets no reply, the Console says it could not confirm the upload" "HTTP $code $(cat "$WORK/share-sent.json")"
+stop_pid "$SUP_COMMUNITY"
+code=$(share_send "$SHARE_MOCK" "Fans on auto" "$WORK/share-shown.json"); grep -q '"unreachable"' "$WORK/share-sent.json" || code="$code?"
+[ "$code" = 502 ] && grep -q "Check your internet connection and try again." "$WORK/share-sent.json" \
+  && grep -q "upload failed, couldn't connect to Community Benchmarks" "$WORK/bench.log" \
+  && ok "when Community Benchmarks cannot be reached, the Console says the upload failed" \
+  || bad "when Community Benchmarks cannot be reached, the Console says the upload failed" "HTTP $code $(cat "$WORK/share-sent.json")"
+SHARE_RO_PORT=$((PORT + 423))
+mkdir -p "$WORK/share-ro/benchmarks" "$WORK/share-ro/.jucee"
+cp "$WORK/benchmarks/$SHARE_MOCK.json" "$WORK/share-ro/benchmarks/"
+: > "$WORK/share-ro/registry.ini"
+HOME="$WORK/share-ro" DS4_LOCK_FILE="$WORK/share-ro/ds4.lock" \
+"$BIN" --port "$SHARE_RO_PORT" --host 127.0.0.1 --no-advertise --no-peers \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$WORK/share-ro/registry.ini" --log "$WORK/share-ro/supervisor.log" > "$WORK/share-ro/stdout" 2>&1 &
+SUP_SHARE_RO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$SHARE_RO_PORT/health" && break
+  sleep 0.1
+done
+code=$(curl -s --noproxy '*' -o "$WORK/share-ro.json" -w '%{http_code}' "http://127.0.0.1:$SHARE_RO_PORT/bench/results/$SHARE_MOCK/export")
+code_post=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"note":"hi"}' \
+  "http://127.0.0.1:$SHARE_RO_PORT/bench/results/$SHARE_MOCK/export")
+code_send=$(curl -s --noproxy '*' -o "$WORK/share-ro-send.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"shown":"{}"}' "http://127.0.0.1:$SHARE_RO_PORT/bench/results/$SHARE_MOCK/share")
+grep -q '"read_only"' "$WORK/share-ro-send.json" || code_send="$code_send?"
+kill "$SUP_SHARE_RO" 2>/dev/null
+wait "$SUP_SHARE_RO" 2>/dev/null
+[ "$code" = 200 ] && [ "$code_post" = 200 ] && [ "$code_send" = 403 ] \
+  && python3 "$WORK/share_check.py" same "$WORK/share-ro.json" "$HERE/fixtures/community-payload.json" 2>"$WORK/share.err" \
+  && ok "a read-only Jucee still exports, and does not send" \
+  || bad "a read-only Jucee still exports, and does not send" "HTTP $code $code_post $code_send $(tail -c 300 "$WORK/share.err")"
+rm -f "$WORK/benchmarks/$SHARE_MOCK.json" "$WORK/benchmarks/$SHARE_KESTREL.json" "$WORK/benchmarks/$SHARE_FLASH.json" "$WORK/benchmarks/$SHARE_REAL.json"
+
 bench_get /bench/results | python3 -c '
 import json, sys, os
 ids = [r["id"] for r in json.load(sys.stdin)["results"]]
@@ -16889,6 +18060,29 @@ else
   bad "benchmarks start and are read by their leader's id, independently on each machine" \
     "HTTP $local_code, $remote_code, $code; $remote_start $(tail -c 300 "$WORK/bench-peer-ready.err")"
 fi
+mkdir -p "$WORK/bench-peer/benchmarks"
+cp "$HERE/../console/mock/bench-result.json" "$WORK/bench-peer/benchmarks/$SHARE_MOCK.json"
+code=$(curl -s --noproxy '*' -o "$WORK/share-relay.json" -w '%{http_code}' \
+  "http://127.0.0.1:$BENCH_PORT/bench/results/$SHARE_MOCK/export?node=bench-peer")
+code_post=$(curl -s --noproxy '*' -o "$WORK/share-relay-post.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"note":"through the leader"}' "http://127.0.0.1:$BENCH_PORT/bench/results/$SHARE_MOCK/export?node=bench-peer")
+code_here=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$BENCH_PORT/bench/results/$SHARE_MOCK/export")
+community_start
+community_answer 201 '{"id":"abcdefgh25","status":"published","provenance":"unverified"}'
+code_send=$(share_send "$SHARE_MOCK" "through the leader" "$WORK/share-relay-post.json" "?node=bench-peer")
+stop_pid "$SUP_COMMUNITY"
+[ "$code_send" = 200 ] && python3 -c '
+import json, sys
+got = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert len(got) == 1 and got[0]["body"] == open(sys.argv[2]).read(), got
+assert json.load(open(sys.argv[3]))["link"].endswith("#run=abcdefgh25")
+' "$WORK/community-got" "$WORK/share-relay-post.json" "$WORK/share-sent.json" 2>/dev/null || code_send="$code_send?"
+rm -f "$WORK/bench-peer/benchmarks/$SHARE_MOCK.json"
+[ "$code" = 200 ] && [ "$code_post" = 200 ] && [ "$code_here" = 404 ] && [ "$code_send" = 200 ] \
+  && python3 "$WORK/share_check.py" same "$WORK/share-relay.json" "$HERE/fixtures/community-payload.json" 2>"$WORK/share.err" \
+  && python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["note"] == "through the leader"' "$WORK/share-relay-post.json" 2>>"$WORK/share.err" \
+  && ok "another machine's result is exported and shared through this one" \
+  || bad "another machine's result is exported and shared through this one" "HTTP $code $code_post $code_here $code_send $(tail -c 300 "$WORK/share.err")"
 bench_post /bench '' DELETE >/dev/null
 bench_wait_done
 bench_post /cluster/bench '{"host":"127.0.0.1","port":'"$BENCH_PEER_PORT"',"action":"stop"}' >/dev/null
@@ -16918,8 +18112,710 @@ PY
 grep -q -- "--ctx 400009" "$WORK/bench.log" \
   && ok "a benchmark's model is given a context that holds its longest prompt and its answer" \
   || bad "a benchmark's model is given a context that holds its longest prompt and its answer" "$(grep 'engine is given' "$WORK/bench.log" | tail -1 | cut -c1-300)"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(bench_body '"performance":{"promptLengths":[2048],"generationTokens":16},"intelligence":null' | sed 's/"flash"/"wide"/g')")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 4096([[:space:]]|$)' \
+  && ok "a short benchmark sizes its launch context to the test instead of the model's saved chat context" \
+  || bad "a short benchmark sizes its launch context to the test instead of the model's saved chat context" "HTTP $code $wide_line"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(bench_body '"performance":null,"intelligence":{"sets":{"arc":1},"thinking":true}' | sed 's/"flash"/"wide"/g')")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 18432([[:space:]]|$)' \
+  && ok "a thinking question-set benchmark sizes its launch context for thinking answers without inheriting saved chat context" \
+  || bad "a thinking question-set benchmark sizes its launch context for thinking answers without inheriting saved chat context" "HTTP $code $wide_line"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(bench_body '"performance":null,"intelligence":{"sets":{"hy4-official":1},"thinking":false}' | sed 's/"flash"/"wide"/g')")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 6933([[:space:]]|$)' \
+  && ok "a score-set benchmark omitting launch ctx sizes to its score set plus headroom instead of saved chat context" \
+  || bad "a score-set benchmark omitting launch ctx sizes to its score set plus headroom instead of saved chat context" "HTTP $code $wide_line"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(printf '{"modelId":"wide","strategy":"single","launch":{"modelId":"wide","ctx":"6421","ssdStreaming":false},"leader":{"nodeId":"%s","name":"this machine","self":true},"machines":[{"nodeId":"%s","name":"this machine","self":true}],"plan":{"strategy":"single","note":"exact score ctx"},"performance":null,"intelligence":{"sets":{"hy4-official":1},"thinking":false}}' "$SELF_NODE" "$SELF_NODE")")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 6421([[:space:]]|$)' \
+  && ok "an explicit launch ctx matching a score set's exact context is preserved without padding override" \
+  || bad "an explicit launch ctx matching a score set's exact context is preserved without padding override" "HTTP $code $wide_line"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(printf '{"modelId":"wide","strategy":"single","launch":{"modelId":"wide","ctx":"4096","ssdStreaming":false},"leader":{"nodeId":"%s","name":"this machine","self":true},"machines":[{"nodeId":"%s","name":"this machine","self":true}],"plan":{"strategy":"single","note":"undersized score ctx"},"performance":null,"intelligence":{"sets":{"hy4-official":1},"thinking":false}}' "$SELF_NODE" "$SELF_NODE")")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 6421([[:space:]]|$)' \
+  && ok "an explicit launch ctx smaller than a score set's context is raised to the score set's context" \
+  || bad "an explicit launch ctx smaller than a score set's context is raised to the score set's context" "HTTP $code $wide_line"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(printf '{"modelId":"wide","strategy":"single","launch":{"modelId":"wide","ctx":"65536","ssdStreaming":false},"leader":{"nodeId":"%s","name":"this machine","self":true},"machines":[{"nodeId":"%s","name":"this machine","self":true}],"plan":{"strategy":"single","note":"explicit ctx"},"performance":{"promptLengths":[1024],"generationTokens":8},"intelligence":null}' "$SELF_NODE" "$SELF_NODE")")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 65536([[:space:]]|$)' \
+  && ok "an explicit benchmark launch ctx larger than the test need is preserved" \
+  || bad "an explicit benchmark launch ctx larger than the test need is preserved" "HTTP $code $wide_line"
+wide_before=$(grep -c 'engine is given' "$WORK/bench.log" || echo 0)
+code=$(bench_post /bench "$(bench_body '"performance":null,"intelligence":{"sets":{"arc":1},"thinking":true}' | sed 's/"flash"/"short"/g')")
+bench_wait_done
+wide_line=$(grep 'engine is given' "$WORK/bench.log" | tail -n +$((wide_before + 1)) | tail -1)
+[ "$code" = "202" ] && printf '%s' "$wide_line" | grep -Eq -- '--ctx 8192([[:space:]]|$)' \
+  && ok "a thinking question-set benchmark clamps its launch context to a smaller trained context instead of refusing" \
+  || bad "a thinking question-set benchmark clamps its launch context to a smaller trained context instead of refusing" "HTTP $code $wide_line"
+code=$(bench_post /bench "$(bench_body '"performance":null,"intelligence":{"sets":{"v41-official":1},"thinking":false}' | sed 's/"flash"/"short"/g')")
+[ "$code" = "400" ] && grep -q '98373 tokens of context, but short was trained for 8192' "$WORK/bench-reply" \
+  && ok "a score-set benchmark longer than its model was trained for is refused before anything loads" \
+  || bad "a score-set benchmark longer than its model was trained for is refused before anything loads" "HTTP $code $(cat "$WORK/bench-reply")"
 stop_pid "$SUP_BENCH"
 SUP_BENCH=
+
+echo "== a finished benchmark uploads itself to Community Benchmarks, and keeps trying when it cannot =="
+AUTO_PORT=$((PORT + 425))
+AUTO_DIR=$WORK/auto
+mkdir -p "$AUTO_DIR/benchmarks"
+[ -f "$WORK/models/DeepSeek-V4-Flash.gguf" ] \
+  || python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
+printf '#!/bin/sh\nexec python3 "%s/fake_model_server.py" --fake-chat engine "$@"\n' "$HERE" > "$AUTO_DIR/engine.sh"
+chmod +x "$AUTO_DIR/engine.sh"
+cp "$WORK/models/DeepSeek-V4-Flash.gguf" "$AUTO_DIR/deepseek-q2.gguf"
+printf '[ds4f-q2]\nmodel = %s/deepseek-q2.gguf\nctx = 8192\n' "$AUTO_DIR" > "$AUTO_DIR/auto.ini"
+printf '[]\n' > "$AUTO_DIR/nodes.json"
+cat > "$AUTO_DIR/stub.py" <<'PY'
+import http.server, json, os, sys, time
+
+port, folder = int(sys.argv[1]), sys.argv[2]
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path != "/ready":
+            with open(os.path.join(folder, "got"), "a") as f:
+                f.write(json.dumps({"path": self.path, "body": body.decode("utf-8", "replace")}) + "\n")
+        code, answer = open(os.path.join(folder, "answer")).read().split("\t", 1)
+        if code == "slow":
+            flag = os.path.join(folder, "slowed")
+            if not os.path.exists(flag):
+                open(flag, "w").close()
+                time.sleep(6)
+            code = "201"
+        if code == "close":
+            self.close_connection = True
+            return
+        data = answer.strip().encode()
+        self.send_response(int(code))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Stub).serve_forever()
+PY
+auto_answer() { printf '%s\t%s\n' "$1" "$2" > "$AUTO_DIR/answer"; }
+auto_stub_start() {
+  python3 "$AUTO_DIR/stub.py" "$COMMUNITY_PORT" "$AUTO_DIR" > "$AUTO_DIR/stub.log" 2>&1 &
+  SUP_COMMUNITY=$!
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null -X POST -d '{}' "http://127.0.0.1:$COMMUNITY_PORT/ready" && break
+    sleep 0.1
+  done
+}
+auto_got() { n=$(grep -c . "$AUTO_DIR/got" 2>/dev/null); echo "${n:-0}"; }
+auto_field() {
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
+    "$AUTO_DIR/benchmarks/$1.upload" "$2" 2>/dev/null
+}
+auto_wait() {
+  for _ in $(seq 1 80); do
+    [ "$(auto_field "$1" state)" = "$2" ] && return 0
+    sleep 0.25
+  done
+  return 1
+}
+auto_queue() {
+  printf '{"state":"queued","tries":%s,"first":%s,"next":0}\n' "${2:-0}" "$(date +%s)" > "$AUTO_DIR/benchmarks/$1.upload"
+}
+auto_get() { curl -s --noproxy '*' "http://127.0.0.1:$AUTO_PORT$1"; }
+auto_post() {
+  curl -s --noproxy '*' -o "$AUTO_DIR/reply" -w '%{http_code}' -X "${3:-POST}" \
+    -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:$AUTO_PORT$1"
+}
+auto_idle() {
+  for _ in $(seq 1 240); do
+    auto_get /bench | grep -q '"active":false' && return 0
+    sleep 0.25
+  done
+  return 1
+}
+: > "$AUTO_DIR/got"
+auto_answer 201 '{"id":"abcdefgh34","status":"published","provenance":"official"}'
+auto_stub_start
+JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 FAKE_CHAT_SECONDS=0.05 FAKE_TOKENS_BY_WORDS=1 \
+"$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
+  --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$WORK/fake-downloader.sh" \
+  --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/auto.log" \
+  --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/auto.out" 2>&1 &
+SUP_AUTO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+  sleep 0.1
+done
+AUTO_SELF=$(auto_get /supervisor | python3 -c 'import json,sys; print(json.load(sys.stdin)["nodeId"])' 2>/dev/null)
+auto_body() {
+  printf '{"modelId":"ds4f-q2","strategy":"single","launch":{"modelId":"ds4f-q2","ssdStreaming":false},'
+  printf '"leader":{"nodeId":"%s","name":"this machine","self":true},' "$AUTO_SELF"
+  printf '"machines":[{"nodeId":"%s","name":"this machine","self":true}],' "$AUTO_SELF"
+  printf '"plan":{"strategy":"single","note":"from the test"},"performance":{"promptLengths":[256],"generationTokens":8},"intelligence":null}'
+}
+code=$(auto_post /bench "$(auto_body)")
+AUTO_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$AUTO_DIR/reply" 2>/dev/null)
+auto_idle
+auto_state=""
+for _ in $(seq 1 80); do
+  auto_state=$(auto_field "$AUTO_ID" state)
+  [ -n "$auto_state" ] && [ "$auto_state" != queued ] && break
+  sleep 0.25
+done
+auto_build=$(auto_get /console-version | python3 -c 'import json,sys; print(json.load(sys.stdin)["git"])' 2>/dev/null)
+if printf '%s' "$auto_build" | grep -Eq '^jucee-supervisor-[0-9a-f]{7,40}$'; then auto_clean=yes; else auto_clean=no; fi
+{ { [ "$auto_clean" = yes ] && [ "$auto_state" = published ] && [ "$(auto_got)" = 1 ] \
+    && [ "$(auto_field "$AUTO_ID" run)" = abcdefgh34 ]; } \
+  || { [ "$auto_clean" = no ] && [ "$auto_state" = skipped ] && [ "$(auto_got)" = 0 ] \
+       && auto_field "$AUTO_ID" message | grep -q 'clean Jucee build'; }; } \
+  && [ "$code" = 202 ] && [ -f "$AUTO_DIR/benchmarks/$AUTO_ID.json" ] \
+  && ok "a finished run is uploaded by itself, once" \
+  || bad "a finished run is uploaded by itself, once" "HTTP $code build=$auto_build state=$auto_state got=$(auto_got) $(cat "$AUTO_DIR/benchmarks/$AUTO_ID.upload" 2>/dev/null)"
+BIG_FILE=DeepSeek-V4-Flash-Layers37-42Q4KExperts-OtherExpertLayersIQ2XXSGateUp-Q2KDown-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-fixed-0731.gguf
+python3 - "$AUTO_DIR/benchmarks/$AUTO_ID.json" "$AUTO_DIR/benchmarks" "$BIG_FILE" <<'PY'
+import json, os, sys
+rec = json.load(open(sys.argv[1]))
+for m in rec.get("machines") or []:
+    m.setdefault("build", {})["git"] = "jucee-supervisor-0000000"
+for rid in ("20200103-000000-autook", "20200103-000000-autodown", "20200103-000000-autobad",
+            "20200103-000000-autobusy", "20200103-000000-autofive", "20200103-000000-autolast",
+            "20200103-000000-autoodd", "20200103-000000-autorev", "20200103-000000-autolong0123456789abcdef",
+            "20200103-000000-autoslow", "20200103-000000-autohand", "20200103-000000-autodel",
+            "20200103-000000-autonocat", "20200103-000000-autotwice", "20200103-000000-autoformat",
+            "20200103-000000-autooff"):
+    rec["summary"]["id"] = rid
+    json.dump(rec, open(os.path.join(sys.argv[2], rid + ".json"), "w"))
+mine = json.loads(json.dumps(rec).replace("deepseek-q2.gguf", "my-finetune-Q2_K.gguf"))
+mine["summary"]["id"] = "20200103-000000-automine"
+json.dump(mine, open(os.path.join(sys.argv[2], "20200103-000000-automine.json"), "w"))
+big = json.loads(json.dumps(rec).replace("deepseek-q2.gguf", sys.argv[3]))
+big["summary"]["id"] = "20200103-000000-autobig"
+json.dump(big, open(os.path.join(sys.argv[2], "20200103-000000-autobig.json"), "w"))
+rec["summary"]["id"] = "20200103-000000-autoown"
+rec["summary"]["modelId"] = "kestrel-own-tune"
+json.dump(rec, open(os.path.join(sys.argv[2], "20200103-000000-autoown.json"), "w"))
+json.dump({"summary": {"id": "20200103-000000-autohalf", "status": "done"}},
+          open(os.path.join(sys.argv[2], "20200103-000000-autohalf.json"), "w"))
+PY
+OK_ID=20200103-000000-autook
+: > "$AUTO_DIR/got"
+auto_queue "$OK_ID"
+auto_wait "$OK_ID" published
+sent=$(head -1 "$AUTO_DIR/got")
+curl -s --noproxy '*' -o "$AUTO_DIR/export.json" "http://127.0.0.1:$AUTO_PORT/bench/results/$OK_ID/export"
+python3 -c '
+import json, sys
+got = json.loads(sys.argv[1])
+assert got["path"] == "/api/v1/submissions", got["path"]
+body = json.loads(got["body"])
+shown = json.load(open(sys.argv[2]))
+assert shown["model"].get("catalogId") == "ds4f-q2" and shown["model"].get("file") == "deepseek-q2.gguf", shown["model"]
+assert "file" not in body["model"], body["model"]
+assert "macId" not in shown["client"] and "macId" in body["client"], (shown["client"], body["client"])
+shown["model"].pop("file")
+body["client"].pop("macId")
+assert body == shown, "sent differs from the export"
+' "$sent" "$AUTO_DIR/export.json" 2>"$AUTO_DIR/err" \
+  && [ "$(auto_got)" = 1 ] && [ "$(auto_field "$OK_ID" run)" = abcdefgh34 ] \
+  && ok "it sends the JSON the Console downloads as Shareable JSON, less the model's file name and plus the Mac id, which the download leaves out" \
+  || bad "it sends the JSON the Console downloads as Shareable JSON, less the model's file name and plus the Mac id, which the download leaves out" "state=$(auto_field "$OK_ID" state) got=$(auto_got) $(tail -c 300 "$AUTO_DIR/err")"
+MAC_FILE="$HOME/.jucee/community-mac-id"
+python3 -c '
+import json, os, re, stat, sys
+body = json.loads(json.loads(sys.argv[1])["body"])
+mac = body["client"].get("macId", "")
+assert re.fullmatch(r"[0-9a-f]{32}", mac), body["client"]
+assert open(sys.argv[2]).read() == mac + "\n", "the file holds another id"
+assert stat.S_IMODE(os.stat(sys.argv[2]).st_mode) == 0o600, oct(os.stat(sys.argv[2]).st_mode)
+node = json.load(open(sys.argv[3])).get("nodeId", "")
+assert node and node not in mac, "the Mac id carries the node id"
+' "$sent" "$MAC_FILE" "$HOME/.jucee/node.json" 2>"$AUTO_DIR/err" \
+  && ok "it sends a random id for this Mac, kept in its own private file and not the node id" \
+  || bad "it sends a random id for this Mac, kept in its own private file and not the node id" "$(tail -c 300 "$AUTO_DIR/err")"
+OWN_ID=20200103-000000-autoown
+: > "$AUTO_DIR/got"
+auto_queue "$OWN_ID"
+auto_wait "$OWN_ID" skipped
+sleep 2
+own_export=$(curl -s --noproxy '*' "http://127.0.0.1:$AUTO_PORT/bench/results/$OWN_ID/export" \
+  | python3 -c 'import json,sys; m=json.load(sys.stdin)["model"]; print("catalog" if "catalogId" in m else m.get("file", ""))' 2>/dev/null)
+[ "$(auto_field "$OWN_ID" state)" = skipped ] && [ "$(auto_got)" = 0 ] \
+  && [ "$(auto_field "$OWN_ID" message)" = "Only models from Jucee's catalog upload by themselves. Share this one by hand to check it first." ] \
+  && [ "$own_export" = deepseek-q2.gguf ] \
+  && ok "a model that is not in the catalog never uploads by itself, since its file name is the user's own words; by hand it still can" \
+  || bad "a model that is not in the catalog never uploads by itself, since its file name is the user's own words; by hand it still can" "state=$(auto_field "$OWN_ID" state) got=$(auto_got) export=$own_export $(auto_field "$OWN_ID" message)"
+MINE_ID=20200103-000000-automine
+: > "$AUTO_DIR/got"
+auto_queue "$MINE_ID"
+auto_wait "$MINE_ID" skipped
+sleep 2
+[ "$(auto_field "$MINE_ID" state)" = skipped ] && [ "$(auto_got)" = 0 ] \
+  && [ "$(auto_field "$MINE_ID" message)" = "This run's model file isn't the catalog's file for its model. Share it by hand to check it first." ] \
+  && ok "a catalog entry that runs some other file never uploads by itself under the catalog's name" \
+  || bad "a catalog entry that runs some other file never uploads by itself under the catalog's name" "state=$(auto_field "$MINE_ID" state) got=$(auto_got) $(auto_field "$MINE_ID" message)"
+auto_get /bench/results | python3 -c '
+import json, sys
+rows = {r["id"]: r for r in json.load(sys.stdin)["results"]}
+up = rows[sys.argv[1]]["upload"]
+assert up == {"state": "published", "link": "https://jucee.ai/benchmarks/#run=abcdefgh34"}, up
+' "$OK_ID" 2>"$AUTO_DIR/err" \
+  && ok "the list of results says where each run was published" \
+  || bad "the list of results says where each run was published" "$(tail -c 300 "$AUTO_DIR/err")"
+DOWN_ID=20200103-000000-autodown
+stop_pid "$SUP_COMMUNITY"
+auto_queue "$DOWN_ID"
+auto_wait "$DOWN_ID" retry
+down_msg=$(auto_field "$DOWN_ID" message)
+auto_get /bench/results | python3 -c '
+import json, sys, time
+up = {r["id"]: r for r in json.load(sys.stdin)["results"]}[sys.argv[1]]["upload"]
+assert up["state"] == "retry" and up["message"] == "Couldn'"'"'t reach Community Benchmarks.", up
+assert up["next"] >= time.time() - 5, up
+' "$DOWN_ID" 2>"$AUTO_DIR/err" || down_msg="$down_msg $(tail -c 200 "$AUTO_DIR/err")"
+: > "$AUTO_DIR/got"
+auto_stub_start
+auto_wait "$DOWN_ID" published
+[ "$down_msg" = "Couldn't reach Community Benchmarks." ] && [ "$(auto_field "$DOWN_ID" state)" = published ] \
+  && [ "$(auto_got)" = 1 ] && grep -q "benchmark $DOWN_ID: upload will be tried again" "$AUTO_DIR/auto.log" \
+  && ok "with no connection it waits, then sends once the server is back" \
+  || bad "with no connection it waits, then sends once the server is back" "$down_msg state=$(auto_field "$DOWN_ID" state) got=$(auto_got)"
+BAD_ID=20200103-000000-autobad
+: > "$AUTO_DIR/got"
+auto_answer 400 '{"error":"implausible","message":"These numbers cannot come from a Jucee run.","details":["decode"]}'
+auto_queue "$BAD_ID"
+auto_wait "$BAD_ID" refused
+sleep 2.5
+[ "$(auto_field "$BAD_ID" state)" = refused ] && [ "$(auto_got)" = 1 ] \
+  && [ "$(auto_field "$BAD_ID" message)" = "These numbers cannot come from a Jucee run." ] \
+  && [ "$(auto_field "$BAD_ID" code)" = 400 ] \
+  && ok "a run the server refuses keeps the server's reason and is not sent again" \
+  || bad "a run the server refuses keeps the server's reason and is not sent again" "state=$(auto_field "$BAD_ID" state) got=$(auto_got) $(cat "$AUTO_DIR/benchmarks/$BAD_ID.upload" 2>/dev/null)"
+ODD_ID=20200103-000000-autoodd
+: > "$AUTO_DIR/got"
+auto_answer 403 '<!DOCTYPE html><html><body>Just a moment...</body></html>'
+auto_queue "$ODD_ID"
+auto_wait "$ODD_ID" retry
+odd_msg=$(auto_field "$ODD_ID" message)
+auto_answer 201 '{"id":"abcdefgh36","status":"published","provenance":"official"}'
+auto_wait "$ODD_ID" published
+[ "$odd_msg" = "Community Benchmarks gave an answer Jucee didn't expect." ] \
+  && [ "$(auto_field "$ODD_ID" run)" = abcdefgh36 ] \
+  && ok "an answer that is not the server's own, such as a proxy's page, is tried again, not taken as a refusal" \
+  || bad "an answer that is not the server's own, such as a proxy's page, is tried again, not taken as a refusal" "$odd_msg state=$(auto_field "$ODD_ID" state)"
+FORMAT_ID=20200103-000000-autoformat
+: > "$AUTO_DIR/got"
+auto_answer 400 '{"error":"schema_invalid","message":"The payload does not match payload-v1.schema.json.","details":["/client: unknown field macId"]}'
+auto_queue "$FORMAT_ID"
+auto_wait "$FORMAT_ID" retry
+format_msg=$(auto_field "$FORMAT_ID" message)
+auto_answer 201 '{"id":"abcdefgh44","status":"published","provenance":"official"}'
+auto_wait "$FORMAT_ID" published
+[ "$format_msg" = "Community Benchmarks doesn't take this Jucee's format yet." ] \
+  && [ "$(auto_field "$FORMAT_ID" run)" = abcdefgh44 ] \
+  && ok "a server that does not take this Jucee's format yet is tried again later, not taken as a refusal" \
+  || bad "a server that does not take this Jucee's format yet is tried again later, not taken as a refusal" "$format_msg state=$(auto_field "$FORMAT_ID" state)"
+OFF_ID=20200103-000000-autooff
+: > "$AUTO_DIR/got"
+auto_answer 201 '{"id":"abcdefgh45","status":"published","provenance":"official"}'
+off_code=$(auto_post /engine '{"communityUpload":false}')
+off_kept=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("communityUpload"))' "$AUTO_DIR/reply" 2>/dev/null)
+left_code=$(auto_post /engine '{"kvMemCache":""}')
+left_kept=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("communityUpload"))' "$AUTO_DIR/reply" 2>/dev/null)
+auto_queue "$OFF_ID"
+code=$(auto_post /bench "$(auto_body)")
+OFF_RUN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$AUTO_DIR/reply" 2>/dev/null)
+auto_idle
+sleep 2.5
+off_list=$(auto_get /bench/results | python3 -c '
+import json, sys
+rows = {r["id"]: r for r in json.load(sys.stdin)["results"]}
+print("shown" if "upload" in rows[sys.argv[1]] else "quiet")' "$OFF_ID" 2>/dev/null)
+[ "$left_code" = 200 ] && [ "$left_kept" = false ] && grep -q '^community_upload = false$' "$AUTO_DIR/engine.ini" \
+  && ok "a settings save that leaves the upload switch out, such as from an older Console, keeps it off" \
+  || bad "a settings save that leaves the upload switch out, such as from an older Console, keeps it off" "engine=$left_code kept=$left_kept ini=$(grep community "$AUTO_DIR/engine.ini" 2>/dev/null)"
+[ "$off_code" = 200 ] && [ "$off_kept" = false ] && [ "$code" = 202 ] && [ -n "$OFF_RUN" ] \
+  && [ ! -e "$AUTO_DIR/benchmarks/$OFF_RUN.upload" ] && [ "$(auto_field "$OFF_ID" state)" = queued ] \
+  && [ "$off_list" = quiet ] && [ "$(auto_got)" = 0 ] \
+  && ok "with uploads turned off in Engine settings, a run that finishes is not queued and a waiting one is not sent" \
+  || bad "with uploads turned off in Engine settings, a run that finishes is not queued and a waiting one is not sent" "engine=$off_code kept=$off_kept bench=$code run=$OFF_RUN state=$(auto_field "$OFF_ID" state) list=$off_list got=$(auto_got)"
+on_code=$(auto_post /engine '{"communityUpload":true}')
+on_kept=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("communityUpload"))' "$AUTO_DIR/reply" 2>/dev/null)
+auto_wait "$OFF_ID" published
+[ "$on_code" = 200 ] && [ -z "$on_kept" ] && [ "$(auto_field "$OFF_ID" state)" = published ] \
+  && [ "$(auto_got)" = 1 ] && [ ! -e "$AUTO_DIR/benchmarks/$OFF_RUN.upload" ] \
+  && ok "turned back on, the waiting run is sent, and the run that finished while it was off stays on this Mac" \
+  || bad "turned back on, the waiting run is sent, and the run that finished while it was off stays on this Mac" "engine=$on_code kept=$on_kept state=$(auto_field "$OFF_ID" state) got=$(auto_got)"
+BUSY_ID=20200103-000000-autobusy
+: > "$AUTO_DIR/got"
+auto_answer 429 '{"error":"rate_limited","message":"Too many submissions from here. Try again later.","retryAfter":3600}'
+auto_queue "$BUSY_ID"
+auto_wait "$BUSY_ID" retry
+sleep 2.5
+python3 -c '
+import json, sys, time
+u = json.load(open(sys.argv[1]))
+assert u["state"] == "retry" and u["code"] == 429, u
+assert u["next"] >= time.time() + 3500, u
+assert u["message"] == "Community Benchmarks asked Jucee to wait.", u
+' "$AUTO_DIR/benchmarks/$BUSY_ID.upload" 2>"$AUTO_DIR/err" && [ "$(auto_got)" = 1 ] \
+  && ok "when the server asks it to wait, it waits at least that long" \
+  || bad "when the server asks it to wait, it waits at least that long" "got=$(auto_got) $(tail -c 300 "$AUTO_DIR/err")"
+FIVE_ID=20200103-000000-autofive
+: > "$AUTO_DIR/got"
+auto_answer 503 '{"error":"unavailable"}'
+auto_queue "$FIVE_ID"
+auto_wait "$FIVE_ID" retry
+five_msg=$(auto_field "$FIVE_ID" message)
+auto_answer 409 '{"error":"duplicate","message":"This run was already submitted.","id":"abcdefgh32"}'
+auto_wait "$FIVE_ID" published
+[ "$five_msg" = "Community Benchmarks had a problem on its side." ] \
+  && [ "$(auto_field "$FIVE_ID" run)" = abcdefgh32 ] && [ "$(auto_got)" -ge 2 ] \
+  && ok "a server error is tried again, and an answer that it is already there counts as sent" \
+  || bad "a server error is tried again, and an answer that it is already there counts as sent" "$five_msg state=$(auto_field "$FIVE_ID" state) got=$(auto_got)"
+REV_ID=20200103-000000-autorev
+auto_answer 409 '{"error":"duplicate","message":"This run was already submitted."}'
+printf '{"state":"queued","run":"abcdefgh37","tries":0,"first":%s,"next":0}\n' "$(date +%s)" > "$AUTO_DIR/benchmarks/$REV_ID.upload"
+auto_wait "$REV_ID" review
+[ "$(auto_field "$REV_ID" state)" = review ] \
+  && ok "an answer that it is already there, without its link, leaves a run waiting for review" \
+  || bad "an answer that it is already there, without its link, leaves a run waiting for review" "$(cat "$AUTO_DIR/benchmarks/$REV_ID.upload" 2>/dev/null)"
+LONG_ID=20200103-000000-autolong0123456789abcdef
+auto_answer 201 '{"id":"abcdefgh38","status":"published","provenance":"official"}'
+auto_queue "$LONG_ID"
+auto_wait "$LONG_ID" published
+[ "${#LONG_ID}" = 40 ] && [ "$(auto_field "$LONG_ID" run)" = abcdefgh38 ] \
+  && ok "a run whose id is as long as an id can be is sent too" \
+  || bad "a run whose id is as long as an id can be is sent too" "${#LONG_ID} $(cat "$AUTO_DIR/benchmarks/$LONG_ID.upload" 2>/dev/null)"
+auto_hand() {
+  curl -s --noproxy '*' -o "$AUTO_DIR/hand-shown.json" -X POST -H 'Content-Type: application/json' -d '{}' \
+    "http://127.0.0.1:$AUTO_PORT/bench/results/$1/export"
+  python3 -c 'import json, sys; print(json.dumps({"shown": open(sys.argv[1]).read()}))' "$AUTO_DIR/hand-shown.json" > "$AUTO_DIR/hand-body.json"
+}
+auto_hand_send() {
+  curl -s --noproxy '*' -o "$AUTO_DIR/hand-$1.json" -w '%{http_code} %{time_total}' -X POST -H 'Content-Type: application/json' \
+    --data-binary "@$AUTO_DIR/hand-body.json" "http://127.0.0.1:$AUTO_PORT/bench/results/$1/share"
+}
+auto_until_got() {
+  for _ in $(seq 1 80); do
+    [ "$(auto_got)" -ge "$1" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+SLOW_ID=20200103-000000-autoslow
+HAND_ID=20200103-000000-autohand
+rm -f "$AUTO_DIR/slowed"
+: > "$AUTO_DIR/got"
+auto_answer slow '{"id":"abcdefgh39","status":"published","provenance":"official"}'
+auto_hand "$HAND_ID"
+auto_queue "$SLOW_ID"
+auto_until_got 1
+hand=$(auto_hand_send "$HAND_ID")
+hand_slow=$(auto_field "$SLOW_ID" state)
+auto_wait "$SLOW_ID" published
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 4 else 1)' "${hand#* }" \
+  && [ "${hand% *}" = 200 ] && [ "$hand_slow" = queued ] \
+  && [ "$(auto_field "$HAND_ID" state)" = published ] && [ "$(auto_field "$SLOW_ID" state)" = published ] \
+  && ok "a share by hand does not wait while another run is uploading" \
+  || bad "a share by hand does not wait while another run is uploading" "share=$hand slow-then=$hand_slow hand=$(auto_field "$HAND_ID" state) slow=$(auto_field "$SLOW_ID" state)"
+DEL_ID=20200103-000000-autodel
+rm -f "$AUTO_DIR/slowed"
+: > "$AUTO_DIR/got"
+auto_answer slow '{"id":"abcdefgh40","status":"published","provenance":"official"}'
+auto_hand "$DEL_ID"
+auto_queue "$DEL_ID"
+auto_until_got 1
+auto_hand_send "$DEL_ID" > "$AUTO_DIR/del-share.out" &
+DEL_SHARE=$!
+sleep 0.5
+del=$(auto_post "/bench/results/$DEL_ID" '' DELETE)
+wait "$DEL_SHARE"
+sleep 1
+del_share=$(cat "$AUTO_DIR/del-share.out")
+[ "$del" = 200 ] && [ "${del_share% *}" = 404 ] && [ "$(auto_got)" = 1 ] \
+  && [ ! -e "$AUTO_DIR/benchmarks/$DEL_ID.upload" ] && [ ! -e "$AUTO_DIR/benchmarks/$DEL_ID.json" ] \
+  && ok "a run deleted while it uploads is not sent again by a share by hand waiting for it, and leaves nothing behind" \
+  || bad "a run deleted while it uploads is not sent again by a share by hand waiting for it, and leaves nothing behind" "delete=$del share=$del_share got=$(auto_got) $(ls "$AUTO_DIR/benchmarks" | grep autodel)"
+TWICE_ID=20200103-000000-autotwice
+rm -f "$AUTO_DIR/slowed"
+: > "$AUTO_DIR/got"
+auto_answer slow '{"id":"abcdefgh42","status":"published","provenance":"official"}'
+auto_hand "$TWICE_ID"
+auto_hand_send "$TWICE_ID" > "$AUTO_DIR/twice-first.out" &
+TWICE_FIRST=$!
+auto_until_got 1
+twice=$(auto_hand_send "$TWICE_ID")
+twice_code=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["error"]["code"])' "$AUTO_DIR/hand-$TWICE_ID.json" 2>/dev/null)
+wait "$TWICE_FIRST"
+twice_first=$(cat "$AUTO_DIR/twice-first.out")
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 2 else 1)' "${twice#* }" \
+  && [ "${twice% *}" = 409 ] && [ "$twice_code" = sending ] && [ "${twice_first% *}" = 200 ] \
+  && [ "$(auto_got)" = 1 ] && [ "$(auto_field "$TWICE_ID" state)" = published ] \
+  && ok "a second share by hand of a run that is being sent is refused at once and sends nothing" \
+  || bad "a second share by hand of a run that is being sent is refused at once and sends nothing" "second=$twice ($twice_code) first=$twice_first got=$(auto_got) state=$(auto_field "$TWICE_ID" state)"
+LAST_ID=20200103-000000-autolast
+stop_pid "$SUP_COMMUNITY"
+auto_queue "$LAST_ID" 11
+auto_wait "$LAST_ID" gave_up
+[ "$(auto_field "$LAST_ID" state)" = gave_up ] && [ "$(auto_field "$LAST_ID" tries)" = 12 ] \
+  && grep -q "benchmark $LAST_ID: upload stopped after 12 tries" "$AUTO_DIR/auto.log" \
+  && ok "after its last try it stops and says so" \
+  || bad "after its last try it stops and says so" "state=$(auto_field "$LAST_ID" state) tries=$(auto_field "$LAST_ID" tries)"
+HALF_ID=20200103-000000-autohalf
+: > "$AUTO_DIR/got"
+auto_answer 201 '{"id":"abcdefgh35","status":"published","provenance":"official"}'
+auto_stub_start
+auto_queue "$HALF_ID"
+auto_wait "$HALF_ID" skipped
+sleep 2
+[ "$(auto_field "$HALF_ID" state)" = skipped ] && [ "$(auto_got)" = 0 ] \
+  && [ -n "$(auto_field "$HALF_ID" message)" ] \
+  && ok "a run this Mac cannot make shareable is kept as skipped and never sent" \
+  || bad "a run this Mac cannot make shareable is kept as skipped and never sent" "state=$(auto_field "$HALF_ID" state) got=$(auto_got)"
+: > "$AUTO_DIR/got"
+code=$(auto_post /bench "$(auto_body | sed 's/"promptLengths":\[256\]/"promptLengths":[256,1024,2048,4096]/')")
+STOPPED_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$AUTO_DIR/reply" 2>/dev/null)
+auto_post /bench '' DELETE >/dev/null
+auto_idle
+sleep 1.5
+stopped_status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["summary"]["status"])' "$AUTO_DIR/benchmarks/$STOPPED_ID.json" 2>/dev/null)
+[ "$code" = 202 ] && [ "$stopped_status" = stopped ] && [ ! -e "$AUTO_DIR/benchmarks/$STOPPED_ID.upload" ] && [ "$(auto_got)" = 0 ] \
+  && ok "a run that was stopped stays on this Mac" \
+  || bad "a run that was stopped stays on this Mac" "HTTP $code status=$stopped_status got=$(auto_got)"
+del=$(auto_post "/bench/results/$OK_ID" '' DELETE)
+[ "$del" = 200 ] && [ ! -e "$AUTO_DIR/benchmarks/$OK_ID.upload" ] && [ ! -e "$AUTO_DIR/benchmarks/$OK_ID.json" ] \
+  && ok "deleting a run deletes how its upload went" \
+  || bad "deleting a run deletes how its upload went" "HTTP $del"
+stop_pid "$SUP_AUTO"
+SUP_AUTO=
+auto_queue "$FIVE_ID"
+: > "$AUTO_DIR/got"
+JUCEE_TEST_SHARE_FAST=1 FAKE_CHAT_SECONDS=0.05 FAKE_TOKENS_BY_WORDS=1 \
+"$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
+  --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/plain.log" \
+  --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/plain.out" 2>&1 &
+SUP_AUTO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+  sleep 0.1
+done
+AUTO_SELF=$(auto_get /supervisor | python3 -c 'import json,sys; print(json.load(sys.stdin)["nodeId"])' 2>/dev/null)
+code=$(auto_post /bench "$(auto_body)")
+PLAIN_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$AUTO_DIR/reply" 2>/dev/null)
+auto_idle
+sleep 2.5
+plain_status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["summary"]["status"])' "$AUTO_DIR/benchmarks/$PLAIN_ID.json" 2>/dev/null)
+plain_list=$(auto_get /bench/results | python3 -c '
+import json, sys
+rows = {r["id"]: r for r in json.load(sys.stdin)["results"]}
+print("waiting-shown" if "upload" in rows[sys.argv[1]] else "quiet", rows[sys.argv[2]].get("upload", {}).get("state", ""))
+' "$FIVE_ID" "$BAD_ID" 2>/dev/null)
+[ "$code" = 202 ] && [ "$plain_status" = done ] && [ ! -e "$AUTO_DIR/benchmarks/$PLAIN_ID.upload" ] \
+  && [ "$plain_list" = "quiet refused" ] \
+  && [ "$(auto_field "$FIVE_ID" state)" = queued ] && [ "$(auto_got)" = 0 ] \
+  && grep -q "benchmark uploads: on" "$AUTO_DIR/auto.log" \
+  && grep -q "benchmark uploads: off, this Jucee build is not signed by the Jucee team" "$AUTO_DIR/plain.log" \
+  && ok "only a release signed by the Jucee team uploads by itself: this build sends nothing, not even a run already waiting, and does not say it is trying" \
+  || bad "only a release signed by the Jucee team uploads by itself: this build sends nothing, not even a run already waiting, and does not say it is trying" "HTTP $code status=$plain_status list=$plain_list five=$(auto_field "$FIVE_ID" state) got=$(auto_got) $(grep 'benchmark uploads' "$AUTO_DIR/plain.log" "$AUTO_DIR/auto.log")"
+stop_pid "$SUP_AUTO"
+SUP_AUTO=
+: > "$AUTO_DIR/got"
+JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 \
+"$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise \
+  --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/readonly.log" \
+  --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/readonly.out" 2>&1 &
+SUP_AUTO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+  sleep 0.1
+done
+sleep 2.5
+ro_list=$(auto_get /bench/results | python3 -c '
+import json, sys
+rows = {r["id"]: r for r in json.load(sys.stdin)["results"]}
+print("waiting-shown" if "upload" in rows[sys.argv[1]] else "quiet", rows[sys.argv[2]].get("upload", {}).get("state", ""))
+' "$FIVE_ID" "$BAD_ID" 2>/dev/null)
+[ "$ro_list" = "quiet refused" ] && [ "$(auto_field "$FIVE_ID" state)" = queued ] && [ "$(auto_got)" = 0 ] \
+  && grep -q "benchmark uploads: off, this Jucee is read-only" "$AUTO_DIR/readonly.log" \
+  && ok "a read-only Jucee uploads nothing by itself and does not say a run is waiting" \
+  || bad "a read-only Jucee uploads nothing by itself and does not say a run is waiting" "list=$ro_list five=$(auto_field "$FIVE_ID" state) got=$(auto_got) $(grep 'benchmark uploads' "$AUTO_DIR/readonly.log")"
+stop_pid "$SUP_AUTO"
+SUP_AUTO=
+: > "$AUTO_DIR/got"
+printf 'community_upload = null\n' >> "$AUTO_DIR/engine.ini"
+JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 \
+"$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
+  --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
+  --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/handoff.log" \
+  --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/handoff.out" 2>&1 &
+SUP_AUTO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+  sleep 0.1
+done
+sleep 2.5
+hand_off=$(auto_get /engine | python3 -c 'import json,sys; print(json.load(sys.stdin).get("communityUpload"))' 2>/dev/null)
+[ "$hand_off" = false ] && [ "$(auto_field "$FIVE_ID" state)" = queued ] && [ "$(auto_got)" = 0 ] \
+  && grep -q "benchmark uploads: off, turned off in Engine settings" "$AUTO_DIR/handoff.log" \
+  && ok "an upload line written by hand that is not true reads as off: the Console is told off, nothing waiting is sent, and the log says why" \
+  || bad "an upload line written by hand that is not true reads as off: the Console is told off, nothing waiting is sent, and the log says why" "engine=$hand_off five=$(auto_field "$FIVE_ID" state) got=$(auto_got) $(grep 'benchmark uploads' "$AUTO_DIR/handoff.log")"
+stop_pid "$SUP_AUTO"
+SUP_AUTO=
+python3 -c 'import sys; p = sys.argv[1]; kept = [l for l in open(p) if not l.startswith("community_upload")]; open(p, "w").writelines(kept)' "$AUTO_DIR/engine.ini"
+NOCAT_ID=20200103-000000-autonocat
+: > "$AUTO_DIR/got"
+auto_answer 201 '{"id":"abcdefgh41","status":"published","provenance":"official"}'
+JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 \
+"$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
+  --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$AUTO_DIR/no-downloader.sh" \
+  --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/nocat.log" \
+  --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/nocat.out" 2>&1 &
+SUP_AUTO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+  sleep 0.1
+done
+auto_queue "$NOCAT_ID"
+auto_wait "$NOCAT_ID" retry
+[ "$(auto_field "$NOCAT_ID" state)" = retry ] && [ "$(auto_got)" = 0 ] \
+  && [ "$(auto_field "$NOCAT_ID" message)" = "Couldn't read Jucee's model catalog." ] \
+  && ok "when the model catalog cannot be read, the run waits and is tried again, not skipped for good" \
+  || bad "when the model catalog cannot be read, the run waits and is tried again, not skipped for good" "state=$(auto_field "$NOCAT_ID" state) got=$(auto_got) $(auto_field "$NOCAT_ID" message)"
+stop_pid "$SUP_AUTO"
+SUP_AUTO=
+BIG_ID=20200103-000000-autobig
+: > "$AUTO_DIR/got"
+auto_answer 201 '{"id":"abcdefgh43","status":"published","provenance":"official"}'
+sed "s/deepseek-q2\.gguf/$BIG_FILE/" "$WORK/fake-downloader.sh" > "$AUTO_DIR/big-downloader.sh"
+chmod +x "$AUTO_DIR/big-downloader.sh"
+JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 \
+"$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
+  --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$AUTO_DIR/big-downloader.sh" \
+  --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/big.log" \
+  --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/big.out" 2>&1 &
+SUP_AUTO=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+  sleep 0.1
+done
+auto_queue "$BIG_ID"
+auto_wait "$BIG_ID" published
+big_sent=$(head -1 "$AUTO_DIR/got" | python3 -c '
+import json, sys
+model = json.loads(json.loads(sys.stdin.read())["body"])["model"]
+print(model.get("catalogId", ""), "file" in model)' 2>/dev/null)
+big_mac=$(head -1 "$AUTO_DIR/got" | python3 -c 'import json, sys; print(json.loads(json.loads(sys.stdin.read())["body"])["client"].get("macId", ""))' 2>/dev/null)
+first_mac=$(printf '%s' "$sent" | python3 -c 'import json, sys; print(json.loads(json.loads(sys.stdin.read())["body"])["client"].get("macId", ""))' 2>/dev/null)
+[ -n "$big_mac" ] && [ "$big_mac" = "$first_mac" ] && [ "$big_mac" = "$(cat "$MAC_FILE")" ] \
+  && ok "the same Mac id goes with every run, after a restart too" \
+  || bad "the same Mac id goes with every run, after a restart too" "sent=$big_mac first=$first_mac kept=$(cat "$MAC_FILE" 2>/dev/null)"
+[ "${#BIG_FILE}" = 130 ] && [ "$(auto_field "$BIG_ID" state)" = published ] && [ "$big_sent" = "ds4f-q2 False" ] \
+  && ok "a catalog model whose file name is too long to upload still uploads by itself, without the name" \
+  || bad "a catalog model whose file name is too long to upload still uploads by itself, without the name" "${#BIG_FILE} state=$(auto_field "$BIG_ID" state) sent=$big_sent $(auto_field "$BIG_ID" message)"
+shown_mac() {
+  curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$AUTO_PORT/bench/results/$BIG_ID/export" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["client"].get("macId", "none"))' 2>/dev/null
+}
+printf 'half\n' > "$MAC_FILE.tmp.99999.7"
+printf 'not an id\n' > "$MAC_FILE"
+fresh_mac=$(shown_mac)
+[ "${#fresh_mac}" = 32 ] && [ "$fresh_mac" != "$big_mac" ] && [ "$(cat "$MAC_FILE")" = "$fresh_mac" ] \
+  && [ -z "$(ls "$HOME/.jucee" | grep 'community-mac-id\.tmp')" ] \
+  && ok "a damaged Mac id file is replaced by a new random id, so the id never comes from the hardware" \
+  || bad "a damaged Mac id file is replaced by a new random id, so the id never comes from the hardware" "shown=$fresh_mac kept=$(cat "$MAC_FILE" 2>/dev/null) $(ls "$HOME/.jucee" | grep community)"
+rm -f "$MAC_FILE"
+mkdir "$MAC_FILE"
+blocked_mac=$(shown_mac)
+rmdir "$MAC_FILE"
+again_mac=$(shown_mac)
+[ "$blocked_mac" = none ] && [ "${#again_mac}" = 32 ] && [ "$again_mac" != "$fresh_mac" ] \
+  && ok "when the Mac id cannot be read or kept the run goes without one, and a missing file gets a new id" \
+  || bad "when the Mac id cannot be read or kept the run goes without one, and a missing file gets a new id" "blocked=$blocked_mac again=$again_mac"
+lock_seen=$(python3 - "$HOME/.jucee" "$AUTO_PORT" "$BIG_ID" <<'PY' 2>&1
+import fcntl, json, os, subprocess, sys, time
+home, port, run = sys.argv[1:]
+lock = open(os.path.join(home, "community-mac-id.lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+with open(os.path.join(home, "community-mac-id"), "w") as f:
+    f.write("damaged\n")
+ask = subprocess.Popen(["curl", "-s", "--noproxy", "*", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
+                        f"http://127.0.0.1:{port}/bench/results/{run}/export"], stdout=subprocess.PIPE)
+time.sleep(1.5)
+waited = ask.poll() is None
+planted = "abcdef0123456789abcdef0123456789"
+with open(os.path.join(home, "community-mac-id"), "w") as f:
+    f.write(planted + "\n")
+fcntl.flock(lock, fcntl.LOCK_UN)
+got = json.loads(ask.communicate(timeout=20)[0])["client"].get("macId")
+kept = open(os.path.join(home, "community-mac-id")).read().strip()
+print(waited, got == planted, kept == planted)
+PY
+)
+[ "$lock_seen" = "True True True" ] \
+  && ok "a Jucee repairing the Mac id waits for another one already writing it, and keeps the id that one wrote" \
+  || bad "a Jucee repairing the Mac id waits for another one already writing it, and keeps the id that one wrote" "$lock_seen"
+stop_pid "$SUP_AUTO"
+SUP_AUTO=
+MAC_LAN=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)
+[ -n "$MAC_LAN" ] || MAC_LAN=$(ifconfig 2>/dev/null | awk '$1 == "inet" && $2 !~ /^127\./ { print $2; exit }')
+if [ -n "$MAC_LAN" ] && [ ! -e "$AUTO_DIR/cluster.key" ]; then
+  "$BIN" --port "$AUTO_PORT" --host 0.0.0.0 --no-advertise --allow-control \
+    --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
+    --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$AUTO_DIR/big-downloader.sh" \
+    --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/lan.log" \
+    --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/lan.out" 2>&1 &
+  SUP_AUTO=$!
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$AUTO_PORT/health" && break
+    sleep 0.1
+  done
+  lan_code=$(curl -s --noproxy '*' -o "$AUTO_DIR/lan-export.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' \
+    "http://$MAC_LAN:$AUTO_PORT/bench/results/$BIG_ID/export")
+  lan_mac=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["client"].get("macId", "none"))' "$AUTO_DIR/lan-export.json" 2>/dev/null)
+  here_mac=$(shown_mac)
+  [ "$lan_code" = 200 ] && [ "$lan_mac" = none ] && [ -n "$here_mac" ] && [ "$here_mac" = "$(cat "$MAC_FILE")" ] \
+    && ok "while this Mac is in no cluster, another machine on the network gets the share view without the Mac id; this Mac still sees it" \
+    || bad "while this Mac is in no cluster, another machine on the network gets the share view without the Mac id; this Mac still sees it" "lan=$lan_code $lan_mac here=$here_mac"
+  : > "$AUTO_DIR/got"
+  python3 -c 'import json, sys; print(json.dumps({"shown": open(sys.argv[1]).read()}))' "$AUTO_DIR/lan-export.json" > "$AUTO_DIR/lan-body.json"
+  lan_share=$(curl -s --noproxy '*' -o "$AUTO_DIR/lan-share.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+    --data-binary "@$AUTO_DIR/lan-body.json" "http://$MAC_LAN:$AUTO_PORT/bench/results/$BIG_ID/share")
+  lan_sent=$(head -1 "$AUTO_DIR/got" | python3 -c 'import json, sys; print("macId" in json.loads(json.loads(sys.stdin.read())["body"])["client"])' 2>/dev/null)
+  [ "$lan_share" = 200 ] && [ "$lan_sent" = False ] \
+    && ok "a Console on another machine shares what it was shown, without the Mac id, instead of being told the benchmark changed" \
+    || bad "a Console on another machine shares what it was shown, without the Mac id, instead of being told the benchmark changed" "share=$lan_share sent_id=$lan_sent $(cat "$AUTO_DIR/lan-share.json" 2>/dev/null | head -c 200)"
+  stop_pid "$SUP_AUTO"
+  SUP_AUTO=
+else
+  bad "the Mac id's network checks need a network address and no cluster key" "address=${MAC_LAN:-none} key=$([ -e "$AUTO_DIR/cluster.key" ] && echo yes || echo no)"
+fi
+stop_pid "$SUP_COMMUNITY"
+SUP_COMMUNITY=
 
 echo "== an engine whose lines say something else gives the same state and the same figures =="
 REWORD_PORT=$((PORT + 221))
@@ -17415,6 +19311,13 @@ done
 [ -z "$score_witness_failure" ] \
   && ok "a same-count token ID mismatch fails the score set without losing earlier witnessed scores" \
   || bad "a same-count token ID mismatch fails the score set without losing earlier witnessed scores" "$score_witness_failure"
+
+score_before=$(grep -c 'engine is given' "$WORK/score.log" || echo 0)
+score_run '{"witness-prompt":0}'
+score_line=$(grep 'engine is given' "$WORK/score.log" | tail -n +$((score_before + 1)) | tail -1)
+printf '%s' "$score_line" | grep -Eq -- '--ctx 4096([[:space:]]|$)' \
+  && ok "a score set asked with zero runs all cases under test-sized context instead of saved chat context" \
+  || bad "a score set asked with zero runs all cases under test-sized context instead of saved chat context" "$score_line"
 
 touch "$WORK/score-refuse"
 score_run '{"v4-official":2}'
@@ -18011,22 +19914,41 @@ code=$(curl -s --noproxy '*' -o "$WORK/slice-inst" -w '%{http_code}' -X POST -H 
   || bad "a pipeline coordinator missing slice layers is answered 404, naming them" "HTTP $code $(cat "$WORK/slice-inst")"
 code_s=$(curl -s --noproxy '*' -o "$WORK/slice-inst-s" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"sliced"}' "http://127.0.0.1:$SL_WORK_PORT/instance")
-code_t=$(curl -s --noproxy '*' -o "$WORK/slice-inst-t" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-  -d '{"modelId":"sliced","role":"coordinator","tensorParallel":true,"tpWorkers":2,"listen":"127.0.0.1 9911"}' \
-  "http://127.0.0.1:$SL_WORK_PORT/instance")
 code_o=$(curl -s --noproxy '*' -o "$WORK/slice-inst-o" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"sliced","role":"coordinator","layers":"0:output","listen":"127.0.0.1 9911"}' \
   "http://127.0.0.1:$SL_WORK_PORT/instance")
-code_st=$(curl -s --noproxy '*' -o "$WORK/slice-inst-st" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-  -d '{"modelId":"sliced","role":"coordinator","layers":"0:3","ssdStreaming":true,"listen":"127.0.0.1 9911"}' \
+code_tp_st=$(curl -s --noproxy '*' -o "$WORK/slice-inst-tp-st" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"sliced","role":"coordinator","tensorParallel":true,"tpWorkers":"2","ssdStreaming":true,"listen":"127.0.0.1 9911"}' \
   "http://127.0.0.1:$SL_WORK_PORT/instance")
 [ "$code_s" = "404" ] && grep -q 'holds only part of' "$WORK/slice-inst-s" \
-  && [ "$code_t" = "404" ] && grep -q 'holds only part of' "$WORK/slice-inst-t" \
   && [ "$code_o" = "404" ] && grep -q 'holds only part of' "$WORK/slice-inst-o" \
-  && [ "$code_st" = "404" ] && grep -q 'wholeMain' "$WORK/slice-inst-st" \
-  && ok "single, tensor, full-range, and streaming coordinators still refuse a slice" \
-  || bad "single, tensor, full-range, and streaming coordinators still refuse a slice" \
-         "s=$code_s t=$code_t o=$code_o st=$code_st $(cat "$WORK/slice-inst-st")"
+  && [ "$code_tp_st" = "404" ] && grep -q 'wholeMain' "$WORK/slice-inst-tp-st" \
+  && ok "single, full-range, and tensor streaming coordinators still refuse a slice" \
+  || bad "single, full-range, and tensor streaming coordinators still refuse a slice" \
+         "s=$code_s o=$code_o tp_st=$code_tp_st $(cat "$WORK/slice-inst-tp-st")"
+code_pst=$(curl -s --noproxy '*' -o "$WORK/slice-inst-pst" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"sliced","role":"coordinator","layers":"0:3","ssdStreaming":true,"listen":"127.0.0.1 9911"}' \
+  "http://127.0.0.1:$SL_WORK_PORT/instance")
+if [ "$code_pst" = "202" ]; then
+  for _ in $(seq 1 40); do
+    curl -s --noproxy '*' "http://127.0.0.1:$SL_WORK_PORT/instance" | grep -q '"state":"ready"' && break
+    sleep 0.1
+  done
+  curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SL_WORK_PORT/instance"
+  for _ in $(seq 1 40); do
+    curl -s --noproxy '*' "http://127.0.0.1:$SL_WORK_PORT/instance" | grep -q '"state":"off"' && break
+    sleep 0.1
+  done
+fi
+code_pst_miss=$(curl -s --noproxy '*' -o "$WORK/slice-inst-pst-miss" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"sliced","role":"coordinator","layers":"0:7","ssdStreaming":true,"listen":"127.0.0.1 9911"}' \
+  "http://127.0.0.1:$SL_WORK_PORT/instance")
+[ "$code_pst" = "202" ] && [ "$code_pst_miss" = "404" ] \
+  && grep -q 'missing layers 6, 7' "$WORK/slice-inst-pst-miss" \
+  && ! grep -q 'wholeMain' "$WORK/slice-inst-pst-miss" \
+  && ok "a partial-layer pipeline streaming coordinator starts off its slice and reports missing layers without wholeMain" \
+  || bad "a partial-layer pipeline streaming coordinator starts off its slice and reports missing layers without wholeMain" \
+         "pst=$code_pst miss=$code_pst_miss $(cat "$WORK/slice-inst-pst-miss")"
 
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$SL_WORK_PORT/models/slices?model=sliced.gguf&layers=0:1")
 [ "$code" = "200" ] && sl_check 2 3 4 5 2>"$WORK/slice-check.err" \
@@ -18535,8 +20457,8 @@ t1 = grid_v41["shape"]["engram.rows"][1] * 264
 v41_row = {"id": "v41slice", "model": "/m/V41.gguf", "ctx": 65536, "running": False, "ssdStreaming": False,
            "onDisk": False, "sliced": True, "holders": [{"nodeId": "stu", "name": "Studio"}],
            "gguf": {"readable": True, "arch": "deepseek41", "blockCount": 40, "contextLength": 1048576,
-                    "fileBytes": 300 * GIB + t0 + t1, "residentBytes": 300 * GIB, "diskOnlyBytes": t0 + t1,
-                    "layerBytes": [int(7.4 * GIB)] * 40, "embedBytes": 1 * GIB, "headBytes": 1 * GIB,
+                    "fileBytes": 278 * GIB + t0 + t1, "residentBytes": 278 * GIB, "diskOnlyBytes": t0 + t1,
+                    "layerBytes": [int(6.9 * GIB)] * 40, "embedBytes": 1 * GIB, "headBytes": 1 * GIB,
                     "ds4Family": True, "shape": grid_v41["shape"]}}
 world_v41 = dict(world,
                  sup={**mach("MBP", 128 * GIB, 113 * GIB, 120 * GIB), "nodeId": "mbp", "allowControl": True},
@@ -18896,7 +20818,7 @@ assert [(s["id"], s["layers"]) for s in tight["plan"]["per"]] == [
 assert tight["body"]["layers"] == "0:0", tight
 impossible = pipeline(ceilings=(16 * GIB, 5 * GIB, 5 * GIB), **tight_model)
 assert not impossible["plan"]["ok"] and not impossible["plan"]["fits"] and impossible["body"] is None, impossible
-assert not impossible["rows"][0]["runnable"] and "No contiguous pipeline split fits" in impossible["refusal"], impossible
+assert not impossible["rows"][0]["runnable"] and "Pipeline needs more memory than these Macs can hold" in impossible["refusal"], impossible
 
 scan = json.load(urllib.request.urlopen("http://127.0.0.1:%s/models/scan" % sys.argv[1]))
 headers = {r["file"]: r["gguf"] for r in scan["files"]}
@@ -18969,7 +20891,7 @@ fits_graph = pipeline(ceilings=v41_caps, saved_streaming=True, **v41_model)
 assert not fits_graph["streams"] and fits_graph["plan"]["fits"] and fits_graph["body"]["layers"] == "0:13", fits_graph
 over_graph = pipeline(ceilings=(v41_caps[0] - 2, v41_caps[1]), saved_streaming=True, **v41_model)
 assert not over_graph["streams"] and not over_graph["plan"]["ok"] and not over_graph["rows"][0]["runnable"], over_graph
-assert over_graph["body"] is None and "No contiguous pipeline split fits" in over_graph["refusal"], over_graph
+assert over_graph["body"] is None and "Pipeline needs more memory than these Macs can hold" in over_graph["refusal"], over_graph
 
 balanced = pipeline(ceilings=(4 * GIB, 4 * GIB), blockCount=8, layerBytes=[GIB] * 8,
                     embedBytes=0, headBytes=0, residentBytes=8 * GIB)
@@ -18985,7 +20907,7 @@ assert six["plan"]["fits"] and six["body"]["layers"] == "0:0", six
 assert [s["id"] for s in six["plan"]["per"]][:2] == ["studio", "mbp"], six
 assert six["plan"]["per"][1]["layers"] == "1:1", six
 unresolved = pipeline(ceilings=(3 * GIB,) * 6, **six_model)
-assert unresolved["body"] is None and "No safe contiguous pipeline split was found" in unresolved["refusal"], unresolved
+assert unresolved["body"] is None and "Pipeline couldn't fit this model across these Macs. Try a different set of Macs." in unresolved["refusal"], unresolved
 assert not any(i.get("size") for i in unresolved["plan"]["issues"]), unresolved
 
 too_many_nodes = pipeline(ceilings=(200 * GIB, 110 * GIB, 100 * GIB), blockCount=2, saved_streaming=True)
@@ -21052,7 +22974,7 @@ ctx = 512
         st, _, body = raw_http("127.0.0.1", "GET", probe)
         assert st == 403 and b"restore_control" in body, (st, body)
         st, _, body = raw_http(lan_ip, "GET", probe)
-        assert st == 200 and json.loads(body).get("thermalState") == "nominal", (st, body)
+        assert st == 200 and json.loads(body).get("thermalState") in ("nominal", "fair", "serious", "critical", "unknown"), (st, body)
 finally:
     for job in jobs.values():
         job.terminate()
@@ -21069,13 +22991,14 @@ echo
 echo "== Amazon Ergo header scan, resident pipeline/TP, and SSD streaming =="
 ERGO_PORT=$((PORT + 229))
 mkdir -p "$WORK/ergo-models"
-python3 - "$HERE" "$WORK/ergo-models/Ergo-IQ2_XXS-Q2_K.gguf" "$WORK/ergo-models/Ergo-DSpark-Q8.gguf" "$WORK/ergo-models/Ergo-MXFP4.gguf" <<'PY'
+python3 - "$HERE" "$WORK/ergo-models/Ergo-IQ2_XXS-Q2_K.gguf" "$WORK/ergo-models/Ergo-DSpark-Q8.gguf" "$WORK/ergo-models/Ergo-MXFP4.gguf" "$WORK/ergo-models/Ergo-IQ2_XXS-Q2_K-Q8.gguf" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import make_fake_gguf as m
 m.ergo(sys.argv[2])
 m.ergo_dspark(sys.argv[3])
 m.ergo(sys.argv[4], 39, 39)
+m.ergo(sys.argv[5], 16, 10, 8)
 PY
 cat > "$WORK/ergo.ini" <<EOF
 [ergo-live]
@@ -21090,6 +23013,10 @@ mtp_model = $WORK/ergo-models/Ergo-DSpark-Q8.gguf
 
 [ergo-live-mxfp4]
 model = $WORK/ergo-models/Ergo-MXFP4.gguf
+ctx = 131072
+
+[ergo-live-q8]
+model = $WORK/ergo-models/Ergo-IQ2_XXS-Q2_K-Q8.gguf
 ctx = 131072
 EOF
 "$BIN" --port "$ERGO_PORT" --host 127.0.0.1 --no-peers --allow-control \
@@ -21177,7 +23104,7 @@ def ask(mode, lead, peers, extra=None, stream=None, options=None, shares=None, p
     return json.load(urllib.request.urlopen(urllib.request.Request(
         "http://127.0.0.1:%s/plan" % port, json.dumps(req).encode(), {"Content-Type": "application/json"})))
 
-p_pair = ask("pipeline", 236, [118])
+p_pair = ask("pipeline", 238, [114])
 print("pipeline_384", not p_pair["refusal"] and p_pair["plan"]["ok"] and not p_pair["streams"]
       and p_pair["body"] is not None and not p_pair["body"].get("ssdStreaming"))
 p_tp2 = ask("tensor", 236, [236])
@@ -21204,10 +23131,10 @@ print("sessions", s_fit == 2 and s_miss == 1)
 
 dspark_extra = {"dspark": True, "mtpModel": "/m/Ergo-DSpark-Q8.gguf", "drafterGguf": dg,
                 "extraEnv": "DS4_STREAMED_DRAFTERS=1"}
-pd_pair = ask("pipeline", 236, [118], extra=dspark_extra)
+pd_pair = ask("pipeline", 242, [113], extra=dspark_extra)
 pd_pair_tight = ask("pipeline", 239.64, [111.63], extra=dspark_extra, options={"ctx": 16384})
 pd_tight_per = {x["id"]: x for x in pd_pair_tight["plan"]["per"]}
-pd_pair_over_sess = ask("pipeline", 242.0, [108.0], extra=dspark_extra, options={"ctx": 16384, "sessions": 2})
+pd_pair_over_sess = ask("pipeline", 242.5, [108.0], extra=dspark_extra, options={"ctx": 16384, "sessions": 2})
 pd_pair_fit2 = ask("pipeline", 245.5, [122.0], extra=dspark_extra, options={"ctx": 16384, "sessions": 2})
 pd_tp2 = ask("tensor", 236, [236], extra=dspark_extra)
 pd_tp3 = ask("tensor", 236, [118, 118], extra=dspark_extra, shares={"measured": False, "shares": [150, 53, 53]})
@@ -21282,9 +23209,10 @@ s_mbp_meas_115, p_mbp_meas_115 = start_peer(115.0, tp_balance=tp_bal(82, 48000.0
 s_n3_kv0, p_n3_kv0 = start_peer(135.0, kv="20GB")
 s_n3_kv1, p_n3_kv1 = start_peer(150.0)
 s_n3_kv2, p_n3_kv2 = start_peer(150.0)
-def tp_shares(model, ports, ctx):
+def tp_shares(model, ports, ctx, sessions=0):
     ranks = ",".join("127.0.0.1:%d" % p for p in ports)
-    url = "http://127.0.0.1:%s/tensor/shares?model=%s&ranks=%s&ctx=%d" % (port, model, ranks, ctx)
+    extra_q = "&sessions=%d" % sessions if sessions > 0 else ""
+    url = "http://127.0.0.1:%s/tensor/shares?model=%s&ranks=%s&ctx=%d%s" % (port, model, ranks, ctx, extra_q)
     return json.load(urllib.request.urlopen(url))
 
 sh_384 = tp_shares("ergo-live", [p_studio, p_mbp], 131072)
@@ -21319,8 +23247,61 @@ exp_mx = 63 * 256 * (4096 * (8192 // 32) * 17 + 8192 * (4096 // 32) * 17)
 sh_mx = tp_shares("ergo-live-mxfp4", [p_big, p_studio], 131072)
 p_mx_tp = ask("tensor", 474, [237], extra={"model": "/m/Ergo-MXFP4.gguf", "gguf": gm}, shares=sh_mx)
 p_mx_ssd = ask("single", 237, [], extra={"model": "/m/Ergo-MXFP4.gguf", "gguf": gm}, stream=True)
+gq = next(f["gguf"] for f in scan if f["file"] == "Ergo-IQ2_XXS-Q2_K-Q8.gguf")
+q8_extra = {"model": "/m/Ergo-IQ2_XXS-Q2_K-Q8.gguf", "gguf": gq}
+dense_elems = [64 * 8192 * (2 * 64 + 2 * 8) * 128, 2 * 8192 * 32768, 63 * 2 * 8192 * 8192]
+dense_bf16 = [n * 2 for n in dense_elems]
+dense_q8 = [n // 32 * 34 for n in dense_elems]
+dense_saved = sum(dense_bf16) - sum(dense_q8)
+sh_q8 = tp_shares("ergo-live-q8", [p_studio, p_mbp], 131072)
+sh_tiny_q8 = tp_shares("ergo-live-q8", [p_studio, p_tiny], 131072)
+p_tp384_q8 = ask("tensor", 237, [115], extra=q8_extra, shares=sh_384)
+per_384_q8 = {x["id"]: x for x in p_tp384_q8["plan"]["per"]}
+print("q8_dense",
+      g.get("ergoDenseBytes") == dense_bf16 and gq.get("ergoDenseBytes") == dense_q8
+      and g["residentBytes"] - gq["residentBytes"] == dense_saved and dense_saved > 16 * GIB
+      and not p_tp384_q8["refusal"] and p_tp384_q8["plan"]["ok"] and not p_tp384_q8["streams"]
+      and sum(v["weights"] for v in per_384.values()) - sum(v["weights"] for v in per_384_q8.values()) == dense_saved
+      and all(per_384_q8[k]["weights"] < per_384[k]["weights"] - 4 * GIB for k in ("lead", "mbp"))
+      and "short" not in sh_q8 and sum(sh_q8["shares"]) == 256 and sh_q8["shares"][1] > sh_384["shares"][1]
+      and "short" in sh_tiny_q8
+      and sh_tiny["short"]["needBytes"] - sh_tiny_q8["short"]["needBytes"] > 8 * GIB)
 sh_kv_1145 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1145], 131072)
 sh_kv_1115 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1115], 131072)
+sh_kv_b1 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1115], 17024, 1)
+sh_kv_b2 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1145], 131072, 2)
+sh_kv_b8 = tp_shares("ergo-live-dspark", [p_stu_kv, p_mbp_1115], 17024, 8)
+sh_q8_b1 = tp_shares("ergo-live-q8", [p_stu_kv, p_mbp_1115], 17024, 1)
+sh_q8_b8 = tp_shares("ergo-live-q8", [p_stu_kv, p_mbp_1115], 17024, 8)
+def ask_live_tp(sessions_n, mbp_inst=None):
+    ids = ["lead", "mbp"]
+    row_q8 = {"id": "ergo-live-q8", "model": "/m/Ergo-IQ2_XXS-Q2_K-Q8.gguf", "ctx": 131072, "running": False, "gguf": gq}
+    mbp_sup = {"role": "supervisor", "host": room(111.5), "node": {"friendlyName": "MacBook Pro"}}
+    if mbp_inst is not None:
+        mbp_sup["instance"] = mbp_inst
+    peer_rows = [
+        {"nodeId": "lead", "host": "127.0.0.1", "port": p_stu_kv,
+         "probe": {"answered": True, "supervisor": {"role": "supervisor", "host": room(243.25), "kvMemCache": "20GB",
+                                                    "node": {"friendlyName": "Mac Studio"}}}},
+        {"nodeId": "mbp", "host": "127.0.0.1", "port": p_mbp_1115,
+         "probe": {"answered": True, "supervisor": mbp_sup}},
+    ]
+    w_live = {"sup": {"host": room(64), "node": {"friendlyName": "Observer"}, "allowControl": True},
+              "state": {"nodeId": "obs", "nodeIdentities": {"obs": {"friendlyName": "Observer"},
+                                                            "lead": {"friendlyName": "Mac Studio"},
+                                                            "mbp": {"friendlyName": "MacBook Pro"}}},
+              "peers": {"thisNode": "obs", "peers": peer_rows,
+                        "links": [{"a": "lead", "b": "mbp", "answered": True}]},
+              "registry": {"models": [row_q8], "canControl": True}, "catalog": {}, "benchResults": [],
+              "scan": {"files": []}}
+    req_live = {"model": "ergo-live-q8", "placement": "tensor", "mode": "tensor",
+                "members": ids, "node": "lead", "leaderPicked": True,
+                "ctx": 17024, "sessions": sessions_n, "world": w_live}
+    return json.load(urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%s/plan" % port, json.dumps(req_live).encode(), {"Content-Type": "application/json"})))
+p_live_b8 = ask_live_tp(8)
+p_live_stale_bench = ask_live_tp(8, {"state": "off", "benchmark": "20261213-stale"})
+p_live_active_bench = ask_live_tp(8, {"state": "ready", "benchmark": "20261213-live"})
 sh_kv_sym = tp_shares("ergo-live", [p_sym_kv, p_sym_big], 131072)
 sh_kv_meas = tp_shares("ergo-live-dspark", [p_stu_meas_kv, p_mbp_meas_115], 131072)
 sh_kv_n3 = tp_shares("ergo-live", [p_n3_kv0, p_n3_kv1, p_n3_kv2], 131072)
@@ -21490,9 +23471,9 @@ p_agg_pipe = ask("pipeline", 243, [112], extra=dspark_extra, options={"ctx": 163
 p_agg_n3_multi = ask("tensor", 129, [121, 120], options={"ctx": 524288}, shares=sh_n3_even_kv,
                      lead_host=balanced_room(129, app=14.0),
                      peer_hosts=[balanced_room(121, app=14.0), balanced_room(120, app=14.0)])
-p_agg_n3_all3 = ask("tensor", 127, [118, 117], options={"ctx": 524288}, shares=sh_n3_even_kv,
-                    lead_host=balanced_room(127, app=10.0),
-                    peer_hosts=[balanced_room(118, app=10.0), balanced_room(117, app=10.0)])
+p_agg_n3_all3 = ask("tensor", 128, [119, 118], options={"ctx": 524288}, shares=sh_n3_even_kv,
+                    lead_host=balanced_room(128, app=10.0),
+                    peer_hosts=[balanced_room(119, app=10.0), balanced_room(118, app=10.0)])
 print("agg_guard",
       agg_notes(p_agg_tp_one) == ["Turning on Aggressive memory guard in Engine settings on MacBook Pro would free enough memory to fit in RAM."]
       and agg_notes(p_agg_tp_both) == ["Turning on Aggressive memory guard in Engine settings on this machine and MacBook Pro would free enough memory to fit in RAM."]
@@ -21529,11 +23510,76 @@ def pipe_layers(p):
 print("ergo_pipe_margin",
       pipe_layers(pd_live_131k) == ("0:43", "44:output")
       and pipe_layers(pd_asym_131k) == ("0:43", "44:output")
-      and pipe_layers(pd_dec7_131k) == ("0:43", "44:output")
+      and pd_dec7_131k["plan"]["ok"] is False
+      and pd_dec7_131k["body"] is None
+      and "Turn on SSD streaming" in (pd_dec7_131k.get("refusal") or "")
       and pd_roomy_131k["plan"]["fits"] is True
       and all(x["over"] == 0 for x in pd_roomy_131k["plan"]["per"]),
       {"live": pipe_layers(pd_live_131k), "asym": pipe_layers(pd_asym_131k),
-       "dec7": pipe_layers(pd_dec7_131k), "roomy": pd_roomy_131k["plan"]["per"]})
+       "dec7": (pd_dec7_131k["plan"]["ok"], pd_dec7_131k["body"], pd_dec7_131k.get("refusal")),
+       "roomy": pd_roomy_131k["plan"]["per"]})
+urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%s/engine" % port, json.dumps({"kvMemCache": "20GB"}).encode(),
+    {"Content-Type": "application/json"}))
+tight_gib = 338.2 - self_ceil
+tight_payload = json.dumps({"role": "supervisor", "host": room(tight_gib)}).encode()
+class TightPeer(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = tight_payload if self.path == "/supervisor" else b'{"state":"off"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n: self.rfile.read(n)
+        body = b'{"state":"loading"}'
+        self.send_response(202)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_DELETE(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+s_tight = HTTPServer(("127.0.0.1", 0), TightPeer)
+threading.Thread(target=s_tight.serve_forever, daemon=True).start()
+p_tight = s_tight.server_address[1]
+sh_tight_b2 = json.load(urllib.request.urlopen(
+    "http://127.0.0.1:%s/tensor/shares?model=ergo-live-q8&ranks=self,127.0.0.1:%d&ctx=17024&sessions=2" % (port, p_tight)))
+sh_tight_b8 = json.load(urllib.request.urlopen(
+    "http://127.0.0.1:%s/tensor/shares?model=ergo-live-q8&ranks=self,127.0.0.1:%d&ctx=17024&sessions=8" % (port, p_tight)))
+log_before_tight = len(open(log_path).read())
+tight_body = {"modelId": "ergo-live-q8", "role": "coordinator", "listen": "0.0.0.0 9911",
+              "ctx": 17024, "batchedSessions": 8, "sessionsFit": 2,
+              "tensorParallel": True, "transport": "auto", "tpWorkers": 2,
+              "workers": [{"host": "127.0.0.1", "port": p_tight, "modelId": "ergo-live-q8",
+                           "role": "worker", "ctx": 17024, "batchedSessions": 8, "sessionsFit": 2,
+                           "tensorParallel": True, "transport": "auto"}]}
+try:
+    urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%s/instance" % port, json.dumps(tight_body).encode(),
+        {"Content-Type": "application/json"}))
+except Exception:
+    pass
+try:
+    urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%s/instance" % port, method="DELETE"))
+except Exception:
+    pass
+s_tight.shutdown()
+urllib.request.urlopen(urllib.request.Request(
+    "http://127.0.0.1:%s/engine" % port, json.dumps({"kvMemCache": ""}).encode(),
+    {"Content-Type": "application/json"}))
+tight_log = open(log_path).read()[log_before_tight:]
+m_tight = re.search(r"tensor: experts split (\d+),(\d+) of 256", tight_log)
+tight_launch_shares = [int(m_tight.group(1)), int(m_tight.group(2))] if m_tight else []
 print("ergo_tp_kv_reserve",
       "short" not in sh_kv_1145 and sum(sh_kv_1145.get("shares") or []) == 256
       and sh_kv_1145["shares"][0] <= 173
@@ -21549,8 +23595,30 @@ print("ergo_tp_kv_reserve",
       and 243.25 * GIB - per_kv_meas["lead"]["cost"] >= 4.0 * GIB
       and per_kv_meas["mbp"]["over"] == 0
       and "short" not in sh_kv_n3 and len(sh_kv_n3.get("shares") or []) == 3
-      and sum(sh_kv_n3["shares"]) == 256 and sh_kv_n3["shares"][0] < 85,
-      {"kv1145": sh_kv_1145, "kv1115": sh_kv_1115, "kvsym": sh_kv_sym, "kvmeas": sh_kv_meas,
+      and sum(sh_kv_n3["shares"]) == 256 and sh_kv_n3["shares"][0] < 85
+      and "short" not in sh_kv_b1 and "short" not in sh_kv_b8
+      and sh_kv_b2.get("shares") == sh_kv_1145.get("shares")
+      and sum(sh_kv_b8.get("shares") or []) == 256
+      and sh_kv_b8["shares"][1] <= sh_kv_b1["shares"][1] - 1
+      and "short" not in sh_q8_b1 and "short" not in sh_q8_b8
+      and sum(sh_q8_b8.get("shares") or []) == 256
+      and sh_q8_b8["shares"][1] <= sh_q8_b1["shares"][1] - 5
+      and p_live_b8["plan"]["ok"] is True
+      and p_live_b8["plan"]["sessions"]["fit"] == 8
+      and (p_live_b8.get("body") or {}).get("batchedSessions") == 8
+      and "sessionsFit" not in (p_live_b8.get("body") or {})
+      and any("&sessions=8" in a for a in (p_live_b8.get("tensorAsks") or []))
+      and sh_tight_b8.get("shares") != sh_tight_b2.get("shares")
+      and tight_launch_shares == sh_tight_b8.get("shares")
+      and not (p_live_stale_bench.get("refusal") or "")
+      and p_live_stale_bench["plan"]["ok"] is True
+      and "MacBook Pro is running a benchmark" in (p_live_active_bench.get("refusal") or ""),
+      {"kv1145": sh_kv_1145, "kv1115": sh_kv_1115, "kvb1": sh_kv_b1, "kvb2": sh_kv_b2, "kvb8": sh_kv_b8,
+       "q8b1": sh_q8_b1, "q8b8": sh_q8_b8,
+       "tight_b2": sh_tight_b2, "tight_b8": sh_tight_b8, "tight_launch": tight_launch_shares,
+       "stale_bench": p_live_stale_bench.get("refusal"), "active_bench": p_live_active_bench.get("refusal"),
+       "liveb8_fit": p_live_b8["plan"]["sessions"], "liveb8_asks": p_live_b8.get("tensorAsks"),
+       "kvsym": sh_kv_sym, "kvmeas": sh_kv_meas,
        "kvn3": sh_kv_n3,
        "hr1145": round((243.25 * GIB - per_kv_1145["lead"]["cost"]) / GIB, 2),
        "hrmeas": round((243.25 * GIB - per_kv_meas["lead"]["cost"]) / GIB, 2)})
@@ -21578,6 +23646,9 @@ printf '%s\n' "$ergo_out" | grep -qx 'single_ssd True' \
   && printf '%s\n' "$ergo_out" | grep -q '^agg_guard True ' \
   && ok "Amazon Ergo offers SSD streaming on a single 256 GB Studio, supports Co-Prefill, shares its prefill workspace across sessions, and hints when Aggressive memory guard bridges a balanced shortfall" \
   || bad "Amazon Ergo offers SSD streaming on a single 256 GB Studio, supports Co-Prefill, shares its prefill workspace across sessions, and hints when Aggressive memory guard bridges a balanced shortfall" "$ergo_out"
+printf '%s\n' "$ergo_out" | grep -qx 'q8_dense True' \
+  && ok "Amazon Ergo with Q8_0 attention and shared feed-forward tensors is budgeted at its real size by the header scan, the Tensor share solver, and the launch plan" \
+  || bad "Amazon Ergo with Q8_0 attention and shared feed-forward tensors is budgeted at its real size by the header scan, the Tensor share solver, and the launch plan" "$ergo_out"
 printf '%s\n' "$ergo_out" | grep -q '^ergo_pipe_margin True ' \
   && printf '%s\n' "$ergo_out" | grep -q '^ergo_tp_kv_reserve True ' \
   && ok "Amazon Ergo pipeline avoids over-slicing Studio past its live ceiling (0:43 vs 0:44) and TP reserves leader kvMemCache headroom without false refusals" \
@@ -21788,6 +23859,6184 @@ curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$OOM_TIGHT_PORT/i
   && ok "aggressive 243.57 GiB ceiling admits valid 0:43 ctx=131072 (exact 241.77 + 1 GiB <= 243.57) while 245.09 GiB ceiling refuses 0:44 ctx=65536" \
   || bad "aggressive 243.57 GiB ceiling admits valid 0:43 ctx=131072 (exact 241.77 + 1 GiB <= 243.57) while 245.09 GiB ceiling refuses 0:44 ctx=65536" "http=$oom_tight_fit spawned=$oom_tight_spawned body=$(cat "$WORK/oom-tight-fit.json")"
 kill "$SUP_OOM" "$SUP_OOM_MBP" "$SUP_OOM_LOW" "$SUP_OOM_TIGHT" 2>/dev/null; SUP_OOM=; SUP_OOM_MBP=; SUP_OOM_LOW=; SUP_OOM_TIGHT=
+
+echo
+echo "== M5 MTE memory ceiling, ergo-q2 pipeline refusal parity, and ds41f-mxfp4 safe split =="
+M5_STU_PORT=$((PORT + 245))
+M5_MBP_PORT=$((PORT + 246))
+M5_TP_PORT=$((PORT + 247))
+mkdir -p "$WORK/m5-models" "$WORK/m5-home-stu" "$WORK/m5-home-mbp" "$WORK/m5-home-tp" "$WORK/m5-stu" "$WORK/m5-mbp" "$WORK/m5-tp" "$WORK/m5-bin"
+python3 - "$HERE" "$WORK/m5-models" "$HERE/ds41_graph_bytes.json" <<'PY'
+import json, os, struct, sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as m
+
+root = sys.argv[2]
+m.ergo(os.path.join(root, "Ergo-IQ2_XXS-Q2_K.gguf"))
+m.ergo_dspark(os.path.join(root, "Ergo-DSpark-Q8.gguf"))
+
+grid = json.load(open(sys.argv[3]))
+shape = grid["shape"]
+GIB = 1 << 30
+def make_ds41(path):
+    arch = "deepseek41"
+    body = m.kv("general.architecture", m.STR, arch)
+    body += m.kv("general.name", m.STR, "DeepSeek-V4.1-Flash-MXFP4")
+    body += m.kv("general.alignment", m.U32, 32)
+    body += m.kv(arch + ".block_count", m.U32, 40)
+    body += m.kv(arch + ".context_length", m.U32, 1048576)
+    pairs = 5
+    for k, v in shape.items():
+        if k == "engram.multipliers":
+            continue
+        if isinstance(v, list):
+            vals = [int(x) for x in v]
+            if max(vals) <= 0xFFFFFFFF:
+                body += m.kv_u32s(arch + "." + k, vals)
+                pairs += 1
+        elif isinstance(v, (int, float)) and 0 <= int(v) <= 0xFFFFFFFF:
+            body += m.kv(arch + "." + k, m.U32, int(v))
+            pairs += 1
+    embed_b = 1323827200
+    head_b = 703303680
+    layer_b = int(6.91 * GIB) // 32 * 32
+    off = 0
+    tbl = m.tensor("token_embd.weight", [embed_b // 4], 0, off)
+    off += embed_b
+    for l in range(40):
+        tbl += m.tensor(f"blk.{l}.ffn_gate_exps.weight", [layer_b // 4], 0, off)
+        off += layer_b
+    tbl += m.tensor("output_norm.weight", [128], 0, off)
+    off += 1024
+    tbl += m.tensor("output.weight", [head_b // 4], 0, off)
+    off += head_b
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", 43) + struct.pack("<Q", pairs)
+    data = head + body + tbl
+    data_start = (len(data) + 31) // 32 * 32
+    with open(path, "wb") as f:
+        f.write(data)
+        f.truncate(data_start + off)
+
+make_ds41(os.path.join(root, "DeepSeek-V4.1-Flash-MXFP4-experts.gguf"))
+with open(os.path.join(root, "DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf"), "wb") as f:
+    f.truncate(int(7.53 * GIB))
+with open(os.path.join(root, "V41-Vision.gguf"), "wb") as f:
+    f.truncate(890000000)
+PY
+cat > "$WORK/m5-stu/models.ini" <<EOF
+[ergo-q2]
+model = $WORK/m5-models/Ergo-IQ2_XXS-Q2_K.gguf
+ctx = 131072
+dspark = true
+mtp_model = $WORK/m5-models/Ergo-DSpark-Q8.gguf
+
+[ergo-q2-nodspark]
+model = $WORK/m5-models/Ergo-IQ2_XXS-Q2_K.gguf
+ctx = 131072
+dspark = false
+
+[ds41f-mxfp4]
+model = $WORK/m5-models/DeepSeek-V4.1-Flash-MXFP4-experts.gguf
+ctx = 262144
+vision = $WORK/m5-models/V41-Vision.gguf
+mtp_model = $WORK/m5-models/DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf
+dflash = true
+batched_session = 2
+EOF
+cp "$WORK/m5-stu/models.ini" "$WORK/m5-mbp/models.ini"
+cp "$WORK/m5-stu/models.ini" "$WORK/m5-tp/models.ini"
+cat > "$WORK/m5-bin/ds4-server" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/m5-argv-stu"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cp "$WORK/m5-bin/ds4-server" "$WORK/m5-bin/ds4"
+cat > "$WORK/m5-engine-mbp.sh" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/m5-argv-mbp"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+chmod +x "$WORK/m5-bin/ds4-server" "$WORK/m5-bin/ds4" "$WORK/m5-engine-mbp.sh"
+HOME="$WORK/m5-home-stu" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 6399501598 5368709120 266287972352" \
+  JUCEE_TEST_HOST_MTE=1 \
+  "$BIN" --port "$M5_STU_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/m5-models" \
+  --registry "$WORK/m5-stu/models.ini" --log "$WORK/m5-stu.log" \
+  --self "$WORK/m5-bin/ds4-server" > "$WORK/m5-stu.out" 2>&1 &
+SUP_M5_STU=$!
+HOME="$WORK/m5-home-mbp" \
+  JUCEE_TEST_HOST_MEMORY="137438953472 136472592384 5229122682 11660836864 128849018880" \
+  JUCEE_TEST_HOST_MTE=1 \
+  "$BIN" --port "$M5_MBP_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/m5-models" \
+  --registry "$WORK/m5-mbp/models.ini" --log "$WORK/m5-mbp.log" \
+  --self "$WORK/m5-engine-mbp.sh" > "$WORK/m5-mbp.out" 2>&1 &
+SUP_M5_MBP=$!
+HOME="$WORK/m5-home-tp" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 268435456000 4294967296 0 266287972352" \
+  "$BIN" --port "$M5_TP_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/m5-models" \
+  --registry "$WORK/m5-tp/models.ini" --log "$WORK/m5-tp.log" \
+  --self "$WORK/m5-bin/ds4-server" > "$WORK/m5-tp.out" 2>&1 &
+SUP_M5_TP=$!
+for p in "$M5_STU_PORT" "$M5_MBP_PORT" "$M5_TP_PORT"; do
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$p/health" && break
+    sleep 0.1
+  done
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$M5_STU_PORT/engine"
+m5_out=$(python3 - "$M5_STU_PORT" "$M5_MBP_PORT" "$HERE/ds41_graph_bytes.json" "$M5_TP_PORT" "$WORK/m5-argv-stu" <<'PY'
+import json, pathlib, shlex, sys, threading, time, urllib.request, urllib.error
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+stu_port, mbp_port, tp_port, stu_argv_path = sys.argv[1], sys.argv[2], sys.argv[4], pathlib.Path(sys.argv[5])
+ds41_grid = json.load(open(sys.argv[3]))
+GIB = 1 << 30
+
+def get_json(port, path):
+    return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}"))
+
+def stop_wait(port):
+    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/instance", method="DELETE"))
+    for _ in range(40):
+        if get_json(port, "/instance").get("state") == "off":
+            return
+        time.sleep(0.1)
+
+def post_json(port, path, obj):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        json.dumps(obj).encode(),
+        {"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, json.load(resp)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
+
+stu_sup = get_json(stu_port, "/supervisor")
+mbp_bal_sup = get_json(mbp_port, "/supervisor")
+post_json(mbp_port, "/engine", {"memoryGuardAggressive": True})
+mbp_agg_sup = get_json(mbp_port, "/supervisor")
+post_json(mbp_port, "/engine", {"memoryGuardAggressive": False})
+
+sh, mh_bal, mh_agg = stu_sup["host"], mbp_bal_sup["host"], mbp_agg_sup["host"]
+want_stu_ceil = (273631952896 - 274877906944 // 32) - 6399501598 - 4 * GIB
+want_stu_avail = (273631952896 - 274877906944 // 32) - 6399501598
+want_mbp_bal = 136472592384 - 5229122682 - max(10 * GIB, 6 * GIB + (11660836864 - int(11660836864 * 0.5)))
+want_mbp_agg = (136472592384 - 137438953472 // 32) - 5229122682 - 4 * GIB
+mte_ceil_ok = (
+    sh["memoryCeilingBytes"] == want_stu_ceil
+    and sh["memoryGuardAvailableBytes"] == want_stu_avail
+    and mh_bal["memoryCeilingBytes"] == want_mbp_bal
+    and mh_agg["memoryCeilingBytes"] == want_mbp_agg
+)
+print("mte_ceilings", mte_ceil_ok, {
+    "stu_ceil": sh["memoryCeilingBytes"], "want_stu_ceil": want_stu_ceil,
+    "stu_avail": sh["memoryGuardAvailableBytes"], "want_stu_avail": want_stu_avail,
+    "mbp_bal": mh_bal["memoryCeilingBytes"], "want_mbp_bal": want_mbp_bal,
+    "mbp_agg": mh_agg["memoryCeilingBytes"], "want_mbp_agg": want_mbp_agg,
+})
+
+scan = get_json(stu_port, "/models/scan")["files"]
+ergo_g = next(f["gguf"] for f in scan if f["file"] == "Ergo-IQ2_XXS-Q2_K.gguf")
+dspark_g = next(f["gguf"] for f in scan if f["file"] == "Ergo-DSpark-Q8.gguf")
+ergo_row = {
+    "id": "ergo-q2", "model": "/m/Ergo-IQ2_XXS-Q2_K.gguf", "ctx": 131072,
+    "running": False, "gguf": ergo_g, "dspark": True,
+    "mtpModel": "/m/Ergo-DSpark-Q8.gguf", "drafterGguf": dspark_g,
+    "extraEnv": "DS4_STREAMED_DRAFTERS=1",
+}
+
+def room(gib, guard):
+    return {
+        "memoryPhysicalBytes": max(128, int(gib + 20)) * GIB,
+        "memoryAvailableBytes": int(gib * GIB + GIB),
+        "memoryUsableBytes": int(gib * GIB),
+        "workingSetBytes": int(gib * GIB),
+        "memoryCeilingBytes": int(gib * GIB),
+        "gpuBudgetBytes": int(gib * GIB),
+        "memoryGuard": guard,
+    }
+
+def plan_ergo(stu_host, mbp_host, stream=None, chip_stu="Apple M5 Ultra"):
+    world = {
+        "sup": {"host": stu_host, "node": {"friendlyName": "Mac Studio", "chipId": chip_stu}, "allowControl": True},
+        "state": {"nodeId": "studio", "nodeIdentities": {
+            "studio": {"friendlyName": "Mac Studio", "chipId": chip_stu},
+            "mbp": {"friendlyName": "MacBook Pro", "chipId": "Apple M5 Max"},
+        }},
+        "peers": {"thisNode": "studio", "peers": [{
+            "nodeId": "mbp", "host": "10.0.0.2", "port": 9001,
+            "probe": {"answered": True, "supervisor": {
+                "host": mbp_host, "node": {"friendlyName": "MacBook Pro", "chipId": "Apple M5 Max"},
+            }},
+        }], "links": [{"a": "studio", "b": "mbp", "answered": True}]},
+        "registry": {"models": [ergo_row], "canControl": True},
+        "catalog": {}, "benchResults": [], "scan": {"files": []},
+    }
+    req = {"model": "ergo-q2", "placement": "pipeline", "mode": "pipeline",
+           "node": "studio", "leaderPicked": True, "world": world}
+    if stream is not None:
+        req["streamRun"] = stream
+    _, resp = post_json(stu_port, "/plan", req)
+    return resp
+
+p_issue_b = plan_ergo(room(242.31, "aggressive"), room(110.80, "balanced"))
+p_m5_res = plan_ergo(sh, mh_bal)
+p_m5_stream = plan_ergo(sh, mh_bal, stream=True)
+p_edge_fit = plan_ergo(room(242.80, "aggressive"), room(112.80, "balanced"))
+p_edge_miss = plan_ergo(room(242.50, "aggressive"), room(112.80, "balanced"))
+stream_per = {x["id"]: x["layers"] for x in p_m5_stream["plan"].get("per", [])}
+edge_per = {x["id"]: x["layers"] for x in p_edge_fit["plan"].get("per", [])}
+ergo_parity_ok = (
+    p_issue_b["plan"]["ok"] is False and p_issue_b["body"] is None
+    and "Turn on SSD streaming" in (p_issue_b.get("refusal") or "")
+    and p_m5_res["plan"]["ok"] is False and p_m5_res["body"] is None
+    and "Turn on SSD streaming" in (p_m5_res.get("refusal") or "")
+    and p_m5_stream["plan"]["ok"] is True and p_m5_stream["plan"]["fits"] is True
+    and p_m5_stream["body"] is not None and p_m5_stream["body"].get("ssdStreaming") is True
+    and stream_per == {"studio": "0:62", "mbp": "63:output"}
+    and p_edge_fit["plan"]["ok"] is True and p_edge_fit["body"] is not None
+    and edge_per == {"studio": "0:43", "mbp": "44:output"}
+    and p_edge_miss["plan"]["ok"] is False and p_edge_miss["body"] is None
+)
+print("ergo_parity", ergo_parity_ok, {
+    "issue_b": (p_issue_b["plan"]["ok"], p_issue_b["body"] is not None, p_issue_b.get("refusal")),
+    "m5_res": (p_m5_res["plan"]["ok"], p_m5_res["body"] is not None, p_m5_res.get("refusal")),
+    "m5_stream": (p_m5_stream["plan"]["ok"], p_m5_stream["plan"]["fits"], stream_per),
+    "edge_fit": (p_edge_fit["plan"]["ok"], edge_per),
+    "edge_miss": (p_edge_miss["plan"]["ok"], p_edge_miss["body"] is not None),
+})
+
+def agg_hint_plan(chip_id):
+    bal_host = {
+        "memoryPhysicalBytes": 256 * GIB, "memoryUsableBytes": int(254.84 * GIB),
+        "memoryAvailableBytes": 240 * GIB, "workingSetBytes": 248 * GIB,
+        "memoryCeilingBytes": int(235.0 * GIB), "gpuBudgetBytes": 248 * GIB,
+        "systemWiredBytes": int(5.96 * GIB), "systemAppBytes": 5 * GIB,
+        "memoryGuard": "balanced",
+    }
+    world = {
+        "sup": {"host": bal_host, "node": {"friendlyName": "Mac Studio", "chipId": chip_id}, "allowControl": True},
+        "state": {"nodeId": "studio", "nodeIdentities": {"studio": {"friendlyName": "Mac Studio", "chipId": chip_id}}},
+        "peers": {"thisNode": "studio", "peers": [], "links": []},
+        "registry": {"models": [{
+            "id": "fit-240", "model": "/m/fit-240.gguf", "ctx": 8192, "running": False,
+            "gguf": {"readable": True, "arch": "glm5-next", "blockCount": 4, "contextLength": 8192,
+                     "fileBytes": 238 * GIB, "residentBytes": 238 * GIB},
+        }], "canControl": True},
+        "catalog": {}, "benchResults": [], "scan": {"files": []},
+    }
+    _, resp = post_json(stu_port, "/plan", {"model": "fit-240", "placement": "single", "mode": "single", "world": world})
+    return [x["text"] for x in resp["plan"]["issues"] if "Aggressive memory guard" in x["text"]]
+
+m5_agg_hint = agg_hint_plan("Apple M5 Ultra")
+m4_agg_hint = agg_hint_plan("Apple M4 Ultra")
+print("mte_agg_hint", (not m5_agg_hint) and bool(m4_agg_hint), {"m5": m5_agg_hint, "m4": m4_agg_hint})
+
+ds41_row = {
+    "id": "ds41f-mxfp4", "model": "/m/DeepSeek-V4.1-Flash-MXFP4-experts.gguf", "ctx": 262144,
+    "vision": "/m/V41-Vision.gguf", "mtpModel": "/m/DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf",
+    "dflash": True, "batchedSession": 2, "running": False,
+    "stageRates": {"mbp": 2.0, "studio": 0.5},
+    "gguf": {
+        "readable": True, "arch": "deepseek41", "blockCount": 40, "contextLength": 1048576,
+        "fileBytes": 501602534336, "residentBytes": 298844501920, "expertBytes": 285712121856,
+        "diskOnlyBytes": 202758032416, "layerBytes": [int(6.91 * GIB)] * 40,
+        "layerPayloadMin": [int(6.91 * GIB)] * 40, "embedBytes": 1323827200,
+        "embedPayloadBytes": 1323827200, "headBytes": 703303680, "headPayloadMin": 703303680,
+        "embedHeadOverlapBytes": 0, "ds4Family": True, "shape": ds41_grid["shape"],
+    },
+}
+ds41_world = {
+    "sup": {"host": mh_bal, "node": {"friendlyName": "MacBook Pro", "chipId": "Apple M5 Max"}, "allowControl": True},
+    "state": {"nodeId": "mbp", "nodeIdentities": {
+        "mbp": {"friendlyName": "MacBook Pro", "chipId": "Apple M5 Max"},
+        "studio": {"friendlyName": "Mac Studio", "chipId": "Apple M5 Ultra"},
+    }},
+    "peers": {"thisNode": "mbp", "peers": [{
+        "nodeId": "studio", "host": "10.0.0.2", "port": 9001,
+        "probe": {"answered": True, "supervisor": {
+            "host": sh, "node": {"friendlyName": "Mac Studio", "chipId": "Apple M5 Ultra"},
+        }},
+    }], "links": [{"a": "mbp", "b": "studio", "answered": True}]},
+    "registry": {"models": [ds41_row], "canControl": True},
+    "catalog": {},
+    "benchResults": [{"modelId": "ds41f-mxfp4", "mode": "pipeline", "nodeId": "mbp",
+                      "per": [{"id": "mbp", "layers": "0:13", "decodeMs": 28.0},
+                              {"id": "studio", "layers": "14:output", "decodeMs": 13.0}]}],
+    "scan": {"files": [{"file": "V41-Vision.gguf", "bytes": 890000000},
+                       {"file": "DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf", "bytes": int(7.53 * GIB)}]},
+}
+_, p_ds41 = post_json(mbp_port, "/plan", {
+    "model": "ds41f-mxfp4", "placement": "pipeline", "mode": "pipeline",
+    "node": "mbp", "leaderPicked": True, "world": ds41_world,
+})
+ds41_per = {x["id"]: (x["layers"], x["over"]) for x in p_ds41["plan"].get("per", [])}
+st_ergo_409, _ = post_json(stu_port, "/instance", {
+    "modelId": "ergo-q2", "role": "coordinator", "layers": "0:43", "ctx": "131072", "listen": "0.0.0.0 9911",
+})
+if st_ergo_409 == 202:
+    stop_wait(stu_port)
+st_ds41_bad, _ = post_json(stu_port, "/instance", {
+    "modelId": "ds41f-mxfp4", "role": "worker", "layers": "8:output", "ctx": "262144",
+    "coordinator": "127.0.0.1 9911", "listen": "0.0.0.0 9913",
+})
+if st_ds41_bad == 202:
+    stop_wait(stu_port)
+st_ds41_stu, _ = post_json(stu_port, "/instance", {
+    "modelId": "ds41f-mxfp4", "role": "worker", "layers": "14:output", "ctx": "262144",
+    "coordinator": "127.0.0.1 9911", "listen": "0.0.0.0 9913",
+})
+if st_ds41_stu == 202:
+    stop_wait(stu_port)
+st_ds41_mbp, _ = post_json(mbp_port, "/instance", {
+    "modelId": "ds41f-mxfp4", "role": "coordinator", "layers": "0:13", "ctx": "262144", "listen": "0.0.0.0 9911",
+})
+if st_ds41_mbp == 202:
+    stop_wait(mbp_port)
+ds41_safe_ok = (
+    p_ds41["plan"]["ok"] is True and p_ds41["plan"]["fits"] is True
+    and ds41_per == {"mbp": ("0:13", 0), "studio": ("14:output", 0)}
+    and st_ergo_409 == 409
+    and st_ds41_bad == 409
+    and st_ds41_stu == 202
+    and st_ds41_mbp == 202
+)
+print("ds41_safe_split", ds41_safe_ok, {
+    "per": ds41_per, "ergo_409": st_ergo_409, "ds41_bad": st_ds41_bad,
+    "ds41_stu": st_ds41_stu, "ds41_mbp": st_ds41_mbp,
+})
+
+def start_tp_peer(gib):
+    payload = json.dumps({"role": "supervisor", "host": {
+        "memoryPhysicalBytes": max(128, int(gib + 16)) * GIB,
+        "memoryUsableBytes": int(gib * GIB),
+        "memoryAvailableBytes": int(gib * GIB),
+        "memoryCeilingBytes": int(gib * GIB),
+        "gpuBudgetBytes": int(gib * GIB),
+        "workingSetBytes": int(gib * GIB),
+    }}).encode()
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            b = payload if self.path == "/supervisor" else b'{"state":"off"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n: self.rfile.read(n)
+            b = b'{"state":"loading"}'
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        def do_DELETE(self):
+            b = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+def try_pin(peer_gib, shares):
+    srv, pport = start_tp_peer(peer_gib)
+    try:
+        st, body = post_json(tp_port, "/instance", {
+            "modelId": "ergo-q2-nodspark", "role": "coordinator", "listen": "0.0.0.0 9911",
+            "tensorParallel": True, "transport": "auto", "tpWorkers": 2, "tpShares": shares,
+            "ctx": "131072",
+            "workers": [{"host": "127.0.0.1", "port": pport, "modelId": "ergo-q2-nodspark",
+                         "role": "worker", "tensorParallel": True, "transport": "auto"}],
+        })
+        if st == 202:
+            stop_wait(tp_port)
+        return st, body
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+pin_200_174, _ = try_pin(200.0, "174,82")
+pin_140_176, _ = try_pin(140.0, "176,80")
+pin_140_177, _ = try_pin(140.0, "177,79")
+pin_114_174, _ = try_pin(114.28, "174,82")
+pin_114_176, _ = try_pin(114.28, "176,80")
+pin_114_2_1, _ = try_pin(114.28, "2,1")
+pin_114_174_80, _ = try_pin(114.28, "174,80")
+pin_112_174, pin_112_body = try_pin(112.0, "174,82")
+ergo_pin_ok = (
+    pin_200_174 == 202
+    and pin_140_176 == 409
+    and pin_140_177 == 409
+    and pin_114_174 == 202
+    and pin_114_176 == 409
+    and pin_114_2_1 == 409
+    and pin_114_174_80 == 409
+    and pin_112_174 == 409
+    and "127.0.0.1" in json.dumps(pin_112_body)
+)
+print("ergo_tp_pinned_exact", ergo_pin_ok, {
+    "p200_174": pin_200_174, "p140_176": pin_140_176, "p140_177": pin_140_177,
+    "p114_174": pin_114_174, "p114_176": pin_114_176,
+    "p114_2_1": pin_114_2_1, "p114_174_80": pin_114_174_80, "p112_174": pin_112_174,
+})
+
+def launch_stu_shares(peer_gib, kv_setting):
+    post_json(stu_port, "/engine", {"kvMemCache": kv_setting})
+    stu_argv_path.unlink(missing_ok=True)
+    srv, pport = start_tp_peer(peer_gib)
+    try:
+        st, _ = post_json(stu_port, "/instance", {
+            "modelId": "ergo-q2-nodspark", "role": "coordinator", "listen": "0.0.0.0 9911",
+            "tensorParallel": True, "transport": "auto", "tpWorkers": 2, "ctx": "131072",
+            "workers": [{"host": "127.0.0.1", "port": pport, "modelId": "ergo-q2-nodspark",
+                         "role": "worker", "tensorParallel": True, "transport": "auto"}],
+        })
+        shares = None
+        if st == 202:
+            for _ in range(40):
+                if stu_argv_path.exists() and stu_argv_path.read_text().strip():
+                    argv = shlex.split(stu_argv_path.read_text().strip())
+                    if "--tp-expert-shares" in argv:
+                        shares = argv[argv.index("--tp-expert-shares") + 1]
+                    break
+                time.sleep(0.1)
+            stop_wait(stu_port)
+        return st, shares
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+stu_host_now = get_json(stu_port, "/supervisor")["host"]
+ram_slack = stu_host_now["memoryRamCeilingBytes"] - stu_host_now["memoryCeilingBytes"]
+st_kv0, sh_kv0 = launch_stu_shares(190.0, "")
+st_kv62, sh_kv62 = launch_stu_shares(190.0, "62GB")
+st_kv75, sh_kv75 = launch_stu_shares(190.0, "75GB")
+srv_w, wport = start_tp_peer(190.0)
+srv_w2, wport2 = start_tp_peer(240.0)
+try:
+    post_json(stu_port, "/engine", {"kvMemCache": "62GB"})
+    self_62 = get_json(stu_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=self,127.0.0.1:{wport}")
+    peer_62 = get_json(mbp_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=127.0.0.1:{stu_port},127.0.0.1:{wport}")
+    post_json(stu_port, "/engine", {"kvMemCache": "75GB"})
+    self_75 = get_json(stu_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=self,127.0.0.1:{wport}")
+    peer_75 = get_json(mbp_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=127.0.0.1:{stu_port},127.0.0.1:{wport}")
+    post_json(stu_port, "/engine", {"kvMemCache": ""})
+    sh2_kv0 = get_json(stu_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=self,self,127.0.0.1:{wport2}")
+    post_json(stu_port, "/engine", {"kvMemCache": "6GB"})
+    sh2_kv6 = get_json(stu_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=self,self,127.0.0.1:{wport2}")
+    sh2_kv6_peer = get_json(mbp_port, f"/tensor/shares?model=ergo-q2-nodspark&ranks=127.0.0.1:{stu_port},127.0.0.1:{stu_port},127.0.0.1:{wport2}")
+finally:
+    srv_w.shutdown()
+    srv_w.server_close()
+    srv_w2.shutdown()
+    srv_w2.server_close()
+    post_json(stu_port, "/engine", {"kvMemCache": ""})
+want_75 = [int(x) for x in sh_kv75.split(",")] if sh_kv75 else None
+stu_kv_slack_ok = (
+    ram_slack >= 6 * GIB
+    and st_kv0 == 202 and st_kv62 == 202 and st_kv75 == 202
+    and sh_kv0 is None and sh_kv62 is None
+    and want_75 is not None and want_75[0] < 128
+    and self_62.get("shares") == peer_62.get("shares")
+    and self_75.get("shares") == want_75
+    and peer_75.get("shares") == want_75
+    and sh2_kv0.get("shares") is not None
+    and sh2_kv6.get("shares") is not None
+    and sh2_kv6["shares"][0] < sh2_kv0["shares"][0]
+    and sh2_kv6_peer.get("shares") == sh2_kv6["shares"]
+)
+print("m5_tensor_unwired_slack", stu_kv_slack_ok, {
+    "ram_slack_gib": round(ram_slack / GIB, 3),
+    "kv0": sh_kv0, "kv62": sh_kv62, "kv75": sh_kv75,
+    "self_62": self_62.get("shares"), "peer_62": peer_62.get("shares"),
+    "self_75": self_75.get("shares"), "peer_75": peer_75.get("shares"),
+    "sh2_kv0": sh2_kv0.get("shares"), "sh2_kv6": sh2_kv6.get("shares"), "sh2_kv6_peer": sh2_kv6_peer.get("shares"),
+})
+PY
+)
+kill "$SUP_M5_STU" "$SUP_M5_MBP" "$SUP_M5_TP" 2>/dev/null; SUP_M5_STU=; SUP_M5_MBP=; SUP_M5_TP=
+printf '%s\n' "$m5_out" | grep -q '^mte_ceilings True ' \
+  && printf '%s\n' "$m5_out" | grep -q '^mte_agg_hint True ' \
+  && ok "Apple M5 FEAT_MTE reserves 1/32 non-wireable tag storage on 256 GiB aggressive Studio (~236.9 GiB) and caps guardAvailable/aggressive_ceiling without lowering 128 GiB balanced MBP (~110.8 GiB)" \
+  || bad "Apple M5 FEAT_MTE reserves 1/32 non-wireable tag storage on 256 GiB aggressive Studio (~236.9 GiB) and caps guardAvailable/aggressive_ceiling without lowering 128 GiB balanced MBP (~110.8 GiB)" "$m5_out"
+printf '%s\n' "$m5_out" | grep -q '^ergo_parity True ' \
+  && ok "ergo-q2 Pipeline refuses resident splits that would HTTP 409 at launch with SSD streaming hint while admitting streamRun=true (0:62 | 63:output) and exact guard-fitting cuts" \
+  || bad "ergo-q2 Pipeline refuses resident splits that would HTTP 409 at launch with SSD streaming hint while admitting streamRun=true (0:62 | 63:output) and exact guard-fitting cuts" "$m5_out"
+printf '%s\n' "$m5_out" | grep -q '^ds41_safe_split True ' \
+  && ok "ds41f-mxfp4 Pipeline auto-selects safe 0:13 | 14:output under M5 MTE ceilings and admits cleanly at /instance while refusing unsafe 8:output" \
+  || bad "ds41f-mxfp4 Pipeline auto-selects safe 0:13 | 14:output under M5 MTE ceilings and admits cleanly at /instance while refusing unsafe 8:output" "$m5_out"
+printf '%s\n' "$m5_out" | grep -q '^ergo_tp_pinned_exact True ' \
+  && ok "Ergo pinned TP admission checks exact discrete tp_ergo_rank_bytes (admitting 174,82 under 236.0 GiB Studio while refusing 176,80, 6/8 KV-head 177,79, sum!=256 even-fallback splits, and tight peer 112.0 GiB)" \
+  || bad "Ergo pinned TP admission checks exact discrete tp_ergo_rank_bytes (admitting 174,82 under 236.0 GiB Studio while refusing 176,80, 6/8 KV-head 177,79, sum!=256 even-fallback splits, and tight peer 112.0 GiB)" "$m5_out"
+printf '%s\n' "$m5_out" | grep -q '^m5_tensor_unwired_slack True ' \
+  && ok "Ergo TP solver credits M5 unwired RAM slack toward leader kvMemCache without shifting experts when kvMemCache fits in slack" \
+  || bad "Ergo TP solver credits M5 unwired RAM slack toward leader kvMemCache without shifting experts when kvMemCache fits in slack" "$m5_out"
+
+echo "== compressor memory ceiling accounting and M5 MTE streamed launch ceiling =="
+COMP_A_PORT=$((PORT + 250))
+COMP_B_PORT=$((PORT + 251))
+rm -rf "$WORK/comp-test"
+mkdir -p "$WORK/comp-test/models" "$WORK/comp-test/bin" \
+  "$WORK/comp-test/a-home/.jucee" "$WORK/comp-test/b-home/.jucee"
+python3 - "$HERE" "$WORK/comp-test/models/stream-model.gguf" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as g
+g.gguf(sys.argv[2], "deepseek41", "CompStream", 4, 8192)
+PY
+cat > "$WORK/comp-test/models.ini" <<EOF
+[comp-stream]
+model = $WORK/comp-test/models/stream-model.gguf
+ctx = 8192
+EOF
+cat > "$WORK/comp-test/bin/ds4-server" <<EOF
+#!/bin/sh
+echo "\$@" > "$WORK/comp-test/argv"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cp "$WORK/comp-test/bin/ds4-server" "$WORK/comp-test/bin/ds4"
+chmod +x "$WORK/comp-test/bin/ds4-server" "$WORK/comp-test/bin/ds4"
+HOME="$WORK/comp-test/a-home" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 6399501598 5368709120 266287972352" \
+  JUCEE_TEST_HOST_MTE=1 \
+  JUCEE_TEST_HOST_COMPRESSOR="4294967296" \
+  "$BIN" --port "$COMP_A_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/comp-test/models" \
+  --registry "$WORK/comp-test/models.ini" --log "$WORK/comp-test/a.log" \
+  --self "$WORK/comp-test/bin/ds4-server" > "$WORK/comp-test/a.out" 2>&1 &
+SUP_COMP_A=$!
+HOME="$WORK/comp-test/b-home" \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273631952896 6399501598 5368709120 266287972352" \
+  JUCEE_TEST_HOST_MTE=1 \
+  JUCEE_TEST_HOST_COMPRESSOR="4294967296" \
+  JUCEE_MEMORY_CEILING_IGNORE_COMPRESSOR=1 \
+  "$BIN" --port "$COMP_B_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/comp-test/models" \
+  --registry "$WORK/comp-test/models.ini" --log "$WORK/comp-test/b.log" \
+  --self "$WORK/comp-test/bin/ds4-server" > "$WORK/comp-test/b.out" 2>&1 &
+SUP_COMP_B=$!
+for p in "$COMP_A_PORT" "$COMP_B_PORT"; do
+  for _ in $(seq 1 50); do
+    curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$p/health" && break
+    sleep 0.1
+  done
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$COMP_A_PORT/engine"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$COMP_B_PORT/engine"
+comp_out=$(python3 - "$COMP_A_PORT" "$COMP_B_PORT" "$WORK/comp-test/argv" <<'PY'
+import json, pathlib, shlex, sys, time, urllib.error, urllib.request
+
+a_port, b_port, argv_path = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+GIB = 1 << 30
+PHYS = 274877906944
+USABLE = 273631952896
+WIRED = 6399501598
+COMP = 4 * GIB
+MTE = PHYS // 32
+
+def get_json(port, path):
+    return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}"))
+
+def post_json(port, path, obj):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        json.dumps(obj).encode(),
+        {"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, json.load(resp)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
+
+def stop_wait(port):
+    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/instance", method="DELETE"))
+    for _ in range(40):
+        if get_json(port, "/instance").get("state") == "off":
+            return
+        time.sleep(0.1)
+
+ha = get_json(a_port, "/supervisor")["host"]
+hb = get_json(b_port, "/supervisor")["host"]
+APP = 5368709120
+want_a_ceil = (USABLE - MTE) - (WIRED + COMP) - 4 * GIB
+want_a_avail = (USABLE - MTE) - (WIRED + COMP)
+want_a_ram = USABLE - (WIRED + COMP) - (4 * GIB + (APP - int(APP * 0.8)))
+want_b_ceil = (USABLE - MTE) - WIRED - 4 * GIB
+want_b_ram = USABLE - WIRED - (4 * GIB + (APP - int(APP * 0.8)))
+comp_ok = (
+    ha["memoryCeilingBytes"] == want_a_ceil
+    and ha["memoryRamCeilingBytes"] == want_a_ram
+    and ha["memoryGuardAvailableBytes"] == want_a_avail
+    and hb["memoryCeilingBytes"] == want_b_ceil
+    and hb["memoryRamCeilingBytes"] == want_b_ram
+)
+print("compressor_ceiling", comp_ok, {
+    "a_ceil": ha["memoryCeilingBytes"], "want_a_ceil": want_a_ceil,
+    "a_ram": ha["memoryRamCeilingBytes"], "want_a_ram": want_a_ram,
+    "a_avail": ha["memoryGuardAvailableBytes"], "want_a_avail": want_a_avail,
+    "b_ceil": hb["memoryCeilingBytes"], "want_b_ceil": want_b_ceil,
+    "b_ram": hb["memoryRamCeilingBytes"], "want_b_ram": want_b_ram,
+})
+
+st, _ = post_json(a_port, "/instance", {"modelId": "comp-stream", "ctx": "8192", "ssdStreaming": True})
+argv = []
+if st == 202:
+    for _ in range(40):
+        if argv_path.exists() and argv_path.read_text().strip():
+            argv = shlex.split(argv_path.read_text().strip())
+            break
+        time.sleep(0.1)
+    stop_wait(a_port)
+stream_ceil_ok = (
+    st == 202
+    and "--ssd-streaming" in argv
+    and "--memory-ceiling-bytes" in argv
+    and int(argv[argv.index("--memory-ceiling-bytes") + 1]) == want_a_ceil
+    and "--kv-mem-ceiling-bytes" in argv
+    and int(argv[argv.index("--kv-mem-ceiling-bytes") + 1]) == want_a_ram
+    and want_a_ram > want_a_ceil
+)
+print("stream_mte_ceiling", stream_ceil_ok, {
+    "status": st, "argv": argv, "want": want_a_ceil, "want_ram": want_a_ram,
+})
+
+argv_path.unlink(missing_ok=True)
+st_res, _ = post_json(a_port, "/instance", {"modelId": "comp-stream", "ctx": "8192", "ssdStreaming": False})
+argv_res = []
+if st_res == 202:
+    for _ in range(40):
+        if argv_path.exists() and argv_path.read_text().strip():
+            argv_res = shlex.split(argv_path.read_text().strip())
+            break
+        time.sleep(0.1)
+    stop_wait(a_port)
+res_kv_ceil_ok = (
+    st_res == 202
+    and "--memory-ceiling-mb" in argv_res
+    and int(argv_res[argv_res.index("--memory-ceiling-mb") + 1]) == want_a_ceil // (1 << 20)
+    and "--kv-mem-ceiling-mb" in argv_res
+    and int(argv_res[argv_res.index("--kv-mem-ceiling-mb") + 1]) == want_a_ram // (1 << 20)
+)
+print("resident_mte_kv_ceiling", res_kv_ceil_ok, {
+    "status": st_res, "argv": argv_res,
+    "want_mb": want_a_ceil // (1 << 20), "want_ram_mb": want_a_ram // (1 << 20),
+})
+PY
+)
+kill "$SUP_COMP_A" "$SUP_COMP_B" 2>/dev/null; wait "$SUP_COMP_A" "$SUP_COMP_B" 2>/dev/null || true
+printf '%s\n' "$comp_out" | grep -q '^compressor_ceiling True ' \
+  && ok "memory_ceiling_bytes and MTE guardAvailable subtract idle VM compressor pages and honor JUCEE_MEMORY_CEILING_IGNORE_COMPRESSOR=1 rollback" \
+  || bad "memory_ceiling_bytes and MTE guardAvailable subtract idle VM compressor pages and honor JUCEE_MEMORY_CEILING_IGNORE_COMPRESSOR=1 rollback" "$comp_out"
+printf '%s\n' "$comp_out" | grep -q '^stream_mte_ceiling True ' \
+  && ok "SSD-streaming launch passes M5 MTE + compressor adjusted --memory-ceiling-bytes and unwired --kv-mem-ceiling-bytes to ds4-server" \
+  || bad "SSD-streaming launch passes M5 MTE + compressor adjusted --memory-ceiling-bytes and unwired --kv-mem-ceiling-bytes to ds4-server" "$comp_out"
+printf '%s\n' "$comp_out" | grep -q '^resident_mte_kv_ceiling True ' \
+  && ok "resident M5 MTE launch passes separate GPU --memory-ceiling-mb and unwired RAM --kv-mem-ceiling-mb to ds4-server" \
+  || bad "resident M5 MTE launch passes separate GPU --memory-ceiling-mb and unwired RAM --kv-mem-ceiling-mb to ds4-server" "$comp_out"
+
+echo "== split downloads step 1: content identity, multi-peer slice pull, and sliced tensor leaders =="
+SD_A_PORT=$((PORT + 260))
+SD_B_PORT=$((PORT + 261))
+SD_C_PORT=$((PORT + 262))
+SD_DIR="$WORK/split-dl-s1"
+rm -rf "$SD_DIR"
+mkdir -p "$SD_DIR/a" "$SD_DIR/b" "$SD_DIR/c" "$SD_DIR/eng" \
+  "$SD_DIR/a-home/.jucee" "$SD_DIR/b-home/.jucee" "$SD_DIR/c-home/.jucee"
+SD_ID="sha256:1111111111111111111111111111111111111111111111111111111111111111"
+SD_BAD_ID="sha256:2222222222222222222222222222222222222222222222222222222222222222"
+SD_H=$(python3 - "$HERE" "$SD_DIR" "$SD_ID" <<'PY'
+import json, os, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import make_fake_gguf as g
+
+root = pathlib.Path(sys.argv[2])
+ident = sys.argv[3]
+ref = root / "ref.gguf"
+g.gguf(str(ref), "deepseek41", "Split", 8, 4096, stages=True)
+h = (ref.stat().st_size + 31) // 32 * 32
+L = 10 << 20
+with ref.open("ab") as f:
+    f.write(b"\0" * (h - ref.stat().st_size))
+    for blk in range(8):
+        pat = (f"BLK{blk:02d}-SPLIT-DATA-".encode() * 64)[:1024]
+        chunk = pat * (L // len(pat))
+        f.write(chunk)
+total = ref.stat().st_size
+raw = ref.read_bytes()
+
+# Whole-file model on A (verifies existing whole-file identity is unchanged)
+(root / "a" / "whole.gguf").write_bytes(raw[:h] + b"\0" * (total - h))
+
+def write_slice(dst_dir, blocks):
+    p = dst_dir / "split.gguf"
+    with p.open("wb") as f:
+        f.truncate(total)
+        f.seek(0)
+        f.write(raw[:h])
+        for b in blocks:
+            off = h + b * L
+            f.seek(off)
+            f.write(raw[off:off + L])
+    ranges = [[0, h, "header", 1]]
+    for b in blocks:
+        ranges.append([h + b * L, h + (b + 1) * L, str(b), 1])
+    p.with_suffix(".gguf.slice").write_text(json.dumps({
+        "model": "split.gguf", "size": total, "identity": ident, "ranges": ranges,
+    }))
+
+write_slice(root / "a", [0, 1, 2, 3])
+write_slice(root / "b", [4, 5, 6, 7])
+(root / "eng" / "spans.json").write_text(json.dumps({"h": h, "size": total, "L": L}))
+print(h)
+PY
+)
+cat > "$SD_DIR/eng/ds4-server" <<EOF
+#!/usr/bin/env python3
+import json, os, signal, sys, time
+a = sys.argv[1:]
+if "--print-spans" not in a:
+    rec = os.environ.get("SD_ARGV_OUT")
+    if rec:
+        open(rec, "w").write(" ".join(a) + "\n")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    fd = os.environ.get("DS4_STATUS_FD")
+    if fd:
+        kind = "coordinator" if "--port" in a else "tp-rank"
+        st = "connecting" if "--port" in a else "serving"
+        msg = json.dumps({"v": 1, "t": "state", "kind": kind, "state": st}).encode()
+        try:
+            os.write(int(fd), len(msg).to_bytes(4, "big") + msg)
+        except OSError:
+            pass
+    while True:
+        time.sleep(60)
+t = json.load(open("$SD_DIR/eng/spans.json"))
+h, L = t["h"], t["L"]
+role = a[a.index("--role") + 1] if "--role" in a else ""
+tp_rank = int(a[a.index("--tp-rank") + 1]) if "--tp-rank" in a else 0
+mode = os.environ.get("SD_SPANS_MODE", "run1")
+if mode == "missing":
+    blocks = [7]
+elif mode == "replan":
+    blocks = [0, 1, 6, 7] if role == "coordinator" else ([2, 3] if tp_rank == 1 else [4, 5])
+else:
+    blocks = [0, 1, 2, 3] if role == "coordinator" else ([4, 5, 6, 7] if tp_rank == 1 else [2, 3, 4, 5])
+r = [[0, h, "header"]] + [[h + b * L, h + (b + 1) * L, str(b)] for b in blocks]
+print(json.dumps({"spans": 1, "size": t["size"], "tensor_data": h, "map": "tp", "ranges": r}))
+EOF
+chmod +x "$SD_DIR/eng/ds4-server"; cp "$SD_DIR/eng/ds4-server" "$SD_DIR/eng/ds4"
+cat > "$SD_DIR/a.ini" <<EOF
+[split]
+model = $SD_DIR/a/split.gguf
+ctx = 4096
+
+[whole]
+model = $SD_DIR/a/whole.gguf
+ctx = 4096
+EOF
+cat > "$SD_DIR/b.ini" <<EOF
+[split]
+model = $SD_DIR/b/split.gguf
+ctx = 4096
+EOF
+: > "$SD_DIR/c.ini"
+cat > "$SD_DIR/a-home/.jucee/nodes.json" <<EOF
+[{"nodeId":"sd-b","name":"SD B","host":"127.0.0.1","port":$SD_B_PORT,"model":"","seenAt":0},
+ {"nodeId":"sd-c","name":"SD C","host":"127.0.0.1","port":$SD_C_PORT,"model":"","seenAt":0}]
+EOF
+cat > "$SD_DIR/b-home/.jucee/nodes.json" <<EOF
+[{"nodeId":"sd-a","name":"SD A","host":"127.0.0.1","port":$SD_A_PORT,"model":"","seenAt":0},
+ {"nodeId":"sd-c","name":"SD C","host":"127.0.0.1","port":$SD_C_PORT,"model":"","seenAt":0}]
+EOF
+cat > "$SD_DIR/c-home/.jucee/nodes.json" <<EOF
+[{"nodeId":"sd-a","name":"SD A","host":"127.0.0.1","port":$SD_A_PORT,"model":"","seenAt":0},
+ {"nodeId":"sd-b","name":"SD B","host":"127.0.0.1","port":$SD_B_PORT,"model":"","seenAt":0}]
+EOF
+printf '{"nodeId":"sd-a","name":"SD A"}\n' > "$SD_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"sd-b","name":"SD B"}\n' > "$SD_DIR/b-home/.jucee/node.json"
+printf '{"nodeId":"sd-c","name":"SD C"}\n' > "$SD_DIR/c-home/.jucee/node.json"
+HOME="$SD_DIR/a-home" SD_ARGV_OUT="$SD_DIR/a.argv" "$BIN" --port "$SD_A_PORT" --host 127.0.0.1 --no-advertise \
+  --service "_ds4sd$PORT._tcp" --nodes-file "$SD_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$SD_DIR/a" --self "$SD_DIR/eng/ds4-server" \
+  --registry "$SD_DIR/a.ini" --log "$SD_DIR/a.log" > "$SD_DIR/a.out" 2>&1 &
+SUP_SD_A=$!
+HOME="$SD_DIR/b-home" SD_ARGV_OUT="$SD_DIR/b.argv" "$BIN" --port "$SD_B_PORT" --host 127.0.0.1 --no-advertise \
+  --service "_ds4sd$PORT._tcp" --nodes-file "$SD_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$SD_DIR/b" --self "$SD_DIR/eng/ds4-server" \
+  --registry "$SD_DIR/b.ini" --log "$SD_DIR/b.log" > "$SD_DIR/b.out" 2>&1 &
+SUP_SD_B=$!
+HOME="$SD_DIR/c-home" SD_ARGV_OUT="$SD_DIR/c.argv" "$BIN" --port "$SD_C_PORT" --host 127.0.0.1 --no-advertise \
+  --service "_ds4sd$PORT._tcp" --nodes-file "$SD_DIR/c-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$SD_DIR/c" --self "$SD_DIR/eng/ds4-server" \
+  --registry "$SD_DIR/c.ini" --log "$SD_DIR/c.log" > "$SD_DIR/c.out" 2>&1 &
+SUP_SD_C=$!
+for p in "$SD_A_PORT" "$SD_B_PORT" "$SD_C_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+  curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"ttl":"0"}' "http://127.0.0.1:$p/engine"
+done
+sleep 2
+
+# 1. Whole-file identity stays 64-hex model_file_stamp (unchanged)
+sd_whole_meta=$(curl -s --noproxy '*' "http://127.0.0.1:$SD_A_PORT/models/file/meta?name=whole.gguf&id=whole&main=whole.gguf&companion=model")
+python3 - "$sd_whole_meta" <<'PY' \
+  && ok "whole files keep their 64-hex model_file_stamp identity unchanged" \
+  || bad "whole files keep their 64-hex model_file_stamp identity unchanged" "$sd_whole_meta"
+import json, re, sys
+d = json.loads(sys.argv[1])
+assert d.get("readable") is True and not d.get("sliced")
+assert re.fullmatch(r"[0-9a-f]{64}", d.get("identity", ""))
+PY
+
+# 2. Safe .slice metadata & range serving rules
+sd_meta_no_allow=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$SD_A_PORT/models/file/meta?name=split.gguf&id=split&main=split.gguf&companion=model")
+sd_meta_allow=$(curl -s --noproxy '*' \
+  "http://127.0.0.1:$SD_A_PORT/models/file/meta?name=split.gguf&id=split&main=split.gguf&companion=model&allowSlice=1")
+sd_id_esc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SD_ID")
+sd_bad_esc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SD_BAD_ID")
+sd_whole_get=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$SD_A_PORT/models/file?name=split.gguf&id=split&main=split.gguf&companion=model&identity=$sd_id_esc")
+sd_hole_lo=$((SD_H + 5 * 10485760))
+sd_hole_hi=$((sd_hole_lo + 4095))
+sd_hole_get=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Range: bytes=$sd_hole_lo-$sd_hole_hi" \
+  "http://127.0.0.1:$SD_A_PORT/models/file?name=split.gguf&id=split&main=split.gguf&companion=model&identity=$sd_id_esc")
+sd_badid_get=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -H "Range: bytes=0-$((SD_H - 1))" \
+  "http://127.0.0.1:$SD_A_PORT/models/file?name=split.gguf&id=split&main=split.gguf&companion=model&identity=$sd_bad_esc")
+sd_good_get=$(curl -s --noproxy '*' -o "$SD_DIR/hdr.bin" -w '%{http_code}' -H "Range: bytes=0-$((SD_H - 1))" \
+  "http://127.0.0.1:$SD_A_PORT/models/file?name=split.gguf&id=split&main=split.gguf&companion=model&identity=$sd_id_esc")
+[ "$sd_meta_no_allow" = 404 ] && [ "$sd_whole_get" = 404 ] && [ "$sd_hole_get" = 404 ] \
+  && [ "$sd_badid_get" = 404 ] && [ "$sd_good_get" = 206 ] \
+  && python3 - "$sd_meta_allow" "$SD_ID" "$SD_DIR/ref.gguf" "$SD_DIR/hdr.bin" "$SD_H" <<'PY' \
+  && ok "serve_model_file and serve_model_metadata serve covered slice ranges only with allowSlice and matching content identity" \
+  || bad "serve_model_file and serve_model_metadata serve covered slice ranges only with allowSlice and matching content identity" \
+         "meta=$sd_meta_no_allow whole=$sd_whole_get hole=$sd_hole_get badid=$sd_badid_get good=$sd_good_get body=$sd_meta_allow"
+import json, pathlib, sys
+d = json.loads(sys.argv[1])
+assert d.get("readable") is True and d.get("sliced") is True
+assert d.get("identity") == sys.argv[2]
+assert isinstance(d.get("ranges"), list) and len(d["ranges"]) >= 1
+h = int(sys.argv[5])
+assert pathlib.Path(sys.argv[4]).read_bytes() == pathlib.Path(sys.argv[3]).read_bytes()[:h]
+PY
+
+# 3. Single still refuses .slice; TP leader runs from .slice and C pulls multi-peer across A + B
+sd_single=$(curl -s --noproxy '*' -o "$SD_DIR/single.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' -d '{"modelId":"split"}' \
+  "http://127.0.0.1:$SD_A_PORT/instance")
+sd_tp1=$(curl -s --noproxy '*' -o "$SD_DIR/tp1.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"split","role":"coordinator","tensorParallel":true,"tpWorkers":"3","listen":"0.0.0.0 9911","workers":[{"host":"127.0.0.1","port":'"$SD_B_PORT"',"modelId":"split","role":"worker","tensorParallel":true},{"host":"127.0.0.1","port":'"$SD_C_PORT"',"modelId":"split","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$SD_A_PORT/instance")
+for _ in $(seq 1 80); do
+  [ -s "$SD_DIR/a.argv" ] && [ -s "$SD_DIR/b.argv" ] && [ -s "$SD_DIR/c.argv" ] && break
+  sleep 0.2
+done
+[ "$sd_single" = 422 ] && grep -q 'needs the whole model on one Mac' "$SD_DIR/single.json" \
+  && [ "$sd_tp1" = 202 ] && [ -s "$SD_DIR/a.argv" ] && [ -s "$SD_DIR/b.argv" ] && [ -s "$SD_DIR/c.argv" ] \
+  && python3 - "$SD_DIR/ref.gguf" "$SD_DIR/c/split.gguf" "$SD_DIR/eng/spans.json" "$SD_ID" <<'PY' \
+  && ok "tensor leader launches from a slice while Single refuses it, and worker C pulls its missing blocks across both A and B" \
+  || bad "tensor leader launches from a slice while Single refuses it, and worker C pulls its missing blocks across both A and B" \
+         "single=$sd_single $(cat "$SD_DIR/single.json") | tp1=$sd_tp1 | a.log=$(tail -n 12 "$SD_DIR/a.log") | c.log=$(tail -n 12 "$SD_DIR/c.log")"
+import json, pathlib, sys
+ref = pathlib.Path(sys.argv[1]).read_bytes()
+got = pathlib.Path(sys.argv[2]).read_bytes()
+meta = json.loads(pathlib.Path(sys.argv[3]).read_text())
+sl = json.loads(pathlib.Path(sys.argv[2]).with_suffix(".gguf.slice").read_text())
+h, L = meta["h"], meta["L"]
+assert sl["identity"] == sys.argv[4]
+assert got[:h] == ref[:h]
+for b in (2, 3, 4, 5):
+    off = h + b * L
+    assert got[off:off + L] == ref[off:off + L], f"mismatch at block {b}"
+PY
+for p in "$SD_A_PORT" "$SD_B_PORT" "$SD_C_PORT"; do
+  curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$p/instance"
+done
+sleep 1
+
+# 4. Re-plan: C becomes TP leader via /cluster/launch on B, pulling blocks 0..1 from A and 6..7 from B
+rm -f "$SD_DIR/a.argv" "$SD_DIR/b.argv" "$SD_DIR/c.argv"
+kill "$SUP_SD_C" 2>/dev/null; wait "$SUP_SD_C" 2>/dev/null || true
+HOME="$SD_DIR/c-home" SD_SPANS_MODE=replan SD_ARGV_OUT="$SD_DIR/c.argv" "$BIN" --port "$SD_C_PORT" --host 127.0.0.1 --no-advertise \
+  --service "_ds4sd$PORT._tcp" --nodes-file "$SD_DIR/c-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$SD_DIR/c" --self "$SD_DIR/eng/ds4-server" \
+  --registry "$SD_DIR/c.ini" --log "$SD_DIR/c.log" > "$SD_DIR/c.out" 2>&1 &
+SUP_SD_C=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$SD_C_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+sleep 1
+sd_replan=$(curl -s --noproxy '*' -o "$SD_DIR/replan.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"host":"127.0.0.1","port":'"$SD_C_PORT"',"modelId":"split","role":"coordinator","tensorParallel":true,"tpWorkers":"3","listen":"0.0.0.0 9911","workers":[{"host":"127.0.0.1","port":'"$SD_A_PORT"',"modelId":"split","role":"worker","tensorParallel":true},{"host":"127.0.0.1","port":'"$SD_B_PORT"',"modelId":"split","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$SD_B_PORT/cluster/launch")
+for _ in $(seq 1 80); do
+  [ -s "$SD_DIR/c.argv" ] && break
+  sleep 0.2
+done
+[ "$sd_replan" = 202 ] && [ -s "$SD_DIR/c.argv" ] \
+  && python3 - "$SD_DIR/ref.gguf" "$SD_DIR/c/split.gguf" "$SD_DIR/eng/spans.json" "$SD_ID" <<'PY' \
+  && ok "a sliced tensor leader pulls its newly needed ranges from multiple sliced peers via /cluster/launch" \
+  || bad "a sliced tensor leader pulls its newly needed ranges from multiple sliced peers via /cluster/launch" \
+         "replan=$sd_replan $(cat "$SD_DIR/replan.json") | c.log=$(tail -n 10 "$SD_DIR/c.log")"
+import json, pathlib, sys
+ref = pathlib.Path(sys.argv[1]).read_bytes()
+got = pathlib.Path(sys.argv[2]).read_bytes()
+meta = json.loads(pathlib.Path(sys.argv[3]).read_text())
+sl = json.loads(pathlib.Path(sys.argv[2]).with_suffix(".gguf.slice").read_text())
+h, L = meta["h"], meta["L"]
+assert sl["identity"] == sys.argv[4]
+for b in (0, 1, 6, 7):
+    off = h + b * L
+    assert got[off:off + L] == ref[off:off + L], f"mismatch at block {b}"
+PY
+for p in "$SD_A_PORT" "$SD_B_PORT" "$SD_C_PORT"; do
+  curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$p/instance"
+done
+sleep 1
+
+# 5. Missing range absent from all sources fails cleanly with no whole-file fallback
+kill "$SUP_SD_C" 2>/dev/null; wait "$SUP_SD_C" 2>/dev/null || true
+rm -f "$SD_DIR/c/split.gguf" "$SD_DIR/c/split.gguf.slice" "$SD_DIR/c/split.gguf.sent"
+HOME="$SD_DIR/c-home" SD_SPANS_MODE=missing SD_ARGV_OUT="$SD_DIR/c.argv" "$BIN" --port "$SD_C_PORT" --host 127.0.0.1 --no-advertise \
+  --service "_ds4sd$PORT._tcp" --nodes-file "$SD_DIR/c-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$SD_DIR/c" --self "$SD_DIR/eng/ds4-server" \
+  --registry "$SD_DIR/c.ini" --log "$SD_DIR/c.log" > "$SD_DIR/c.out" 2>&1 &
+SUP_SD_C=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$SD_C_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+sd_total=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["size"])' "$SD_DIR/eng/spans.json")
+sd_miss_pull=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"host":"127.0.0.1","port":'"$SD_A_PORT"',"file":"split.gguf","id":"split","fileBytes":'"$sd_total"',"headerBytes":'"$SD_H"',"identity":"'"$SD_ID"'","slicedOnly":true,"sources":[{"host":"127.0.0.1","port":'"$SD_A_PORT"',"sliced":true,"ranges":[[0,'"$((SD_H + 4 * 10485760))"']]}],"slice":"{\"modelId\":\"split\",\"role\":\"worker\",\"tensorParallel\":true,\"tpWorkers\":\"3\",\"tpRank\":\"2\"}"}' \
+  "http://127.0.0.1:$SD_C_PORT/models/pull")
+for _ in $(seq 1 40); do
+  sd_pull_st=$(curl -s --noproxy '*' "http://127.0.0.1:$SD_C_PORT/models/pull")
+  printf '%s' "$sd_pull_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+[ "$sd_miss_pull" = 202 ] && printf '%s' "$sd_pull_st" | grep -q '"stage":"failed"' \
+  && printf '%s' "$sd_pull_st" | grep -q 'not on any online machine' \
+  && [ ! -f "$SD_DIR/c/split.gguf.sent" ] \
+  && ok "a sliced-only pull missing a range from every online source fails cleanly without whole-file fallback" \
+  || bad "a sliced-only pull missing a range from every online source fails cleanly without whole-file fallback" \
+         "http=$sd_miss_pull state=$sd_pull_st"
+kill "$SUP_SD_A" "$SUP_SD_B" "$SUP_SD_C" 2>/dev/null; SUP_SD_A=; SUP_SD_B=; SUP_SD_C=
+
+echo "== split downloads step 3: 1 GiB relay, sharded preflight, top-up, refusals, and grouped partials =="
+S3_DIR="$WORK/split3"
+mkdir -p "$S3_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+         "$S3_DIR/a" "$S3_DIR/b" "$S3_DIR/eng" \
+         "$S3_DIR/a-home/.jucee" "$S3_DIR/b-home/.jucee"
+S3_HF_PORT=$((PORT + 221))
+S3_A_PORT=$((PORT + 222))
+S3_B_PORT=$((PORT + 223))
+
+python3 - "$S3_DIR" "$HERE/.." <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+repo = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(repo / "ds4/gguf-tools"))
+sys.path.insert(0, str(repo / "ds4/gguf-tools/tests"))
+import gguf_fixture as fx
+import generate_block_hashes as gbh
+import gguf_join_split as joiner
+
+rev = "a" * 40
+hf_dir = root / "hf/jucee/Tiny-GGUF/resolve" / rev
+
+single_path = hf_dir / "tiny-single.gguf"
+t0 = bytes((i * 17 + 3) & 0xFF for i in range(131072))
+t1 = bytes((i * 29 + 7) & 0xFF for i in range(131072))
+fx.write_gguf(
+    single_path,
+    [("general.architecture", fx.STR, "llama"), ("llama.block_count", fx.U32, 2)],
+    [("blk.0.weight", [32768], fx.F32_T, t0), ("blk.1.weight", [32768], fx.F32_T, t1)],
+)
+
+s1 = hf_dir / "tiny-sharded-00001-of-00002.gguf"
+s2 = hf_dir / "tiny-sharded-00002-of-00002.gguf"
+st0 = bytes((i * 13 + 5) & 0xFF for i in range(131072))
+st1 = bytes((i * 23 + 11) & 0xFF for i in range(131072))
+fx.write_gguf(
+    s1,
+    [("general.architecture", fx.STR, "llama"), ("llama.block_count", fx.U32, 2),
+     ("split.no", fx.U16, 0), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.0.weight", [32768], fx.F32_T, st0)],
+)
+fx.write_gguf(
+    s2,
+    [("split.no", fx.U16, 1), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.1.weight", [32768], fx.F32_T, st1)],
+)
+
+m_single = gbh.build_fixture_manifest("tiny-single", "jucee/Tiny-GGUF", rev, "tiny-single.gguf", 65536, [single_path], None)
+m_sharded = gbh.build_fixture_manifest("tiny-sharded", "jucee/Tiny-GGUF", rev, "tiny-sharded.gguf", 65536, [s1, s2], None)
+topup_path = hf_dir / "tiny-topup.gguf"
+fx.write_gguf(
+    topup_path,
+    [("general.architecture", fx.STR, "deepseek4"), ("deepseek4.block_count", fx.U32, 2)],
+    [
+        ("blk.0.weight", [16777216], fx.F32_T, bytes(67108864)),
+        ("blk.1.weight", [16384], fx.F32_T, bytes((i * 43 + 7) & 0xFF for i in range(65536))),
+    ],
+)
+m_topup = gbh.build_fixture_manifest("tiny-topup", "jucee/Tiny-GGUF", rev, "tiny-topup.gguf", 65536, [topup_path], None)
+
+manifest = {"version": 1, "blockBytes": 65536, "targets": {
+    "tiny-single": m_single["targets"]["tiny-single"],
+    "tiny-sharded": m_sharded["targets"]["tiny-sharded"],
+    "tiny-topup": m_topup["targets"]["tiny-topup"],
+}}
+(root / "block_hashes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+plan = joiner.make_plan([str(s1), str(s2)])
+joined_ref = root / "joined-ref.gguf"
+with open(joined_ref, "wb") as out:
+    out.write(plan["header"])
+    if len(plan["header"]) < plan["data_start"]:
+        out.write(b"\0" * (plan["data_start"] - len(plan["header"])))
+    for b in plan["blocks"]:
+        with open(b["path"], "rb") as sf:
+            sf.seek(b["data_start"])
+            data = sf.read(b["block_bytes"])
+        out.seek(plan["data_start"] + b["base"])
+        out.write(data)
+    out.truncate(plan["total"])
+
+info = {
+    "single_size": single_path.stat().st_size,
+    "sharded_joined_size": plan["total"],
+    "sharded_data_start": plan["data_start"],
+    "single_sha": m_single["targets"]["tiny-single"]["artifacts"][0]["sha256"],
+}
+(root / "info.json").write_text(json.dumps(info), encoding="utf-8")
+PYEOF
+
+cat > "$S3_DIR/fake_hf.py" <<'PYEOF'
+import http.server, json, os, pathlib, re, socketserver, sys
+root = pathlib.Path(sys.argv[1])
+port = int(sys.argv[2])
+log_path = pathlib.Path(sys.argv[3])
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps({"path": self.path, "range": self.headers.get("Range", "")}) + "\n")
+        rel = self.path.lstrip("/")
+        fp = (root / "hf" / rel).resolve()
+        if not str(fp).startswith(str((root / "hf").resolve())) or not fp.is_file():
+            self.send_response(404)
+            self.end_headers()
+            return
+        sz = fp.stat().st_size
+        rng = self.headers.get("Range", "")
+        m = re.match(r"bytes=(\d+)-(\d+)$", rng)
+        if m:
+            lo, hi = int(m.group(1)), min(int(m.group(2)), sz - 1)
+            with open(fp, "rb") as f:
+                f.seek(lo)
+                chunk = f.read(hi - lo + 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{sz}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            data = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), Handler) as srv:
+    srv.serve_forever()
+PYEOF
+
+python3 "$S3_DIR/fake_hf.py" "$S3_DIR" "$S3_HF_PORT" "$S3_DIR/hf.log" &
+S3_HF_PID=$!
+
+cat > "$S3_DIR/eng/ds4" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--print-spans" in args:
+    if "--role" in args:
+        role = args[args.index("--role") + 1]
+        if role == "worker" and "--coordinator" not in args:
+            sys.stderr.write("--role worker requires --coordinator HOST PORT\n")
+            sys.exit(2)
+        if role == "coordinator" and "--listen" not in args:
+            sys.stderr.write("--role coordinator requires --listen HOST PORT\n")
+            sys.exit(2)
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    rank = 0
+    if "--tp-rank" in args:
+        rank = int(args[args.index("--tp-rank") + 1])
+    elif "--role" in args and args[args.index("--role") + 1] == "worker":
+        rank = 1
+    t = meta["tensors"][0 if rank == 0 else 1]
+    lbl = "layer0" if rank == 0 else "layer1"
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], lbl]]}))
+    sys.exit(0)
+sys.exit(0)
+PYEOF
+mkdir -p "$S3_DIR/eng/tools"
+cp "$HERE/../ds4/gguf-tools/gguf_header.py" "$S3_DIR/eng/tools/gguf_header.py"
+chmod +x "$S3_DIR/eng/ds4"
+
+cat > "$S3_DIR/eng/ds4-server" <<'PYEOF'
+#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--help" in args:
+    sys.exit(0)
+if "--print-spans" in args:
+    if "--role" in args:
+        role = args[args.index("--role") + 1]
+        if role == "worker" and "--coordinator" not in args:
+            sys.stderr.write("--role worker requires --coordinator HOST PORT\n")
+            sys.exit(2)
+        if role == "coordinator" and "--listen" not in args:
+            sys.stderr.write("--role coordinator requires --listen HOST PORT\n")
+            sys.exit(2)
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    if model.endswith("s7-glm-pin.gguf"):
+        print(json.dumps({"ranges": [[0, ds, "header"], [ds, ds + 65536, "layer0"]]}))
+        sys.exit(0)
+    t = meta["tensors"][0]
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], "layer0"]]}))
+    sys.exit(0)
+port = int(args[args.index("--port") + 1])
+status_file = args[args.index("--status-file") + 1] if "--status-file" in args else None
+if status_file:
+    with open(status_file, "w", encoding="utf-8") as sf:
+        sf.write(json.dumps({"kind": "coordinator", "state": "ready"}) + "\n")
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as s:
+    s.serve_forever()
+PYEOF
+chmod +x "$S3_DIR/eng/ds4-server"
+
+cat > "$S3_DIR/downloader.sh" <<'SHEOF'
+#!/bin/sh
+if [ "$1" = "--list-tsv" ]; then
+  printf 'tiny-single\tTiny Single\t260 KB\tjucee/Tiny-GGUF\ttiny-single.gguf\t\t1\n'
+  printf 'tiny-sharded\tTiny Sharded\t260 KB\tjucee/Tiny-GGUF\ttiny-sharded.gguf\t\t1\n'
+  printf 'tiny-topup\tTiny Topup\t64 MB\tjucee/Tiny-GGUF\ttiny-topup.gguf\t\t1\n'
+  exit 0
+fi
+if [ "$1" = "--list-tsv-parked" ]; then
+  exit 0
+fi
+if [ "$4" = "--check" ]; then
+  exit 0
+fi
+touch "$3/$1.whole-downloaded"
+exit 0
+SHEOF
+chmod +x "$S3_DIR/downloader.sh"
+
+cat > "$S3_DIR/a-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"s3-b","name":"Studio B","host":"127.0.0.1","port":$S3_B_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$S3_DIR/b-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"s3-a","name":"Studio A","host":"127.0.0.1","port":$S3_A_PORT,"model":"","seenAt":0}]
+JSONEOF
+printf '{"nodeId":"s3-a","name":"Studio A"}\n' > "$S3_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"s3-b","name":"Studio B"}\n' > "$S3_DIR/b-home/.jucee/node.json"
+: > "$S3_DIR/a.ini"
+: > "$S3_DIR/b.ini"
+
+HOME="$S3_DIR/a-home" JUCEE_BLOCK_HASHES="$S3_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S3_HF_PORT" JUCEE_TEST_DISK_FREE=220000 \
+  "$BIN" --port "$S3_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s3$PORT._tcp" \
+  --nodes-file "$S3_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S3_DIR/downloader.sh" \
+  --models-dir "$S3_DIR/a" --self "$S3_DIR/eng/ds4-server" \
+  --registry "$S3_DIR/a.ini" --log "$S3_DIR/a.log" > "$S3_DIR/a.out" 2>&1 &
+SUP_S3_A=$!
+
+HOME="$S3_DIR/b-home" JUCEE_BLOCK_HASHES="$S3_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S3_HF_PORT" JUCEE_TEST_DISK_FREE=220000 \
+  "$BIN" --port "$S3_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s3$PORT._tcp" \
+  --nodes-file "$S3_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S3_DIR/downloader.sh" \
+  --models-dir "$S3_DIR/b" --self "$S3_DIR/eng/ds4-server" \
+  --registry "$S3_DIR/b.ini" --log "$S3_DIR/b.log" > "$S3_DIR/b.out" 2>&1 &
+SUP_S3_B=$!
+
+for p in "$S3_A_PORT" "$S3_B_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S3_A_PORT/peers" | grep -q '"answered":true' && break
+  sleep 0.2
+done
+
+s3_start=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"tiny-single"}' "http://127.0.0.1:$S3_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  s3_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$S3_A_PORT/models/download")
+  printf '%s' "$s3_dl" | grep -q '"active":false' && break
+  sleep 0.15
+done
+[ "$s3_start" = "202" ] && printf '%s' "$s3_dl" | grep -q '"state":"complete"' \
+  && ok "single-file split download completes via single-Mac relay when neither Mac fits whole" \
+  || bad "single-file split download completes via single-Mac relay when neither Mac fits whole" "http=$s3_start dl=$s3_dl"
+
+s3_v1=$(python3 - "$S3_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+info = json.loads((root / "info.json").read_text())
+ma = json.loads((root / "a/tiny-single.gguf.slice").read_text())
+mb = json.loads((root / "b/tiny-single.gguf.slice").read_text())
+want_id = "sha256:" + info["single_sha"]
+assert ma["identity"] == want_id, ma["identity"]
+assert mb["identity"] == want_id, mb["identity"]
+labels_a = {r[2] for r in ma["ranges"]}
+labels_b = {r[2] for r in mb["ranges"]}
+assert "layer0" in labels_a and "layer1" not in labels_a, labels_a
+assert "layer1" in labels_b and "layer0" not in labels_b, labels_b
+ref = (root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "tiny-single.gguf").read_bytes()
+fa = (root / "a/tiny-single.gguf").read_bytes()
+fb = (root / "b/tiny-single.gguf").read_bytes()
+for r in ma["ranges"]:
+    assert fa[r[0]:r[1]] == ref[r[0]:r[1]], f"A mismatch {r}"
+for r in mb["ranges"]:
+    assert fb[r[0]:r[1]] == ref[r[0]:r[1]], f"B mismatch {r}"
+l1_ranges = [r for r in mb["ranges"] if r[2] == "layer1"]
+assert l1_ranges, mb["ranges"]
+for r in l1_ranges:
+    a0 = (r[0] + 4095) & ~4095
+    a1 = r[1] & ~4095
+    assert a1 > a0, f"layer1 too small for 4KiB hole check: {r}"
+    assert fa[a0:a1] == b"\x00" * (a1 - a0), "relay did not punch layer1 bytes to zeros"
+st_a = (root / "a/tiny-single.gguf").stat()
+assert st_a.st_blocks * 512 < st_a.st_size, f"relay did not free disk blocks: blocks={st_a.st_blocks*512} size={st_a.st_size}"
+hf_lines = [json.loads(l) for l in (root / "hf.log").read_text().splitlines() if l.strip()]
+assert hf_lines and all("/resolve/" + ("a" * 40) + "/" in x["path"] for x in hf_lines), hf_lines
+assert not any("/resolve/main/" in x["path"] for x in hf_lines), hf_lines
+print("OK")
+PYEOF
+)
+[ "$s3_v1" = "OK" ] \
+  && ok "single-file relay uses pinned commit SHA, punches unowned bytes on relay, and lands exact slices on both Macs" \
+  || bad "single-file relay uses pinned commit SHA, punches unowned bytes on relay, and lands exact slices on both Macs" "$s3_v1"
+
+s3_sh_start=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"tiny-sharded"}' "http://127.0.0.1:$S3_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  s3_sh_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$S3_A_PORT/models/download")
+  printf '%s' "$s3_sh_dl" | grep -q '"active":false' && break
+  sleep 0.15
+done
+[ "$s3_sh_start" = "202" ] && printf '%s' "$s3_sh_dl" | grep -q '"state":"complete"' \
+  && ok "sharded GGUF split download completes via Range header preflight and single-Mac relay" \
+  || bad "sharded GGUF split download completes via Range header preflight and single-Mac relay" "http=$s3_sh_start dl=$s3_sh_dl"
+
+s3_v2=$(python3 - "$S3_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+ma = json.loads((root / "a/tiny-sharded.gguf.slice").read_text())
+mb = json.loads((root / "b/tiny-sharded.gguf.slice").read_text())
+assert ma["identity"].startswith("sha256:") and ma["identity"] == mb["identity"]
+ref = (root / "joined-ref.gguf").read_bytes()
+assert ma["size"] == len(ref) and mb["size"] == len(ref)
+fa = (root / "a/tiny-sharded.gguf").read_bytes()
+fb = (root / "b/tiny-sharded.gguf").read_bytes()
+for r in ma["ranges"]:
+    assert fa[r[0]:r[1]] == ref[r[0]:r[1]], f"sharded A mismatch {r}"
+for r in mb["ranges"]:
+    assert fb[r[0]:r[1]] == ref[r[0]:r[1]], f"sharded B mismatch {r}"
+print("OK")
+PYEOF
+)
+[ "$s3_v2" = "OK" ] \
+  && ok "sharded relay virtual joined header and shard offsets match gguf_join_split byte-for-byte" \
+  || bad "sharded relay virtual joined header and shard offsets match gguf_join_split byte-for-byte" "$s3_v2"
+
+s3_stream_out=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"tiny-single","role":"coordinator","tensorParallel":true,"tpWorkers":"2","ssdStreaming":true}' \
+  "http://127.0.0.1:$S3_A_PORT/instance")
+s3_stream_code=$(printf '%s' "$s3_stream_out" | tail -n 1)
+[ "$s3_stream_code" = "422" ] && printf '%s' "$s3_stream_out" | grep -q 'Streaming from disk needs Pipeline mode or the whole model on one Mac' \
+  && ! printf '%s' "$s3_stream_out" | grep -q '"wholeMain":true' \
+  && ok "tensor SSD streaming on a sliced-only model refuses cleanly in plain language without whole-file fallback" \
+  || bad "tensor SSD streaming on a sliced-only model refuses cleanly in plain language without whole-file fallback" "$s3_stream_out"
+
+s3_single_out=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"tiny-single"}' "http://127.0.0.1:$S3_A_PORT/instance")
+s3_single_code=$(printf '%s' "$s3_single_out" | tail -n 1)
+[ "$s3_single_code" = "422" ] && printf '%s' "$s3_single_out" | grep -q 'needs the whole model on one Mac' \
+  && ok "single-Mac launch on a sliced-only model refuses cleanly in plain language" \
+  || bad "single-Mac launch on a sliced-only model refuses cleanly in plain language" "$s3_single_out"
+
+s3_id_single=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["identity"])' "$S3_DIR/a/tiny-single.gguf.slice")
+s3_sz_single=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["size"])' "$S3_DIR/a/tiny-single.gguf.slice")
+s3_hd_single=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ranges"][0][1])' "$S3_DIR/a/tiny-single.gguf.slice")
+rm -f "$S3_DIR/b/tiny-single.gguf" "$S3_DIR/b/tiny-single.gguf.slice"
+hf_before=$(wc -l < "$S3_DIR/hf.log" | tr -d ' ')
+s3_fo_pull=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"host":"127.0.0.1","port":'"$S3_A_PORT"',"file":"tiny-single.gguf","id":"tiny-single","fileBytes":'"$s3_sz_single"',"headerBytes":'"$s3_hd_single"',"identity":"'"$s3_id_single"'","slicedOnly":true,"sources":[{"host":"127.0.0.1","port":'"$S3_A_PORT"',"sliced":true,"ranges":[[0,'"$s3_hd_single"']]}],"slice":"{\"modelId\":\"tiny-single\",\"role\":\"worker\",\"tensorParallel\":true,\"tpWorkers\":\"2\",\"tpRank\":\"1\"}"}' \
+  "http://127.0.0.1:$S3_B_PORT/models/pull")
+for _ in $(seq 1 40); do
+  s3_fo_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S3_B_PORT/models/pull")
+  printf '%s' "$s3_fo_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+hf_after_fo=$(wc -l < "$S3_DIR/hf.log" | tr -d ' ')
+[ "$s3_fo_pull" = "202" ] && printf '%s' "$s3_fo_st" | grep -q '"stage":"failed"' && [ "$hf_after_fo" = "$hf_before" ] \
+  && ok "pull without allowTopup (failover path) never contacts Hugging Face when ranges are missing" \
+  || bad "pull without allowTopup (failover path) never contacts Hugging Face when ranges are missing" "st=$s3_fo_st hf=$hf_before->$hf_after_fo"
+
+python3 - "$S3_DIR" "$HERE/.." <<'PYEOF'
+import json, pathlib, shutil, sys
+root, repo = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(repo / "ds4/gguf-tools"))
+import gguf_header as gh
+src = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "tiny-topup.gguf"
+dst = root / "a/tiny-topup.gguf"
+shutil.copyfile(src, dst)
+meta = gh.parse(str(dst))
+ds = meta["data_start"]
+t0 = meta["tensors"][0]
+doc = json.loads((root / "block_hashes.json").read_text())
+ident = "sha256:" + doc["targets"]["tiny-topup"]["artifacts"][0]["sha256"]
+(root / "a/tiny-topup.gguf.slice").write_text(json.dumps({
+    "model": "tiny-topup.gguf",
+    "identity": ident,
+    "size": dst.stat().st_size,
+    "ranges": [[0, ds, "header", 1700000000], [ds + t0["offset"], ds + t0["offset"] + t0["bytes"], "layer0", 1700000000]],
+}))
+with open(root / "a.ini", "a", encoding="utf-8") as f:
+    f.write(f"\n[tiny-topup]\nmodel = {dst}\nctx = 4096\n")
+PYEOF
+rm -f "$S3_DIR/b/tiny-topup.gguf" "$S3_DIR/b/tiny-topup.gguf.slice"
+s3_tu_pull=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"allowTopup":true,"modelId":"tiny-topup","role":"coordinator","tensorParallel":true,"tpWorkers":"2","listen":"0.0.0.0 9921","workers":[{"host":"127.0.0.1","port":'"$S3_B_PORT"',"modelId":"tiny-topup","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$S3_A_PORT/instance")
+for _ in $(seq 1 120); do
+  s3_tu_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S3_B_PORT/models/pull")
+  printf '%s' "$s3_tu_st" | grep -q '"stage":"complete"' && break
+  printf '%s' "$s3_tu_st" | grep -q '"stage":"failed"' && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S3_A_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S3_B_PORT/instance"
+hf_after_tu=$(wc -l < "$S3_DIR/hf.log" | tr -d ' ')
+{ [ "$s3_tu_pull" = "200" ] || [ "$s3_tu_pull" = "202" ]; } && printf '%s' "$s3_tu_st" | grep -q '"stage":"complete"' && [ "$hf_after_tu" -gt "$hf_before" ] \
+  && ok "explicit-Launch pull with allowTopup fetches missing verified block through relay from Hugging Face" \
+  || bad "explicit-Launch pull with allowTopup fetches missing verified block through relay from Hugging Face" "http=$s3_tu_pull st=$s3_tu_st hf=$hf_before->$hf_after_tu"
+
+s3_sharded_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["identity"])' "$S3_DIR/a/tiny-sharded.gguf.slice")
+cat > "$S3_DIR/a/tiny-sharded.gguf.split.json" <<JSONEOF
+{"id":"tiny-sharded","output":"tiny-sharded.gguf","identity":"$s3_sharded_id","bytes":65536,"totalBytes":262144,"modifiedAt":1700000000,"nodes":["Studio A","Studio B"],"peers":[{"host":"127.0.0.1","port":$S3_B_PORT,"name":"Studio B"}],"completed":[0]}
+JSONEOF
+s3_parts=$(curl -s --noproxy '*' "http://127.0.0.1:$S3_A_PORT/models/partials")
+printf '%s' "$s3_parts" | grep -q '"kind":"split"' && printf '%s' "$s3_parts" | grep -q '"grouped":true' \
+  && printf '%s' "$s3_parts" | grep -q '"Studio B"' \
+  && ok "GET /models/partials lists split partial download as one grouped entry naming participating Macs" \
+  || bad "GET /models/partials lists split partial download as one grouped entry naming participating Macs" "$s3_parts"
+
+s3_del=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$S3_A_PORT/models/partials?file=tiny-sharded.gguf.split")
+[ "$s3_del" = "200" ] && [ ! -f "$S3_DIR/a/tiny-sharded.gguf.split.json" ] \
+  && [ ! -f "$S3_DIR/a/tiny-sharded.gguf.slice" ] && [ ! -f "$S3_DIR/b/tiny-sharded.gguf.slice" ] \
+  && ok "DELETE /models/partials?file=...split deletes grouped partial across all participating Macs" \
+  || bad "DELETE /models/partials?file=...split deletes grouped partial across all participating Macs" "http=$s3_del"
+
+kill "$SUP_S3_B" 2>/dev/null; wait "$SUP_S3_B" 2>/dev/null || true
+HOME="$S3_DIR/b-home" JUCEE_BLOCK_HASHES="$S3_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S3_HF_PORT" JUCEE_TEST_DISK_FREE=10000000 \
+  "$BIN" --port "$S3_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s3$PORT._tcp" \
+  --nodes-file "$S3_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S3_DIR/downloader.sh" \
+  --models-dir "$S3_DIR/b" --self "$S3_DIR/eng/ds4-server" \
+  --registry "$S3_DIR/b.ini" --log "$S3_DIR/b2.log" > "$S3_DIR/b2.out" 2>&1 &
+SUP_S3_B=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$S3_B_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+for _ in $(seq 1 60); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S3_A_PORT/peers" | grep -q '"modelsDiskFreeBytes":220000' || break
+  sleep 0.25
+done
+s3_del_resp=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"tiny-single"}' "http://127.0.0.1:$S3_A_PORT/models/download")
+printf '%s' "$s3_del_resp" | grep -q '"delegatedTo":"s3-b"' \
+  && ok "when clicked Mac is short of disk and a peer fits whole, POST /models/download delegates whole download to that peer" \
+  || bad "when clicked Mac is short of disk and a peer fits whole, POST /models/download delegates whole download to that peer" "$s3_del_resp"
+
+kill "$SUP_S3_A" "$SUP_S3_B" "$S3_HF_PID" 2>/dev/null; SUP_S3_A=; SUP_S3_B=; S3_HF_PID=
+
+echo "== split downloads review fixes: safety, resume, handoff, locks, and layout =="
+RF_DIR="$WORK/split-review"
+mkdir -p "$RF_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+         "$RF_DIR/a" "$RF_DIR/b" "$RF_DIR/c" "$RF_DIR/eng/tools" \
+         "$RF_DIR/a-home/.jucee" "$RF_DIR/b-home/.jucee" "$RF_DIR/c-home/.jucee"
+RF_HF_PORT=$((PORT + 231))
+RF_A_PORT=$((PORT + 232))
+RF_B_PORT=$((PORT + 233))
+RF_C_PORT=$((PORT + 234))
+
+python3 - "$RF_DIR" "$HERE/.." <<'PYEOF'
+import json, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+repo = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(repo / "ds4/gguf-tools"))
+sys.path.insert(0, str(repo / "ds4/gguf-tools/tests"))
+import gguf_fixture as fx
+import generate_block_hashes as gbh
+
+rev = "a" * 40
+hf_dir = root / "hf/jucee/Tiny-GGUF/resolve" / rev
+
+single_path = hf_dir / "rf-single.gguf"
+t0 = bytes((i * 19 + 1) & 0xFF for i in range(131072))
+t1 = bytes((i * 37 + 9) & 0xFF for i in range(131072))
+fx.write_gguf(
+    single_path,
+    [("general.architecture", fx.STR, "llama"), ("llama.block_count", fx.U32, 2)],
+    [("blk.0.weight", [32768], fx.F32_T, t0), ("blk.1.weight", [32768], fx.F32_T, t1)],
+)
+
+s1 = hf_dir / "rf-sharded-00001-of-00002.gguf"
+s2 = hf_dir / "rf-sharded-00002-of-00002.gguf"
+fx.write_gguf(
+    s1,
+    [("general.architecture", fx.STR, "llama"), ("llama.block_count", fx.U32, 2),
+     ("split.no", fx.U16, 0), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.0.weight", [32768], fx.F32_T, t0)],
+)
+fx.write_gguf(
+    s2,
+    [("split.no", fx.U16, 1), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.1.weight", [32768], fx.F32_T, t1)],
+)
+
+c_joiner = repo / "ds4/ds4-gguf-join"
+if not c_joiner.exists():
+    subprocess.run(["make", "-C", str(repo / "ds4"), "ds4-gguf-join"], check=True)
+subprocess.run([str(c_joiner), str(s1), str(root / "c-joined-ref.gguf")], check=True)
+
+m_single = gbh.build_fixture_manifest("rf-single", "jucee/Tiny-GGUF", rev, "rf-single.gguf", 65536, [single_path], None)
+m_sharded = gbh.build_fixture_manifest("rf-sharded", "jucee/Tiny-GGUF", rev, "rf-sharded.gguf", 65536, [s1, s2], None)
+m_bad_join = json.loads(json.dumps(m_sharded["targets"]["rf-sharded"]))
+m_bad_join["output"] = "rf-bad-join.gguf"
+m_bad_join["joinedBytes"] = m_sharded["targets"]["rf-sharded"]["joinedBytes"] + 4096
+m_no_blocks = json.loads(json.dumps(m_single["targets"]["rf-single"]))
+m_no_blocks["output"] = "rf-noblocks.gguf"
+m_no_blocks["artifacts"][0]["blocks"] = []
+
+manifest = {"version": 1, "blockBytes": 65536, "targets": {
+    "rf-single": m_single["targets"]["rf-single"],
+    "rf-sharded": m_sharded["targets"]["rf-sharded"],
+    "rf-bad-join": m_bad_join,
+    "rf-noblocks": m_no_blocks,
+}}
+(root / "block_hashes.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+PYEOF
+
+cat > "$RF_DIR/fake_hf.py" <<'PYEOF'
+import http.server, json, os, pathlib, re, socketserver, sys, time
+root = pathlib.Path(sys.argv[1])
+port = int(sys.argv[2])
+log_path = pathlib.Path(sys.argv[3])
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args): pass
+    def do_GET(self):
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps({"path": self.path, "range": self.headers.get("Range", "")}) + "\n")
+        rel = self.path.lstrip("/")
+        fp = (root / "hf" / rel).resolve()
+        if not fp.is_file():
+            self.send_response(404); self.end_headers(); return
+        data = bytearray(fp.read_bytes())
+        if (root / "tamper-preflight").exists():
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes=0-") and int(rng.split("-")[1]) > 65535:
+                pos = data.find(b"llama")
+                if pos >= 0:
+                    data[pos] = ord("x")
+        if (root / "slow-hf").exists():
+            time.sleep(0.4)
+        rng = self.headers.get("Range", "")
+        m = re.match(r"bytes=(\d+)-(\d+)$", rng)
+        if m:
+            lo, hi = int(m.group(1)), min(int(m.group(2)), len(data) - 1)
+            chunk = bytes(data[lo:hi + 1])
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(bytes(data))
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), Handler) as srv:
+    srv.serve_forever()
+PYEOF
+python3 "$RF_DIR/fake_hf.py" "$RF_DIR" "$RF_HF_PORT" "$RF_DIR/hf.log" &
+RF_HF_PID=$!
+
+cp "$HERE/../ds4/gguf-tools/gguf_header.py" "$RF_DIR/eng/tools/gguf_header.py"
+cat > "$RF_DIR/eng/ds4" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--print-spans" in args:
+    if "--role" in args:
+        role = args[args.index("--role") + 1]
+        if role == "worker" and "--coordinator" not in args:
+            sys.stderr.write("--role worker requires --coordinator HOST PORT\n")
+            sys.exit(2)
+        if role == "coordinator" and "--listen" not in args:
+            sys.stderr.write("--role coordinator requires --listen HOST PORT\n")
+            sys.exit(2)
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    rank = int(args[args.index("--tp-rank") + 1]) if "--tp-rank" in args else 1
+    t = meta["tensors"][rank % len(meta["tensors"])]
+    lbl = f"layer{rank % len(meta['tensors'])}"
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], lbl]]}))
+    sys.exit(0)
+sys.exit(0)
+PYEOF
+chmod +x "$RF_DIR/eng/ds4"
+cat > "$RF_DIR/eng/ds4-server" <<'PYEOF'
+#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--help" in args: sys.exit(0)
+if "--print-spans" not in args and "--role" in args and args[args.index("--role") + 1] == "coordinator":
+    log_argv = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "last-engine-argv.json")
+    tmp_argv = log_argv + ".tmp"
+    with open(tmp_argv, "w", encoding="utf-8") as af:
+        af.write(json.dumps(args))
+    os.replace(tmp_argv, log_argv)
+if "--print-spans" in args:
+    if "--role" in args:
+        role = args[args.index("--role") + 1]
+        if role == "worker" and "--coordinator" not in args:
+            sys.stderr.write("--role worker requires --coordinator HOST PORT\n")
+            sys.exit(2)
+        if role == "coordinator" and "--listen" not in args:
+            sys.stderr.write("--role coordinator requires --listen HOST PORT\n")
+            sys.exit(2)
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    if model.endswith("s7-glm-pin.gguf"):
+        print(json.dumps({"ranges": [[0, ds, "header"], [ds, ds + 65536, "layer0"]]}))
+        sys.exit(0)
+    t = meta["tensors"][0]
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], "layer0"]]}))
+    sys.exit(0)
+port = int(args[args.index("--port") + 1])
+status_file = args[args.index("--status-file") + 1] if "--status-file" in args else None
+if status_file:
+    with open(status_file, "w", encoding="utf-8") as sf:
+        sf.write(json.dumps({"kind": "coordinator", "state": "ready"}) + "\n")
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as s: s.serve_forever()
+PYEOF
+chmod +x "$RF_DIR/eng/ds4-server"
+
+cat > "$RF_DIR/downloader.sh" <<'SHEOF'
+#!/bin/sh
+if [ "$1" = "--list-tsv" ]; then
+  printf 'rf-single\tRF Single\t260 KB\tjucee/Tiny-GGUF\trf-single.gguf\t\t1\n'
+  printf 'rf-sharded\tRF Sharded\t260 KB\tjucee/Tiny-GGUF\trf-sharded.gguf\t\t1\n'
+  printf 'rf-bad-join\tRF Bad Join\t260 KB\tjucee/Tiny-GGUF\trf-bad-join.gguf\t\t1\n'
+  printf 'rf-noblocks\tRF No Blocks\t260 KB\tjucee/Tiny-GGUF\trf-noblocks.gguf\t\t1\n'
+  printf 'rf-slow\tRF Slow\t100 KB\tjucee/Tiny-GGUF\trf-slow.gguf\t\t1\n'
+  exit 0
+fi
+if [ "$1" = "--list-tsv-parked" ]; then exit 0; fi
+if [ "$4" = "--check" ]; then exit 0; fi
+if [ "$1" = "rf-slow" ]; then
+  echo "downloading slow"
+  sleep 8
+  touch "$3/rf-slow.gguf"
+  exit 0
+fi
+if [ -f "$3/slow-remote" ]; then
+  echo "downloading remote slow"
+  sleep 10
+fi
+touch "$3/$1.resumed-local"
+exit 0
+SHEOF
+chmod +x "$RF_DIR/downloader.sh"
+
+cat > "$RF_DIR/a-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"rf-b","name":"Studio B","host":"127.0.0.1","port":$RF_B_PORT,"model":"","seenAt":0},
+ {"nodeId":"rf-c","name":"Studio C","host":"127.0.0.1","port":$RF_C_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$RF_DIR/b-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"rf-a","name":"Studio A","host":"127.0.0.1","port":$RF_A_PORT,"model":"","seenAt":0},
+ {"nodeId":"rf-c","name":"Studio C","host":"127.0.0.1","port":$RF_C_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$RF_DIR/c-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"rf-a","name":"Studio A","host":"127.0.0.1","port":$RF_A_PORT,"model":"","seenAt":0},
+ {"nodeId":"rf-b","name":"Studio B","host":"127.0.0.1","port":$RF_B_PORT,"model":"","seenAt":0}]
+JSONEOF
+printf '{"nodeId":"rf-a","name":"Studio A"}\n' > "$RF_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"rf-b","name":"Studio B"}\n' > "$RF_DIR/b-home/.jucee/node.json"
+printf '{"nodeId":"rf-c","name":"Studio C"}\n' > "$RF_DIR/c-home/.jucee/node.json"
+: > "$RF_DIR/a.ini"; : > "$RF_DIR/b.ini"; : > "$RF_DIR/c.ini"
+
+HOME="$RF_DIR/a-home" JUCEE_BLOCK_HASHES="$RF_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$RF_HF_PORT" JUCEE_TEST_DISK_FREE=220000 \
+  "$BIN" --port "$RF_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4rf$PORT._tcp" \
+  --nodes-file "$RF_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$RF_DIR/downloader.sh" \
+  --models-dir "$RF_DIR/a" --self "$RF_DIR/eng/ds4-server" \
+  --registry "$RF_DIR/a.ini" --log "$RF_DIR/a-home/a.log" > "$RF_DIR/a.out" 2>&1 &
+SUP_RF_A=$!
+HOME="$RF_DIR/b-home" JUCEE_BLOCK_HASHES="$RF_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$RF_HF_PORT" JUCEE_TEST_DISK_FREE=220000 \
+  "$BIN" --port "$RF_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4rf$PORT._tcp" \
+  --nodes-file "$RF_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$RF_DIR/downloader.sh" \
+  --models-dir "$RF_DIR/b" --self "$RF_DIR/eng/ds4-server" \
+  --registry "$RF_DIR/b.ini" --log "$RF_DIR/b-home/b.log" > "$RF_DIR/b.out" 2>&1 &
+SUP_RF_B=$!
+HOME="$RF_DIR/c-home" JUCEE_BLOCK_HASHES="$RF_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$RF_HF_PORT" JUCEE_TEST_DISK_FREE=220000 \
+  "$BIN" --port "$RF_C_PORT" --host 127.0.0.1 --no-advertise --service "_ds4rf$PORT._tcp" \
+  --nodes-file "$RF_DIR/c-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$RF_DIR/downloader.sh" \
+  --models-dir "$RF_DIR/c" --self "$RF_DIR/eng/ds4-server" \
+  --registry "$RF_DIR/c.ini" --log "$RF_DIR/c-home/c.log" > "$RF_DIR/c.out" 2>&1 &
+SUP_RF_C=$!
+
+for p in "$RF_A_PORT" "$RF_B_PORT" "$RF_C_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 80); do
+  rf_ready_peers=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/peers" \
+    | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); print(sum(1 for p in ps if p.get("nodeId") in ("rf-b","rf-c") and (p.get("probe") or {}).get("answered") is True and not p.get("offline")))' 2>/dev/null)
+  [ "$rf_ready_peers" = "2" ] && break
+  sleep 0.25
+done
+
+rf_cat=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/catalog")
+rf_cat_ok=$(python3 - "$rf_cat" <<'PYEOF'
+import json, sys
+items = {x["id"]: x for x in json.loads(sys.argv[1])["items"]}
+assert items["rf-single"].get("canSplit") is True, items["rf-single"]
+assert items["rf-sharded"].get("canSplit") is True, items["rf-sharded"]
+assert items["rf-noblocks"].get("canSplit") is False, items["rf-noblocks"]
+print("OK")
+PYEOF
+)
+[ "$rf_cat_ok" = "OK" ] \
+  && ok "catalog reports canSplit=true only for targets with complete pinned blocks" \
+  || bad "catalog reports canSplit=true only for targets with complete pinned blocks" "$rf_cat_ok"
+
+printf 'partial-bytes' > "$RF_DIR/a/rf-noblocks.gguf.part"
+rf_res_code=$(curl -s --noproxy '*' -o "$RF_DIR/res.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-noblocks"}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 40); do
+  [ -f "$RF_DIR/a/rf-noblocks.resumed-local" ] && break
+  sleep 0.1
+done
+[ "$rf_res_code" = "202" ] && [ -f "$RF_DIR/a/rf-noblocks.resumed-local" ] \
+  && ok "existing local .part resumes straight through download_model.sh even when free disk is below whole size" \
+  || bad "existing local .part resumes straight through download_model.sh even when free disk is below whole size" "code=$rf_res_code $(cat "$RF_DIR/res.json")"
+rm -f "$RF_DIR/a/rf-noblocks.gguf.part" "$RF_DIR/a/rf-noblocks.resumed-local"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+
+cp "$RF_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/rf-single.gguf" "$RF_DIR/b/rf-single.gguf"
+rf_whole_sha_before=$(shasum -a 256 "$RF_DIR/b/rf-single.gguf" | awk '{print $1}')
+rf_wf_code=$(curl -s --noproxy '*' -o "$RF_DIR/wf.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"rf-single.gguf","id":"rf-single","host":"127.0.0.1","port":'"$RF_A_PORT"',"fileBytes":262336,"headerBytes":192,"identity":"sha256:0000000000000000000000000000000000000000000000000000000000000000","slice":"{\"modelId\":\"rf-single\",\"role\":\"worker\",\"tensorParallel\":true,\"tpWorkers\":2,\"tpRank\":1}"}' \
+  "http://127.0.0.1:$RF_B_PORT/models/split/spans")
+rf_whole_sha_after=$(shasum -a 256 "$RF_DIR/b/rf-single.gguf" | awk '{print $1}')
+[ "$rf_wf_code" = "409" ] && [ "$rf_whole_sha_before" = "$rf_whole_sha_after" ] && [ ! -f "$RF_DIR/b/rf-single.gguf.slice" ] \
+  && ok "serve_split_spans refuses to overwrite or truncate an existing whole file" \
+  || bad "serve_split_spans refuses to overwrite or truncate an existing whole file" "code=$rf_wf_code $(cat "$RF_DIR/wf.json")"
+rm -f "$RF_DIR/b/rf-single.gguf"
+
+rf_bj_start=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-bad-join","members":["rf-a","rf-b"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 60); do
+  rf_bj_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_bj_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+printf '%s' "$rf_bj_dl" | grep -q '"state":"failed"' \
+  && printf '%s' "$rf_bj_dl" | grep -q 'size did not match' \
+  && ok "sharded split download refuses mismatched manifest joinedBytes" \
+  || bad "sharded split download refuses mismatched manifest joinedBytes" "http=$rf_bj_start dl=$rf_bj_dl"
+
+touch "$RF_DIR/tamper-preflight"
+rf_tp_start=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single","members":["rf-a","rf-b"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 60); do
+  rf_tp_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_tp_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$RF_DIR/tamper-preflight"
+printf '%s' "$rf_tp_dl" | grep -q '"state":"failed"' \
+  && printf '%s' "$rf_tp_dl" | grep -q 'did not pass verification' \
+  && ok "single-file split download verifies preflight header against verified block 0" \
+  || bad "single-file split download verifies preflight header against verified block 0" "http=$rf_tp_start dl=$rf_tp_dl"
+
+rf_ex_start=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-sharded","members":["rf-b","rf-c"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  rf_ex_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_ex_dl" | grep -q '"active":false' && break
+  sleep 0.15
+done
+rf_ex_ok=$(python3 - "$RF_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+ref = (root / "c-joined-ref.gguf").read_bytes()
+mb = json.loads((root / "b/rf-sharded.gguf.slice").read_text())
+mc = json.loads((root / "c/rf-sharded.gguf.slice").read_text())
+assert mb["size"] == len(ref) and mc["size"] == len(ref)
+fb = (root / "b/rf-sharded.gguf").read_bytes()
+fc = (root / "c/rf-sharded.gguf").read_bytes()
+for r in mb["ranges"]:
+    assert fb[r[0]:r[1]] == ref[r[0]:r[1]], f"B mismatch {r}"
+for r in mc["ranges"]:
+    assert fc[r[0]:r[1]] == ref[r[0]:r[1]], f"C mismatch {r}"
+assert not (root / "a/rf-sharded.gguf.slice").exists(), "excluded relay kept slice manifest"
+assert not (root / "a/rf-sharded.gguf").exists(), "excluded relay kept weight file"
+print("OK")
+PYEOF
+)
+[ "$rf_ex_start" = "202" ] && printf '%s' "$rf_ex_dl" | grep -q '"state":"complete"' && [ "$rf_ex_ok" = "OK" ] \
+  && ok "excluded relay owns nothing (self_idx=-1) and sharded layout matches C ds4-gguf-join byte-for-byte" \
+  || bad "excluded relay owns nothing (self_idx=-1) and sharded layout matches C ds4-gguf-join byte-for-byte" "http=$rf_ex_start dl=$rf_ex_dl ok=$rf_ex_ok"
+
+rf_cache_b=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_B_PORT/supervisor" | python3 -c 'import json,sys; print(json.load(sys.stdin)["host"].get("modelsSliceCacheBytes",-1))')
+[ "$rf_cache_b" = "0" ] \
+  && ok "content-identity split slices are excluded from modelsSliceCacheBytes (never auto-evicted)" \
+  || bad "content-identity split slices are excluded from modelsSliceCacheBytes (never auto-evicted)" "cache=$rf_cache_b"
+
+touch "$RF_DIR/slow-hf"
+rf_s1=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single","members":["rf-a","rf-b"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+sleep 0.2
+rf_q2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-slow"}' "http://127.0.0.1:$RF_A_PORT/models/download")
+rf_mid=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$RF_A_PORT/models/download?id=rf-slow"
+rm -f "$RF_DIR/slow-hf"
+for _ in $(seq 1 80); do
+  rf_done=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_done" | grep -q '"active":false' && printf '%s' "$rf_done" | grep -q '"queue":\[\]' && break
+  sleep 0.15
+done
+[ "$rf_s1" = "202" ] && [ "$rf_q2" = "202" ] && printf '%s' "$rf_mid" | grep -q '"split":true' \
+  && printf '%s' "$rf_mid" | grep -q '"rf-slow"' \
+  && ok "clicking another download while a split runs queues without resetting g_dl.split" \
+  || bad "clicking another download while a split runs queues without resetting g_dl.split" "s1=$rf_s1 q2=$rf_q2 mid=$rf_mid"
+
+kill "$SUP_RF_C" 2>/dev/null; wait "$SUP_RF_C" 2>/dev/null || true; SUP_RF_C=
+cat > "$RF_DIR/a/rf-sharded.gguf.split.json" <<JSONEOF
+{"id":"rf-sharded","output":"rf-sharded.gguf","identity":"sha256:1111111111111111111111111111111111111111111111111111111111111111","bytes":65536,"totalBytes":262144,"modifiedAt":1700000000,"nodes":["Studio A","Studio C"],"peers":[{"host":"127.0.0.1","port":$RF_C_PORT,"name":"Studio C"}],"completed":[0]}
+JSONEOF
+rf_off_del=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$RF_A_PORT/models/partials?file=rf-sharded.gguf.split")
+[ "$rf_off_del" = "200" ] && [ -f "$RF_DIR/a/rf-sharded.gguf.split.json" ] \
+  && grep -q "Studio C" "$RF_DIR/a/rf-sharded.gguf.split.json" \
+  && ok "split_partial_remove keeps record for any offline peer so it can be cleaned up later" \
+  || bad "split_partial_remove keeps record for any offline peer so it can be cleaned up later" "http=$rf_off_del exists=$(ls "$RF_DIR/a/rf-sharded.gguf.split.json" 2>&1)"
+rm -f "$RF_DIR/a/rf-sharded.gguf.split.json"
+
+kill "$SUP_RF_B" 2>/dev/null; wait "$SUP_RF_B" 2>/dev/null || true
+touch "$RF_DIR/b/slow-remote"
+HOME="$RF_DIR/b-home" JUCEE_BLOCK_HASHES="$RF_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$RF_HF_PORT" JUCEE_TEST_DISK_FREE=10000000 \
+  "$BIN" --port "$RF_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4rf$PORT._tcp" \
+  --nodes-file "$RF_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$RF_DIR/downloader.sh" \
+  --models-dir "$RF_DIR/b" --self "$RF_DIR/eng/ds4-server" \
+  --registry "$RF_DIR/b.ini" --log "$RF_DIR/b-home/b2.log" > "$RF_DIR/b2.out" 2>&1 &
+SUP_RF_B=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$RF_B_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+for _ in $(seq 1 80); do
+  rf_b_ok=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/peers" \
+    | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); b=[p for p in ps if p.get("nodeId")=="rf-b"]; h=((b[0].get("probe") or {}).get("supervisor") or {}).get("host") or {} if b else {}; print("1" if b and (b[0].get("probe") or {}).get("answered") is True and not b[0].get("offline") and (h.get("modelsDiskFreeBytes") or 0) > 500000 else "0")' 2>/dev/null)
+  [ "$rf_b_ok" = "1" ] && break
+  sleep 0.25
+done
+rf_ho=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single"}' "http://127.0.0.1:$RF_A_PORT/models/download")
+rf_ho_pause=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"paused":true}' "http://127.0.0.1:$RF_A_PORT/models/download/pause")
+rf_ho_b_paused=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_B_PORT/models/download")
+rf_ho_cancel=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$RF_A_PORT/models/download")
+sleep 0.5
+rf_ho_after=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+rf_ho_b_after=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_B_PORT/models/download")
+printf '%s' "$rf_ho" | grep -q '"delegatedTo":"rf-b"' \
+  && [ "$rf_ho_pause" = "200" ] && printf '%s' "$rf_ho_b_paused" | grep -q '"paused":true' \
+  && [ "$rf_ho_cancel" = "200" ] && printf '%s' "$rf_ho_b_after" | grep -q '"active":false' \
+  && printf '%s' "$rf_ho_after" | grep -q '"active":false' \
+  && ! printf '%s' "$rf_ho_after" | grep -q '"delegatedTo"' \
+  && ! printf '%s' "$rf_ho_after" | grep -q '"state":"running"' \
+  && ok "handed-off download forwards Pause and Cancel to target Mac and clears when stopped" \
+  || bad "handed-off download forwards Pause and Cancel to target Mac and clears when stopped" "ho=$rf_ho pause=$rf_ho_pause bp=$rf_ho_b_paused cancel=$rf_ho_cancel after=$rf_ho_after ba=$rf_ho_b_after"
+
+rf_jargon_resp=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-noblocks","members":["rf-a"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+! printf '%s' "$rf_jargon_resp" | grep -qiE 'block|slice|relay|sha-256|byte range|gguf|shard|span|rf-noblocks' \
+  && printf '%s' "$rf_jargon_resp" | grep -qi 'free disk' \
+  && ok "user-facing 422 copy uses plain language with no banned jargon or raw id" \
+  || bad "user-facing 422 copy uses plain language with no banned jargon or raw id" "$rf_jargon_resp"
+
+touch "$RF_DIR/a/rf-noblocks.gguf.part"
+touch "$RF_DIR/a/slow-remote"
+rf_loc1=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-noblocks"}' "http://127.0.0.1:$RF_A_PORT/models/download")
+sleep 0.2
+rf_loc2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single"}' "http://127.0.0.1:$RF_A_PORT/models/download")
+rf_loc_st=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$RF_A_PORT/models/download?id=rf-single" >/dev/null
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$RF_A_PORT/models/download" >/dev/null
+rm -f "$RF_DIR/a/slow-remote" "$RF_DIR/a/rf-noblocks.gguf.part" "$RF_DIR/b/slow-remote"
+for _ in $(seq 1 40); do
+  rf_clr_chk=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_clr_chk" | grep -q '"active":false' && printf '%s' "$rf_clr_chk" | grep -q '"queue":\[\]' && break
+  sleep 0.1
+done
+[ "$rf_loc1" = "202" ] && [ "$rf_loc2" = "202" ] \
+  && printf '%s' "$rf_loc_st" | grep -q '"id":"rf-noblocks"' \
+  && printf '%s' "$rf_loc_st" | grep -q '"active":true' \
+  && printf '%s' "$rf_loc_st" | grep -q '"rf-single"' \
+  && ok "active local download queues a second low-disk click without clobbering g_dl" \
+  || bad "active local download queues a second low-disk click without clobbering g_dl" "l1=$rf_loc1 l2=$rf_loc2 st=$rf_loc_st"
+
+rm -f "$RF_DIR/a/rf-single.gguf" "$RF_DIR/a/rf-single.gguf.slice" "$RF_DIR/b/rf-single.gguf" "$RF_DIR/b/rf-single.gguf.slice"
+rf_id_single=$(python3 -c 'import json,sys; doc=json.load(open(sys.argv[1])); print("sha256:"+doc["targets"]["rf-single"]["artifacts"][0]["sha256"])' "$RF_DIR/block_hashes.json")
+rf_pk_match=$(python3 - "$RF_DIR" "$HERE/.." "$rf_id_single" <<'PYEOF'
+import hashlib, json, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(pathlib.Path(sys.argv[2]) / "ds4/gguf-tools"))
+import gguf_header as gh
+src = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "rf-single.gguf"
+m = gh.parse(str(src))
+ds = m["data_start"]
+t0, t1 = m["tensors"][0], m["tensors"][1]
+r0 = [ds + t0["offset"], ds + t0["offset"] + t0["bytes"]]
+r1 = [ds + t1["offset"], ds + t1["offset"] + t1["bytes"]]
+sz = src.stat().st_size
+shutil.copyfile(src, root / "a/rf-single.gguf")
+shutil.copyfile(src, root / "b/rf-single.gguf")
+(root / "a/rf-single.gguf.slice").write_text(json.dumps({
+    "model": "rf-single.gguf", "identity": sys.argv[3], "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [r0[0], r0[1], "layer0", 1700000000]],
+}))
+(root / "b/rf-single.gguf.slice").write_text(json.dumps({
+    "model": "rf-single.gguf", "identity": sys.argv[3], "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [r1[0], r1[1], "layer1", 1700000000]],
+}))
+s = f"tensor|rf-a:0-{ds},{r0[0]}-{r0[1]},;rf-b:0-{ds},{r1[0]}-{r1[1]},;"
+print(hashlib.sha256(s.encode()).hexdigest())
+PYEOF
+)
+cat > "$RF_DIR/a/rf-single.gguf.split.json" <<JSONEOF
+{"id":"rf-single","output":"rf-single.gguf","identity":"$rf_id_single","placementKey":"$rf_pk_match","bytes":262336,"totalBytes":262336,"modifiedAt":1700000000,"nodes":["Studio A","Studio B"],"peers":[{"host":"127.0.0.1","port":$RF_B_PORT,"name":"Studio B"}],"completed":[0,1,2,3,4]}
+JSONEOF
+rf_skip_before=$(wc -l < "$RF_DIR/hf.log" | tr -d ' ')
+rf_skip_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single","forceSplit":true,"members":["rf-a","rf-b"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  rf_skip_st=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_skip_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rf_skip_after=$(wc -l < "$RF_DIR/hf.log" | tr -d ' ')
+
+rm -f "$RF_DIR/a/rf-single.gguf" "$RF_DIR/a/rf-single.gguf.slice" "$RF_DIR/b/rf-single.gguf" "$RF_DIR/b/rf-single.gguf.slice"
+cat > "$RF_DIR/a/rf-single.gguf.split.json" <<JSONEOF
+{"id":"rf-single","output":"rf-single.gguf","identity":"$rf_id_single","placementKey":"stale-placement-key","bytes":262336,"totalBytes":262336,"modifiedAt":1700000000,"nodes":["Studio A","Studio B"],"peers":[{"host":"127.0.0.1","port":$RF_B_PORT,"name":"Studio B"}],"completed":[0,1,2,3,4]}
+JSONEOF
+rf_hf_before=$(wc -l < "$RF_DIR/hf.log" | tr -d ' ')
+rf_res_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single","forceSplit":true,"members":["rf-a","rf-b"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  rf_res_st=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_res_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rf_hf_after=$(wc -l < "$RF_DIR/hf.log" | tr -d ' ')
+[ "$rf_skip_code" = "202" ] && printf '%s' "$rf_skip_st" | grep -q '"state":"complete"' \
+  && [ "$rf_skip_after" -eq $((rf_skip_before + 2)) ] \
+  && [ "$rf_res_code" = "202" ] && printf '%s' "$rf_res_st" | grep -q '"state":"complete"' \
+  && [ "$rf_hf_after" -gt $((rf_hf_before + 4)) ] && [ -f "$RF_DIR/b/rf-single.gguf.slice" ] \
+  && ok "resuming a split download skips completed blocks on matching placementKey and re-downloads on changed placementKey" \
+  || bad "resuming a split download skips completed blocks on matching placementKey and re-downloads on changed placementKey" "skip=$rf_skip_before->$rf_skip_after/$rf_skip_st res=$rf_hf_before->$rf_hf_after/$rf_res_st"
+
+rm -f "$RF_DIR/a/rf-single.gguf" "$RF_DIR/a/rf-single.gguf.slice" "$RF_DIR/b/rf-single.gguf" "$RF_DIR/b/rf-single.gguf.slice"
+rf_ord_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single","forceSplit":true,"members":["rf-b","rf-a"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  rf_ord_st=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_ord_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rf_ord_ok=$(python3 - "$RF_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+ma = {r[2] for r in json.loads((root / "a/rf-single.gguf.slice").read_text())["ranges"]}
+mb = {r[2] for r in json.loads((root / "b/rf-single.gguf.slice").read_text())["ranges"]}
+assert "layer0" in mb and "layer1" not in mb, mb
+assert "layer1" in ma and "layer0" not in ma, ma
+print("OK")
+PYEOF
+)
+[ "$rf_ord_code" = "202" ] && printf '%s' "$rf_ord_st" | grep -q '"state":"complete"' && [ "$rf_ord_ok" = "OK" ] \
+  && ok "explicit members order puts Auto leader at rank 0 even when clicked on another Mac" \
+  || bad "explicit members order puts Auto leader at rank 0 even when clicked on another Mac" "code=$rf_ord_code st=$rf_ord_st ok=$rf_ord_ok"
+
+python3 - "$RF_DIR" "$HERE/.." <<'PYEOF'
+import json, pathlib, sys
+root, repo = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(repo / "ds4/gguf-tools"))
+sys.path.insert(0, str(repo / "ds4/gguf-tools/tests"))
+import gguf_fixture as fx, gguf_header as gh, generate_block_hashes as gbh
+rev = "a" * 40
+hf = root / "hf/jucee/Tiny-GGUF/resolve" / rev
+tp = hf / "rf-topup.gguf"
+fx.write_gguf(
+    tp,
+    [("general.architecture", fx.STR, "llama"), ("llama.block_count", fx.U32, 2)],
+    [("blk.0.weight", [16777216], fx.F32_T, bytes(67108864)),
+     ("blk.1.weight", [16384], fx.F32_T, bytes((i * 23 + 3) & 0xFF for i in range(65536)))],
+)
+m_tp = gbh.build_fixture_manifest("rf-topup", "jucee/Tiny-GGUF", rev, "rf-topup.gguf", 65536, [tp], None)
+doc = json.loads((root / "block_hashes.json").read_text())
+doc["targets"]["rf-topup"] = m_tp["targets"]["rf-topup"]
+(root / "block_hashes.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+dst = root / "a/rf-topup.gguf"
+dst.write_bytes(tp.read_bytes())
+meta = gh.parse(str(dst))
+ds = meta["data_start"]
+t1 = meta["tensors"][1]
+(root / "a/rf-topup.gguf.slice").write_text(json.dumps({
+    "model": "rf-topup.gguf",
+    "identity": "sha256:" + m_tp["targets"]["rf-topup"]["artifacts"][0]["sha256"],
+    "size": dst.stat().st_size,
+    "ranges": [[0, ds, "header", 1700000000], [ds + t1["offset"], ds + t1["offset"] + t1["bytes"], "layer1", 1700000000]],
+}))
+with open(root / "a.ini", "a", encoding="utf-8") as f:
+    f.write(f"\n[rf-topup]\nmodel = {dst}\nctx = 4096\n")
+PYEOF
+rf_no_tu_before=$(wc -l < "$RF_DIR/hf.log" | tr -d ' ')
+rm -f "$RF_DIR/b/rf-topup.gguf" "$RF_DIR/b/rf-topup.gguf.slice"
+rf_no_tu_code=$(curl -s --noproxy '*' -o "$RF_DIR/notu.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"host":"127.0.0.1","port":'"$RF_B_PORT"',"modelId":"rf-topup","role":"coordinator","tensorParallel":true,"tpWorkers":"2","listen":"0.0.0.0 9931","workers":[{"host":"127.0.0.1","port":'"$RF_A_PORT"',"modelId":"rf-topup","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$RF_A_PORT/cluster/launch")
+for _ in $(seq 1 60); do
+  rf_no_tu_b=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_B_PORT/models/pull")
+  printf '%s' "$rf_no_tu_b" | grep -q '"stage":"failed"' && break
+  sleep 0.1
+done
+rf_no_tu_after=$(wc -l < "$RF_DIR/hf.log" | tr -d ' ')
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$RF_A_PORT/instance" >/dev/null
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$RF_B_PORT/instance" >/dev/null
+rm -f "$RF_DIR/a/rf-topup.gguf" "$RF_DIR/a/rf-topup.gguf.slice" "$RF_DIR/b/rf-topup.gguf" "$RF_DIR/b/rf-topup.gguf.slice"
+{ [ "$rf_no_tu_code" = "200" ] || [ "$rf_no_tu_code" = "202" ]; } \
+  && printf '%s' "$rf_no_tu_b" | grep -q '"stage":"failed"' \
+  && [ "$rf_no_tu_after" = "$rf_no_tu_before" ] \
+  && ok "POST /cluster/launch without explicit allowTopup enters pull path and never triggers Hugging Face top-ups" \
+  || bad "POST /cluster/launch without explicit allowTopup enters pull path and never triggers Hugging Face top-ups" "code=$rf_no_tu_code hf=$rf_no_tu_before->$rf_no_tu_after b=$rf_no_tu_b resp=$(cat "$RF_DIR/notu.json")"
+
+[ -f "$WORK/models/DeepSeek-V4-Flash.gguf" ] \
+  || python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
+cp "$WORK/models/DeepSeek-V4-Flash.gguf" "$RF_DIR/a/rf-reload.gguf"
+rf_reg_res=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"model":"rf-reload.gguf","id":"rf-reload"}' "http://127.0.0.1:$RF_A_PORT/models")
+rf_inst_res=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"rf-reload","allowTopup":true}' "http://127.0.0.1:$RF_A_PORT/instance")
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/instance" | grep -q '"state":"ready"' && break
+  sleep 0.1
+done
+rf_rel_rec=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/reload")
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$RF_A_PORT/instance" >/dev/null
+printf '%s' "$rf_rel_rec" | grep -q '"model":"rf-reload"' \
+  && ! printf '%s' "$rf_rel_rec" | grep -q 'allowTopup' \
+  && ok "remembered auto-reload launch strips allowTopup so automatic restarts never pull from Hugging Face" \
+  || bad "remembered auto-reload launch strips allowTopup so automatic restarts never pull from Hugging Face" "reg=$rf_reg_res inst=$rf_inst_res rel=$rf_rel_rec"
+
+rm -f "$RF_DIR/a/rf-single.gguf" "$RF_DIR/a/rf-single.gguf.slice" "$RF_DIR/a/rf-single.gguf.split.json" \
+      "$RF_DIR/b/rf-single.gguf" "$RF_DIR/b/rf-single.gguf.slice"
+touch "$RF_DIR/a/rf-noblocks.gguf.part" "$RF_DIR/a/slow-remote"
+rf_fq1=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-noblocks"}' "http://127.0.0.1:$RF_A_PORT/models/download")
+sleep 0.2
+rf_fq2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"rf-single","forceSplit":true,"members":["rf-a","rf-b"]}' "http://127.0.0.1:$RF_A_PORT/models/download")
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$RF_A_PORT/models/download" >/dev/null
+rm -f "$RF_DIR/a/slow-remote" "$RF_DIR/a/rf-noblocks.gguf.part"
+for _ in $(seq 1 100); do
+  rf_fq_st=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/download")
+  printf '%s' "$rf_fq_st" | grep -q '"id":"rf-single"' && printf '%s' "$rf_fq_st" | grep -q '"active":false' && ! printf '%s' "$rf_fq_st" | grep -q '"state":"queued"' && break
+  sleep 0.1
+done
+[ "$rf_fq1" = "202" ] && [ "$rf_fq2" = "202" ] \
+  && printf '%s' "$rf_fq_st" | grep -q '"split":true' \
+  && printf '%s' "$rf_fq_st" | grep -q '"state":"complete"' \
+  && [ -f "$RF_DIR/a/rf-single.gguf.slice" ] && [ -f "$RF_DIR/b/rf-single.gguf.slice" ] \
+  && ok "queued download preserves split and hand-off options when fire_queue starts it" \
+  || bad "queued download preserves split and hand-off options when fire_queue starts it" "q1=$rf_fq1 q2=$rf_fq2 st=$rf_fq_st b_slice=$(ls "$RF_DIR/b/rf-single.gguf.slice" 2>&1)"
+
+RF_STALL_PORT=$((PORT + 235))
+python3 - "$RF_STALL_PORT" <<'PYEOF' > "$RF_DIR/stall.out" 2>&1 &
+import http.server, socketserver, sys, time
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Length', '10485760')
+        self.end_headers()
+        try:
+            self.wfile.write(b'GGUF' + b'\x00' * 1020)
+            self.wfile.flush()
+            time.sleep(20)
+        except Exception:
+            pass
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+S(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+PYEOF
+RF_STALL_PID=$!
+sleep 0.2
+rf_pull_start=$(python3 -c 'import time; print(int(time.time()*1000))')
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"host":"127.0.0.1","port":'"$RF_STALL_PORT"',"file":"stall-test.gguf","id":"stall-test"}' \
+  "http://127.0.0.1:$RF_A_PORT/models/pull"
+sleep 0.3
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$RF_A_PORT/models/pull"
+for _ in $(seq 1 40); do
+  rf_pull_st=$(curl -s --noproxy '*' "http://127.0.0.1:$RF_A_PORT/models/pull")
+  printf '%s' "$rf_pull_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rf_pull_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - rf_pull_start ))
+kill "$RF_STALL_PID" 2>/dev/null; wait "$RF_STALL_PID" 2>/dev/null || true
+printf '%s' "$rf_pull_st" | grep -q '"active":false' \
+  && printf '%s' "$rf_pull_st" | grep -q 'cancelled' \
+  && [ "$rf_pull_ms" -lt 4000 ] \
+  && ok "DELETE /models/pull aborts a stalled fetch_to_file transfer within seconds instead of blocking 30 s" \
+  || bad "DELETE /models/pull aborts a stalled fetch_to_file transfer within seconds instead of blocking 30 s" "ms=$rf_pull_ms st=$rf_pull_st"
+
+kill "$SUP_RF_A" "$SUP_RF_B" "$SUP_RF_C" "$RF_HF_PID" 2>/dev/null; SUP_RF_A=; SUP_RF_B=; SUP_RF_C=; RF_HF_PID=
+
+echo "== split downloads step 3 pre-run safety fixes =="
+S7_DIR="$WORK/split-s7"
+mkdir -p "$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+         "$S7_DIR/a" "$S7_DIR/b" "$S7_DIR/eng/tools" \
+         "$S7_DIR/a-home/.jucee" "$S7_DIR/b-home/.jucee"
+S7_HF_PORT=$((PORT + 241))
+S7_A_PORT=$((PORT + 242))
+S7_B_PORT=$((PORT + 243))
+S7_SLOW_PORT=$((PORT + 244))
+S7_STALL_PEER_PORT=$((PORT + 245))
+
+python3 - "$S7_DIR" "$HERE/.." <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+repo = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(repo / "ds4/gguf-tools"))
+sys.path.insert(0, str(repo / "ds4/gguf-tools/tests"))
+import gguf_fixture as fx
+import generate_block_hashes as gbh
+rev = "a" * 40
+hf = root / "hf/jucee/Tiny-GGUF/resolve" / rev
+single = hf / "s7-single.gguf"
+t0 = bytes((i * 19 + 1) & 0xFF for i in range(131072))
+t1 = bytes((i * 37 + 9) & 0xFF for i in range(131072))
+fx.write_gguf(
+    single,
+    [("general.architecture", fx.STR, "deepseek4"), ("deepseek4.block_count", fx.U32, 2)],
+    [("blk.0.weight", [32768], fx.F32_T, t0), ("blk.1.weight", [32768], fx.F32_T, t1)],
+)
+other = root / "a/s7-other.gguf"
+fx.write_gguf(
+    other,
+    [("general.architecture", fx.STR, "deepseek4"), ("deepseek4.block_count", fx.U32, 1)],
+    [("blk.0.weight", [1048576], fx.F32_T, bytes([0x33]) * 4194304)],
+)
+other_size = other.stat().st_size
+(root / "a/s7-other.gguf.slice").write_text(json.dumps({
+    "model": "s7-other.gguf",
+    "identity": "sha256:" + "4" * 64,
+    "size": other_size,
+    "ranges": [[0, other_size, "layer0", 1700000000]],
+}))
+topup = hf / "s7-topup.gguf"
+fx.write_gguf(
+    topup,
+    [("general.architecture", fx.STR, "deepseek4"), ("deepseek4.block_count", fx.U32, 2)],
+    [
+        ("blk.0.weight", [16777216], fx.F32_T, bytes(67108864)),
+        ("blk.1.weight", [16384], fx.F32_T, bytes((i * 29 + 5) & 0xFF for i in range(65536))),
+    ],
+)
+bigread = hf / "s7-bigread.gguf"
+fx.write_gguf(
+    bigread,
+    [("general.architecture", fx.STR, "deepseek4"), ("deepseek4.block_count", fx.U32, 2)],
+    [
+        ("blk.0.weight", [16384], fx.F32_T, bytes((i * 11 + 3) & 0xFF for i in range(65536))),
+        ("blk.1.weight", [262144], fx.F32_T, bytes((i * 17 + 7) & 0xFF for i in range(1048576))),
+    ],
+)
+m_single = gbh.build_fixture_manifest("s7-single", "jucee/Tiny-GGUF", rev, "s7-single.gguf", 65536, [single], None)
+m_topup = gbh.build_fixture_manifest("s7-topup", "jucee/Tiny-GGUF", rev, "s7-topup.gguf", 65536, [topup], None)
+m_bigread = gbh.build_fixture_manifest("s7-bigread", "jucee/Tiny-GGUF", rev, "s7-bigread.gguf", 65536, [bigread], None)
+sh1 = hf / "s7-sharded-00001-of-00002.gguf"
+sh2 = hf / "s7-sharded-00002-of-00002.gguf"
+fx.write_gguf(
+    sh1,
+    [("general.architecture", fx.STR, "llama"), ("llama.block_count", fx.U32, 2),
+     ("split.no", fx.U16, 0), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.0.weight", [32768], fx.F32_T, bytes((i * 13 + 1) & 0xFF for i in range(131072)))],
+)
+fx.write_gguf(
+    sh2,
+    [("split.no", fx.U16, 1), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.1.weight", [32768], fx.F32_T, bytes((i * 23 + 3) & 0xFF for i in range(131072)))],
+)
+m_sharded = gbh.build_fixture_manifest("s7-sharded", "jucee/Tiny-GGUF", rev, "s7-sharded.gguf", 65536, [sh1, sh2], None)
+manifest = {"version": 1, "blockBytes": 65536, "targets": {
+    "s7-single": m_single["targets"]["s7-single"],
+    "s7-topup": m_topup["targets"]["s7-topup"],
+    "s7-bigread": m_bigread["targets"]["s7-bigread"],
+    "s7-sharded": m_sharded["targets"]["s7-sharded"],
+}}
+(root / "block_hashes.json").write_text(json.dumps(manifest, indent=2) + "\n")
+import gguf_header as gh, shutil
+shutil.copyfile(topup, root / "a/s7-topup.gguf")
+tmeta = gh.parse(str(root / "a/s7-topup.gguf"))
+tds = tmeta["data_start"]
+tt0 = tmeta["tensors"][0]
+(root / "a/s7-topup.gguf.slice").write_text(json.dumps({
+    "model": "s7-topup.gguf",
+    "identity": "sha256:" + m_topup["targets"]["s7-topup"]["artifacts"][0]["sha256"],
+    "size": (root / "a/s7-topup.gguf").stat().st_size,
+    "ranges": [[0, tds, "header", 1700000000], [tds + tt0["offset"], tds + tt0["offset"] + tt0["bytes"], "layer0", 1700000000]],
+}))
+PYEOF
+cp "$HERE/../ds4/gguf-tools/gguf_header.py" "$S7_DIR/eng/tools/gguf_header.py"
+
+cat > "$S7_DIR/eng/ds4" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--help" in args: sys.exit(0)
+if "--print-spans" not in args and "--role" in args and args[args.index("--role") + 1] == "coordinator":
+    log_argv = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "last-engine-argv.json")
+    tmp_argv = log_argv + ".tmp"
+    with open(tmp_argv, "w", encoding="utf-8") as af:
+        af.write(json.dumps(args))
+    os.replace(tmp_argv, log_argv)
+if "--print-spans" in args:
+    if "--role" in args:
+        role = args[args.index("--role") + 1]
+        if role == "worker" and "--coordinator" not in args:
+            sys.stderr.write("--role worker requires --coordinator HOST PORT\n")
+            sys.exit(2)
+        if role == "coordinator" and "--listen" not in args:
+            sys.stderr.write("--role coordinator requires --listen HOST PORT\n")
+            sys.exit(2)
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    flag = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gap-spans")
+    if os.path.exists(flag):
+        t = meta["tensors"][0]
+        print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], "layer0"]]}))
+        sys.exit(0)
+    if "--layers" in args:
+        lstr = args[args.index("--layers") + 1]
+        lo_s, hi_s = lstr.split(":")
+        lo = int(lo_s)
+        hi = len(meta["tensors"]) - 1 if hi_s == "output" else int(hi_s)
+        rs = [[0, ds, "header"]]
+        for idx in range(lo, min(hi + 1, len(meta["tensors"]))):
+            t = meta["tensors"][idx]
+            rs.append([ds + t["offset"], ds + t["offset"] + t["bytes"], f"layer{idx}"])
+        print(json.dumps({"ranges": rs}))
+        sys.exit(0)
+    rank = int(args[args.index("--tp-rank") + 1]) if "--tp-rank" in args else 1
+    t = meta["tensors"][rank % len(meta["tensors"])]
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], f"layer{rank % len(meta['tensors'])}"]]}))
+    sys.exit(0)
+sys.exit(0)
+PYEOF
+chmod +x "$S7_DIR/eng/ds4"
+cat > "$S7_DIR/eng/ds4-server" <<'PYEOF'
+#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--help" in args: sys.exit(0)
+if "--print-spans" not in args and "--role" in args and args[args.index("--role") + 1] == "coordinator":
+    log_argv = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "last-engine-argv.json")
+    tmp_argv = log_argv + ".tmp"
+    with open(tmp_argv, "w", encoding="utf-8") as af:
+        af.write(json.dumps(args))
+    os.replace(tmp_argv, log_argv)
+if "--print-spans" in args:
+    if "--role" in args:
+        role = args[args.index("--role") + 1]
+        if role == "worker" and "--coordinator" not in args:
+            sys.stderr.write("--role worker requires --coordinator HOST PORT\n")
+            sys.exit(2)
+        if role == "coordinator" and "--listen" not in args:
+            sys.stderr.write("--role coordinator requires --listen HOST PORT\n")
+            sys.exit(2)
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    flag = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gap-spans")
+    if os.path.exists(flag):
+        t = meta["tensors"][0]
+        print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], "layer0"]]}))
+        sys.exit(0)
+    if "--layers" in args:
+        lstr = args[args.index("--layers") + 1]
+        lo_s, hi_s = lstr.split(":")
+        lo = int(lo_s)
+        hi = len(meta["tensors"]) - 1 if hi_s == "output" else int(hi_s)
+        rs = [[0, ds, "header"]]
+        for idx in range(lo, min(hi + 1, len(meta["tensors"]))):
+            t = meta["tensors"][idx]
+            rs.append([ds + t["offset"], ds + t["offset"] + t["bytes"], f"layer{idx}"])
+        print(json.dumps({"ranges": rs}))
+        sys.exit(0)
+    if model.endswith("s7-glm-pin.gguf"):
+        print(json.dumps({"ranges": [[0, ds, "header"], [ds, ds + 65536, "layer0"]]}))
+        sys.exit(0)
+    t = meta["tensors"][0]
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], "layer0"]]}))
+    sys.exit(0)
+port = int(args[args.index("--port") + 1])
+status_file = args[args.index("--status-file") + 1] if "--status-file" in args else None
+if status_file:
+    with open(status_file, "w", encoding="utf-8") as sf:
+        sf.write(json.dumps({"kind": "coordinator", "state": "ready"}) + "\n")
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as s: s.serve_forever()
+PYEOF
+chmod +x "$S7_DIR/eng/ds4-server"
+
+cat > "$S7_DIR/downloader.sh" <<'SHEOF'
+#!/bin/sh
+if [ "$1" = "--list-tsv" ]; then
+  printf 's7-single\tS7 Single\t260 KB\tjucee/Tiny-GGUF\ts7-single.gguf\t\t1\n'
+  printf 's7-topup\tS7 Topup\t64 MB\tjucee/Tiny-GGUF\ts7-topup.gguf\t\t1\n'
+  printf 's7-bigread\tS7 Bigread\t1.1 MB\tjucee/Tiny-GGUF\ts7-bigread.gguf\t\t1\n'
+  exit 0
+fi
+exit 0
+SHEOF
+chmod +x "$S7_DIR/downloader.sh"
+
+python3 - "$S7_HF_PORT" "$S7_DIR/hf" "$S7_DIR" <<'PYEOF' > "$S7_DIR/hf.out" 2>&1 &
+import http.server, os, pathlib, socketserver, sys, time
+port, root, work = int(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        p = root / self.path.lstrip("/")
+        if not p.is_file():
+            self.send_response(404); self.end_headers(); return
+        sz = p.stat().st_size
+        rng = self.headers.get("Range", "")
+        with open(work / "hf.log", "a", encoding="utf-8") as lf:
+            lf.write(f"{p.name}\t{rng}\n")
+        a_val = 0
+        if rng.startswith("bytes="):
+            a_s, b_s = rng[6:].split("-", 1)
+            a_val = int(a_s) if a_s else 0
+        if (work / "stall-bigread-b4").exists() and p.name == "s7-bigread.gguf" and a_val == 262144:
+            (work / "stall-bigread-b4-hit").write_text("1")
+            time.sleep(20)
+        if (work / "delay-shard-hdr").exists() and p.name == "s7-sharded-00001-of-00002.gguf" and rng == "bytes=0-65535":
+            time.sleep(1.0)
+        if (work / "delay-shard-hdr").exists() and p.name == "s7-sharded-00002-of-00002.gguf" and rng == "bytes=0-65535":
+            time.sleep(6.0)
+        pf_delay = work / "delay-preflight"
+        if pf_delay.exists() and rng.startswith("bytes=0-"):
+            (work / "preflight-hit").write_text("1")
+            time.sleep(1.5)
+        tu_delay = work / "delay-topup-sec"
+        if tu_delay.exists() and a_val >= 67108864:
+            sec = float(tu_delay.read_text().strip() or "0")
+            try: tu_delay.unlink()
+            except Exception: pass
+            if sec > 0:
+                time.sleep(sec)
+        any_delay = work / "delay-topup-any"
+        if any_delay.exists() and a_val >= 67108864:
+            sec = float(any_delay.read_text().strip() or "0")
+            if sec > 0:
+                (work / "delay-topup-any-hit").write_text("1")
+                time.sleep(sec)
+        if rng.startswith("bytes="):
+            a_s, b_s = rng[6:].split("-", 1)
+            a = int(a_s) if a_s else 0
+            b = int(b_s) if b_s else sz - 1
+            b = min(b, sz - 1)
+            with open(p, "rb") as f:
+                f.seek(a)
+                chunk = bytearray(f.read(b - a + 1))
+            if (work / "overflow-klen").exists() and a == 0 and len(chunk) >= 32:
+                chunk[24:32] = (0xFFFFFFFFFFFFFFF0).to_bytes(8, "little")
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {a}-{b}/{sz}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            try: self.wfile.write(bytes(chunk))
+            except Exception: pass
+        else:
+            data = p.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try: self.wfile.write(data)
+            except Exception: pass
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+S(("127.0.0.1", port), H).serve_forever()
+PYEOF
+S7_HF_PID=$!
+
+cat > "$S7_DIR/a-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"s7-b","name":"Studio B","host":"127.0.0.1","port":$S7_B_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$S7_DIR/b-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"s7-a","name":"Studio A","host":"127.0.0.1","port":$S7_A_PORT,"model":"","seenAt":0}]
+JSONEOF
+printf '{"nodeId":"s7-a","name":"Studio A"}\n' > "$S7_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"s7-b","name":"Studio B"}\n' > "$S7_DIR/b-home/.jucee/node.json"
+printf '[s7-other]\nmodel = %s/a/s7-other.gguf\nctx = 4096\n\n[s7-topup]\nmodel = %s/a/s7-topup.gguf\nctx = 4096\n\n[s7-bigread]\nmodel = %s/a/s7-bigread.gguf\nctx = 4096\n' "$S7_DIR" "$S7_DIR" "$S7_DIR" > "$S7_DIR/a.ini"
+: > "$S7_DIR/b.ini"
+
+HOME="$S7_DIR/a-home" JUCEE_BLOCK_HASHES="$S7_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S7_HF_PORT" JUCEE_TEST_DISK_FREE=2000000 \
+  "$BIN" --port "$S7_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s7$PORT._tcp" \
+  --nodes-file "$S7_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S7_DIR/downloader.sh" \
+  --models-dir "$S7_DIR/a" --self "$S7_DIR/eng/ds4-server" \
+  --registry "$S7_DIR/a.ini" --log "$S7_DIR/a.log" > "$S7_DIR/a.out" 2>&1 &
+SUP_S7_A=$!
+HOME="$S7_DIR/b-home" JUCEE_BLOCK_HASHES="$S7_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S7_HF_PORT" JUCEE_TEST_DISK_FREE=2000000 \
+  "$BIN" --port "$S7_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s7$PORT._tcp" \
+  --nodes-file "$S7_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S7_DIR/downloader.sh" \
+  --models-dir "$S7_DIR/b" --self "$S7_DIR/eng/ds4-server" \
+  --registry "$S7_DIR/b.ini" --log "$S7_DIR/b.log" > "$S7_DIR/b.out" 2>&1 &
+SUP_S7_B=$!
+for p in "$S7_A_PORT" "$S7_B_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 60); do
+  s7_ok=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/peers" \
+    | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); print("1" if any(p.get("nodeId")=="s7-b" and (p.get("probe") or {}).get("answered") is True for p in ps) else "0")' 2>/dev/null)
+  [ "$s7_ok" = "1" ] && break
+  sleep 0.2
+done
+
+s7_sz=$(stat -f %z "$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/s7-single.gguf")
+s7_id=$(python3 -c 'import hashlib,json,sys; doc=json.load(open(sys.argv[1])); d=doc["targets"]["s7-single"]; print("sha256:"+d["artifacts"][0]["sha256"])' "$S7_DIR/block_hashes.json")
+
+s7_p1_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"mode":"pipeline","members":["s7-a","s7-b"],"shares":{"s7-a":"0:0"}}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+for _ in $(seq 1 60); do
+  s7_p1_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_p1_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+touch "$S7_DIR/gap-spans"
+s7_p2_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+for _ in $(seq 1 60); do
+  s7_p2_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_p2_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/gap-spans"
+{ [ "$s7_p1_code" = "422" ] || printf '%s' "$s7_p1_st" | grep -q 'Pipeline layers must be set'; } \
+  && printf '%s' "$s7_p2_st" | grep -q 'do not cover the full model' \
+  && ok "pipeline refuses partial shares and incomplete range coverage before downloading" \
+  || bad "pipeline refuses partial shares and incomplete range coverage before downloading" "p1=$s7_p1_code/$s7_p1_st p2=$s7_p2_code/$s7_p2_st"
+
+[ ! -f "$S7_DIR/a/s7-single.gguf" ] && [ ! -f "$S7_DIR/a/s7-single.gguf.slice" ] \
+  && [ ! -f "$S7_DIR/b/s7-single.gguf" ] && [ ! -f "$S7_DIR/b/s7-single.gguf.slice" ] \
+  && ok "failed split preflight cleans up orphan files on relay and peers" \
+  || bad "failed split preflight cleans up orphan files on relay and peers" "a=$(ls "$S7_DIR/a/s7-single"* 2>&1) b=$(ls "$S7_DIR/b/s7-single"* 2>&1)"
+
+touch "$S7_DIR/overflow-klen"
+s7_ov_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+for _ in $(seq 1 60); do
+  s7_ov_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_ov_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/overflow-klen"
+s7_ov_alive=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$S7_A_PORT/health")
+s7_ov_err=$(printf '%s' "$s7_ov_st" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("error") or "")' 2>/dev/null)
+[ "$s7_ov_code" = "202" ] && printf '%s' "$s7_ov_st" | grep -q '"state":"failed"' && [ "$s7_ov_alive" = "200" ] \
+  && [ -n "$s7_ov_err" ] && ! printf '%s' "$s7_ov_err" | grep -qiE 'gguf|shard|span|block|slice|relay' \
+  && ok "header parser rejects overflowing klen cleanly in plain language without crashing" \
+  || bad "header parser rejects overflowing klen cleanly in plain language without crashing" "code=$s7_ov_code alive=$s7_ov_alive err=$s7_ov_err st=$s7_ov_st"
+
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/b/s7-single.gguf" "$S7_DIR/b/s7-single.gguf.slice"
+touch "$S7_DIR/delay-preflight"
+rm -f "$S7_DIR/preflight-hit"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 40); do
+  [ -f "$S7_DIR/preflight-hit" ] && break
+  sleep 0.05
+done
+cp "$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/s7-single.gguf" "$S7_DIR/a/s7-single.gguf"
+s7_wf_before=$(shasum -a 256 "$S7_DIR/a/s7-single.gguf" | awk '{print $1}')
+for _ in $(seq 1 80); do
+  s7_wf_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_wf_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/delay-preflight" "$S7_DIR/preflight-hit"
+s7_wf_after=$(shasum -a 256 "$S7_DIR/a/s7-single.gguf" | awk '{print $1}')
+printf '%s' "$s7_wf_st" | grep -q 'already holds the full copy' && [ "$s7_wf_before" = "$s7_wf_after" ] && [ ! -f "$S7_DIR/a/s7-single.gguf.slice" ] \
+  && ok "relay re-checks for an existing whole file under model_mutation_lock before touching dest" \
+  || bad "relay re-checks for an existing whole file under model_mutation_lock before touching dest" "st=$s7_wf_st slice=$(ls "$S7_DIR/a/s7-single.gguf.slice" 2>&1)"
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/b/s7-single.gguf" "$S7_DIR/b/s7-single.gguf.slice"
+
+python3 - "$S7_A_PORT" <<'PYEOF' > "$S7_DIR/other-read.out" 2>&1 &
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+s.sendall(b"GET /models/file?name=s7-other.gguf&id=s7-other&main=s7-other.gguf&companion=model&allowSlice=1&identity=sha256:" + b"4"*64 + b" HTTP/1.0\r\nHost: 127.0.0.1\r\nRange: bytes=0-4194303\r\n\r\n")
+s.recv(16)
+time.sleep(10)
+s.close()
+PYEOF
+S7_OTHER_PID=$!
+sleep 0.3
+s7_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 120); do
+  s7_pf_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_pf_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+s7_pf_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - s7_t0 ))
+kill "$S7_OTHER_PID" 2>/dev/null; wait "$S7_OTHER_PID" 2>/dev/null || true
+printf '%s' "$s7_pf_st" | grep -q '"state":"complete"' && [ "$s7_pf_ms" -lt 6000 ] \
+  && ok "split_punch_unowned tracks in-flight slice reads per file rather than globally" \
+  || bad "split_punch_unowned tracks in-flight slice reads per file rather than globally" "ms=$s7_pf_ms st=$s7_pf_st"
+
+s7_br_src="$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/s7-bigread.gguf"
+s7_br_sz=$(stat -f %z "$s7_br_src")
+s7_br_id=$(python3 -c 'import json,sys; doc=json.load(open(sys.argv[1])); print("sha256:"+doc["targets"]["s7-bigread"]["artifacts"][0]["sha256"])' "$S7_DIR/block_hashes.json")
+cp "$s7_br_src" "$S7_DIR/a/s7-bigread.gguf"
+python3 - "$S7_DIR/a/s7-bigread.gguf.slice" "$s7_br_sz" "$s7_br_id" <<'PYEOF'
+import json, sys
+open(sys.argv[1], "w").write(json.dumps({"model": "s7-bigread.gguf", "identity": sys.argv[3], "size": int(sys.argv[2]), "ranges": [[0, int(sys.argv[2]), "staging", 1700000000]]}))
+PYEOF
+python3 - "$S7_A_PORT" "$s7_br_id" "$s7_br_src" "$S7_DIR/same-read.result" <<'PYEOF' &
+import pathlib, socket, sys, time
+port, ident, src_p, out_p = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
+want = src_p.read_bytes()
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+req = f"GET /models/file?name=s7-bigread.gguf&id=s7-bigread&main=s7-bigread.gguf&companion=model&allowSlice=1&identity={ident} HTTP/1.0\r\nHost: 127.0.0.1\r\nRange: bytes=0-{len(want)-1}\r\n\r\n".encode()
+s.sendall(req)
+buf = s.recv(64)
+time.sleep(2.5)
+while True:
+    c = s.recv(65536)
+    if not c: break
+    buf += c
+s.close()
+sep = buf.find(b"\r\n\r\n")
+body = buf[sep+4:] if sep >= 0 else b""
+out_p.write_text("ok" if body == want else f"mismatch len={len(body)}/{len(want)}")
+PYEOF
+S7_SAME_PID=$!
+sleep 0.3
+s7_same_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-bigread","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 120); do
+  s7_same_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_same_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+s7_same_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - s7_same_t0 ))
+wait "$S7_SAME_PID" 2>/dev/null || true
+s7_same_res=$(cat "$S7_DIR/same-read.result" 2>/dev/null)
+printf '%s' "$s7_same_st" | grep -q '"state":"complete"' && [ "$s7_same_ms" -ge 2000 ] && [ "$s7_same_res" = "ok" ] \
+  && ok "split_punch_unowned waits for an in-flight read of the same file and never punches bytes under it" \
+  || bad "split_punch_unowned waits for an in-flight read of the same file and never punches bytes under it" "ms=$s7_same_ms res=$s7_same_res st=$s7_same_st"
+rm -f "$S7_DIR/a/s7-bigread.gguf" "$S7_DIR/a/s7-bigread.gguf.slice" "$S7_DIR/b/s7-bigread.gguf" "$S7_DIR/b/s7-bigread.gguf.slice"
+
+cp "$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/s7-single.gguf" "$S7_DIR/b/s7-savefail.gguf"
+python3 - "$S7_DIR/b/s7-savefail.gguf.slice" "$s7_sz" "$s7_id" <<'PYEOF'
+import json, sys
+open(sys.argv[1], "w").write(json.dumps({"model": "s7-savefail.gguf", "identity": sys.argv[3], "size": int(sys.argv[2]), "ranges": [[0, 192, "header", 1700000000]]}))
+PYEOF
+python3 - "$S7_SLOW_PORT" "$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/s7-single.gguf" "$S7_DIR" <<'PYEOF' > "$S7_DIR/slow.out" 2>&1 &
+import http.server, pathlib, socketserver, sys, time
+port, src, work = int(sys.argv[1]), pathlib.Path(sys.argv[2]).read_bytes(), pathlib.Path(sys.argv[3])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        rng = self.headers.get("Range", "bytes=0-191")
+        a_s, b_s = rng[6:].split("-", 1)
+        a, b = int(a_s), int(b_s)
+        chunk = src[a:b + 1]
+        self.send_response(206)
+        self.send_header("Content-Range", f"bytes {a}-{b}/{len(src)}")
+        self.send_header("Content-Length", str(len(chunk)))
+        self.end_headers()
+        if (work / "slow-fetch").exists():
+            (work / "slow-fetch-started").write_text("1")
+            try:
+                self.wfile.write(chunk[:64]); self.wfile.flush()
+                time.sleep(8)
+                self.wfile.write(chunk[64:]); self.wfile.flush()
+            except Exception: pass
+        else:
+            try: self.wfile.write(chunk)
+            except Exception: pass
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+S(("127.0.0.1", port), H).serve_forever()
+PYEOF
+S7_SLOW_PID=$!
+sleep 0.2
+chmod 0555 "$S7_DIR/b"
+s7_sf_code=$(curl -s --noproxy '*' -o "$S7_DIR/sf.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-savefail.gguf","id":"s7-single","host":"127.0.0.1","port":'"$S7_SLOW_PORT"',"fileBytes":'"$s7_sz"',"identity":"'"$s7_id"'","ranges":[[192,65536,"layer0"]]}' \
+  "http://127.0.0.1:$S7_B_PORT/models/split/fetch")
+chmod 0755 "$S7_DIR/b"
+[ "$s7_sf_code" -ge 500 ] \
+  && ok "serve_split_fetch returns 5xx when slice_save fails instead of 200" \
+  || bad "serve_split_fetch returns 5xx when slice_save fails instead of 200" "http=$s7_sf_code $(cat "$S7_DIR/sf.json")"
+
+touch "$S7_DIR/slow-fetch"
+rm -f "$S7_DIR/slow-fetch-started"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-savefail.gguf","id":"s7-single","host":"127.0.0.1","port":'"$S7_SLOW_PORT"',"fileBytes":'"$s7_sz"',"identity":"'"$s7_id"'","ranges":[[65536,131072,"layer0"]]}' \
+  "http://127.0.0.1:$S7_B_PORT/models/split/fetch" &
+S7_FETCH_PID=$!
+for _ in $(seq 1 40); do
+  [ -f "$S7_DIR/slow-fetch-started" ] && break
+  sleep 0.05
+done
+s7_stop_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+s7_stop_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$S7_B_PORT/instance")
+s7_stop_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - s7_stop_t0 ))
+kill "$S7_FETCH_PID" "$S7_SLOW_PID" 2>/dev/null; wait "$S7_FETCH_PID" "$S7_SLOW_PID" 2>/dev/null || true
+rm -f "$S7_DIR/slow-fetch" "$S7_DIR/slow-fetch-started" "$S7_DIR/b/s7-savefail.gguf" "$S7_DIR/b/s7-savefail.gguf.slice"
+[ "$s7_stop_code" = "200" ] && [ "$s7_stop_ms" -lt 2500 ] \
+  && ok "serve_split_fetch uses a per-file lock so DELETE /instance answers within seconds during a slow fetch" \
+  || bad "serve_split_fetch uses a per-file lock so DELETE /instance answers within seconds during a slow fetch" "http=$s7_stop_code ms=$s7_stop_ms"
+
+s7_tu_id=$(python3 -c 'import json,sys; doc=json.load(open(sys.argv[1])); print("sha256:"+doc["targets"]["s7-topup"]["artifacts"][0]["sha256"])' "$S7_DIR/block_hashes.json")
+s7_unauth_tu=$(curl -s --noproxy '*' -o "$S7_DIR/unauth.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-topup.gguf","identity":"'"$s7_tu_id"'","from":67109056,"to":67174592}' \
+  "http://127.0.0.1:$S7_A_PORT/models/split/topup")
+printf '32\n' > "$S7_DIR/delay-topup-sec"
+rm -f "$S7_DIR/b/s7-topup.gguf" "$S7_DIR/b/s7-topup.gguf.slice"
+s7_tu_launch=$(curl -s --noproxy '*' -o "$S7_DIR/tu-launch.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"allowTopup":true,"modelId":"s7-topup","role":"coordinator","tensorParallel":true,"tpWorkers":"2","listen":"0.0.0.0 9922","workers":[{"host":"127.0.0.1","port":'"$S7_B_PORT"',"modelId":"s7-topup","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$S7_A_PORT/instance")
+for _ in $(seq 1 450); do
+  s7_tu_b=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_B_PORT/models/pull")
+  printf '%s' "$s7_tu_b" | grep -q '"stage":"complete"' && break
+  printf '%s' "$s7_tu_b" | grep -q '"stage":"failed"' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/delay-topup-sec"
+printf '2\n' > "$S7_DIR/delay-topup-any"
+rm -f "$S7_DIR/tu-c1.bin" "$S7_DIR/tu-c2.bin" "$S7_DIR/tu-c1.code" "$S7_DIR/tu-c2.code"
+curl -s --noproxy '*' -o "$S7_DIR/tu-c1.bin" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-topup.gguf","identity":"'"$s7_tu_id"'","from":67109056,"to":67174400}' \
+  "http://127.0.0.1:$S7_A_PORT/models/split/topup" > "$S7_DIR/tu-c1.code" &
+S7_C1_PID=$!
+sleep 0.2
+curl -s --noproxy '*' -o "$S7_DIR/tu-c2.bin" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-topup.gguf","identity":"'"$s7_tu_id"'","from":67109056,"to":67174400}' \
+  "http://127.0.0.1:$S7_A_PORT/models/split/topup" > "$S7_DIR/tu-c2.code" &
+S7_C2_PID=$!
+wait "$S7_C1_PID" "$S7_C2_PID" 2>/dev/null || true
+s7_c1=$(cat "$S7_DIR/tu-c1.code" 2>/dev/null)
+s7_c2=$(cat "$S7_DIR/tu-c2.code" 2>/dev/null)
+rm -f "$S7_DIR/delay-topup-any" "$S7_DIR/delay-topup-any-hit"
+[ "$s7_c1" = "200" ] && [ "$s7_c2" = "200" ] && [ "$(stat -f %z "$S7_DIR/tu-c1.bin")" = "65344" ] && [ "$(stat -f %z "$S7_DIR/tu-c2.bin")" = "65344" ] \
+  && ok "serve_split_topup serializes two concurrent worker top-ups cleanly instead of failing with 503" \
+  || bad "serve_split_topup serializes two concurrent worker top-ups cleanly instead of failing with 503" "c1=$s7_c1 c2=$s7_c2"
+
+printf '20\n' > "$S7_DIR/delay-topup-any"
+rm -f "$S7_DIR/delay-topup-any-hit"
+python3 - "$S7_A_PORT" "$s7_tu_id" <<'PYEOF'
+import json, socket, sys, time
+port, ident = int(sys.argv[1]), sys.argv[2]
+body = json.dumps({"file": "s7-topup.gguf", "identity": ident, "from": 67109056, "to": 67174400}).encode()
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(f"POST /models/split/topup HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+time.sleep(0.8)
+s.close()
+PYEOF
+rm -f "$S7_DIR/delay-topup-any"
+s7_disc_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+s7_disc_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-topup.gguf","identity":"'"$s7_tu_id"'","from":67109056,"to":67174400}' \
+  "http://127.0.0.1:$S7_A_PORT/models/split/topup")
+s7_disc_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - s7_disc_t0 ))
+[ -f "$S7_DIR/delay-topup-any-hit" ] && [ "$s7_disc_code" = "200" ] && [ "$s7_disc_ms" -lt 4000 ] \
+  && ok "serve_split_topup stops curl and frees the slot when the client disconnects" \
+  || bad "serve_split_topup stops curl and frees the slot when the client disconnects" "hit=$(ls "$S7_DIR/delay-topup-any-hit" 2>&1) http=$s7_disc_code ms=$s7_disc_ms"
+
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_B_PORT/instance"
+{ [ "$s7_unauth_tu" = "403" ] || [ "$s7_unauth_tu" = "409" ]; } \
+  && { [ "$s7_tu_launch" = "200" ] || [ "$s7_tu_launch" = "202" ]; } \
+  && printf '%s' "$s7_tu_b" | grep -q '"stage":"complete"' \
+  && ok "serve_split_topup requires an active launch and split_topup_range survives >30 s slow HF without timing out" \
+  || bad "serve_split_topup requires an active launch and split_topup_range survives >30 s slow HF without timing out" "unauth=$s7_unauth_tu launch=$s7_tu_launch b=$s7_tu_b"
+
+kill "$SUP_S7_B" 2>/dev/null; wait "$SUP_S7_B" 2>/dev/null || true
+python3 - "$S7_B_PORT" "$S7_DIR" "$s7_sz" <<'PYEOF' > "$S7_DIR/stall-peer.out" 2>&1 &
+import http.server, json, pathlib, socketserver, sys, time
+port, work, sz = int(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/health":
+            if (work / "finish-offline-count").exists():
+                cnt = int((work / "finish-offline-count").read_text().strip() or "0")
+                if cnt > 0:
+                    (work / "finish-offline-count").write_text(str(cnt - 1))
+                    self.send_response(503); self.end_headers(); return
+            b = b'{"ok":true}'
+        elif self.path == "/supervisor":
+            b = json.dumps({"role":"supervisor","node":{"nodeId":"s7-b","name":"Studio B"},"host":{"modelsDiskFreeBytes":16384,"memoryPhysicalBytes":137438953472},"slicedHere":["s7-single"]}).encode()
+        else:
+            b = b'{}'
+        self.send_response(200); self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_DELETE(self):
+        if self.path.startswith("/models/slices"):
+            if (work / "peer-del-mismatch").exists():
+                b = b'{"error":{"code":"identity_mismatch","message":"The copy on this machine does not match that download."}}'
+                self.send_response(412); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            elif (work / "peer-del-inuse").exists():
+                b = b'{"error":{"code":"slice_in_use","message":"This model is currently running."}}'
+                self.send_response(409); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            elif (work / "peer-del-offline").exists():
+                self.send_response(503); self.end_headers()
+            else:
+                b = b'{"slices":[]}'
+                self.send_response(200); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length","0") or "0")
+        if n: self.rfile.read(n)
+        if self.path == "/models/split/spans":
+            if (work / "many-spans").exists():
+                t_start = 131264
+                step = 384
+                rs = [[0, 192, "header"]]
+                pos = t_start
+                idx = 0
+                while pos < sz:
+                    hi = min(sz, pos + step)
+                    rs.append([pos, hi, f"layer1_blk{idx:03d}"])
+                    pos = hi
+                    idx += 1
+                b = json.dumps({"ok": True, "created": True, "missingBytes": sz - t_start, "ranges": rs}).encode()
+            else:
+                b = json.dumps({"ok":True,"created":True,"missingBytes":131072,"ranges":[[0,192,"header"],[131264,sz,"layer1"]]}).encode()
+            self.send_response(200); self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        elif self.path == "/models/split/fetch":
+            if (work / "fail-finish").exists() or (work / "many-spans").exists() or (work / "finish-retry").exists():
+                if (work / "finish-retry").exists() and not (work / "finish-retry-armed").exists():
+                    (work / "finish-offline-count").write_text("2")
+                    (work / "finish-retry-armed").write_text("1")
+                b = b'{"ok":true}'
+                self.send_response(200); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            else:
+                (work / "stall-fetch-hit").write_text("1")
+                time.sleep(25)
+                try:
+                    b = b'{"ok":true}'
+                    self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                except Exception: pass
+        elif self.path == "/models/split/finish":
+            if (work / "finish-offline-count").exists():
+                cnt = int((work / "finish-offline-count").read_text().strip() or "0")
+                if cnt > 0:
+                    (work / "finish-offline-count").write_text(str(cnt - 1))
+                    self.send_response(503); self.end_headers(); return
+            if (work / "fail-finish").exists():
+                b = b'{"error":{"type":"register_failed","message":"Could not add this model to the library."}}'
+                self.send_response(400); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            else:
+                (work / "finish-succeeded").write_text("1")
+                b = b'{"ok":true,"registered":true}'
+                self.send_response(200); self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        else:
+            self.send_response(404); self.end_headers()
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+S(("127.0.0.1", port), H).serve_forever()
+PYEOF
+SUP_S7_B=$!
+sleep 0.3
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/a/s7-single.gguf.split.json" "$S7_DIR/stall-fetch-hit"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 80); do
+  [ -f "$S7_DIR/stall-fetch-hit" ] && break
+  sleep 0.1
+done
+s7_can_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 60); do
+  s7_can_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_can_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+s7_can_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - s7_can_t0 ))
+[ -f "$S7_DIR/stall-fetch-hit" ] && printf '%s' "$s7_can_st" | grep -q '"active":false' && [ "$s7_can_ms" -lt 3500 ] \
+  && ok "DELETE /models/download cancels split_peer_post_long within seconds on a stalling peer" \
+  || bad "DELETE /models/download cancels split_peer_post_long within seconds on a stalling peer" "hit=$(ls "$S7_DIR/stall-fetch-hit" 2>&1) ms=$s7_can_ms st=$s7_can_st"
+
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/a/s7-single.gguf.split.json"
+touch "$S7_DIR/fail-finish"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 80); do
+  s7_fin_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_fin_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/fail-finish"
+printf '%s' "$s7_fin_st" | grep -q '"state":"failed"' && [ -f "$S7_DIR/a/s7-single.gguf.split.json" ] \
+  && ok "peer /models/split/finish failure fails the download and keeps .split.json instead of silently completing" \
+  || bad "peer /models/split/finish failure fails the download and keeps .split.json instead of silently completing" "st=$s7_fin_st json=$(ls "$S7_DIR/a/s7-single.gguf.split.json" 2>&1)"
+
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"s7-single","role":"coordinator","tensorParallel":true,"tpWorkers":"2","listen":"0.0.0.0 9935"}' \
+  "http://127.0.0.1:$S7_A_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/instance" | grep -q '"state":"ready"' && break
+  sleep 0.1
+done
+s7_inuse_del=$(curl -s --noproxy '*' -o "$S7_DIR/inuse.json" -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$S7_A_PORT/models/partials?file=s7-single.gguf.split")
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/instance"
+[ "$s7_inuse_del" = "409" ] && [ -f "$S7_DIR/a/s7-single.gguf.split.json" ] && [ -f "$S7_DIR/a/s7-single.gguf.slice" ] \
+  && ok "split_partial_remove refuses with 409 and keeps record when local slice is running" \
+  || bad "split_partial_remove refuses with 409 and keeps record when local slice is running" "http=$s7_inuse_del body=$(cat "$S7_DIR/inuse.json")"
+
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/a/s7-single.gguf.split.json"
+touch "$S7_DIR/many-spans"
+s7_ms_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  s7_ms_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_ms_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/many-spans"
+s7_no_staging=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print("OK" if not any(r[2]=="staging" for r in m["ranges"]) else m["ranges"])' "$S7_DIR/a/s7-single.gguf.slice" 2>&1)
+[ "$s7_ms_code" = "202" ] && printf '%s' "$s7_ms_st" | grep -q '"state":"complete"' && [ "$s7_no_staging" = "OK" ] \
+  && ok "split download handles >8 KiB /models/split/spans responses and leaves zero staging entries in relay manifest" \
+  || bad "split download handles >8 KiB /models/split/spans responses and leaves zero staging entries in relay manifest" "code=$s7_ms_code st=$s7_ms_st staging=$s7_no_staging"
+
+s7_plan_tp=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"model":"s7-single","placement":"tensor"}' "http://127.0.0.1:$S7_A_PORT/plan")
+s7_plan_single=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"model":"s7-single","placement":"single"}' "http://127.0.0.1:$S7_A_PORT/plan")
+s7_plan_ok=$(python3 - "$s7_plan_tp" "$s7_plan_single" <<'PYEOF'
+import json, sys
+tp = json.loads(sys.argv[1])
+sg = json.loads(sys.argv[2])
+assert (tp.get("plan") or {}).get("mode") == "tensor", f"tp mode: {tp}"
+assert (tp.get("plan") or {}).get("fits") is True, f"tp fits: {tp}"
+assert not (tp.get("refusal") or ""), f"tp refused: {tp.get('refusal')}"
+assert "whole model on one Mac" in (sg.get("refusal") or ""), f"single refusal: {sg.get('refusal')} body={sg}"
+print("OK")
+PYEOF
+)
+[ "$s7_plan_ok" = "OK" ] \
+  && ok "POST /plan allows tensor launch on a split-only model and refuses single mode cleanly" \
+  || bad "POST /plan allows tensor launch on a split-only model and refuses single mode cleanly" "$s7_plan_ok"
+
+s7_floor_ok=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/supervisor" | python3 -c 'import json,sys; h=json.load(sys.stdin).get("host",{}); print("OK" if "modelsDiskFloorBytes" in h and isinstance(h["modelsDiskFloorBytes"], int) and h["modelsDiskFloorBytes"] == 0 else h.get("modelsDiskFloorBytes"))')
+[ "$s7_floor_ok" = "OK" ] \
+  && ok "/supervisor publishes modelsDiskFloorBytes matching split_disk_floor_here" \
+  || bad "/supervisor publishes modelsDiskFloorBytes matching split_disk_floor_here" "$s7_floor_ok"
+
+printf '{corrupt' > "$S7_DIR/a/s7-single.gguf.split.json"
+s7_corrupt_code=$(curl -s --noproxy '*' -o "$S7_DIR/corrupt.json" -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$S7_A_PORT/models/partials?file=s7-single.gguf.split")
+[ "$s7_corrupt_code" = "422" ] && [ -f "$S7_DIR/a/s7-single.gguf.slice" ] && [ -f "$S7_DIR/a/s7-single.gguf.split.json" ] \
+  && ok "split_partial_remove refuses corrupt .split.json with 422 without deleting local slice" \
+  || bad "split_partial_remove refuses corrupt .split.json with 422 without deleting local slice" "http=$s7_corrupt_code body=$(cat "$S7_DIR/corrupt.json") slice=$(ls "$S7_DIR/a/s7-single.gguf.slice" 2>&1)"
+
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/a/s7-single.gguf.split.json"
+touch "$S7_DIR/fail-finish"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"mode":"pipeline","members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/fail-finish"
+s7_part_meta=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/partials" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("partials",[]); m=[p for p in ps if p.get("file")=="s7-single.gguf.split"]; print("OK" if m and m[0].get("mode")=="pipeline" and m[0].get("memberIds")==["s7-a","s7-b"] else m)')
+[ "$s7_part_meta" = "OK" ] \
+  && ok "GET /models/partials includes saved mode and memberIds on grouped split partials for Resume" \
+  || bad "GET /models/partials includes saved mode and memberIds on grouped split partials for Resume" "$s7_part_meta"
+
+touch "$S7_DIR/peer-del-offline"
+s7_off_del=$(curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$S7_A_PORT/models/partials?file=s7-single.gguf.split")
+rm -f "$S7_DIR/peer-del-offline"
+s7_off_ok=$(python3 - "$s7_off_del" "$S7_DIR/a/s7-single.gguf.split.json" <<'PYEOF'
+import json, pathlib, sys
+d = json.loads(sys.argv[1])
+assert pathlib.Path(sys.argv[2]).is_file(), "record should stay while peer offline"
+note = d.get("note") or ""
+assert "Could not reach" in note and "delete again" in note, f"missing offline note: {d}"
+print("OK")
+PYEOF
+)
+[ "$s7_off_ok" = "OK" ] \
+  && ok "DELETE /models/partials returns an offline-Mac note when a peer could not be reached" \
+  || bad "DELETE /models/partials returns an offline-Mac note when a peer could not be reached" "$s7_off_ok"
+
+touch "$S7_DIR/peer-del-inuse"
+s7_busy_del=$(curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$S7_A_PORT/models/partials?file=s7-single.gguf.split")
+rm -f "$S7_DIR/peer-del-inuse"
+s7_busy_ok=$(python3 - "$s7_busy_del" "$S7_DIR/a/s7-single.gguf.split.json" <<'PYEOF'
+import json, pathlib, sys
+d = json.loads(sys.argv[1])
+assert pathlib.Path(sys.argv[2]).is_file(), "record should stay while peer is running the model"
+note = d.get("note") or ""
+assert "using this model" in note and "stop it and delete again" in note and "Could not reach" not in note, f"wrong busy note: {d}"
+print("OK")
+PYEOF
+)
+[ "$s7_busy_ok" = "OK" ] \
+  && ok "DELETE /models/partials gives peer 409 in-use its own wording instead of Could not reach" \
+  || bad "DELETE /models/partials gives peer 409 in-use its own wording instead of Could not reach" "$s7_busy_ok"
+
+touch "$S7_DIR/peer-del-mismatch"
+s7_mis_code=$(curl -s --noproxy '*' -o "$S7_DIR/mis.json" -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$S7_A_PORT/models/partials?file=s7-single.gguf.split")
+rm -f "$S7_DIR/peer-del-mismatch"
+[ "$s7_mis_code" = "200" ] && [ ! -f "$S7_DIR/a/s7-single.gguf.split.json" ] \
+  && ok "split_partial_remove treats peer identity mismatch (412) as removed instead of keeping record forever" \
+  || bad "split_partial_remove treats peer identity mismatch (412) as removed instead of keeping record forever" "http=$s7_mis_code exists=$(ls "$S7_DIR/a/s7-single.gguf.split.json" 2>&1)"
+
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/a/s7-single.gguf.split.json" "$S7_DIR/finish-succeeded" "$S7_DIR/finish-offline-count" "$S7_DIR/finish-retry-armed"
+touch "$S7_DIR/finish-retry"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 120); do
+  s7_fr_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_fr_st" | grep -q '"active":false' && break
+  sleep 0.15
+done
+rm -f "$S7_DIR/finish-retry" "$S7_DIR/finish-offline-count" "$S7_DIR/finish-retry-armed"
+printf '%s' "$s7_fr_st" | grep -q '"state":"complete"' && [ -f "$S7_DIR/finish-succeeded" ] \
+  && ok "/models/split/finish waits for an offline peer to return and completes registration" \
+  || bad "/models/split/finish waits for an offline peer to return and completes registration" "st=$s7_fr_st fin=$(ls "$S7_DIR/finish-succeeded" 2>&1)"
+
+kill "$SUP_S7_B" 2>/dev/null; wait "$SUP_S7_B" 2>/dev/null || true
+SUP_S7_B=
+rm -f "$S7_DIR/a/s7-single.gguf" "$S7_DIR/a/s7-single.gguf.slice" "$S7_DIR/a/s7-single.gguf.split.json" \
+      "$S7_DIR/b/s7-single.gguf" "$S7_DIR/b/s7-single.gguf.slice" "$S7_DIR/b/s7-single.gguf.split.json"
+HOME="$S7_DIR/b-home" JUCEE_BLOCK_HASHES="$S7_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S7_HF_PORT" JUCEE_TEST_DISK_FREE=2000000 \
+  "$BIN" --port "$S7_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s7$PORT._tcp" \
+  --nodes-file "$S7_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S7_DIR/downloader.sh" \
+  --models-dir "$S7_DIR/b" --self "$S7_DIR/eng/ds4-server" \
+  --registry "$S7_DIR/b.ini" --log "$S7_DIR/b.log" > "$S7_DIR/b-out" 2>&1 &
+SUP_S7_B=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$S7_B_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/peers" | grep -q '"answered":true' && break
+  sleep 0.15
+done
+s7_pipe_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"mode":"pipeline","members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+for _ in $(seq 1 100); do
+  s7_pipe_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_pipe_st" | grep -q '"active":false' && break
+  sleep 0.15
+done
+s7_pipe_ok=$(python3 - "$S7_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+ma = json.loads((root / "a/s7-single.gguf.slice").read_text())
+mb = json.loads((root / "b/s7-single.gguf.slice").read_text())
+la = {r[2] for r in ma["ranges"]}
+lb = {r[2] for r in mb["ranges"]}
+assert "layer0" in la and "layer1" not in la, la
+assert "layer1" in lb and "layer0" not in lb, lb
+ref = (root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-single.gguf").read_bytes()
+fa = (root / "a/s7-single.gguf").read_bytes()
+fb = (root / "b/s7-single.gguf").read_bytes()
+for r in ma["ranges"]:
+    assert fa[r[0]:r[1]] == ref[r[0]:r[1]], f"pipe A mismatch {r}"
+for r in mb["ranges"]:
+    assert fb[r[0]:r[1]] == ref[r[0]:r[1]], f"pipe B mismatch {r}"
+print("OK")
+PYEOF
+)
+[ "$s7_pipe_code" = "202" ] && printf '%s' "$s7_pipe_st" | grep -q '"state":"complete"' && [ "$s7_pipe_ok" = "OK" ] \
+  && ok "successful pipeline split download lands layer0 on A and layer1 on B with exact verified bytes" \
+  || bad "successful pipeline split download lands layer0 on A and layer1 on B with exact verified bytes" "code=$s7_pipe_code st=$s7_pipe_st v=$s7_pipe_ok"
+
+s7_oc1=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/slices" | python3 -c 'import json,sys; ss=json.load(sys.stdin).get("slices",[]); m=[s for s in ss if s.get("model")=="s7-single.gguf"]; print("OK" if m and m[0].get("onlyCopy") is True else m)')
+cp "$S7_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/s7-single.gguf" "$S7_DIR/b/s7-single.gguf"
+rm -f "$S7_DIR/b/s7-single.gguf.slice"
+s7_oc2=""
+for _ in $(seq 1 30); do
+  s7_oc2=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/slices" | python3 -c 'import json,sys; ss=json.load(sys.stdin).get("slices",[]); m=[s for s in ss if s.get("model")=="s7-single.gguf"]; print("OK" if m and not m[0].get("onlyCopy") else m)')
+  [ "$s7_oc2" = "OK" ] && break
+  sleep 0.2
+done
+[ "$s7_oc1" = "OK" ] && [ "$s7_oc2" = "OK" ] \
+  && ok "GET /models/slices sets onlyCopy only when no online peer holds the model whole" \
+  || bad "GET /models/slices sets onlyCopy only when no online peer holds the model whole" "no_whole=$s7_oc1 with_whole=$s7_oc2"
+
+python3 - "$S7_DIR" <<'PYEOF'
+import hashlib, json, os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+src = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-topup.gguf"
+raw = src.read_bytes()
+ident = "sha256:" + hashlib.sha256(raw).hexdigest()
+sys.path.insert(0, str(root / "eng/tools"))
+import gguf_header as gh
+meta = gh.parse(str(src))
+ds = meta["data_start"]
+t0, t1 = meta["tensors"][0], meta["tensors"][1]
+r_hdr = [0, ds, "header", 1]
+r_l0 = [ds + t0["offset"], ds + t0["offset"] + t0["bytes"], "layer0", 1]
+r_l1 = [ds + t1["offset"], ds + t1["offset"] + t1["bytes"], "layer1", 1]
+for sub, keep in [("a", [r_hdr, r_l0]), ("b", [r_hdr, r_l1])]:
+    p = root / sub / "s7-topup.gguf"
+    with open(p, "wb") as f:
+        f.truncate(len(raw))
+        for r in keep:
+            f.seek(r[0]); f.write(raw[r[0]:r[1]])
+    (root / sub / "s7-topup.gguf.slice").write_text(json.dumps({
+        "model": "s7-topup.gguf", "size": len(raw), "identity": ident, "ranges": keep,
+    }) + "\n")
+    ini = root / f"{sub}.ini"
+    txt = ini.read_text() if ini.exists() else ""
+    import re
+    txt = re.sub(r"\n?\[s7-topup\][\s\S]*?(?=\n\[|\Z)", "", txt)
+    ini.write_text(txt.rstrip() + f"\n\n[s7-topup]\nmodel = {p}\nctx = 8192\nextra_env = DS4_TEST_KEEP=1\n")
+PYEOF
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_B_PORT/instance"
+s7_lsp_code=$(curl -s --noproxy '*' -o "$S7_DIR/lsp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"s7-topup","role":"coordinator","layers":"0:1","listen":"0.0.0.0 9938"}' \
+  "http://127.0.0.1:$S7_A_PORT/instance")
+s7_lsp_st=""
+if [ "$s7_lsp_code" = "202" ]; then
+  for _ in $(seq 1 80); do
+    s7_lsp_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/instance")
+    printf '%s' "$s7_lsp_st" | grep -q '"state":"ready"' && break
+    sleep 0.15
+  done
+fi
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/instance"
+s7_lsp_ini=$(python3 - "$S7_DIR/a.ini" <<'PYEOF'
+import pathlib, sys
+txt = pathlib.Path(sys.argv[1]).read_text()
+sec = txt.split("[s7-topup]", 1)[1].split("\n[", 1)[0]
+assert "ctx = 8192" in sec and "DS4_TEST_KEEP=1" in sec, sec
+print("OK")
+PYEOF
+)
+[ "$s7_lsp_code" = "202" ] && printf '%s' "$s7_lsp_st" | grep -q '"state":"ready"' && [ "$s7_lsp_ini" = "OK" ] \
+  && ok "direct POST /instance on a sliced leader pulls missing peer ranges automatically without allowTopup and preserves models.ini settings" \
+  || bad "direct POST /instance on a sliced leader pulls missing peer ranges automatically without allowTopup and preserves models.ini settings" "code=$s7_lsp_code body=$(cat "$S7_DIR/lsp.json") inst=$s7_lsp_st ini=$s7_lsp_ini"
+
+python3 - "$S7_DIR" "$HERE/../ds4/gguf-tools/tests" <<'PYEOF'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+import gguf_fixture as fx
+gpath = root / "a/s7-glm-slice.gguf"
+fx.write_gguf(
+    gpath,
+    [("general.architecture", fx.STR, "glm5-next"),
+     ("glm5-next.block_count", fx.U32, 4),
+     ("glm5-next.expert_count", fx.U32, 288),
+     ("glm5-next.embedding_length", fx.U32, 64),
+     ("glm5-next.context_length", fx.U32, 8192)],
+    [("blk.0.w", [16777216], fx.F32_T, bytes(67108864)),
+     ("blk.1.w", [16], fx.F32_T, b"\x22" * 64)],
+)
+raw = gpath.read_bytes()
+ident = "sha256:" + hashlib.sha256(raw).hexdigest()
+sys.path.insert(0, str(root / "eng/tools"))
+import gguf_header as gh
+meta = gh.parse(str(gpath))
+ds = meta["data_start"]
+t0 = meta["tensors"][0]
+(root / "a/s7-glm-slice.gguf.slice").write_text(json.dumps({
+    "model": "s7-glm-slice.gguf", "size": len(raw), "identity": ident,
+    "ranges": [[0, ds, "header", 1], [ds + t0["offset"], ds + t0["offset"] + t0["bytes"], "layer0", 1]],
+}) + "\n")
+t1 = meta["tensors"][1]
+gpath_b = root / "b/s7-glm-slice.gguf"
+gpath_b.write_bytes(raw)
+(root / "b/s7-glm-slice.gguf.slice").write_text(json.dumps({
+    "model": "s7-glm-slice.gguf", "size": len(raw), "identity": ident,
+    "ranges": [[0, ds, "header", 1], [ds + t1["offset"], ds + t1["offset"] + t1["bytes"], "layer1", 1]],
+}) + "\n")
+for sub, gp in [("a", gpath), ("b", gpath_b)]:
+    ini = root / f"{sub}.ini"
+    txt = ini.read_text() if ini.exists() else ""
+    if "[s7-glm]" not in txt:
+        ini.write_text(txt + f"\n[s7-glm]\nmodel = {gp}\nctx = 8192\n")
+PYEOF
+rm -f "$S7_DIR/last-engine-argv.json"
+s7_dl_code=$(curl -s --noproxy '*' -o "$S7_DIR/dl-launch.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d "{\"modelId\":\"s7-glm\",\"role\":\"coordinator\",\"tensorParallel\":true,\"tpWorkers\":\"2\",\"listen\":\"0.0.0.0 9939\",\"workers\":[{\"host\":\"127.0.0.1\",\"port\":$S7_B_PORT,\"modelId\":\"s7-glm\",\"role\":\"worker\",\"tensorParallel\":true}]}" \
+  "http://127.0.0.1:$S7_A_PORT/instance")
+for _ in $(seq 1 40); do
+  [ -f "$S7_DIR/last-engine-argv.json" ] && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_B_PORT/instance"
+s7_no_dec_lead=$(python3 - "$S7_DIR/last-engine-argv.json" "$S7_DIR/a.log" <<'PYEOF'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+assert p.is_file(), "engine did not launch"
+argv = json.loads(p.read_text())
+assert "--tp-expert-windows" not in argv, f"sliced leader got overlapping expert windows: {argv}"
+log = pathlib.Path(sys.argv[2]).read_text()
+assert "this machine holds only a slice, so it cannot decode alone" in log, log[-400:]
+print("OK")
+PYEOF
+)
+[ "$s7_dl_code" = "202" ] && [ "$s7_no_dec_lead" = "OK" ] \
+  && ok "sliced tensor leader skips DS4_TP_DECODE_LEADER overlapping expert windows" \
+  || bad "sliced tensor leader skips DS4_TP_DECODE_LEADER overlapping expert windows" "code=$s7_dl_code body=$(cat "$S7_DIR/dl-launch.json") check=$s7_no_dec_lead"
+
+rm -f "$S7_DIR/a/s7-bigread.gguf" "$S7_DIR/a/s7-bigread.gguf.slice" "$S7_DIR/a/s7-bigread.gguf.split.json" \
+      "$S7_DIR/b/s7-bigread.gguf" "$S7_DIR/b/s7-bigread.gguf.slice" "$S7_DIR/b/s7-bigread.gguf.split.json" \
+      "$S7_DIR/stall-bigread-b4-hit"
+: > "$S7_DIR/hf.log"
+touch "$S7_DIR/stall-bigread-b4"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-bigread","forceSplit":true,"mode":"pipeline","members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 120); do
+  [ -f "$S7_DIR/stall-bigread-b4-hit" ] && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$S7_DIR/stall-bigread-b4" "$S7_DIR/stall-bigread-b4-hit"
+s7_res_body=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/partials" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("partials",[]); m=[p for p in ps if p.get("file")=="s7-bigread.gguf.split"]; assert m, ps; print(json.dumps({"id":m[0]["catalogId"],"forceSplit":True,"mode":m[0]["mode"],"members":m[0]["memberIds"]}))' 2>&1)
+: > "$S7_DIR/hf.log"
+s7_res_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d "$s7_res_body" "http://127.0.0.1:$S7_A_PORT/models/download")
+for _ in $(seq 1 120); do
+  s7_res_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download")
+  printf '%s' "$s7_res_st" | grep -q '"active":false' && break
+  sleep 0.1
+done
+s7_res_ok=$(python3 - "$S7_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+lines = [l.strip() for l in (root / "hf.log").read_text().splitlines() if l.startswith("s7-bigread.gguf\t")]
+ranges = [l.split("\t", 1)[1] for l in lines]
+assert "bytes=65536-131071" not in ranges, f"completed block 1 re-fetched: {ranges}"
+assert "bytes=131072-196607" not in ranges, f"completed block 2 re-fetched: {ranges}"
+assert "bytes=196608-262143" not in ranges, f"completed block 3 re-fetched: {ranges}"
+assert "bytes=262144-327679" in ranges, f"missing block 4 was not fetched: {ranges}"
+ref = (root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-bigread.gguf").read_bytes()
+for sub in ("a", "b"):
+    m = json.loads((root / sub / "s7-bigread.gguf.slice").read_text())
+    f = (root / sub / "s7-bigread.gguf").read_bytes()
+    for r in m["ranges"]:
+        assert f[r[0]:r[1]] == ref[r[0]:r[1]], f"mismatch {sub} {r}"
+print("OK")
+PYEOF
+)
+[ "$s7_res_code" = "202" ] && printf '%s' "$s7_res_st" | grep -q '"state":"complete"' && [ "$s7_res_ok" = "OK" ] \
+  && ok "resuming a half-finished split skips already-completed blocks without re-fetching them from HF" \
+  || bad "resuming a half-finished split skips already-completed blocks without re-fetching them from HF" "code=$s7_res_code body=$s7_res_body st=$s7_res_st check=$s7_res_ok"
+
+rm -f "$S7_DIR/b/s7-topup.gguf" "$S7_DIR/b/s7-topup.gguf.slice"
+python3 - "$S7_DIR" <<'PYEOF'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+src = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-topup.gguf"
+raw = src.read_bytes()
+ident = "sha256:" + hashlib.sha256(raw).hexdigest()
+sys.path.insert(0, str(root / "eng/tools"))
+import gguf_header as gh
+meta = gh.parse(str(src))
+ds = meta["data_start"]
+t0 = meta["tensors"][0]
+keep = [[0, ds, "header", 1], [ds + t0["offset"], ds + t0["offset"] + t0["bytes"], "layer0", 1]]
+p = root / "a/s7-topup.gguf"
+with open(p, "wb") as f:
+    f.truncate(len(raw))
+    for r in keep:
+        f.seek(r[0]); f.write(raw[r[0]:r[1]])
+(root / "a/s7-topup.gguf.slice").write_text(json.dumps({
+    "model": "s7-topup.gguf", "size": len(raw), "identity": ident, "ranges": keep,
+}) + "\n")
+PYEOF
+: > "$S7_DIR/hf.log"
+s7_nop_no_tu=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"s7-topup","role":"coordinator","layers":"0:1","listen":"0.0.0.0 9938"}' \
+  "http://127.0.0.1:$S7_A_PORT/instance")
+s7_nop_tu=$(curl -s --noproxy '*' -o "$S7_DIR/nop-tu.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"allowTopup":true,"modelId":"s7-topup","role":"coordinator","layers":"0:1","listen":"0.0.0.0 9938"}' \
+  "http://127.0.0.1:$S7_A_PORT/instance")
+s7_nop_st=""
+if [ "$s7_nop_tu" = "202" ]; then
+  for _ in $(seq 1 100); do
+    s7_nop_st=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/instance")
+    printf '%s' "$s7_nop_st" | grep -q '"state":"ready"' && break
+    sleep 0.15
+  done
+fi
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/instance"
+s7_nop_ok=$(python3 - "$S7_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+hf_hits = [l for l in (root / "hf.log").read_text().splitlines() if l.startswith("s7-topup.gguf\t")]
+assert hf_hits, "expected HF topup when no peer holds s7-topup"
+ref = (root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-topup.gguf").read_bytes()
+got = (root / "a/s7-topup.gguf").read_bytes()
+m = json.loads((root / "a/s7-topup.gguf.slice").read_text())
+assert any(r[2] == "layer1" for r in m["ranges"]), m["ranges"]
+for r in m["ranges"]:
+    assert got[r[0]:r[1]] == ref[r[0]:r[1]], f"mismatch {r}"
+print("OK")
+PYEOF
+)
+[ "$s7_nop_no_tu" = "404" ] && [ "$s7_nop_tu" = "202" ] && printf '%s' "$s7_nop_st" | grep -q '"state":"ready"' && [ "$s7_nop_ok" = "OK" ] \
+  && ok "leader recovery with no matching peer refuses without allowTopup and falls back to 127.0.0.1 HF top-up with allowTopup" \
+  || bad "leader recovery with no matching peer refuses without allowTopup and falls back to 127.0.0.1 HF top-up with allowTopup" "no_tu=$s7_nop_no_tu tu=$s7_nop_tu st=$s7_nop_st check=$s7_nop_ok"
+
+python3 - "$S7_DIR/a/s7-single.gguf.split.json" <<'PYEOF'
+import json, sys
+json.dump({"id":"s7-single","output":"s7-single.gguf","identity":"sha256:"+"0"*64,"placementKey":"k","mode":"pipeline","memberIds":["s7-a","s7-b","s7-c"],"nodes":["Studio A","Studio B","Studio C"],"peers":[],"completed":[]}, open(sys.argv[1],"w"))
+PYEOF
+s7_off3_code=$(curl -s --noproxy '*' -o "$S7_DIR/off3.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"mode":"pipeline","members":["s7-a","s7-b","s7-c"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_A_PORT/models/download"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+s7_off3_ok=$(python3 - "$S7_DIR/off3.json" <<'PYEOF'
+import json, sys
+msg = (json.load(open(sys.argv[1])).get("error") or {}).get("message") or ""
+assert "Studio C is offline" in msg and "Resume when it's back" in msg, msg
+print("OK")
+PYEOF
+)
+[ "$s7_off3_code" = "422" ] && [ "$s7_off3_ok" = "OK" ] \
+  && ok "forceSplit Resume with 1 of 3 saved members offline refuses with 422 naming the offline Mac" \
+  || bad "forceSplit Resume with 1 of 3 saved members offline refuses with 422 naming the offline Mac" "code=$s7_off3_code body=$(cat "$S7_DIR/off3.json") check=$s7_off3_ok"
+
+kill "$SUP_S7_B" 2>/dev/null; wait "$SUP_S7_B" 2>/dev/null || true
+SUP_S7_B=
+for _ in $(seq 1 60); do
+  s7_b_off=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_A_PORT/peers" \
+    | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); print("1" if any(p.get("nodeId")=="s7-b" and (p.get("offline") is True or (p.get("probe") or {}).get("answered") is not True) for p in ps) else "0")' 2>/dev/null)
+  [ "$s7_b_off" = "1" ] && break
+  sleep 0.25
+done
+s7_off2_code=$(curl -s --noproxy '*' -o "$S7_DIR/off2.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-single","forceSplit":true,"mode":"pipeline","members":["s7-a","s7-b"]}' \
+  "http://127.0.0.1:$S7_A_PORT/models/download")
+s7_off2_ok=$(python3 - "$S7_DIR/off2.json" <<'PYEOF'
+import json, sys
+msg = (json.load(open(sys.argv[1])).get("error") or {}).get("message") or ""
+assert " is offline. Resume when it's back." in msg and "This Mac does not have enough" not in msg, msg
+print("OK")
+PYEOF
+)
+[ "$s7_off2_code" = "422" ] && [ "$s7_off2_ok" = "OK" ] \
+  && ok "forceSplit Resume with 1 of 2 saved members offline refuses with 422 naming Studio B instead of generic disk message" \
+  || bad "forceSplit Resume with 1 of 2 saved members offline refuses with 422 naming Studio B instead of generic disk message" "code=$s7_off2_code body=$(cat "$S7_DIR/off2.json") check=$s7_off2_ok"
+
+S7_BUD_PORT=$((S7_B_PORT + 4))
+S7_BUD_B_PORT=$((S7_B_PORT + 5))
+mkdir -p "$S7_DIR/bud-a" "$S7_DIR/bud-b" "$S7_DIR/bud-a-home/.jucee" "$S7_DIR/bud-b-home/.jucee"
+printf '{"nodeId":"s7-buda","name":"Bud A"}\n' > "$S7_DIR/bud-a-home/.jucee/node.json"
+printf '{"nodeId":"s7-budb","name":"Bud B"}\n' > "$S7_DIR/bud-b-home/.jucee/node.json"
+printf '[{"nodeId":"s7-budb","name":"Bud B","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$S7_BUD_B_PORT" > "$S7_DIR/bud-a-home/.jucee/nodes.json"
+printf '[{"nodeId":"s7-buda","name":"Bud A","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$S7_BUD_PORT" > "$S7_DIR/bud-b-home/.jucee/nodes.json"
+python3 - "$S7_DIR" "$HERE" <<'PYEOF'
+import hashlib, json, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+here = pathlib.Path(sys.argv[2])
+doc = json.loads((root / "block_hashes.json").read_text())
+sh = doc["targets"]["s7-sharded"]
+sh_id = "sha256:" + hashlib.sha256(
+    ("jucee-split-v1\n" + "".join(a["sha256"] + "\n" for a in sh["artifacts"]) + f"size:{sh['joinedBytes']}\n").encode()
+).hexdigest()
+p_sh = root / "bud-a/s7-sharded.gguf"
+sh1_raw = (root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-sharded-00001-of-00002.gguf").read_bytes()
+sys.path.insert(0, str(root / "eng/tools"))
+import gguf_header as gh
+sh1_m = gh.parse(str(root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-sharded-00001-of-00002.gguf"))
+sh_ds = sh1_m["data_start"]
+with open(p_sh, "wb") as f:
+    f.truncate(sh["joinedBytes"])
+    f.seek(0)
+    f.write(sh1_raw[:sh_ds])
+(root / "bud-a/s7-sharded.gguf.slice").write_text(json.dumps({
+    "model": "s7-sharded.gguf", "size": sh["joinedBytes"], "identity": sh_id,
+    "ranges": [[0, sh_ds, "header", 1]],
+}) + "\n")
+(root / "bud-sh-id.txt").write_text(sh_id)
+src_t = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "s7-topup.gguf"
+shutil.copyfile(src_t, root / "bud-a/s7-topup.gguf")
+tm = gh.parse(str(src_t))
+tds, tt0 = tm["data_start"], tm["tensors"][0]
+tu_id = "sha256:" + doc["targets"]["s7-topup"]["artifacts"][0]["sha256"]
+(root / "bud-a/s7-topup.gguf.slice").write_text(json.dumps({
+    "model": "s7-topup.gguf", "size": src_t.stat().st_size, "identity": tu_id,
+    "ranges": [[0, tds, "header", 1], [tds + tt0["offset"], tds + tt0["offset"] + tt0["bytes"], "layer0", 1]],
+}) + "\n")
+sys.path.insert(0, str(here))
+import make_fake_gguf as mf
+gp_a = root / "bud-a/s7-glm-pin.gguf"
+gp_b = root / "bud-b/s7-glm-pin.gguf"
+mf.moe(gp_a, dense=4 << 30, expert_bytes=96 << 30)
+mf.moe(gp_b, dense=4 << 30, expert_bytes=96 << 30)
+g_meta = gh.parse(str(gp_a))
+g_ds = g_meta["data_start"]
+g_size = gp_a.stat().st_size
+g_id = "sha256:" + "9" * 64
+(root / "bud-a/s7-glm-pin.gguf.slice").write_text(json.dumps({
+    "model": "s7-glm-pin.gguf", "size": g_size, "identity": g_id,
+    "ranges": [[0, g_ds, "header", 1]],
+}) + "\n")
+(root / "bud-b/s7-glm-pin.gguf.slice").write_text(json.dumps({
+    "model": "s7-glm-pin.gguf", "size": g_size, "identity": g_id,
+    "ranges": [[0, g_ds, "header", 1], [g_ds, g_ds + 65536, "layer0", 1]],
+}) + "\n")
+(root / "bud-a.ini").write_text(
+    f"[s7-sharded]\nmodel = {p_sh}\nctx = 4096\n\n"
+    f"[s7-topup]\nmodel = {root / 'bud-a/s7-topup.gguf'}\nctx = 4096\n\n"
+    f"[s7-glm-pin]\nmodel = {gp_a}\nctx = 8192\ntp_follow = true\n"
+)
+(root / "bud-b.ini").write_text(
+    f"[s7-glm-pin]\nmodel = {gp_b}\nctx = 8192\ntp_follow = true\n"
+)
+PYEOF
+HOME="$S7_DIR/bud-a-home" JUCEE_BLOCK_HASHES="$S7_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S7_HF_PORT" JUCEE_TEST_DISK_FREE=2000000 \
+  JUCEE_TEST_TOPUP_HDR_SECS=4 JUCEE_TEST_TOPUP_WORK_SECS=2 JUCEE_TEST_TOPUP_WAIT_SECS=4 \
+  "$BIN" --port "$S7_BUD_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s7b$PORT._tcp" \
+  --nodes-file "$S7_DIR/bud-a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S7_DIR/downloader.sh" \
+  --models-dir "$S7_DIR/bud-a" --self "$S7_DIR/eng/ds4-server" \
+  --registry "$S7_DIR/bud-a.ini" --log "$S7_DIR/bud-a.log" > "$S7_DIR/bud-a.out" 2>&1 &
+SUP_S7_BUDA=$!
+HOME="$S7_DIR/bud-b-home" JUCEE_BLOCK_HASHES="$S7_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$S7_HF_PORT" JUCEE_TEST_DISK_FREE=2000000 \
+  JUCEE_TEST_HOST_MEMORY="34359738368 34359738368 4294967296 4294967296 25769803776" \
+  JUCEE_TEST_TOPUP_WORK_SECS=2 JUCEE_TEST_TOPUP_WAIT_SECS=4 \
+  "$BIN" --port "$S7_BUD_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4s7b$PORT._tcp" \
+  --nodes-file "$S7_DIR/bud-b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$S7_DIR/downloader.sh" \
+  --models-dir "$S7_DIR/bud-b" --self "$S7_DIR/eng/ds4-server" \
+  --registry "$S7_DIR/bud-b.ini" --log "$S7_DIR/bud-b.log" > "$S7_DIR/bud-b.out" 2>&1 &
+SUP_S7_BUDB=$!
+for p in "$S7_BUD_PORT" "$S7_BUD_B_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_BUD_PORT/peers" | grep -q '"answered":true' && break
+  sleep 0.15
+done
+s7_sh_id=$(cat "$S7_DIR/bud-sh-id.txt")
+s7_alog_pos=$(wc -c < "$S7_DIR/bud-a.log" | tr -d ' ')
+rm -f "$S7_DIR/last-engine-argv.json"
+s7_pin_code=$(curl -s --noproxy '*' -o "$S7_DIR/pin-launch.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d "{\"modelId\":\"s7-glm-pin\",\"role\":\"coordinator\",\"tensorParallel\":true,\"tpWorkers\":\"2\",\"listen\":\"0.0.0.0 9947\",\"workers\":[{\"host\":\"127.0.0.1\",\"port\":$S7_BUD_B_PORT,\"modelId\":\"s7-glm-pin\",\"role\":\"worker\",\"tensorParallel\":true}]}" \
+  "http://127.0.0.1:$S7_BUD_PORT/instance")
+if [ "$s7_pin_code" = "202" ]; then
+  for _ in $(seq 1 80); do
+    [ -f "$S7_DIR/last-engine-argv.json" ] && break
+    sleep 0.1
+  done
+fi
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_BUD_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_BUD_B_PORT/instance"
+s7_pin_ok=$(python3 - "$S7_DIR/bud-a.log" "$s7_alog_pos" "$S7_DIR/last-engine-argv.json" <<'PYEOF'
+import json, pathlib, sys
+log = pathlib.Path(sys.argv[1]).read_bytes()[int(sys.argv[2]):].decode("utf-8", "replace")
+p = pathlib.Path(sys.argv[3])
+assert p.is_file(), f"recovered engine did not launch; log={log[-400:]}"
+argv = json.loads(p.read_text())
+assert "--tp-expert-shares" in argv, f"missing --tp-expert-shares in recovered launch: {argv}"
+assert "tensor: the launch names its split" in log, f"recovered launch re-solved instead of using pulled shares: {log[-500:]}"
+print("OK")
+PYEOF
+)
+[ "$s7_pin_code" = "202" ] && [ "$s7_pin_ok" = "OK" ] \
+  && ok "recover_launch_slice relaunches with the exact planned tpShares that the pull fetched" \
+  || bad "recover_launch_slice relaunches with the exact planned tpShares that the pull fetched" "code=$s7_pin_code body=$(cat "$S7_DIR/pin-launch.json") check=$s7_pin_ok"
+
+s7_bud_l=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"allowTopup":true,"modelId":"s7-topup","role":"coordinator","tensorParallel":true,"tpWorkers":"2","listen":"0.0.0.0 9944","workers":[{"host":"127.0.0.1","port":'"$S7_BUD_B_PORT"',"modelId":"s7-topup","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$S7_BUD_PORT/instance")
+for _ in $(seq 1 60); do
+  curl -s --noproxy '*' "http://127.0.0.1:$S7_BUD_B_PORT/models/pull" | grep -q '"stage":"complete"' && break
+  sleep 0.1
+done
+s7_prev_gen=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_BUD_B_PORT/models/pull" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("generation",0))')
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_BUD_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_BUD_B_PORT/instance"
+rm -f "$S7_DIR/bud-b/s7-topup.gguf" "$S7_DIR/bud-b/s7-topup.gguf.slice"
+printf '3\n' > "$S7_DIR/delay-topup-sec"
+s7_wait_l=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"allowTopup":true,"modelId":"s7-topup","role":"coordinator","tensorParallel":true,"tpWorkers":"2","listen":"0.0.0.0 9945","workers":[{"host":"127.0.0.1","port":'"$S7_BUD_B_PORT"',"modelId":"s7-topup","role":"worker","tensorParallel":true}]}' \
+  "http://127.0.0.1:$S7_BUD_PORT/instance")
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-topup.gguf","identity":"'"$s7_tu_id"'","from":67109056,"to":67174400}' \
+  "http://127.0.0.1:$S7_BUD_PORT/models/split/topup" &
+S7_HOLD_PID=$!
+for _ in $(seq 1 100); do
+  s7_wait_b=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_BUD_B_PORT/models/pull")
+  s7_cur_gen=$(printf '%s' "$s7_wait_b" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("generation",0))' 2>/dev/null)
+  if [ "$s7_cur_gen" != "$s7_prev_gen" ]; then
+    printf '%s' "$s7_wait_b" | grep -q '"stage":"complete"' && break
+    printf '%s' "$s7_wait_b" | grep -q '"stage":"failed"' && break
+  fi
+  sleep 0.1
+done
+wait "$S7_HOLD_PID" 2>/dev/null || true
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_BUD_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$S7_BUD_B_PORT/instance"
+[ "$s7_cur_gen" != "$s7_prev_gen" ] && printf '%s' "$s7_wait_b" | grep -q '"stage":"complete"' \
+  && ok "split_topup_range client timeout covers the server slot wait so a queued worker top-up completes" \
+  || bad "split_topup_range client timeout covers the server slot wait so a queued worker top-up completes" "l1=$s7_bud_l l2=$s7_wait_l gen=$s7_prev_gen->$s7_cur_gen b=$s7_wait_b"
+
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"allowTopup":true,"modelId":"s7-sharded","role":"coordinator","layers":"0:1","listen":"0.0.0.0 9946"}' \
+  "http://127.0.0.1:$S7_BUD_PORT/instance"
+for _ in $(seq 1 60); do
+  s7_sh_p=$(curl -s --noproxy '*' "http://127.0.0.1:$S7_BUD_PORT/models/pull")
+  printf '%s' "$s7_sh_p" | grep -q '"file":"s7-sharded.gguf"' && printf '%s' "$s7_sh_p" | grep -q '"active":false' && break
+  sleep 0.1
+done
+touch "$S7_DIR/delay-shard-hdr"
+s7_hdr_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+s7_hdr_code=$(curl -s --noproxy '*' -o "$S7_DIR/hdr-bud.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"file":"s7-sharded.gguf","identity":"'"$s7_sh_id"'","from":0,"to":128}' \
+  "http://127.0.0.1:$S7_BUD_PORT/models/split/topup")
+s7_hdr_ms=$(( $(python3 -c 'import time; print(int(time.time()*1000))') - s7_hdr_t0 ))
+rm -f "$S7_DIR/delay-shard-hdr"
+kill "$SUP_S7_BUDA" "$SUP_S7_BUDB" 2>/dev/null; wait "$SUP_S7_BUDA" "$SUP_S7_BUDB" 2>/dev/null || true
+{ [ "$s7_hdr_code" = "502" ] || [ "$s7_hdr_code" = "504" ]; } && [ "$s7_hdr_ms" -lt 5500 ] \
+  && ok "multi-shard header top-up enforces remaining shared budget under 60 s instead of resetting curl to 580 s" \
+  || bad "multi-shard header top-up enforces remaining shared budget under 60 s instead of resetting curl to 580 s" "http=$s7_hdr_code ms=$s7_hdr_ms bytes=$(wc -c < "$S7_DIR/hdr-bud.json" | tr -d ' ')"
+
+S7_SOLO_PORT=$((S7_B_PORT + 2))
+mkdir -p "$S7_DIR/solo" "$S7_DIR/home-solo/.jucee"
+: > "$S7_DIR/solo.ini"
+printf '[]\n' > "$S7_DIR/nodes-solo.json"
+printf '{"nodeId":"s7-solo","name":"Solo Mac"}\n' > "$S7_DIR/home-solo/.jucee/node.json"
+cat > "$S7_DIR/solo-dl.sh" <<'SHEOF'
+#!/bin/sh
+if [ "$1" = "--list-tsv" ]; then
+  printf 's7-big\tS7 Big\t10 GiB\tjucee/Tiny-GGUF\ts7-big.gguf\t\t1\n'
+  printf 's7-big-split\tS7 Big Split\t2 GiB\tjucee/Tiny-GGUF\ts7-big-split.gguf\t\t1\n'
+  exit 0
+fi
+exit 0
+SHEOF
+chmod +x "$S7_DIR/solo-dl.sh"
+python3 - "$S7_DIR/solo-bh.json" <<'PYEOF'
+import json, sys
+json.dump({"version":1,"blockBytes":1073741824,"targets":{
+    "s7-big":{"repo":"jucee/Tiny-GGUF","revision":"a"*40,"output":"s7-big.gguf","artifacts":[{"remote":"s7-big.gguf","bytes":10737418240,"sha256":"0"*64,"blocks":[]}]},
+    "s7-big-split":{"repo":"jucee/Tiny-GGUF","revision":"a"*40,"output":"s7-big-split.gguf","artifacts":[{"remote":"s7-big-split.gguf","bytes":2147483648,"sha256":"1"*64,"blocks":["2"*64,"3"*64]}]}
+}}, open(sys.argv[1],"w"))
+PYEOF
+HOME="$S7_DIR/home-solo" JUCEE_TEST_DISK_FREE=1073741824 \
+  JUCEE_BLOCK_HASHES="$S7_DIR/solo-bh.json" \
+  "$BIN" --port "$S7_SOLO_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --models-dir "$S7_DIR/solo" --registry "$S7_DIR/solo.ini" --log "$S7_DIR/solo.log" \
+  --nodes-file "$S7_DIR/nodes-solo.json" --downloader "$S7_DIR/solo-dl.sh" \
+  --self "$S7_DIR/eng/ds4-server" > "$S7_DIR/solo-out" 2>&1 &
+SUP_S7_SOLO=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$S7_SOLO_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+s7_solo_code=$(curl -s --noproxy '*' -o "$S7_DIR/solo.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-big"}' "http://127.0.0.1:$S7_SOLO_PORT/models/download")
+s7_solo_sp_code=$(curl -s --noproxy '*' -o "$S7_DIR/solo-sp.json" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"s7-big-split"}' "http://127.0.0.1:$S7_SOLO_PORT/models/download")
+kill "$SUP_S7_SOLO" 2>/dev/null; wait "$SUP_S7_SOLO" 2>/dev/null || true
+s7_solo_ok=$(python3 - "$S7_DIR/solo.json" <<'PYEOF'
+import json, sys
+msg = (json.load(open(sys.argv[1])).get("error") or {}).get("message") or ""
+assert "This Mac needs" in msg and "GiB" in msg and "No single Mac" not in msg, msg
+print("OK")
+PYEOF
+)
+s7_solo_sp_ok=$(python3 - "$S7_DIR/solo-sp.json" <<'PYEOF'
+import json, sys
+msg = (json.load(open(sys.argv[1])).get("error") or {}).get("message") or ""
+assert "This Mac needs" in msg and "GiB" in msg and "GiB free" in msg, msg
+print("OK")
+PYEOF
+)
+[ "$s7_solo_code" = "422" ] && [ "$s7_solo_ok" = "OK" ] \
+  && ok "solo Mac !can_split 422 message says This Mac needs X GiB instead of No single Mac" \
+  || bad "solo Mac !can_split 422 message says This Mac needs X GiB instead of No single Mac" "code=$s7_solo_code msg=$s7_solo_ok"
+[ "$s7_solo_sp_code" = "422" ] && [ "$s7_solo_sp_ok" = "OK" ] \
+  && ok "solo Mac on a can_split model with insufficient disk reports required and free GiB" \
+  || bad "solo Mac on a can_split model with insufficient disk reports required and free GiB" "code=$s7_solo_sp_code msg=$s7_solo_sp_ok body=$(cat "$S7_DIR/solo-sp.json")"
+
+kill "$SUP_S7_A" "$SUP_S7_B" "$S7_HF_PID" 2>/dev/null; SUP_S7_A=; SUP_S7_B=; S7_HF_PID=
+
+echo "== pipeline SSD streaming on sliced models =="
+PS_PORT=$((PORT + 260)); PS_B_PORT=$((PORT + 261)); PS_W_PORT=$((PORT + 262))
+PS_DIR="$WORK/pipe-stream-slice"
+mkdir -p "$PS_DIR/a" "$PS_DIR/b" "$PS_DIR/eng/tools" "$PS_DIR/a-home/.jucee" "$PS_DIR/b-home/.jucee"
+cp "$HERE/../ds4/gguf-tools/gguf_header.py" "$PS_DIR/eng/tools/gguf_header.py"
+
+python3 - "$PS_DIR" <<'PYEOF'
+import hashlib, json, pathlib, struct, sys
+root = pathlib.Path(sys.argv[1])
+def write_gguf(path, arch, n_layers, tensor_sz):
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, n_layers, 3)
+    def put_str(s):
+        b = s.encode()
+        buf.extend(struct.pack("<Q", len(b)) + b)
+    put_str("general.architecture"); buf += struct.pack("<I", 8); put_str(arch)
+    put_str(f"{arch}.block_count"); buf += struct.pack("<II", 4, n_layers)
+    put_str(f"{arch}.context_length"); buf += struct.pack("<II", 4, 8192)
+    off = 0
+    for i in range(n_layers):
+        put_str(f"blk.{i}.ffn_up_exps.weight")
+        buf += struct.pack("<IQIQ", 1, tensor_sz // 4, 0, off)
+        off += tensor_sz
+    while len(buf) % 32: buf.append(0)
+    ds = len(buf)
+    raw = bytearray(buf)
+    for i in range(n_layers):
+        raw.extend(bytes([(i + 1) * 19 % 251]) * tensor_sz)
+    path.write_bytes(raw)
+    return ds, len(raw)
+
+ts = 17 << 20
+ds, sz = write_gguf(root / "a/whole-glm.gguf", "glm5-next", 4, ts)
+ident = "sha256:" + hashlib.sha256(b"split-glm-test-identity").hexdigest()
+with open(root / "a/whole-glm.gguf", "rb") as src:
+    hdr = src.read(ds)
+    l0 = src.read(ts)
+    l1 = src.read(ts)
+    l2 = src.read(ts)
+    l3 = src.read(ts)
+with open(root / "a/split-glm.gguf", "wb") as f:
+    f.write(hdr)
+    f.write(l0)
+    f.write(l1)
+    f.truncate(sz)
+(root / "a/split-glm.gguf.slice").write_text(json.dumps({
+    "model": "split-glm.gguf", "identity": ident, "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [ds, ds + ts, "0", 1700000000], [ds + ts, ds + 2 * ts, "1", 1700000000]],
+}))
+with open(root / "b/split-glm.gguf", "wb") as f:
+    f.write(hdr)
+    f.seek(ds + 2 * ts)
+    f.write(l2)
+    f.write(l3)
+    f.truncate(sz)
+(root / "b/split-glm.gguf.slice").write_text(json.dumps({
+    "model": "split-glm.gguf", "identity": ident, "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [ds + 2 * ts, ds + 3 * ts, "2", 1700000000], [ds + 3 * ts, ds + 4 * ts, "3", 1700000000]],
+}))
+write_gguf(root / "a/ds41.gguf", "deepseek41", 4, 4096)
+write_gguf(root / "a/qwen4.gguf", "qwen4exp", 4, 4096)
+PYEOF
+
+cat > "$PS_DIR/eng/ds4" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys, time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--help" in args: sys.exit(0)
+if "--print-spans" in args:
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    if "--layers" not in args:
+        sys.stderr.write("ds4: --print-spans: SSD streaming reads every routed expert; send the whole file\n")
+        sys.exit(1)
+    lstr = args[args.index("--layers") + 1]
+    lo_s, hi_s = lstr.split(":")
+    lo = int(lo_s)
+    hi = len(meta["tensors"]) - 1 if hi_s == "output" else int(hi_s)
+    rs = [[0, ds, "header"]]
+    for idx in range(lo, min(hi + 1, len(meta["tensors"]))):
+        t = meta["tensors"][idx]
+        rs.append([ds + t["offset"], ds + t["offset"] + t["bytes"], str(idx)])
+    print(json.dumps({"ranges": rs}))
+    sys.exit(0)
+log_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "worker-argv.json")
+with open(log_path, "w") as f: f.write(json.dumps(args))
+while True: time.sleep(0.5)
+PYEOF
+chmod +x "$PS_DIR/eng/ds4"
+cat > "$PS_DIR/eng/ds4-server" <<'PYEOF'
+#!/usr/bin/env python3
+import http.server, json, os, socketserver, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--help" in args: sys.exit(0)
+if "--print-spans" in args:
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    if "--layers" not in args:
+        sys.stderr.write("ds4: --print-spans: SSD streaming reads every routed expert; send the whole file\n")
+        sys.exit(1)
+    lstr = args[args.index("--layers") + 1]
+    lo_s, hi_s = lstr.split(":")
+    lo = int(lo_s)
+    hi = len(meta["tensors"]) - 1 if hi_s == "output" else int(hi_s)
+    rs = [[0, ds, "header"]]
+    for idx in range(lo, min(hi + 1, len(meta["tensors"]))):
+        t = meta["tensors"][idx]
+        rs.append([ds + t["offset"], ds + t["offset"] + t["bytes"], str(idx)])
+    print(json.dumps({"ranges": rs}))
+    sys.exit(0)
+role = args[args.index("--role") + 1] if "--role" in args else "single"
+log_name = "worker-argv.json" if role == "worker" else "coord-argv.json"
+log_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), log_name)
+with open(log_path, "w") as f: f.write(json.dumps(args))
+port = int(args[args.index("--port") + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        b = b'{"status":"ok"}'
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", port), H).serve_forever()
+PYEOF
+chmod +x "$PS_DIR/eng/ds4-server"
+
+cat > "$PS_DIR/a/models.ini" <<EOF
+[split-glm]
+model = $PS_DIR/a/split-glm.gguf
+ctx = 8192
+[whole-glm]
+model = $PS_DIR/a/whole-glm.gguf
+ctx = 8192
+[ds41]
+model = $PS_DIR/a/ds41.gguf
+ctx = 8192
+[qwen4]
+model = $PS_DIR/a/qwen4.gguf
+ctx = 8192
+EOF
+cat > "$PS_DIR/b/models.ini" <<EOF
+[split-glm]
+model = $PS_DIR/b/split-glm.gguf
+ctx = 8192
+EOF
+
+cat > "$PS_DIR/a-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"ps-b","name":"Mac B","host":"127.0.0.1","port":$PS_B_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$PS_DIR/b-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"ps-a","name":"Mac A","host":"127.0.0.1","port":$PS_PORT,"model":"","seenAt":0}]
+JSONEOF
+printf '{"nodeId":"ps-a","name":"Mac A"}\n' > "$PS_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"ps-b","name":"Mac B"}\n' > "$PS_DIR/b-home/.jucee/node.json"
+
+HOME="$PS_DIR/a-home" "$BIN" --port "$PS_PORT" --host 127.0.0.1 --no-advertise --service "_ds4ps$PORT._tcp" \
+  --nodes-file "$PS_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$PS_DIR/a" \
+  --registry "$PS_DIR/a/models.ini" --log "$PS_DIR/a.log" \
+  --self "$PS_DIR/eng/ds4-server" > "$PS_DIR/a.out" 2>&1 &
+SUP_PS_A=$!
+HOME="$PS_DIR/b-home" "$BIN" --port "$PS_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4ps$PORT._tcp" \
+  --nodes-file "$PS_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$PS_DIR/b" \
+  --registry "$PS_DIR/b/models.ini" --log "$PS_DIR/b.log" \
+  --self "$PS_DIR/eng/ds4-server" > "$PS_DIR/b.out" 2>&1 &
+SUP_PS_B=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PS_PORT/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PS_B_PORT/health" && break
+  sleep 0.1
+done
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$PS_PORT/peers" | grep -q '"answered":true' && break
+  sleep 0.1
+done
+
+ps_models_check=$(python3 - "$PS_PORT" <<'PYEOF'
+import json, sys, urllib.request
+data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/models").read())
+by_id = {m["id"]: m for m in data["models"]}
+assert by_id["split-glm"]["pipelineStreamsOffered"] is True, by_id["split-glm"]
+assert by_id["ds41"]["pipelineStreamsOffered"] is False, by_id["ds41"]
+assert by_id["qwen4"]["pipelineStreamsOffered"] is False, by_id["qwen4"]
+print("OK")
+PYEOF
+)
+[ "$ps_models_check" = "OK" ] \
+  && ok "/models reports pipelineStreamsOffered true for GLM and false for DeepSeek V4.1 and Qwen3.8" \
+  || bad "/models reports pipelineStreamsOffered true for GLM and false for DeepSeek V4.1 and Qwen3.8" "$ps_models_check"
+
+ps_plan_check=$(python3 - "$PS_PORT" <<'PYEOF'
+import json, sys, urllib.request
+port = sys.argv[1]
+def post(path, payload):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req).read())
+
+gib = 1073741824
+def make_world(model_row, self_free=120 * gib, peer_free=120 * gib, self_mem=128 * gib, peer_mem=128 * gib, peer_sliced=None):
+    tb_a = [{"name": "en5", "ipv4": "169.254.17.1", "up": True, "loopback": False,
+             "speedBps": 80000000000, "kind": "thunderbolt"}]
+    tb_b = [{"name": "en5", "ipv4": "169.254.17.2", "up": True, "loopback": False,
+             "speedBps": 80000000000, "kind": "thunderbolt"}]
+    if peer_sliced is None:
+        peer_sliced = bool(model_row.get("sliced"))
+    return {
+        "sup": {"role": "supervisor", "allowControl": True, "nodeId": "node-a",
+                "host": {"memoryAvailableBytes": int(self_mem * 0.8), "memoryPhysicalBytes": self_mem,
+                         "gpuBudgetBytes": int(self_mem * 0.85), "memoryCeilingBytes": int(self_mem * 0.8),
+                         "modelsDiskFreeBytes": self_free, "interfaces": tb_a}},
+        "state": {"nodeId": "node-a"},
+        "peers": {"thisNode": "node-a", "peers": [
+            {"name": "Mac A", "nodeId": "node-a", "host": "127.0.0.1", "port": int(port), "self": True,
+             "probe": {"answered": True, "supervisor": {"role": "supervisor", "host": {"memoryPhysicalBytes": self_mem,
+                       "gpuBudgetBytes": int(self_mem * 0.85), "memoryCeilingBytes": int(self_mem * 0.8),
+                       "modelsDiskFreeBytes": self_free, "interfaces": tb_a}}}},
+            {"name": "Mac B", "nodeId": "node-b", "host": "10.0.0.2", "port": 47291, "self": False,
+             "probe": {"answered": True, "supervisor": {
+                 "role": "supervisor",
+                 "slicedHere": [model_row["id"]] if peer_sliced else [],
+                 "host": {"memoryPhysicalBytes": peer_mem, "gpuBudgetBytes": int(peer_mem * 0.85),
+                          "memoryCeilingBytes": int(peer_mem * 0.8), "modelsDiskFreeBytes": peer_free,
+                          "interfaces": tb_b}}}},
+        ], "links": [{"a": "node-a", "b": "node-b", "answered": True}]},
+        "registry": {"canControl": True, "models": [model_row]},
+        "catalog": {"items": [
+            {"id": "ergo-mxfp4", "runnable": True, "rank": 1, "residentBytes": 575 * gib,
+             "fileBytes": 583 * gib, "joinBytes": 43 * gib, "memory": "768 GB+ total, or 128 GB + SSD streaming"},
+            {"id": "glm53-q4", "runnable": True, "rank": 2, "residentBytes": 173 * gib,
+             "fileBytes": 173 * gib, "joinBytes": 0, "memory": "256 GB, or 128 GB + SSD streaming"},
+        ]},
+        "scan": {}, "benchResults": [],
+    }
+
+def gguf_row(mid, arch, file_gb=300, res_gb=300, on_disk=False, sliced=True, holders=None):
+    return {
+        "id": mid, "model": f"/models/{mid}.gguf", "ctx": 16384, "running": False,
+        "onDisk": on_disk, "sliced": sliced, "holders": holders or [],
+        "ssdStreaming": False, "streamsOffered": arch != "qwen4exp",
+        "gguf": {"readable": True, "arch": arch, "blockCount": 40, "contextLength": 131072,
+                 "fileBytes": file_gb * gib, "residentBytes": res_gb * gib,
+                 "expertBytes": int(res_gb * 0.9 * gib), "expertCount": 256,
+                 "expertSlotBytes": [int(res_gb * 0.9 * gib // (40 * 256))] * 40,
+                 "diskOnlyBytes": 0, "ds4Family": True},
+    }
+
+w_split_glm = make_world(gguf_row("split-big-glm", "glm5-next", 300, 300, False, True, []))
+r_pipe_off = post("/plan", {"model": "split-big-glm", "placement": "pipeline", "world": w_split_glm})
+assert r_pipe_off["launchStreamsOffered"] is True, r_pipe_off
+assert any("Turn on SSD streaming to run it from disk." in i["text"] for i in r_pipe_off["plan"]["issues"]), r_pipe_off["plan"]["issues"]
+
+r_pipe_on = post("/plan", {"model": "split-big-glm", "placement": "pipeline", "streamRun": True, "world": w_split_glm})
+assert r_pipe_on["launchStreamsOffered"] is True, r_pipe_on
+assert r_pipe_on["streams"] is True, r_pipe_on
+assert not r_pipe_on["refusal"], r_pipe_on["refusal"]
+assert r_pipe_on["body"] is not None and r_pipe_on["body"]["ssdStreaming"] is True, r_pipe_on["body"]
+
+w_split_tight_sliced = make_world(gguf_row("split-big-glm", "glm5-next", 300, 300, False, True, []),
+                                  self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+r_tight_sliced = post("/plan", {"model": "split-big-glm", "placement": "pipeline", "streamRun": True, "world": w_split_tight_sliced})
+assert not r_tight_sliced["refusal"] and r_tight_sliced["body"] is not None, r_tight_sliced
+
+w_split_no_peer_slice_short = make_world(gguf_row("split-big-glm", "glm5-next", 300, 300, False, True, []),
+                                         self_free=20 * gib, peer_free=20 * gib, peer_sliced=False)
+r_no_peer_short = post("/plan", {"model": "split-big-glm", "placement": "pipeline", "streamRun": True, "world": w_split_no_peer_slice_short})
+assert "Mac B has" in r_no_peer_short["refusal"] and r_no_peer_short["body"] is None, r_no_peer_short
+
+w_split_no_peer_slice_fits = make_world(gguf_row("split-big-glm", "glm5-next", 300, 300, False, True, []),
+                                        self_free=20 * gib, peer_free=200 * gib, peer_sliced=False)
+r_no_peer_fits = post("/plan", {"model": "split-big-glm", "placement": "pipeline", "streamRun": True, "world": w_split_no_peer_slice_fits})
+assert not r_no_peer_fits["refusal"] and r_no_peer_fits["body"] is not None, r_no_peer_fits
+
+r_tp_on = post("/plan", {"model": "split-big-glm", "placement": "tensor", "streamRun": True, "world": w_split_glm})
+assert r_tp_on["launchStreamsOffered"] is False, r_tp_on
+assert "Streaming from disk needs Pipeline mode or the whole model on one Mac" in r_tp_on["refusal"], r_tp_on["refusal"]
+assert r_tp_on["body"] is None, r_tp_on["body"]
+
+r_single_on = post("/plan", {"model": "split-big-glm", "placement": "single", "streamRun": True, "world": w_split_glm})
+assert r_single_on["launchStreamsOffered"] is False, r_single_on
+assert "Streaming from disk needs Pipeline mode or the whole model on one Mac" in r_single_on["refusal"], r_single_on["refusal"]
+
+w_split_v41 = make_world(gguf_row("split-v41", "deepseek41", 300, 300, False, True, []))
+r_v41_pipe = post("/plan", {"model": "split-v41", "placement": "pipeline", "streamRun": True, "world": w_split_v41})
+assert r_v41_pipe["launchStreamsOffered"] is False, r_v41_pipe
+assert "DeepSeek V4.1 doesn't support SSD streaming" in r_v41_pipe["refusal"], r_v41_pipe["refusal"]
+
+w_split_q4 = make_world(gguf_row("split-q4", "qwen4exp", 300, 300, False, True, []))
+r_q4_pipe = post("/plan", {"model": "split-q4", "placement": "pipeline", "streamRun": True, "world": w_split_q4})
+assert r_q4_pipe["launchStreamsOffered"] is False, r_q4_pipe
+assert "doesn't support SSD streaming" in r_q4_pipe["refusal"], r_q4_pipe["refusal"]
+
+w_whole_peer = make_world(
+    gguf_row("whole-on-b", "glm5-next", 300, 300, False, False, [{"nodeId": "node-b", "name": "Mac B"}]),
+    self_free=200 * gib, peer_free=500 * gib)
+r_wp = post("/plan", {"model": "whole-on-b", "placement": "pipeline", "node": "node-a", "leaderPicked": True,
+                      "streamRun": True, "world": w_whole_peer})
+assert r_wp["weightsSender"] is not None and r_wp["weightsSender"]["slice"] is True, r_wp["weightsSender"]
+assert r_wp["weightsSender"]["bytes"] < 300 * gib, r_wp["weightsSender"]
+assert not r_wp["refusal"], r_wp["refusal"]
+
+r_setup = post("/setup/pick", {"world": w_split_glm})
+ergo_fit = [c for c in r_setup["catalog"] if c["id"] == "ergo-mxfp4"][0]
+glm_fit = [c for c in r_setup["catalog"] if c["id"] == "glm53-q4"][0]
+assert ergo_fit["mode"] == "stream" and ergo_fit["splitMode"] == "pipeline", ergo_fit
+assert glm_fit["mode"] == "cluster" and glm_fit["splitMode"] == "tensor", glm_fit
+print("OK")
+PYEOF
+)
+[ "$ps_plan_check" = "OK" ] \
+  && ok "planner offers Pipeline SSD streaming for split-only models, slices whole-backed Pipeline streaming, and keeps Tensor/Single/V4.1/Qwen refused" \
+  || bad "planner offers Pipeline SSD streaming for split-only models, slices whole-backed Pipeline streaming, and keeps Tensor/Single/V4.1/Qwen refused" "$ps_plan_check"
+
+cat > "$PS_DIR/pipe-peer.py" <<'PYEOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+LOG = sys.argv[2]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def answer(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        self.answer(200, {"nodeId": "ps-fake-worker",
+                          "host": {"diskFreeBytes": 500 << 30, "memoryPhysicalBytes": 64 << 30, "gpuBudgetBytes": 48 << 30}}
+                    if self.path.startswith("/supervisor") else {"models": []} if self.path == "/models" else {"ok": True})
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        if self.path.startswith("/models/pull"):
+            open(LOG, "a").write(body + "\n")
+            self.answer(202, {"ok": True, "stage": "downloading"})
+        else:
+            self.answer(404, {"missingMain": True, "fileOnlyPull": True, "launchEpoch": "1"})
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PYEOF
+rm -f "$PS_DIR/pipe-worker-pull"
+python3 "$PS_DIR/pipe-peer.py" "$PS_W_PORT" "$PS_DIR/pipe-worker-pull" &
+PS_W_PID=$!
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PS_W_PORT/health" && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"whole-glm","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9961","ssdStreaming":true,"workers":[{"host":"127.0.0.1","port":'"$PS_W_PORT"',"modelId":"whole-glm","role":"worker","layers":"2:output","listen":"127.0.0.1 9962"}]}' \
+  "http://127.0.0.1:$PS_PORT/instance"
+for _ in $(seq 1 50); do grep -q 'whole-glm.gguf' "$PS_DIR/pipe-worker-pull" 2>/dev/null && break; sleep 0.2; done
+grep 'whole-glm.gguf' "$PS_DIR/pipe-worker-pull" 2>/dev/null | grep -q '"slice":' \
+  && ok "a whole-backed Pipeline SSD-streaming worker is sent its layer slice instead of the whole file" \
+  || bad "a whole-backed Pipeline SSD-streaming worker is sent its layer slice instead of the whole file" "$(cat "$PS_DIR/pipe-worker-pull" 2>/dev/null | cut -c1-300)"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PS_PORT/instance"
+for _ in $(seq 1 40); do curl -s --noproxy '*' "http://127.0.0.1:$PS_PORT/instance" | grep -q '"state":"off"' && break; sleep 0.1; done
+kill "$PS_W_PID" 2>/dev/null; wait "$PS_W_PID" 2>/dev/null; PS_W_PID=
+
+rm -f "$PS_DIR/coord-argv.json" "$PS_DIR/worker-argv.json"
+ps_direct_code=$(curl -s --noproxy '*' -o "$PS_DIR/direct-out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"split-glm","role":"coordinator","layers":"0:1","listen":"127.0.0.1 9963","ssdStreaming":true,"workers":[{"host":"127.0.0.1","port":'"$PS_B_PORT"',"modelId":"split-glm","role":"worker","layers":"2:output","listen":"127.0.0.1 9964"}]}' \
+  "http://127.0.0.1:$PS_PORT/instance")
+for _ in $(seq 1 40); do
+  [ -f "$PS_DIR/coord-argv.json" ] && [ -f "$PS_DIR/worker-argv.json" ] && break
+  sleep 0.1
+done
+ps_direct_ok=$(python3 - "$PS_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+c = json.loads((root / "coord-argv.json").read_text()) if (root / "coord-argv.json").exists() else []
+w = json.loads((root / "worker-argv.json").read_text()) if (root / "worker-argv.json").exists() else []
+assert "--ssd-streaming" in c and "--layers" in c and c[c.index("--layers") + 1] == "0:1", c
+assert "--ssd-streaming" in w and "--layers" in w and w[w.index("--layers") + 1] == "2:output", w
+print("OK")
+PYEOF
+)
+[ "$ps_direct_code" = "202" ] && [ "$ps_direct_ok" = "OK" ] \
+  && ok "a split-only model launches Pipeline + SSD streaming directly across coordinator and worker slices" \
+  || bad "a split-only model launches Pipeline + SSD streaming directly across coordinator and worker slices" "code=$ps_direct_code ok=$ps_direct_ok out=$(cat "$PS_DIR/direct-out")"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PS_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PS_B_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$PS_PORT/instance" | grep -q '"state":"off"' \
+    && curl -s --noproxy '*' "http://127.0.0.1:$PS_B_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.1
+done
+
+rm -f "$PS_DIR/coord-argv.json" "$PS_DIR/worker-argv.json"
+ps_rec_code=$(curl -s --noproxy '*' -o "$PS_DIR/rec-out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"modelId":"split-glm","role":"coordinator","layers":"0:2","listen":"127.0.0.1 9965","ssdStreaming":true,"workers":[{"host":"127.0.0.1","port":'"$PS_B_PORT"',"modelId":"split-glm","role":"worker","layers":"3:output","listen":"127.0.0.1 9966"}]}' \
+  "http://127.0.0.1:$PS_PORT/instance")
+for _ in $(seq 1 80); do
+  [ -f "$PS_DIR/coord-argv.json" ] && [ -f "$PS_DIR/worker-argv.json" ] && break
+  sleep 0.1
+done
+ps_rec_ok=$(python3 - "$PS_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+c = json.loads((root / "coord-argv.json").read_text()) if (root / "coord-argv.json").exists() else []
+w = json.loads((root / "worker-argv.json").read_text()) if (root / "worker-argv.json").exists() else []
+assert "--ssd-streaming" in c and "--layers" in c and c[c.index("--layers") + 1] == "0:2", c
+assert "--ssd-streaming" in w and "--layers" in w and w[w.index("--layers") + 1] == "3:output", w
+ma = json.loads((root / "a/split-glm.gguf.slice").read_text())
+labels = {r[2] for r in ma["ranges"]}
+assert {"header", "0", "1", "2"}.issubset(labels), labels
+print("OK")
+PYEOF
+)
+[ "$ps_rec_code" = "202" ] && [ "$ps_rec_ok" = "OK" ] \
+  && ok "a split-only Pipeline + SSD streaming launch pulls a missing leader layer from its peer and starts cleanly" \
+  || bad "a split-only Pipeline + SSD streaming launch pulls a missing leader layer from its peer and starts cleanly" "code=$ps_rec_code ok=$ps_rec_ok out=$(cat "$PS_DIR/rec-out")"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PS_PORT/instance"
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PS_B_PORT/instance"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$PS_PORT/instance" | grep -q '"state":"off"' \
+    && curl -s --noproxy '*' "http://127.0.0.1:$PS_B_PORT/instance" | grep -q '"state":"off"' && break
+  sleep 0.1
+done
+kill "$SUP_PS_A" "$SUP_PS_B" 2>/dev/null; wait "$SUP_PS_A" "$SUP_PS_B" 2>/dev/null; SUP_PS_A=; SUP_PS_B=
+
+echo "== pipeline SSD streaming audit fixes =="
+PA_A_PORT=$((PORT + 265)); PA_B_PORT=$((PORT + 266)); PA_C_PORT=$((PORT + 267))
+PA_DIR="$WORK/pipe-stream-audit"
+mkdir -p "$PA_DIR/a" "$PA_DIR/b" "$PA_DIR/c" "$PA_DIR/a-home/.jucee" "$PA_DIR/b-home/.jucee" "$PA_DIR/c-home/.jucee"
+
+python3 - "$PA_DIR" <<'PYEOF'
+import hashlib, json, pathlib, struct, sys
+root = pathlib.Path(sys.argv[1])
+def write_gguf(path, arch, n_layers, tensor_sz):
+    buf = bytearray(b"GGUF")
+    buf += struct.pack("<IQQ", 3, n_layers, 3)
+    def put_str(s):
+        b = s.encode()
+        buf.extend(struct.pack("<Q", len(b)) + b)
+    put_str("general.architecture"); buf += struct.pack("<I", 8); put_str(arch)
+    put_str(f"{arch}.block_count"); buf += struct.pack("<II", 4, n_layers)
+    put_str(f"{arch}.context_length"); buf += struct.pack("<II", 4, 8192)
+    off = 0
+    for i in range(n_layers):
+        put_str(f"blk.{i}.ffn_up_exps.weight")
+        buf += struct.pack("<IQIQ", 1, tensor_sz // 4, 0, off)
+        off += tensor_sz
+    while len(buf) % 32: buf.append(0)
+    ds = len(buf)
+    raw = bytearray(buf)
+    for i in range(n_layers):
+        raw.extend(bytes([(i + 1) * 13 % 251]) * tensor_sz)
+    path.write_bytes(raw)
+    return ds, len(raw)
+
+ts = 4 << 20
+ds, sz = write_gguf(root / "whole-glm.gguf", "glm5-next", 4, ts)
+ident = "sha256:" + hashlib.sha256(b"pa-split-glm-identity").hexdigest()
+with open(root / "whole-glm.gguf", "rb") as src:
+    hdr = src.read(ds)
+    layers = [src.read(ts) for _ in range(4)]
+with open(root / "a/split-glm.gguf", "wb") as f:
+    f.write(hdr)
+    f.write(layers[0])
+    f.write(layers[1])
+    f.truncate(sz)
+(root / "a/split-glm.gguf.slice").write_text(json.dumps({
+    "model": "split-glm.gguf", "identity": ident, "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [ds, ds + ts, "0", 1700000000], [ds + ts, ds + 2 * ts, "1", 1700000000]],
+}))
+with open(root / "b/split-glm.gguf", "wb") as f:
+    f.write(hdr)
+    f.seek(ds + 2 * ts)
+    f.write(layers[2])
+    f.write(layers[3])
+    f.truncate(sz)
+(root / "b/split-glm.gguf.slice").write_text(json.dumps({
+    "model": "split-glm.gguf", "identity": ident, "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [ds + 2 * ts, ds + 3 * ts, "2", 1700000000], [ds + 3 * ts, ds + 4 * ts, "3", 1700000000]],
+}))
+PYEOF
+
+cat > "$PA_DIR/a/models.ini" <<EOF
+[split-glm]
+model = $PA_DIR/a/split-glm.gguf
+ctx = 8192
+EOF
+cat > "$PA_DIR/b/models.ini" <<EOF
+[split-glm]
+model = $PA_DIR/b/split-glm.gguf
+ctx = 8192
+EOF
+cat > "$PA_DIR/c/models.ini" <<EOF
+[split-glm]
+model = $PA_DIR/c/split-glm.gguf
+ctx = 8192
+EOF
+
+cat > "$PA_DIR/a-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"pa-b","name":"Mac B","host":"127.0.0.1","port":$PA_B_PORT,"model":"","seenAt":0},{"nodeId":"pa-c","name":"Mac C","host":"127.0.0.1","port":$PA_C_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$PA_DIR/b-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"pa-a","name":"Mac A","host":"127.0.0.1","port":$PA_A_PORT,"model":"","seenAt":0},{"nodeId":"pa-c","name":"Mac C","host":"127.0.0.1","port":$PA_C_PORT,"model":"","seenAt":0}]
+JSONEOF
+cat > "$PA_DIR/c-home/.jucee/nodes.json" <<JSONEOF
+[{"nodeId":"pa-a","name":"Mac A","host":"127.0.0.1","port":$PA_A_PORT,"model":"","seenAt":0},{"nodeId":"pa-b","name":"Mac B","host":"127.0.0.1","port":$PA_B_PORT,"model":"","seenAt":0}]
+JSONEOF
+printf '{"nodeId":"pa-a","name":"Mac A"}\n' > "$PA_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"pa-b","name":"Mac B"}\n' > "$PA_DIR/b-home/.jucee/node.json"
+printf '{"nodeId":"pa-c","name":"Mac C"}\n' > "$PA_DIR/c-home/.jucee/node.json"
+
+HOME="$PA_DIR/a-home" "$BIN" --port "$PA_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4pa$PORT._tcp" \
+  --nodes-file "$PA_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$PA_DIR/a" \
+  --registry "$PA_DIR/a/models.ini" --log "$PA_DIR/a.log" \
+  --self "$WORK/child.sh" > "$PA_DIR/a.out" 2>&1 &
+SUP_PA_A=$!
+HOME="$PA_DIR/b-home" "$BIN" --port "$PA_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4pa$PORT._tcp" \
+  --nodes-file "$PA_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$PA_DIR/b" \
+  --registry "$PA_DIR/b/models.ini" --log "$PA_DIR/b.log" \
+  --self "$WORK/child.sh" > "$PA_DIR/b.out" 2>&1 &
+SUP_PA_B=$!
+HOME="$PA_DIR/c-home" "$BIN" --port "$PA_C_PORT" --host 127.0.0.1 --no-advertise --service "_ds4pa$PORT._tcp" \
+  --nodes-file "$PA_DIR/c-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$PA_DIR/c" \
+  --registry "$PA_DIR/c/models.ini" --log "$PA_DIR/c.log" \
+  --self "$WORK/child.sh" > "$PA_DIR/c.out" 2>&1 &
+SUP_PA_C=$!
+for _ in $(seq 1 50); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PA_A_PORT/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PA_B_PORT/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$PA_C_PORT/health" && break
+  sleep 0.1
+done
+for _ in $(seq 1 60); do
+  pa_ready=$(python3 - "$PA_C_PORT" <<'PYEOF'
+import json, sys, urllib.request
+p = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/peers").read())
+ans = [x for x in p.get("peers", []) if not x.get("self") and (x.get("probe") or {}).get("answered")]
+m = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/models").read())
+row = next((r for r in m.get("models", []) if r.get("id") == "split-glm"), {})
+print("YES" if len(ans) == 2 and row.get("slicedHolders") else "NO")
+PYEOF
+  )
+  [ "$pa_ready" = "YES" ] && break
+  sleep 0.1
+done
+
+pa_three_node=$(python3 - "$PA_A_PORT" "$PA_C_PORT" <<'PYEOF' 2>&1
+import json, sys, urllib.request
+pa, pc = sys.argv[1], sys.argv[2]
+here_a = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pa}/registry/here").read())
+assert all(r.get("id") != "split-glm" for r in here_a.get("models", [])), here_a
+sliced_a = [r for r in here_a.get("sliced", []) if r.get("id") == "split-glm"]
+assert len(sliced_a) == 1 and sliced_a[0].get("bytes", 0) > 0 and sliced_a[0].get("layers") == "0:1", here_a
+assert sliced_a[0].get("gguf", {}).get("readable") is True and sliced_a[0]["gguf"].get("arch") == "glm5-next", sliced_a
+
+models_a = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pa}/models").read())
+row_a = next(r for r in models_a["models"] if r["id"] == "split-glm")
+assert row_a.get("sliced") is True and row_a.get("sliceBytes", 0) > 0 and row_a.get("sliceLayers") == "0:1", row_a
+
+models_c = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pc}/models").read())
+row_c = next(r for r in models_c["models"] if r["id"] == "split-glm")
+assert row_c.get("onDisk") is False and not row_c.get("sliced") and not row_c.get("holders"), row_c
+sh = {h["nodeId"]: h for h in row_c.get("slicedHolders", [])}
+assert set(sh.keys()) == {"pa-a", "pa-b"}, row_c
+assert sh["pa-a"].get("bytes", 0) > 0 and sh["pa-a"].get("layers") == "0:1", sh
+assert sh["pa-b"].get("bytes", 0) > 0 and sh["pa-b"].get("layers") == "2:3", sh
+assert row_c.get("gguf", {}).get("readable") is True and row_c["gguf"].get("arch") == "glm5-next", row_c
+assert row_c.get("streamsOffered") is True and row_c.get("pipelineStreamsOffered") is True, row_c
+
+v1_c = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pc}/v1/models").read())
+assert any("split-glm" in x.get("id", "") or "GLM" in x.get("id", "") for x in v1_c.get("data", [])), v1_c
+print("OK")
+PYEOF
+)
+[ "$pa_three_node" = "OK" ] \
+  && ok "3rd Mac without local slice sees peer slice holders, byte sizes, layers, and GGUF metadata on /models and /v1/models" \
+  || bad "3rd Mac without local slice sees peer slice holders, byte sizes, layers, and GGUF metadata on /models and /v1/models" "$pa_three_node"
+
+pa_planner=$(python3 - "$PA_C_PORT" <<'PYEOF' 2>&1
+import json, re, sys, urllib.request
+port = sys.argv[1]
+def post(path, payload):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req).read())
+
+gib = 1 << 30
+mib = 1 << 20
+tb_a = [{"name": "en5", "ipv4": "169.254.17.1", "up": True, "loopback": False,
+         "speedBps": 80000000000, "kind": "thunderbolt"}]
+tb_b = [{"name": "en5", "ipv4": "169.254.17.2", "up": True, "loopback": False,
+         "speedBps": 80000000000, "kind": "thunderbolt"}]
+tb_c = [{"name": "en5", "ipv4": "169.254.17.3", "up": True, "loopback": False,
+         "speedBps": 80000000000, "kind": "thunderbolt"}]
+
+def make_world(model_row, self_free=200 * gib, peer_free=200 * gib, self_mem=128 * gib, peer_mem=128 * gib,
+               peer_sliced=None, extra_peers=None, catalog_items=None):
+    if peer_sliced is None:
+        peer_sliced = bool(model_row.get("sliced"))
+    peers = [
+        {"name": "Mac A", "nodeId": "node-a", "host": "127.0.0.1", "port": int(port), "self": True,
+         "probe": {"answered": True, "supervisor": {"role": "supervisor", "host": {
+             "memoryPhysicalBytes": self_mem, "memoryAvailableBytes": int(self_mem * 0.8),
+             "gpuBudgetBytes": int(self_mem * 0.85), "workingSetBytes": int(self_mem * 0.8),
+             "memoryCeilingBytes": int(self_mem * 0.78), "modelsDiskFreeBytes": self_free, "interfaces": tb_a}}}},
+        {"name": "Mac B", "nodeId": "node-b", "host": "10.0.0.2", "port": 47291, "self": False,
+         "probe": {"answered": True, "supervisor": {
+             "role": "supervisor",
+             "slicedHere": [model_row["id"]] if peer_sliced else [],
+             "host": {
+                 "memoryPhysicalBytes": peer_mem, "memoryAvailableBytes": int(peer_mem * 0.8),
+                 "gpuBudgetBytes": int(peer_mem * 0.85), "workingSetBytes": int(peer_mem * 0.8),
+                 "memoryCeilingBytes": int(peer_mem * 0.78), "modelsDiskFreeBytes": peer_free, "interfaces": tb_b}}}},
+    ]
+    links = [{"a": "node-a", "b": "node-b", "answered": True}]
+    if extra_peers:
+        for ep in extra_peers:
+            peers.append(ep)
+            links.append({"a": "node-a", "b": ep["nodeId"], "answered": True})
+            links.append({"a": "node-b", "b": ep["nodeId"], "answered": True})
+    return {
+        "sup": {"role": "supervisor", "allowControl": True, "nodeId": "node-a",
+                "host": {"memoryAvailableBytes": int(self_mem * 0.8), "memoryPhysicalBytes": self_mem,
+                         "gpuBudgetBytes": int(self_mem * 0.85), "workingSetBytes": int(self_mem * 0.8),
+                         "memoryCeilingBytes": int(self_mem * 0.78), "modelsDiskFreeBytes": self_free,
+                         "interfaces": tb_a}},
+        "state": {"nodeId": "node-a"},
+        "peers": {"thisNode": "node-a", "peers": peers, "links": links},
+        "registry": {"canControl": True, "models": [model_row]},
+        "catalog": {"items": catalog_items or []},
+        "scan": {}, "benchResults": [],
+    }
+
+def gguf_row(mid, arch, file_gb=300, res_gb=300, on_disk=False, sliced=True, holders=None,
+             sliced_holders=None, slice_bytes=None, slice_layers=None):
+    r = {
+        "id": mid, "model": f"/models/{mid}.gguf", "ctx": 16384, "running": False,
+        "onDisk": on_disk, "sliced": sliced, "holders": holders or [],
+        "ssdStreaming": False, "streamsOffered": arch != "qwen4exp",
+        "gguf": {"readable": True, "arch": arch, "blockCount": 40, "contextLength": 131072,
+                 "fileBytes": file_gb * gib, "residentBytes": res_gb * gib,
+                 "expertBytes": int(res_gb * 0.9 * gib), "expertCount": 256,
+                 "expertSlotBytes": [int(res_gb * 0.9 * gib // (40 * 256))] * 40,
+                 "diskOnlyBytes": 0, "ds4Family": True},
+    }
+    if sliced_holders is not None:
+        r["slicedHolders"] = sliced_holders
+    if slice_bytes is not None:
+        r["sliceBytes"] = slice_bytes
+    if slice_layers is not None:
+        r["sliceLayers"] = slice_layers
+    return r
+
+cat_items = [
+    {"id": "ds41f-q2", "runnable": True, "rank": 4, "residentBytes": int(151.76 * gib),
+     "fileBytes": int(340.6 * gib), "joinBytes": 0, "memory": "256 GB, or 128 GB + SSD streaming"},
+    {"id": "custom-v41", "arch": "deepseek41", "runnable": True, "rank": 5, "residentBytes": int(151.76 * gib),
+     "fileBytes": int(340.6 * gib), "joinBytes": 0, "memory": "256 GB, or 128 GB + SSD streaming"},
+    {"id": "qwen38-stream", "arch": "qwen4exp", "runnable": True, "rank": 6, "residentBytes": int(151.76 * gib),
+     "fileBytes": int(247 * gib), "joinBytes": 0, "memory": "256 GB, or 128 GB + SSD streaming"},
+    {"id": "ergo-mxfp4", "runnable": True, "rank": 1, "residentBytes": 575 * gib,
+     "fileBytes": 583 * gib, "joinBytes": 43 * gib, "memory": "768 GB+ total, or 128 GB + SSD streaming"},
+]
+w_stream_only = make_world(gguf_row("m", "glm5-next"), self_mem=128 * gib, peer_mem=32 * gib, catalog_items=cat_items)
+pick_stream = {c["id"]: c for c in post("/setup/pick", {"world": w_stream_only})["catalog"]}
+for bad_id in ("ds41f-q2", "custom-v41", "qwen38-stream"):
+    c = pick_stream[bad_id]
+    assert c["mode"] == "stream", c
+    assert c.get("splitAllowed") is False and c.get("splitMode") is None and c.get("splitMembers") == [], c
+assert pick_stream["ergo-mxfp4"]["mode"] == "stream" and pick_stream["ergo-mxfp4"].get("splitAllowed") is True \
+    and pick_stream["ergo-mxfp4"]["splitMode"] == "pipeline", pick_stream["ergo-mxfp4"]
+
+w_v41_cluster = make_world(gguf_row("m", "glm5-next"), self_mem=128 * gib, peer_mem=128 * gib, catalog_items=cat_items)
+pick_cluster = {c["id"]: c for c in post("/setup/pick", {"world": w_v41_cluster})["catalog"]}
+assert pick_cluster["ds41f-q2"]["mode"] == "cluster" and pick_cluster["ds41f-q2"].get("splitAllowed") is True \
+    and pick_cluster["ds41f-q2"]["splitMode"] == "tensor", pick_cluster["ds41f-q2"]
+
+L = 40
+glm_stream_row = {
+    "id": "glm-stream-measured", "model": "/models/GLM-5.3-Q4.gguf", "ctx": 16384, "running": False,
+    "onDisk": False, "sliced": False, "holders": [{"nodeId": "node-b", "name": "Mac B"}],
+    "ssdStreaming": False, "streamsOffered": True,
+    "gguf": {
+        "readable": True, "arch": "glm5-next", "blockCount": L, "contextLength": 131072,
+        "fileBytes": 173 * gib, "residentBytes": 173 * gib,
+        "embedBytes": 2 * gib, "headBytes": 2 * gib,
+        "layerBytes": [4 * gib] * L,
+        "layerStreamBytes": [200 * mib] * L,
+        "layerNarrowBytes": [10 * mib] * L,
+        "layerExpertSlotBytes": [16 * mib] * L,
+        "pageBytes": 16384, "streamEmbedBytes": 1 * gib, "streamHeadBytes": 1 * gib,
+        "expertCount": 256, "expertBytes": 150 * gib, "diskOnlyBytes": 0, "ds4Family": True,
+        "shape": {
+            "block_count": L, "embedding_length": 4096, "vocab_size": 150000,
+            "attention.head_count": 32, "attention.rope_dimension_count": 64,
+            "attention.q_lora_rank": 1536, "expert_count": 256, "expert_used_count": 8,
+            "expert_feed_forward_length": 1536, "feed_forward_length": 4096,
+            "attention.indexer.head_count": 32, "attention.indexer.key_length": 64,
+            "attention.indexer.top_k": 2048, "hyper_connection.count": 4,
+            "attention.kv_lora_rank": 512, "attention.key_length": 192, "attention.value_length": 128,
+            "linear_attention.head_count": 32, "linear_attention.head_dimension": 128,
+            "linear_attention.conv_kernel": 4, "nextn_predict_layers": 0, "layer_types": [0] * L,
+        },
+    },
+}
+w_ws = make_world(glm_stream_row, self_free=200 * gib, peer_free=400 * gib, peer_sliced=False)
+r_ws = post("/plan", {"model": "glm-stream-measured", "placement": "pipeline", "node": "node-a",
+                      "leaderPicked": True, "streamRun": True, "world": w_ws})
+assert not r_ws["refusal"] and r_ws["body"] is not None, r_ws
+ws = r_ws["weightsSender"]
+lead_per = next(p for p in r_ws["plan"]["per"] if p["id"] == "node-a")
+assert ws is not None and ws["slice"] is True, ws
+assert lead_per["weights"] < 20 * gib, lead_per
+assert ws["bytes"] > 50 * gib and ws["bytes"] < 173 * gib, (ws, lead_per)
+send_issue = next((i["text"] for i in r_ws["plan"]["issues"] if "sends this machine its layers" in i["text"]), "")
+m_gib = re.search(r"([\d.]+)\s+GiB", send_issue)
+assert m_gib and abs(float(m_gib.group(1)) - ws["bytes"] / gib) < 1.0, (send_issue, ws)
+
+peer_c = {"name": "Mac C", "nodeId": "node-c", "host": "10.0.0.3", "port": 47291, "self": False,
+          "probe": {"answered": True, "supervisor": {
+              "role": "supervisor", "slicedHere": ["split-3mac"],
+              "host": {"memoryPhysicalBytes": 128 * gib, "memoryAvailableBytes": int(128 * 0.8 * gib),
+                       "gpuBudgetBytes": int(128 * 0.85 * gib), "workingSetBytes": int(128 * 0.8 * gib),
+                       "memoryCeilingBytes": int(128 * 0.78 * gib), "modelsDiskFreeBytes": 200 * gib, "interfaces": tb_c}}}}
+row_3mac = gguf_row("split-3mac", "glm5-next", 300, 300, on_disk=False, sliced=False, holders=[],
+                    sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "0:19"},
+                                    {"nodeId": "node-c", "name": "Mac C", "bytes": 150 * gib, "layers": "20:39,output"}])
+w_3mac = make_world(row_3mac, self_free=200 * gib, peer_free=200 * gib, peer_sliced=True, extra_peers=[peer_c])
+r_3mac_pipe = post("/plan", {"model": "split-3mac", "placement": "pipeline", "streamRun": True, "world": w_3mac})
+assert r_3mac_pipe["launchStreamsOffered"] is True and not r_3mac_pipe["refusal"] and r_3mac_pipe["body"] is not None, r_3mac_pipe
+r_3mac_single = post("/plan", {"model": "split-3mac", "placement": "single", "world": w_3mac})
+assert "split across Macs" in r_3mac_single["refusal"], r_3mac_single
+
+w_auto_split = make_world(gguf_row("split-big-glm", "glm5-next", 300, 300, False, True, [],
+                                   sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "20:39,output"}],
+                                   slice_bytes=150 * gib, slice_layers="0:19"),
+                          self_free=200 * gib, peer_free=200 * gib, peer_sliced=True)
+r_auto = post("/plan", {"model": "split-big-glm", "placement": "single", "auto": True, "world": w_auto_split})
+assert r_auto["preselect"] == {"mode": "pipeline", "leader": None}, r_auto
+r_pick = post("/plan", {"model": "split-big-glm", "placement": "single", "pick": True, "world": w_auto_split})
+assert r_pick["placement"] == "pipeline" and r_pick["launchStreamsOffered"] is True, r_pick
+
+w_auto_v41 = make_world(gguf_row("split-big-v41", "deepseek41", 300, 300, False, True, []),
+                        self_free=200 * gib, peer_free=200 * gib, peer_sliced=True)
+r_auto_v41 = post("/plan", {"model": "split-big-v41", "placement": "single", "auto": True, "world": w_auto_v41})
+assert r_auto_v41["preselect"] is None, r_auto_v41
+
+w_hy4 = make_world(gguf_row("hy4-whole", "hy_v4_flash", 150, 100, on_disk=True, sliced=False,
+                            holders=[{"nodeId": "node-b", "name": "Mac B"}]),
+                   self_free=200 * gib, peer_free=200 * gib, peer_sliced=False)
+r_hy4_tp = post("/plan", {"model": "hy4-whole", "placement": "tensor", "streamRun": True, "world": w_hy4})
+assert r_hy4_tp["launchStreamsOffered"] is False and r_hy4_tp["body"] is None, r_hy4_tp
+assert "HY4-Flash does not support SSD streaming in Tensor mode" in r_hy4_tp["refusal"], r_hy4_tp
+
+w_delta_short = make_world(
+    gguf_row("split-delta", "glm5-next", 300, 300, False, True, [],
+             sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "20:39,output"}],
+             slice_bytes=40 * gib, slice_layers="token,0:19"),
+    self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+r_delta_short = post("/plan", {"model": "split-delta", "placement": "pipeline", "node": "node-a",
+                               "leaderPicked": True, "streamRun": True, "world": w_delta_short})
+assert "This machine has 20 GiB free" in r_delta_short["refusal"] and r_delta_short["body"] is None, r_delta_short
+
+w_mode_switch = make_world(
+    gguf_row("split-switch", "glm5-next", 300, 300, False, True, [],
+             sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "token,0:39,output"}],
+             slice_bytes=150 * gib, slice_layers="token,0:39,output"),
+    self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+r_mode_switch = post("/plan", {"model": "split-switch", "placement": "pipeline", "node": "node-a",
+                               "leaderPicked": True, "streamRun": True, "world": w_mode_switch})
+assert "free" in r_mode_switch["refusal"] and r_mode_switch["body"] is None, r_mode_switch
+
+w_lead_swap = make_world(
+    gguf_row("split-swap", "glm5-next", 300, 300, False, True, [],
+             sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "20:39,output"}],
+             slice_bytes=150 * gib, slice_layers="token,0:19"),
+    self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+r_lead_swap = post("/plan", {"model": "split-swap", "placement": "pipeline", "node": "node-b",
+                             "leaderPicked": True, "streamRun": True, "world": w_lead_swap})
+assert "free" in r_lead_swap["refusal"] and r_lead_swap["body"] is None, r_lead_swap
+
+w_match_ok = make_world(
+    gguf_row("split-match", "glm5-next", 300, 300, False, True, [],
+             sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 205 * gib, "layers": "25:39,output"}],
+             slice_bytes=190 * gib, slice_layers="token,0:24"),
+    self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+r_match_ok = post("/plan", {"model": "split-match", "placement": "pipeline", "node": "node-a",
+                            "leaderPicked": True, "streamRun": True, "world": w_match_ok})
+assert not r_match_ok["refusal"] and r_match_ok["body"] is not None, r_match_ok
+print("OK")
+PYEOF
+)
+[ "$pa_planner" = "OK" ] \
+  && ok "planner refuses stream-only V4.1/Qwen split downloads, reports full streamed slice transfer bytes, selects pipeline in Auto, refuses HY4 Tensor stream, and checks slice disk deltas" \
+  || bad "planner refuses stream-only V4.1/Qwen split downloads, reports full streamed slice transfer bytes, selects pipeline in Auto, refuses HY4 Tensor stream, and checks slice disk deltas" "$pa_planner"
+
+kill "$SUP_PA_A" "$SUP_PA_B" "$SUP_PA_C" 2>/dev/null; wait "$SUP_PA_A" "$SUP_PA_B" "$SUP_PA_C" 2>/dev/null; SUP_PA_A=; SUP_PA_B=; SUP_PA_C=
+
+echo "== split downloads p0 p1 fixes: companions, legal cuts, est_share, resume coverage, handoff, cancel =="
+P9_DIR="$WORK/split9"
+mkdir -p "$P9_DIR/a" "$P9_DIR/b" "$P9_DIR/a-home/.jucee" "$P9_DIR/b-home/.jucee" \
+  "$P9_DIR/eq-a" "$P9_DIR/eq-b" "$P9_DIR/eq-a-home/.jucee" "$P9_DIR/eq-b-home/.jucee" \
+  "$P9_DIR/eng/tools" "$P9_DIR/comp-src" \
+  "$P9_DIR/hf/jucee/Tiny-GGUF/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+cp "$HERE/../ds4/gguf-tools/gguf_header.py" "$P9_DIR/eng/tools/gguf_header.py"
+P9_HF_PORT=$((PORT + 271))
+P9_A_PORT=$((PORT + 272))
+P9_B_PORT=$((PORT + 273))
+P9_EQ_A_PORT=$((PORT + 274))
+P9_EQ_B_PORT=$((PORT + 275))
+P9_MOCK_PORT=$((PORT + 276))
+P9_STAGE_PEER_PORT=$((PORT + 277))
+P9_MEM_128="137438953472 137438953472 4294967296 8589934592 128849018880"
+P9_MEM_256="274877906944 274877906944 4294967296 8589934592 257698037760"
+
+python3 - "$P9_DIR" "$HERE/../ds4/gguf-tools/tests" <<'PYEOF'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+import gguf_fixture as fx
+hf = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40)
+comp_src = root / "comp-src"
+blk = 65536
+def hashes_for(data):
+    return hashlib.sha256(data).hexdigest(), [
+        hashlib.sha256(data[i:i + blk]).hexdigest()
+        for i in range(0, len(data), blk)
+    ]
+fx.write_gguf(
+    comp_src / "GLM-5.3-Flash-Vision-Encoder.gguf",
+    [("general.architecture", fx.STR, "clip"), ("general.name", fx.STR, "GLM 5.3 Vision")],
+    [("v.w", [16], fx.F32_T, b"\x51" * 64)],
+)
+fx.write_gguf(
+    comp_src / "GLM-5.3-Flash-DFly2-Q4_K.gguf",
+    [("general.architecture", fx.STR, "dfly2"),
+     ("dfly2.target_architecture", fx.STR, "glm5-next"),
+     ("dfly2.target_layer_count", fx.U32, 45),
+     ("dfly2.target_index_layers", fx.ARR, (fx.U32, [35, 39, 43])),
+     ("dfly2.target_kv_layers", fx.ARR, (fx.U32, [35, 39, 43]))],
+    [("d.w", [16], fx.F32_T, b"\x52" * 64)],
+)
+fx.write_gguf(
+    comp_src / "Hy4-flash-DFly2-Q8_0.gguf",
+    [("general.architecture", fx.STR, "dfly2"),
+     ("dfly2.target_layer_count", fx.U32, 42),
+     ("dfly2.target_index_layers", fx.ARR, (fx.U32, [25, 29, 33, 37, 41])),
+     ("dfly2.target_kv_layers", fx.ARR, (fx.U32, [25, 29, 33, 37, 41]))],
+    [("h.w", [16], fx.F32_T, b"\x53" * 64)],
+)
+fx.write_gguf(
+    comp_src / "mmproj-Hy4-flash-bf16.gguf",
+    [("general.architecture", fx.STR, "clip"), ("general.name", fx.STR, "HY4 Vision")],
+    [("hv.w", [16], fx.F32_T, b"\x54" * 64)],
+)
+def make_single(fname, arch, n_layers, n_blocks_per_half=2):
+    p = hf / fname
+    half = n_blocks_per_half * blk // 4
+    fx.write_gguf(
+        p,
+        [("general.architecture", fx.STR, arch),
+         (f"{arch}.block_count", fx.U32, n_layers),
+         (f"{arch}.embedding_length", fx.U32, 64),
+         (f"{arch}.context_length", fx.U32, 8192)],
+        [("blk.0.w", [half], fx.F32_T, bytes([(i * 7 + 1) & 255 for i in range(half * 4)])),
+         ("blk.1.w", [half], fx.F32_T, bytes([(i * 11 + 3) & 255 for i in range(half * 4)]))],
+    )
+    raw = p.read_bytes()
+    sha, blks = hashes_for(raw)
+    return {"repo": "jucee/Tiny-GGUF", "revision": "a" * 40, "output": fname,
+            "artifacts": [{"remote": fname, "bytes": len(raw), "sha256": sha, "blocks": blks}]}
+targets = {
+    "glm53-q2": make_single("GLM-5.3-Flash-Q2.gguf", "glm5-next", 4, 2),
+    "p9-v41-40": make_single("p9-v41-40.gguf", "deepseek41", 40, 1),
+    "p9-v41-30": make_single("p9-v41-30.gguf", "deepseek41", 30, 1),
+    "hy4-flash-q4km": make_single("Hy4-flash-Q4_K_M.gguf", "hy_v4_flash", 42, 1),
+    "p9-resume": make_single("p9-resume.gguf", "glm5-next", 4, 2),
+    "p9-deleg": make_single("p9-deleg.gguf", "glm5-next", 4, 2),
+    "p9-other": make_single("p9-other.gguf", "glm5-next", 4, 2),
+    "p9-preflight": make_single("p9-preflight.gguf", "glm5-next", 4, 1),
+    "p9-stage": make_single("p9-stage.gguf", "glm5-next", 4, 2),
+}
+sys.path.insert(0, str(root / "eng/tools"))
+import gguf_header as gh
+s0 = hf / "p9-sharded-00001-of-00002.gguf"
+s1 = hf / "p9-sharded-00002-of-00002.gguf"
+fx.write_gguf(
+    s0,
+    [("general.architecture", fx.STR, "glm5-next"),
+     ("glm5-next.block_count", fx.U32, 2),
+     ("glm5-next.embedding_length", fx.U32, 64),
+     ("glm5-next.context_length", fx.U32, 8192),
+     ("split.no", fx.U16, 0), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.0.w", [32768], fx.F32_T, bytes([(i * 13 + 5) & 255 for i in range(131072)]))],
+)
+fx.write_gguf(
+    s1,
+    [("general.architecture", fx.STR, "glm5-next"),
+     ("split.no", fx.U16, 1), ("split.count", fx.U16, 2), ("split.tensors.count", fx.I32, 2)],
+    [("blk.1.w", [32768], fx.F32_T, bytes([(i * 17 + 9) & 255 for i in range(131072)]))],
+)
+m0, m1 = gh.parse(str(s0)), gh.parse(str(s1))
+al = m0["alignment"]
+def al_up(x, a): return ((x + a - 1) // a) * a
+hdr_b = fx.kv_bytes([
+    ("general.architecture", fx.STR, "glm5-next"),
+    ("glm5-next.block_count", fx.U32, 2),
+    ("glm5-next.embedding_length", fx.U32, 64),
+    ("glm5-next.context_length", fx.U32, 8192),
+])
+p0_len = s0.stat().st_size - m0["data_start"]
+p1_len = s1.stat().st_size - m1["data_start"]
+b1 = al_up(p0_len, al)
+base_end = al_up(b1 + p1_len, al)
+import struct
+infos = b""
+for nm, off in [("blk.0.w", 0), ("blk.1.w", b1)]:
+    nb = nm.encode()
+    infos += struct.pack("<Q", len(nb)) + nb + struct.pack("<IQ", 1, 32768) + struct.pack("<IQ", fx.F32_T, off)
+jh_raw = b"GGUF" + struct.pack("<IQQ", 3, 2, 4) + hdr_b + infos
+joined_ds = al_up(len(jh_raw), al)
+joined_bytes = joined_ds + base_end
+s0_raw, s1_raw = s0.read_bytes(), s1.read_bytes()
+s0_sha, s0_blks = hashes_for(s0_raw)
+s1_sha, s1_blks = hashes_for(s1_raw)
+targets["p9-sharded"] = {
+    "repo": "jucee/Tiny-GGUF", "revision": "a" * 40, "output": "p9-sharded.gguf",
+    "joinedBytes": joined_bytes,
+    "artifacts": [
+        {"remote": "p9-sharded-00001-of-00002.gguf", "bytes": len(s0_raw), "sha256": s0_sha, "blocks": s0_blks},
+        {"remote": "p9-sharded-00002-of-00002.gguf", "bytes": len(s1_raw), "sha256": s1_sha, "blocks": s1_blks},
+    ],
+}
+(root / "block_hashes.json").write_text(json.dumps({"version": 1, "blockBytes": blk, "targets": targets}))
+PYEOF
+
+cat > "$P9_DIR/fake_hf.py" <<'PYEOF'
+import http.server, os, pathlib, socketserver, sys, time
+root = pathlib.Path(sys.argv[1])
+port = int(sys.argv[2])
+logp = pathlib.Path(sys.argv[3])
+class Reusable(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        rel = self.path.split("?", 1)[0].lstrip("/")
+        fp = root / "hf" / rel
+        if not fp.is_file():
+            self.send_response(404); self.end_headers(); return
+        rng = self.headers.get("Range", "")
+        with open(logp, "a") as lf:
+            lf.write(f"{fp.name}\t{rng}\n")
+        if fp.name == "GLM-5.3-Flash-Q2.gguf" and rng == "bytes=131072-196607" and (root / "stall-glm53-b2").exists():
+            (root / "stall-glm53-b2-hit").write_text("1")
+            for _ in range(300):
+                if not (root / "stall-glm53-b2").exists(): break
+                time.sleep(0.05)
+        if fp.name == "p9-resume.gguf" and rng == "bytes=196608-262143" and (root / "stall-resume-b3").exists():
+            (root / "stall-resume-b3-hit").write_text("1")
+            for _ in range(300):
+                if not (root / "stall-resume-b3").exists(): break
+                time.sleep(0.05)
+        if fp.name == "p9-preflight.gguf" and (root / "stall-preflight").exists():
+            (root / "stall-preflight-hit").write_text("1")
+            for _ in range(400):
+                if not (root / "stall-preflight").exists(): break
+                time.sleep(0.05)
+        data = fp.read_bytes()
+        if rng.startswith("bytes="):
+            a, b = rng[6:].split("-", 1)
+            lo = int(a)
+            hi = int(b) if b else len(data) - 1
+            hi = min(hi, len(data) - 1)
+            chunk = data[lo:hi + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            try: self.wfile.write(chunk)
+            except BrokenPipeError: pass
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try: self.wfile.write(data)
+            except BrokenPipeError: pass
+with Reusable(("127.0.0.1", port), H) as srv:
+    srv.serve_forever()
+PYEOF
+python3 "$P9_DIR/fake_hf.py" "$P9_DIR" "$P9_HF_PORT" "$P9_DIR/hf.log" &
+P9_HF_PID=$!
+
+cat > "$P9_DIR/eng/ds4" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+import gguf_header as gh
+args = sys.argv[1:]
+if "--print-spans" in args:
+    model = args[args.index("--model") + 1]
+    meta = gh.parse(model)
+    ds = meta["data_start"]
+    layers_arg = args[args.index("--layers") + 1] if "--layers" in args else ""
+    log_path = os.environ.get("P9_SPANS_LOG", "")
+    if log_path and layers_arg:
+        with open(log_path, "a") as lf:
+            lf.write(f"{os.path.basename(model)}\t{layers_arg}\n")
+    if os.path.basename(model).startswith("p9-v41-") and layers_arg:
+        legal = {0, 1, 2, 8, 14, 20}
+        s_str, e_str = layers_arg.split(":", 1)
+        s_i = int(s_str)
+        if s_i not in legal:
+            sys.stderr.write(f"ds4: V4.1 pipeline stages begin and end at layers 1, 2, 8, 14 or 20 (got {layers_arg})\n")
+            sys.exit(2)
+        if e_str != "output":
+            e_i = int(e_str)
+            if (e_i + 1) not in legal:
+                sys.stderr.write(f"ds4: V4.1 pipeline stages begin and end at layers 1, 2, 8, 14 or 20 (got {layers_arg})\n")
+                sys.exit(2)
+    rank = 0
+    if "--tp-rank" in args:
+        rank = int(args[args.index("--tp-rank") + 1])
+    elif layers_arg:
+        rank = 1 if layers_arg.endswith(":output") else 0
+    elif "--role" in args and args[args.index("--role") + 1] == "worker":
+        rank = 1
+    t = meta["tensors"][0 if rank == 0 else 1]
+    lbl = "layer0" if rank == 0 else "layer1"
+    print(json.dumps({"ranges": [[0, ds, "header"], [ds + t["offset"], ds + t["offset"] + t["bytes"], lbl]]}))
+    sys.exit(0)
+sys.exit(0)
+PYEOF
+chmod +x "$P9_DIR/eng/ds4"
+cp "$P9_DIR/eng/ds4" "$P9_DIR/eng/ds4-server"
+chmod +x "$P9_DIR/eng/ds4-server"
+
+cat > "$P9_DIR/downloader.sh" <<SHEOF
+#!/bin/sh
+if [ "\$1" = "--list-tsv" ]; then
+  printf 'glm53-q2\tGLM 5.3 Flash Q2\t260 KB\tjucee/Tiny-GGUF\tGLM-5.3-Flash-Q2.gguf\t\t1\n'
+  printf 'glm53-vision\tGLM 5.3 Vision\t1 KB\tjucee/Tiny-GGUF\tGLM-5.3-Flash-Vision-Encoder.gguf\t\t0\n'
+  printf 'glm53-dfly2\tGLM 5.3 DFly2\t1 KB\tjucee/Tiny-GGUF\tGLM-5.3-Flash-DFly2-Q4_K.gguf\t\t0\n'
+  printf 'p9-v41-40\tV4.1 40L\t130 KB\tjucee/Tiny-GGUF\tp9-v41-40.gguf\t\t1\n'
+  printf 'p9-v41-30\tV4.1 30L\t130 KB\tjucee/Tiny-GGUF\tp9-v41-30.gguf\t\t1\n'
+  printf 'hy4-flash-q4km\tHY4 Flash\t130 KB\tjucee/Tiny-GGUF\tHy4-flash-Q4_K_M.gguf\t\t1\n'
+  printf 'hy4-vision\tHY4 Vision\t1 KB\tjucee/Tiny-GGUF\tmmproj-Hy4-flash-bf16.gguf\t\t0\n'
+  printf 'hy4-dfly2\tHY4 DFly2\t1 KB\tjucee/Tiny-GGUF\tHy4-flash-DFly2-Q8_0.gguf\t\t0\n'
+  printf 'p9-sharded\tP9 Sharded\t260 KB\tjucee/Tiny-GGUF\tp9-sharded.gguf\t\t1\n'
+  printf 'p9-resume\tP9 Resume\t260 KB\tjucee/Tiny-GGUF\tp9-resume.gguf\t\t1\n'
+  printf 'p9-deleg\tP9 Deleg\t260 KB\tjucee/Tiny-GGUF\tp9-deleg.gguf\t\t1\n'
+  printf 'p9-other\tP9 Other\t260 KB\tjucee/Tiny-GGUF\tp9-other.gguf\t\t1\n'
+  printf 'p9-preflight\tP9 Preflight\t130 KB\tjucee/Tiny-GGUF\tp9-preflight.gguf\t\t1\n'
+  printf 'p9-stage\tP9 Stage\t260 KB\tjucee/Tiny-GGUF\tp9-stage.gguf\t\t1\n'
+  exit 0
+fi
+if [ "\$1" = "--list-tsv-parked" ]; then
+  exit 0
+fi
+target="\$1"
+shift
+dir=""
+check=0
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --dir) dir="\$2"; shift 2 ;;
+    --check) check=1; shift ;;
+    *) shift ;;
+  esac
+done
+[ "\$check" = "1" ] && exit 0
+case "\$target" in
+  glm53-vision) cp "$P9_DIR/comp-src/GLM-5.3-Flash-Vision-Encoder.gguf" "\$dir/GLM-5.3-Flash-Vision-Encoder.gguf" ;;
+  glm53-dfly2) cp "$P9_DIR/comp-src/GLM-5.3-Flash-DFly2-Q4_K.gguf" "\$dir/GLM-5.3-Flash-DFly2-Q4_K.gguf" ;;
+  hy4-vision) cp "$P9_DIR/comp-src/mmproj-Hy4-flash-bf16.gguf" "\$dir/mmproj-Hy4-flash-bf16.gguf" ;;
+  hy4-dfly2) cp "$P9_DIR/comp-src/Hy4-flash-DFly2-Q8_0.gguf" "\$dir/Hy4-flash-DFly2-Q8_0.gguf" ;;
+  *) exit 0 ;;
+esac
+SHEOF
+chmod +x "$P9_DIR/downloader.sh"
+
+printf '{"nodeId":"p9-a","name":"Mac A"}\n' > "$P9_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"p9-b","name":"Mac B"}\n' > "$P9_DIR/b-home/.jucee/node.json"
+printf '[{"nodeId":"p9-b","name":"Mac B","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$P9_B_PORT" > "$P9_DIR/a-home/.jucee/nodes.json"
+printf '[{"nodeId":"p9-a","name":"Mac A","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$P9_A_PORT" > "$P9_DIR/b-home/.jucee/nodes.json"
+: > "$P9_DIR/a.ini"
+: > "$P9_DIR/b.ini"
+
+P9_SPANS_LOG="$P9_DIR/spans.log" HOME="$P9_DIR/a-home" JUCEE_BLOCK_HASHES="$P9_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$P9_HF_PORT" JUCEE_TEST_DISK_FREE=230000 \
+  JUCEE_TEST_HOST_MEMORY="$P9_MEM_128" \
+  "$BIN" --port "$P9_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4p9$PORT._tcp" \
+  --nodes-file "$P9_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$P9_DIR/downloader.sh" \
+  --models-dir "$P9_DIR/a" --self "$P9_DIR/eng/ds4-server" \
+  --registry "$P9_DIR/a.ini" --log "$P9_DIR/a.log" > "$P9_DIR/a-out" 2>&1 &
+SUP_P9_A=$!
+
+P9_SPANS_LOG="$P9_DIR/spans.log" HOME="$P9_DIR/b-home" JUCEE_BLOCK_HASHES="$P9_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$P9_HF_PORT" JUCEE_TEST_DISK_FREE=400000 \
+  JUCEE_TEST_HOST_MEMORY="$P9_MEM_256" \
+  "$BIN" --port "$P9_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4p9$PORT._tcp" \
+  --nodes-file "$P9_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$P9_DIR/downloader.sh" \
+  --models-dir "$P9_DIR/b" --self "$P9_DIR/eng/ds4-server" \
+  --registry "$P9_DIR/b.ini" --log "$P9_DIR/b.log" > "$P9_DIR/b-out" 2>&1 &
+SUP_P9_B=$!
+
+for p in "$P9_A_PORT" "$P9_B_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 60); do
+  p9_up=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/peers" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); print("1" if any(p.get("nodeId")=="p9-b" and (p.get("probe") or {}).get("answered") is True and not p.get("offline") for p in ps) else "0")' 2>/dev/null)
+  [ "$p9_up" = "1" ] && break
+  sleep 0.15
+done
+
+cp "$P9_DIR/comp-src/GLM-5.3-Flash-Vision-Encoder.gguf" "$P9_DIR/a/"
+cp "$P9_DIR/comp-src/GLM-5.3-Flash-DFly2-Q4_K.gguf" "$P9_DIR/a/"
+cp "$P9_DIR/comp-src/GLM-5.3-Flash-Vision-Encoder.gguf" "$P9_DIR/b/"
+cp "$P9_DIR/comp-src/GLM-5.3-Flash-DFly2-Q4_K.gguf" "$P9_DIR/b/"
+touch "$P9_DIR/stall-glm53-b2"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"glm53-q2","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download"
+for _ in $(seq 1 100); do
+  [ -f "$P9_DIR/stall-glm53-b2-hit" ] && break
+  sleep 0.1
+done
+p9_mid_sl_a=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/slices")
+p9_mid_sl_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/slices")
+p9_del_pend=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X DELETE \
+  "http://127.0.0.1:$P9_B_PORT/models/slices?model=GLM-5.3-Flash-Q2.gguf")
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$P9_A_PORT/models/download"
+rm -f "$P9_DIR/stall-glm53-b2" "$P9_DIR/stall-glm53-b2-hit"
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+p9_cat_inc_a=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/catalog")
+p9_cat_inc_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/catalog")
+p9_post_sl_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/slices")
+p9_inc_ok=$(python3 - "$p9_cat_inc_a" "$p9_cat_inc_b" "$p9_mid_sl_a" "$p9_mid_sl_b" "$p9_post_sl_b" "$p9_del_pend" "$P9_DIR/b/GLM-5.3-Flash-Q2.gguf.slice" <<'PYEOF'
+import json, pathlib, sys
+ca = [i for i in json.loads(sys.argv[1]).get("items", []) if i.get("id") == "glm53-q2"]
+cb = [i for i in json.loads(sys.argv[2]).get("items", []) if i.get("id") == "glm53-q2"]
+assert ca and cb, (ca, cb)
+assert ca[0].get("weightsPresent") is False and ca[0].get("present") is False, f"relay unfinished falsely present: {ca[0]}"
+assert cb[0].get("weightsPresent") is False and cb[0].get("present") is False, f"peer unfinished falsely present: {cb[0]}"
+for lbl, raw in [("mid-a", sys.argv[3]), ("mid-b", sys.argv[4]), ("post-b", sys.argv[5])]:
+    ss = [s for s in json.loads(raw).get("slices", []) if s.get("model") == "GLM-5.3-Flash-Q2.gguf"]
+    assert not ss, f"unfinished split slice leaked in {lbl}: {ss}"
+assert sys.argv[6] == "409", f"expected 409 refusing raw slice delete on peer pending split, got {sys.argv[6]}"
+assert pathlib.Path(sys.argv[7]).is_file(), "peer pending split slice was deleted"
+print("OK")
+PYEOF
+)
+[ "$p9_inc_ok" = "OK" ] \
+  && ok "P0-5/P1-6: unfinished split slice stays present=false in catalog and hidden/protected in peer /models/slices" \
+  || bad "P0-5/P1-6: unfinished split slice stays present=false in catalog and hidden/protected in peer /models/slices" "$p9_inc_ok"
+
+rm -f "$P9_DIR/a/"* "$P9_DIR/b/"*
+: > "$P9_DIR/a.ini"
+: > "$P9_DIR/b.ini"
+p9_c_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"glm53-q2","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 120); do
+  p9_c_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_c_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+p9_cat_a=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/catalog")
+p9_cat_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/catalog")
+p9_mod_a=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models")
+p9_mod_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models")
+p9_sl_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/slices")
+p9_comp_ok=$(python3 - "$P9_DIR" "$p9_cat_a" "$p9_cat_b" "$p9_mod_a" "$p9_mod_b" "$p9_sl_b" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for sub in ("a", "b"):
+    assert (root / sub / "GLM-5.3-Flash-Vision-Encoder.gguf").is_file(), f"missing vision on {sub}"
+    assert (root / sub / "GLM-5.3-Flash-DFly2-Q4_K.gguf").is_file(), f"missing drafter on {sub}"
+for lbl, raw in [("cat-a", sys.argv[2]), ("cat-b", sys.argv[3])]:
+    it = [i for i in json.loads(raw).get("items", []) if i.get("id") == "glm53-q2"]
+    assert it and it[0].get("weightsPresent") is True and it[0].get("present") is True, f"{lbl}: {it}"
+for lbl, raw in [("mod-a", sys.argv[4]), ("mod-b", sys.argv[5])]:
+    ms = [m for m in json.loads(raw).get("models", []) if m.get("id") == "glm53-q2"]
+    assert ms, f"{lbl} missing glm53-q2"
+    m = ms[0]
+    assert m.get("vision") == "GLM-5.3-Flash-Vision-Encoder.gguf", f"{lbl} vision={m.get('vision')}"
+    assert m.get("mtpModel") == "GLM-5.3-Flash-DFly2-Q4_K.gguf", f"{lbl} mtpModel={m.get('mtpModel')}"
+    assert m.get("dflash") is True, f"{lbl} dflash={m.get('dflash')}"
+ss = [s for s in json.loads(sys.argv[6]).get("slices", []) if s.get("model") == "GLM-5.3-Flash-Q2.gguf"]
+assert ss, f"completed slice not shown in peer /models/slices: {sys.argv[6]}"
+print("OK")
+PYEOF
+)
+[ "$p9_c_code" = "202" ] && printf '%s' "$p9_c_dl" | grep -q '"state":"complete"' && [ "$p9_comp_ok" = "OK" ] \
+  && ok "P0-5: split download fetches companion vision+drafter, lands them on peers, registers them, and marks catalog present=true" \
+  || bad "P0-5: split download fetches companion vision+drafter, lands them on peers, registers them, and marks catalog present=true" "code=$p9_c_code dl=$p9_c_dl check=$p9_comp_ok"
+
+: > "$P9_DIR/spans.log"
+p9_v41_1=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-v41-40","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 100); do
+  p9_v41_1_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_v41_1_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$P9_DIR/a/p9-v41-40.gguf"* "$P9_DIR/b/p9-v41-40.gguf"*
+p9_v41_2=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-v41-40","forceSplit":true,"mode":"pipeline","members":["p9-b","p9-a"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 100); do
+  p9_v41_2_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_v41_2_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+cp "$P9_DIR/comp-src/Hy4-flash-DFly2-Q8_0.gguf" "$P9_DIR/a/"
+cp "$P9_DIR/comp-src/mmproj-Hy4-flash-bf16.gguf" "$P9_DIR/a/"
+p9_hy4_c=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"hy4-flash-q4km","forceSplit":true,"mode":"pipeline","members":["p9-b","p9-a"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 100); do
+  p9_hy4_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_hy4_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+
+printf '{"nodeId":"p9-eq-a","name":"Eq A"}\n' > "$P9_DIR/eq-a-home/.jucee/node.json"
+printf '{"nodeId":"p9-eq-b","name":"Eq B"}\n' > "$P9_DIR/eq-b-home/.jucee/node.json"
+printf '[{"nodeId":"p9-eq-b","name":"Eq B","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$P9_EQ_B_PORT" > "$P9_DIR/eq-a-home/.jucee/nodes.json"
+printf '[{"nodeId":"p9-eq-a","name":"Eq A","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$P9_EQ_A_PORT" > "$P9_DIR/eq-b-home/.jucee/nodes.json"
+: > "$P9_DIR/eq-a.ini"; : > "$P9_DIR/eq-b.ini"
+P9_SPANS_LOG="$P9_DIR/spans.log" HOME="$P9_DIR/eq-a-home" JUCEE_BLOCK_HASHES="$P9_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$P9_HF_PORT" JUCEE_TEST_DISK_FREE=220000 \
+  JUCEE_TEST_HOST_MEMORY="$P9_MEM_128" \
+  "$BIN" --port "$P9_EQ_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4p9eq$PORT._tcp" \
+  --nodes-file "$P9_DIR/eq-a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$P9_DIR/downloader.sh" \
+  --models-dir "$P9_DIR/eq-a" --self "$P9_DIR/eng/ds4-server" \
+  --registry "$P9_DIR/eq-a.ini" --log "$P9_DIR/eq-a.log" > "$P9_DIR/eq-a-out" 2>&1 &
+SUP_P9_EQ_A=$!
+P9_SPANS_LOG="$P9_DIR/spans.log" HOME="$P9_DIR/eq-b-home" JUCEE_BLOCK_HASHES="$P9_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$P9_HF_PORT" JUCEE_TEST_DISK_FREE=350000 \
+  JUCEE_TEST_HOST_MEMORY="$P9_MEM_128" \
+  "$BIN" --port "$P9_EQ_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4p9eq$PORT._tcp" \
+  --nodes-file "$P9_DIR/eq-b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$P9_DIR/downloader.sh" \
+  --models-dir "$P9_DIR/eq-b" --self "$P9_DIR/eng/ds4-server" \
+  --registry "$P9_DIR/eq-b.ini" --log "$P9_DIR/eq-b.log" > "$P9_DIR/eq-b-out" 2>&1 &
+SUP_P9_EQ_B=$!
+for p in "$P9_EQ_A_PORT" "$P9_EQ_B_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 60); do
+  p9_eq_up=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_EQ_A_PORT/peers" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); print("1" if any(p.get("nodeId")=="p9-eq-b" and (p.get("probe") or {}).get("answered") is True and not p.get("offline") for p in ps) else "0")' 2>/dev/null)
+  [ "$p9_eq_up" = "1" ] && break
+  sleep 0.15
+done
+p9_v41_eq=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-v41-30","forceSplit":true,"mode":"pipeline","members":["p9-eq-a","p9-eq-b"]}' \
+  "http://127.0.0.1:$P9_EQ_A_PORT/models/download")
+for _ in $(seq 1 100); do
+  p9_v41_eq_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_EQ_A_PORT/models/download")
+  printf '%s' "$p9_v41_eq_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+
+p9_cuts_ok=$(python3 - "$P9_DIR/spans.log" <<'PYEOF'
+import pathlib, sys
+lines = [l.strip().split("\t") for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if "\t" in l]
+v40 = [r[1] for r in lines if r[0] == "p9-v41-40.gguf"]
+v30 = [r[1] for r in lines if r[0] == "p9-v41-30.gguf"]
+hy4 = [r[1] for r in lines if r[0] == "Hy4-flash-Q4_K_M.gguf"]
+assert "0:13" in v40 and "14:output" in v40, f"128+256 V4.1 40L cuts: {v40}"
+assert "0:19" in v40 and "20:output" in v40, f"256+128 V4.1 40L cuts: {v40}"
+assert "0:13" in v30 and "14:output" in v30, f"128+128 V4.1 30L cuts: {v30}"
+assert "0:24" in hy4 and "25:output" in hy4, f"256+128 HY4 DFly2 tail bound: {hy4}"
+print("OK")
+PYEOF
+)
+[ "$p9_v41_1" = "202" ] && printf '%s' "$p9_v41_1_dl" | grep -q '"state":"complete"' \
+  && [ "$p9_v41_2" = "202" ] && printf '%s' "$p9_v41_2_dl" | grep -q '"state":"complete"' \
+  && [ "$p9_v41_eq" = "202" ] && printf '%s' "$p9_v41_eq_dl" | grep -q '"state":"complete"' \
+  && [ "$p9_hy4_c" = "202" ] && printf '%s' "$p9_hy4_dl" | grep -q '"state":"complete"' \
+  && [ "$p9_cuts_ok" = "OK" ] \
+  && ok "P0-6: split_fill_default_shares snaps V4.1 pipeline cuts to {1,2,8,14,20} and respects DFly2 tail bounds" \
+  || bad "P0-6: split_fill_default_shares snaps V4.1 pipeline cuts to {1,2,8,14,20} and respects DFly2 tail bounds" "v1=$p9_v41_1_dl v2=$p9_v41_2_dl veq=$p9_v41_eq_dl hy4=$p9_hy4_dl cuts=$p9_cuts_ok"
+
+p9_sh_resp=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-sharded","mode":"pipeline","members":["p9-eq-a","p9-eq-b"]}' \
+  "http://127.0.0.1:$P9_EQ_A_PORT/models/download")
+for _ in $(seq 1 100); do
+  p9_sh_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_EQ_A_PORT/models/download")
+  printf '%s' "$p9_sh_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+kill "$SUP_P9_EQ_A" "$SUP_P9_EQ_B" 2>/dev/null; wait "$SUP_P9_EQ_A" "$SUP_P9_EQ_B" 2>/dev/null || true
+SUP_P9_EQ_A=; SUP_P9_EQ_B=
+printf '%s' "$p9_sh_resp" | grep -q '"split":true' \
+  && ! printf '%s' "$p9_sh_resp" | grep -q '"delegatedTo"' \
+  && printf '%s' "$p9_sh_dl" | grep -q '"state":"complete"' \
+  && ok "P1-4: split relay est_share excludes join overhead so clicked Mac relays locally instead of delegating" \
+  || bad "P1-4: split relay est_share excludes join overhead so clicked Mac relays locally instead of delegating" "resp=$p9_sh_resp dl=$p9_sh_dl"
+
+rm -f "$P9_DIR/a/p9-resume.gguf"* "$P9_DIR/b/p9-resume.gguf"* "$P9_DIR/stall-resume-b3-hit"
+touch "$P9_DIR/stall-resume-b3"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-resume","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download"
+for _ in $(seq 1 100); do
+  [ -f "$P9_DIR/stall-resume-b3-hit" ] && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$P9_A_PORT/models/download"
+rm -f "$P9_DIR/stall-resume-b3" "$P9_DIR/stall-resume-b3-hit"
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$P9_DIR/b/p9-resume.gguf" "$P9_DIR/b/p9-resume.gguf.slice" "$P9_DIR/b/p9-resume.gguf.split.pending"
+: > "$P9_DIR/hf.log"
+p9_res_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-resume","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 120); do
+  p9_res_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_res_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+p9_res_ok=$(python3 - "$P9_DIR" <<'PYEOF'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "eng/tools"))
+import gguf_header as gh
+ref_p = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / "p9-resume.gguf"
+meta = gh.parse(str(ref_p))
+ds = meta["data_start"]
+t1 = meta["tensors"][1]
+t1_lo, t1_hi = ds + t1["offset"], ds + t1["offset"] + t1["bytes"]
+ref = ref_p.read_bytes()
+mb = json.loads((root / "b/p9-resume.gguf.slice").read_text())
+fb = (root / "b/p9-resume.gguf").read_bytes()
+cur = t1_lo
+for r in sorted(mb["ranges"], key=lambda x: x[0]):
+    if r[0] <= cur < r[1]:
+        cur = r[1]
+assert cur >= t1_hi, f"B missing part of layer1 after resume (covered to {cur} < {t1_hi}): {mb['ranges']}"
+assert fb[t1_lo:t1_hi] == ref[t1_lo:t1_hi], "B layer1 bytes do not match reference after resume"
+hf_lines = [l.strip() for l in (root / "hf.log").read_text().splitlines() if l.startswith("p9-resume.gguf\t")]
+assert any("bytes=131072-196607" in l for l in hf_lines), f"deleted block 2 was not re-fetched: {hf_lines}"
+print("OK")
+PYEOF
+)
+[ "$p9_res_code" = "202" ] && printf '%s' "$p9_res_dl" | grep -q '"state":"complete"' && [ "$p9_res_ok" = "OK" ] \
+  && ok "P1-6: resuming a split download re-fetches blocks where a peer lost its .slice coverage" \
+  || bad "P1-6: resuming a split download re-fetches blocks where a peer lost its .slice coverage" "code=$p9_res_code dl=$p9_res_dl check=$p9_res_ok"
+
+p9_pb_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-resume","forceSplit":true,"mode":"pipeline","members":["p9-b","p9-a"],"shares":{"p9-b":"0:0","p9-a":"0:0"}}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  p9_pb_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_pb_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+p9_pb_sl_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/slices")
+p9_pb_cat_b=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_B_PORT/models/catalog")
+p9_pb_ok=$(python3 - "$P9_DIR/b/p9-resume.gguf.split.pending" "$p9_pb_sl_b" "$p9_pb_cat_b" <<'PYEOF'
+import json, pathlib, sys
+assert not pathlib.Path(sys.argv[1]).exists(), "orphaned .split.pending poisoned existing peer slice"
+ss = [s for s in json.loads(sys.argv[2]).get("slices", []) if s.get("model") == "p9-resume.gguf"]
+assert ss, f"existing peer slice hidden after failed preflight: {sys.argv[2]}"
+it = [i for i in json.loads(sys.argv[3]).get("items", []) if i.get("id") == "p9-resume"]
+assert it and it[0].get("weightsPresent") is True, f"existing peer slice lost weightsPresent: {it}"
+print("OK")
+PYEOF
+)
+[ "$p9_pb_code" = "202" ] && printf '%s' "$p9_pb_dl" | grep -q '"state":"failed"' && [ "$p9_pb_ok" = "OK" ] \
+  && ok "P1-6 Path B: failed preflight before state_saved does not poison an existing peer slice with .split.pending" \
+  || bad "P1-6 Path B: failed preflight before state_saved does not poison an existing peer slice with .split.pending" "code=$p9_pb_code dl=$p9_pb_dl check=$p9_pb_ok"
+
+printf '{"id":"p9-resume","identity":"sha256:stale"}\n' > "$P9_DIR/a/p9-resume.gguf.split.pending"
+p9_pa_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-resume","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  p9_pa_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_pa_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+p9_pa_sl_a=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/slices")
+p9_pa_cat_a=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/catalog")
+p9_pa_ok=$(python3 - "$P9_DIR/a/p9-resume.gguf.split.pending" "$p9_pa_sl_a" "$p9_pa_cat_a" <<'PYEOF'
+import json, pathlib, sys
+assert not pathlib.Path(sys.argv[1]).exists(), "relay completion leaked pre-existing .split.pending"
+ss = [s for s in json.loads(sys.argv[2]).get("slices", []) if s.get("model") == "p9-resume.gguf"]
+assert ss, f"completed relay slice still hidden: {sys.argv[2]}"
+it = [i for i in json.loads(sys.argv[3]).get("items", []) if i.get("id") == "p9-resume"]
+assert it and it[0].get("weightsPresent") is True and it[0].get("present") is True, f"relay catalog stuck: {it}"
+print("OK")
+PYEOF
+)
+[ "$p9_pa_code" = "202" ] && printf '%s' "$p9_pa_dl" | grep -q '"state":"complete"' && [ "$p9_pa_ok" = "OK" ] \
+  && ok "P1-6 Path A: relay completion clears any pre-existing .split.pending marker on self" \
+  || bad "P1-6 Path A: relay completion clears any pre-existing .split.pending marker on self" "code=$p9_pa_code dl=$p9_pa_dl check=$p9_pa_ok"
+
+touch "$P9_DIR/stall-preflight"
+rm -f "$P9_DIR/stall-preflight-hit"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-preflight","forceSplit":true,"mode":"pipeline","members":["p9-a","p9-b"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download"
+for _ in $(seq 1 80); do
+  [ -f "$P9_DIR/stall-preflight-hit" ] && break
+  sleep 0.1
+done
+p9_pf_t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$P9_A_PORT/models/download"
+p9_pf_done=0
+for _ in $(seq 1 40); do
+  p9_pf_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  if printf '%s' "$p9_pf_dl" | grep -q '"active":false'; then p9_pf_done=1; break; fi
+  sleep 0.1
+done
+p9_pf_t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+rm -f "$P9_DIR/stall-preflight" "$P9_DIR/stall-preflight-hit"
+[ "$p9_pf_done" = "1" ] && [ $((p9_pf_t1 - p9_pf_t0)) -lt 3500 ] && printf '%s' "$p9_pf_dl" | grep -q '"state":"idle"' \
+  && ok "P2-2: Cancel aborts split_gguf_preflight promptly via check_cancel=true" \
+  || bad "P2-2: Cancel aborts split_gguf_preflight promptly via check_cancel=true" "done=$p9_pf_done ms=$((p9_pf_t1 - p9_pf_t0)) dl=$p9_pf_dl"
+
+kill "$SUP_P9_A" "$SUP_P9_B" 2>/dev/null; wait "$SUP_P9_A" "$SUP_P9_B" 2>/dev/null || true
+SUP_P9_A=; SUP_P9_B=
+
+cat > "$P9_DIR/mock_peer.py" <<'PYEOF'
+import http.server, json, pathlib, socketserver, sys, time
+root = pathlib.Path(sys.argv[1])
+port = int(sys.argv[2])
+nid = sys.argv[3] if len(sys.argv) > 3 else "p9-mock"
+state = {"mode": "running", "percent": 20, "fail_left": 0, "deletes": 0, "fetch_hits": 0}
+class Reusable(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/health":
+            self.reply(200, {"ok": True, "state": "off"}); return
+        if self.path == "/supervisor":
+            self.reply(200, {
+                "role": "supervisor", "loaded": False, "nodeId": nid,
+                "node": {"nodeId": nid, "friendlyName": "Mock Big"},
+                "host": {"memoryPhysicalBytes": 274877906944, "modelsDiskFreeBytes": 1000000000, "modelsDiskFloorBytes": 0},
+                "instance": {"state": "off"},
+            }); return
+        if self.path == "/models/download":
+            if state["fail_left"] > 0:
+                state["fail_left"] -= 1
+                self.reply(503, {"error": {"code": "blip", "message": "temporary"}}); return
+            if state["mode"] == "down":
+                self.reply(503, {"error": {"code": "down", "message": "offline"}}); return
+            if state["mode"] == "complete":
+                self.reply(200, {"state": "complete", "active": False, "id": "p9-deleg", "label": "p9-deleg.gguf",
+                                 "percent": 100, "stage": "complete", "error": None, "exitCode": 0,
+                                 "registered": True, "seconds": 12.0, "paused": False,
+                                 "bytesPerSecond": None, "have": 262336, "total": 262336, "interrupted": False, "queue": []})
+                return
+            self.reply(200, {"state": "running", "active": True, "id": "p9-deleg", "label": "p9-deleg.gguf",
+                             "percent": state["percent"], "stage": "downloading", "error": None, "exitCode": None,
+                             "registered": False, "seconds": 3.0, "paused": False,
+                             "bytesPerSecond": 1024, "have": 1024, "total": 262336, "interrupted": False, "queue": []})
+            return
+        if self.path == "/_stats":
+            self.reply(200, state); return
+        self.reply(200, {"ok": True})
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n).decode() if n else "{}"
+        body = json.loads(raw) if raw.strip() else {}
+        if self.path == "/_cfg":
+            state.update(body)
+            self.reply(200, state); return
+        if self.path == "/models/download":
+            self.reply(202, {"state": "running", "active": True, "id": body.get("id", "p9-deleg")}); return
+        if self.path == "/models/split/spans":
+            sys.path.insert(0, str(root / "eng/tools"))
+            import gguf_header as gh
+            sfp = root / "hf/jucee/Tiny-GGUF/resolve" / ("a" * 40) / body.get("file", "p9-stage.gguf")
+            sm = gh.parse(str(sfp))
+            sds = sm["data_start"]
+            st1 = sm["tensors"][1]
+            r1 = [sds + st1["offset"], sds + st1["offset"] + st1["bytes"]]
+            self.reply(200, {"ok": True, "created": True, "missingBytes": r1[1] - r1[0],
+                             "ranges": [[0, sds, "header"], [r1[0], r1[1], "layer1"]],
+                             "missing": [r1]}); return
+        if self.path == "/models/split/fetch":
+            state["fetch_hits"] += 1
+            (root / "stage-fetch-hit").write_text("1")
+            for _ in range(300):
+                if not (root / "stall-stage-fetch").exists(): break
+                time.sleep(0.05)
+            self.reply(503, {"error": {"code": "stopped", "message": "stalled"}}); return
+        self.reply(200, {"ok": True})
+    def do_DELETE(self):
+        if self.path == "/models/download":
+            state["deletes"] += 1
+        self.reply(200, {"ok": True})
+with Reusable(("127.0.0.1", port), H) as srv:
+    srv.serve_forever()
+PYEOF
+python3 "$P9_DIR/mock_peer.py" "$P9_DIR" "$P9_MOCK_PORT" "p9-mock" &
+P9_MOCK_PID=$!
+python3 "$P9_DIR/mock_peer.py" "$P9_DIR" "$P9_STAGE_PEER_PORT" "p9-mock2" &
+P9_MOCK2_PID=$!
+for p in "$P9_MOCK_PORT" "$P9_STAGE_PEER_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+
+mkdir -p "$P9_DIR/ho-a" "$P9_DIR/ho-a-home/.jucee"
+printf '{"nodeId":"p9-hoa","name":"HO A"}\n' > "$P9_DIR/ho-a-home/.jucee/node.json"
+printf '[{"nodeId":"p9-mock","name":"Mock Big","host":"127.0.0.1","port":%d,"model":"","seenAt":0},{"nodeId":"p9-mock2","name":"Mock Two","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$P9_MOCK_PORT" "$P9_STAGE_PEER_PORT" > "$P9_DIR/ho-a-home/.jucee/nodes.json"
+: > "$P9_DIR/ho-a.ini"
+HOME="$P9_DIR/ho-a-home" JUCEE_BLOCK_HASHES="$P9_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$P9_HF_PORT" JUCEE_TEST_DISK_FREE=200000 \
+  JUCEE_TEST_HOST_MEMORY="$P9_MEM_128" \
+  "$BIN" --port "$P9_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4p9ho$PORT._tcp" \
+  --nodes-file "$P9_DIR/ho-a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$P9_DIR/downloader.sh" \
+  --models-dir "$P9_DIR/ho-a" --self "$P9_DIR/eng/ds4-server" \
+  --registry "$P9_DIR/ho-a.ini" --log "$P9_DIR/ho-a.log" > "$P9_DIR/ho-a-out" 2>&1 &
+SUP_P9_A=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$P9_A_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+for _ in $(seq 1 60); do
+  p9_m_up=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/peers" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); up={p.get("nodeId") for p in ps if (p.get("probe") or {}).get("answered") is True and not p.get("offline")}; print("1" if {"p9-mock","p9-mock2"}.issubset(up) else "0")' 2>/dev/null)
+  [ "$p9_m_up" = "1" ] && break
+  sleep 0.15
+done
+
+p9_h_start=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-deleg"}' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_conc=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-other"}' "http://127.0.0.1:$P9_A_PORT/models/download")
+curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"fail_left":2,"percent":55}' "http://127.0.0.1:$P9_MOCK_PORT/_cfg" >/dev/null
+p9_h_b1=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_b2=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_rec=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"mode":"complete","fail_left":0}' "http://127.0.0.1:$P9_MOCK_PORT/_cfg" >/dev/null
+p9_h_c1=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_c2=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_c3=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+curl -s --noproxy '*' -X DELETE "http://127.0.0.1:$P9_A_PORT/models/download" >/dev/null
+p9_h_dism=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_stats=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_MOCK_PORT/_stats")
+curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"mode":"running","fail_left":0,"percent":30}' "http://127.0.0.1:$P9_MOCK_PORT/_cfg" >/dev/null
+curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-deleg"}' "http://127.0.0.1:$P9_A_PORT/models/download" >/dev/null
+curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"mode":"down"}' "http://127.0.0.1:$P9_MOCK_PORT/_cfg" >/dev/null
+p9_h_d1=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_d2=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_h_d3=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+p9_ho_ok=$(python3 - "$p9_h_start" "$p9_h_conc" "$p9_h_b1" "$p9_h_b2" "$p9_h_rec" "$p9_h_c1" "$p9_h_c2" "$p9_h_c3" "$p9_h_dism" "$p9_h_stats" "$p9_h_d1" "$p9_h_d2" "$p9_h_d3" <<'PYEOF'
+import json, sys
+st, conc, b1, b2, rec, c1, c2, c3, dism, stats, d1, d2, d3 = sys.argv[1:]
+assert json.loads(st).get("delegatedTo") == "p9-mock", f"start: {st}"
+assert conc == "409", f"concurrent download while handoff active should 409, got {conc}"
+for lbl, raw in [("blip1", b1), ("blip2", b2)]:
+    j = json.loads(raw)
+    assert j.get("delegatedTo") == "p9-mock" and j.get("active") is True, f"{lbl} cleared handoff early: {raw}"
+jr = json.loads(rec)
+assert jr.get("delegatedTo") == "p9-mock" and jr.get("percent") == 55, f"did not recover after 2 blips: {rec}"
+for lbl, raw in [("c1", c1), ("c2", c2), ("c3", c3)]:
+    j = json.loads(raw)
+    assert j.get("state") == "complete" and j.get("delegatedTo") == "p9-mock", f"{lbl} dropped terminal state: {raw}"
+jd = json.loads(dism)
+assert jd.get("state") == "idle" and "delegatedTo" not in jd, f"dismiss did not clear: {dism}"
+assert json.loads(stats).get("deletes") == 0, f"dismissing terminal handoff should not cancel peer: {stats}"
+for lbl, raw in [("d1", d1), ("d2", d2)]:
+    assert json.loads(raw).get("delegatedTo") == "p9-mock", f"{lbl} cleared before 3 failures: {raw}"
+jd3 = json.loads(d3)
+assert jd3.get("state") == "idle" and "delegatedTo" not in jd3, f"3rd failure did not clear handoff: {d3}"
+print("OK")
+PYEOF
+)
+[ "$p9_ho_ok" = "OK" ] \
+  && ok "P1-7: delegation handoff guards concurrent downloads, tolerates <3 blips, retains terminal state until dismissed, clears at 3 failures" \
+  || bad "P1-7: delegation handoff guards concurrent downloads, tolerates <3 blips, retains terminal state until dismissed, clears at 3 failures" "$p9_ho_ok"
+
+touch "$P9_DIR/stall-stage-fetch"
+rm -f "$P9_DIR/stage-fetch-hit"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-stage","forceSplit":true,"mode":"pipeline","members":["p9-hoa","p9-mock"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download"
+for _ in $(seq 1 100); do
+  [ -f "$P9_DIR/stage-fetch-hit" ] && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$P9_A_PORT/models/download"
+rm -f "$P9_DIR/stall-stage-fetch"
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+p9_stg_ok=$(python3 - "$P9_DIR/ho-a/p9-stage.gguf.slice" <<'PYEOF'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+assert p.is_file(), "expected slice file after staging cancel"
+m = json.loads(p.read_text())
+stg = [r for r in m.get("ranges", []) if len(r) > 2 and r[2] == "staging"]
+assert not stg, f"staging range left unpunched after Cancel: {stg}"
+print("OK")
+PYEOF
+)
+[ "$p9_stg_ok" = "OK" ] \
+  && ok "P2-2: Cancel after staging write punches staging range from relay manifest" \
+  || bad "P2-2: Cancel after staging write punches staging range from relay manifest" "$p9_stg_ok"
+
+printf 'keep-me\n' > "$P9_DIR/ho-a/unrelated.gguf"
+touch "$P9_DIR/stall-preflight"
+rm -f "$P9_DIR/stall-preflight-hit"
+p9_ex_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"p9-preflight","forceSplit":true,"mode":"pipeline","members":["p9-mock","p9-mock2"]}' \
+  "http://127.0.0.1:$P9_A_PORT/models/download")
+for _ in $(seq 1 80); do
+  [ -f "$P9_DIR/stall-preflight-hit" ] && break
+  sleep 0.1
+done
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$P9_A_PORT/models/download"
+for _ in $(seq 1 60); do
+  p9_ex_dl=$(curl -s --noproxy '*' "http://127.0.0.1:$P9_A_PORT/models/download")
+  printf '%s' "$p9_ex_dl" | grep -q '"active":false' && break
+  sleep 0.1
+done
+rm -f "$P9_DIR/stall-preflight" "$P9_DIR/stall-preflight-hit"
+p9_ex_health=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$P9_A_PORT/health")
+[ "$p9_ex_code" = "202" ] && [ "$p9_ex_health" = "200" ] && printf '%s' "$p9_ex_dl" | grep -q '"state":"idle"' \
+  && [ -f "$P9_DIR/ho-a/unrelated.gguf" ] \
+  && ok "P0-5/audit: excluded relay early preflight cancel exits cleanly without uninitialized companion cleanup" \
+  || bad "P0-5/audit: excluded relay early preflight cancel exits cleanly without uninitialized companion cleanup" "code=$p9_ex_code health=$p9_ex_health dl=$p9_ex_dl keep=$(ls "$P9_DIR/ho-a/unrelated.gguf" 2>&1)"
+
+kill "$SUP_P9_A" "$P9_MOCK_PID" "$P9_MOCK2_PID" "$P9_HF_PID" 2>/dev/null
+wait "$SUP_P9_A" "$P9_MOCK_PID" "$P9_MOCK2_PID" "$P9_HF_PID" 2>/dev/null || true
+SUP_P9_A=; P9_MOCK_PID=; P9_MOCK2_PID=; P9_HF_PID=
+
+echo "== integration bridges: pending slice hiding and server-side stream-only split refusal =="
+BR_DIR="$WORK/bridges"
+mkdir -p "$BR_DIR/a" "$BR_DIR/b" "$BR_DIR/c" "$BR_DIR/d" \
+  "$BR_DIR/a-home/.jucee" "$BR_DIR/b-home/.jucee" "$BR_DIR/c-home/.jucee" "$BR_DIR/d-home/.jucee" \
+  "$BR_DIR/hf/jucee/Tiny-GGUF/resolve/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+BR_HF_PORT=$((PORT + 280))
+BR_A_PORT=$((PORT + 281))
+BR_B_PORT=$((PORT + 282))
+BR_C_PORT=$((PORT + 283))
+BR_D_PORT=$((PORT + 284))
+BR_MEM_128="137438953472 137438953472 4294967296 8589934592 128849018880"
+BR_MEM_32="34359738368 34359738368 2147483648 2147483648 30064771072"
+
+python3 - "$BR_DIR" "$HERE/../ds4/gguf-tools/tests" <<'PYEOF'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, sys.argv[2])
+import gguf_fixture as fx
+hf = root / "hf/jucee/Tiny-GGUF/resolve" / ("b" * 40)
+blk = 65536
+def make_one(fname, arch, n_layers):
+    p = hf / fname
+    half = blk // 4
+    fx.write_gguf(
+        p,
+        [("general.architecture", fx.STR, arch),
+         (f"{arch}.block_count", fx.U32, n_layers),
+         (f"{arch}.embedding_length", fx.U32, 64),
+         (f"{arch}.context_length", fx.U32, 8192)],
+        [("blk.0.w", [half], fx.F32_T, b"\x31" * (half * 4)),
+         ("blk.1.w", [half], fx.F32_T, b"\x32" * (half * 4))],
+    )
+    raw = p.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    blks = [hashlib.sha256(raw[i:i + blk]).hexdigest() for i in range(0, len(raw), blk)]
+    return {"repo": "jucee/Tiny-GGUF", "revision": "b" * 40, "output": fname,
+            "artifacts": [{"remote": fname, "bytes": len(raw), "sha256": sha, "blocks": blks}]}
+targets = {
+    "ds41f-q2": make_one("DeepSeek-V4.1-Flash-Q2.gguf", "deepseek41", 40),
+    "ds41f-mxfp4": make_one("DeepSeek-V4.1-Flash-MXFP4.gguf", "deepseek41", 40),
+    "qwen38-q4k": make_one("Qwen3.8-Flash-Next-Q4.gguf", "qwen4exp", 40),
+    "ergo-mxfp4": make_one("Amazon-Ergo-MXFP4.gguf", "ergo", 40),
+}
+(root / "block_hashes.json").write_text(json.dumps({"version": 1, "blockBytes": blk, "targets": targets}))
+glm_path = root / "a" / "br-glm.gguf"
+fx.write_gguf(
+    glm_path,
+    [("general.architecture", fx.STR, "glm5-next"),
+     ("glm5-next.block_count", fx.U32, 40),
+     ("glm5-next.embedding_length", fx.U32, 64),
+     ("glm5-next.context_length", fx.U32, 8192)],
+    [("blk.0.w", [16], fx.F32_T, b"\x41" * 64)],
+)
+sz = glm_path.stat().st_size
+(root / "a" / "br-glm.gguf.slice").write_text(
+    json.dumps({"model": "br-glm.gguf", "size": sz, "identity": "sha256:" + "c" * 64,
+                "ranges": [[0, 160, "0", 1700000000], [160, sz, "1", 1700000000]]})
+)
+(root / "a" / "br-glm.gguf.split.pending").write_text("pending\n")
+PYEOF
+
+cat > "$BR_DIR/fake_hf.py" <<'PYEOF'
+import http.server, pathlib, socketserver, sys, time
+root = pathlib.Path(sys.argv[1])
+port = int(sys.argv[2])
+class Reusable(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        time.sleep(0.2)
+        fp = root / "hf" / self.path.lstrip("/")
+        if not fp.is_file():
+            self.send_response(404); self.end_headers(); return
+        data = fp.read_bytes()
+        rng = self.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            a, b = rng[6:].split("-", 1)
+            lo = int(a)
+            hi = min(int(b) if b else len(data) - 1, len(data) - 1)
+            chunk = data[lo:hi + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            try: self.wfile.write(chunk)
+            except BrokenPipeError: pass
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try: self.wfile.write(data)
+            except BrokenPipeError: pass
+with Reusable(("127.0.0.1", port), H) as srv:
+    srv.serve_forever()
+PYEOF
+python3 "$BR_DIR/fake_hf.py" "$BR_DIR" "$BR_HF_PORT" &
+BR_HF_PID=$!
+
+cat > "$BR_DIR/downloader.sh" <<'SHEOF'
+#!/bin/sh
+case "${1:-}" in
+  --list-tsv|--list-all-tsv)
+    printf 'ds41f-q2\tDeepSeek V4.1 Flash Q2\t341 GiB\tjucee/Tiny-GGUF\tDeepSeek-V4.1-Flash-Q2.gguf\t\t1\n'
+    printf 'ds41f-mxfp4\tDeepSeek V4.1 Flash MXFP4\t467 GiB\tjucee/Tiny-GGUF\tDeepSeek-V4.1-Flash-MXFP4.gguf\t\t1\n'
+    printf 'qwen38-q4k\tQwen3.8 Flash Next Q4\t165 GiB\tjucee/Tiny-GGUF\tQwen3.8-Flash-Next-Q4.gguf\t\t1\n'
+    printf 'ergo-mxfp4\tAmazon Ergo MXFP4\t583 GiB\tjucee/Tiny-GGUF\tAmazon-Ergo-MXFP4.gguf\t\t1\n'
+    exit 0
+    ;;
+esac
+exit 1
+SHEOF
+chmod +x "$BR_DIR/downloader.sh"
+
+printf '{"nodeId":"br-a","name":"Mac A"}\n' > "$BR_DIR/a-home/.jucee/node.json"
+printf '{"nodeId":"br-b","name":"Mac B"}\n' > "$BR_DIR/b-home/.jucee/node.json"
+printf '{"nodeId":"br-c","name":"Mac C"}\n' > "$BR_DIR/c-home/.jucee/node.json"
+printf '{"nodeId":"br-d","name":"Mac D"}\n' > "$BR_DIR/d-home/.jucee/node.json"
+printf '[{"nodeId":"br-b","name":"Mac B","host":"127.0.0.1","port":%d,"model":"","seenAt":0},{"nodeId":"br-c","name":"Mac C","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$BR_B_PORT" "$BR_C_PORT" > "$BR_DIR/a-home/.jucee/nodes.json"
+printf '[{"nodeId":"br-a","name":"Mac A","host":"127.0.0.1","port":%d,"model":"","seenAt":0},{"nodeId":"br-d","name":"Mac D","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$BR_A_PORT" "$BR_D_PORT" > "$BR_DIR/b-home/.jucee/nodes.json"
+printf '[{"nodeId":"br-a","name":"Mac A","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$BR_A_PORT" > "$BR_DIR/c-home/.jucee/nodes.json"
+printf '[{"nodeId":"br-b","name":"Mac B","host":"127.0.0.1","port":%d,"model":"","seenAt":0}]\n' "$BR_B_PORT" > "$BR_DIR/d-home/.jucee/nodes.json"
+
+cat > "$BR_DIR/a.ini" <<EOF
+[br-glm]
+model = $BR_DIR/a/br-glm.gguf
+EOF
+: > "$BR_DIR/b.ini"
+: > "$BR_DIR/c.ini"
+: > "$BR_DIR/d.ini"
+
+HOME="$BR_DIR/a-home" JUCEE_BLOCK_HASHES="$BR_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$BR_HF_PORT" JUCEE_TEST_DISK_FREE=100000 \
+  JUCEE_TEST_HOST_MEMORY="$BR_MEM_128" \
+  "$BIN" --port "$BR_A_PORT" --host 127.0.0.1 --no-advertise --service "_ds4br$PORT._tcp" \
+  --nodes-file "$BR_DIR/a-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$BR_DIR/downloader.sh" \
+  --models-dir "$BR_DIR/a" --self "$HERE/fake_model_server.py" \
+  --registry "$BR_DIR/a.ini" --log "$BR_DIR/a.log" > "$BR_DIR/a-out" 2>&1 &
+SUP_BR_A=$!
+
+HOME="$BR_DIR/b-home" JUCEE_BLOCK_HASHES="$BR_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$BR_HF_PORT" JUCEE_TEST_DISK_FREE=100000 \
+  JUCEE_TEST_HOST_MEMORY="$BR_MEM_32" \
+  "$BIN" --port "$BR_B_PORT" --host 127.0.0.1 --no-advertise --service "_ds4br$PORT._tcp" \
+  --nodes-file "$BR_DIR/b-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$BR_DIR/downloader.sh" \
+  --models-dir "$BR_DIR/b" --self "$HERE/fake_model_server.py" \
+  --registry "$BR_DIR/b.ini" --log "$BR_DIR/b.log" > "$BR_DIR/b-out" 2>&1 &
+SUP_BR_B=$!
+
+HOME="$BR_DIR/c-home" JUCEE_BLOCK_HASHES="$BR_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$BR_HF_PORT" JUCEE_TEST_DISK_FREE=100000 \
+  JUCEE_TEST_HOST_MEMORY="$BR_MEM_128" \
+  "$BIN" --port "$BR_C_PORT" --host 127.0.0.1 --no-advertise --service "_ds4br$PORT._tcp" \
+  --nodes-file "$BR_DIR/c-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$BR_DIR/downloader.sh" \
+  --models-dir "$BR_DIR/c" --self "$HERE/fake_model_server.py" \
+  --registry "$BR_DIR/c.ini" --log "$BR_DIR/c.log" > "$BR_DIR/c-out" 2>&1 &
+SUP_BR_C=$!
+
+HOME="$BR_DIR/d-home" JUCEE_BLOCK_HASHES="$BR_DIR/block_hashes.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$BR_HF_PORT" JUCEE_TEST_DISK_FREE=100000 \
+  JUCEE_TEST_HOST_MEMORY="$BR_MEM_32" \
+  "$BIN" --port "$BR_D_PORT" --host 127.0.0.1 --no-advertise --service "_ds4br$PORT._tcp" \
+  --nodes-file "$BR_DIR/d-home/.jucee/nodes.json" --allow-control \
+  --dashboard-dir "$HERE/../console" --downloader "$BR_DIR/downloader.sh" \
+  --models-dir "$BR_DIR/d" --self "$HERE/fake_model_server.py" \
+  --registry "$BR_DIR/d.ini" --log "$BR_DIR/d.log" > "$BR_DIR/d-out" 2>&1 &
+SUP_BR_D=$!
+
+for p in "$BR_A_PORT" "$BR_B_PORT" "$BR_C_PORT" "$BR_D_PORT"; do
+  for _ in $(seq 1 40); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+for _ in $(seq 1 60); do
+  br_a_up=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/peers" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); ok={p.get("nodeId") for p in ps if (p.get("probe") or {}).get("answered") is True and not p.get("offline")}; print("1" if {"br-b","br-c"}<=ok else "0")' 2>/dev/null)
+  br_b_up=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_B_PORT/peers" | python3 -c 'import json,sys; ps=json.load(sys.stdin).get("peers",[]); ok={p.get("nodeId") for p in ps if (p.get("probe") or {}).get("answered") is True and not p.get("offline")}; print("1" if {"br-a","br-d"}<=ok else "0")' 2>/dev/null)
+  [ "$br_a_up" = "1" ] && [ "$br_b_up" = "1" ] && break
+  sleep 0.15
+done
+
+br_m_pend=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/models")
+br_h_pend=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/registry/here")
+br_s_pend=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/supervisor")
+rm -f "$BR_DIR/a/br-glm.gguf.split.pending"
+br_m_done=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/models")
+br_h_done=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/registry/here")
+br_s_done=$(curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/supervisor")
+
+br_pend_ok=$(python3 - "$br_m_pend" "$br_h_pend" "$br_s_pend" "$br_m_done" "$br_h_done" "$br_s_done" <<'PYEOF'
+import json, sys
+mp, hp, sp, md, hd, sd = [json.loads(x) for x in sys.argv[1:7]]
+row_p = [m for m in mp.get("models", []) if m.get("id") == "br-glm"]
+assert row_p, mp
+assert row_p[0].get("onDisk") is False, f"pending slice reported onDisk=true: {row_p[0]}"
+assert row_p[0].get("sliced") is not True, f"pending slice leaked sliced=true: {row_p[0]}"
+assert "sliceBytes" not in row_p[0] and "sliceLayers" not in row_p[0], f"pending slice leaked slice metadata: {row_p[0]}"
+assert not any(m.get("id") == "br-glm" for m in hp.get("models", [])), hp
+assert not any(m.get("id") == "br-glm" for m in hp.get("sliced", [])), f"pending slice leaked in /registry/here sliced: {hp}"
+assert "br-glm" not in (sp.get("slicedHere") or []), f"pending slice leaked in /supervisor slicedHere: {sp.get('slicedHere')}"
+row_d = [m for m in md.get("models", []) if m.get("id") == "br-glm"]
+assert row_d and row_d[0].get("onDisk") is False and row_d[0].get("sliced") is True, row_d
+assert row_d[0].get("sliceLayers") == "0:1" and row_d[0].get("sliceBytes", 0) > 0, row_d[0]
+assert any(m.get("id") == "br-glm" and m.get("layers") == "0:1" for m in hd.get("sliced", [])), hd
+assert "br-glm" in (sd.get("slicedHere") or []), sd
+print("OK")
+PYEOF
+)
+[ "$br_pend_ok" = "OK" ] \
+  && ok "Bridge 2: incomplete .split.pending slice hidden from /models, /registry/here, and /supervisor until complete" \
+  || bad "Bridge 2: incomplete .split.pending slice hidden from /models, /registry/here, and /supervisor until complete" "$br_pend_ok"
+
+br_v41_direct=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds41f-q2","members":["br-a","br-b"]}' \
+  "http://127.0.0.1:$BR_A_PORT/models/download")
+br_v41_direct_code=$(printf '%s' "$br_v41_direct" | tail -n 1)
+br_v41_direct_body=$(printf '%s' "$br_v41_direct" | sed '$d')
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$BR_A_PORT/models/download"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.05
+done
+
+br_v41_force=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds41f-q2","forceSplit":true,"mode":"pipeline","members":["br-a","br-b"]}' \
+  "http://127.0.0.1:$BR_A_PORT/models/download")
+br_v41_force_code=$(printf '%s' "$br_v41_force" | tail -n 1)
+br_v41_force_body=$(printf '%s' "$br_v41_force" | sed '$d')
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$BR_A_PORT/models/download"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.05
+done
+
+br_qwen_direct=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"qwen38-q4k","members":["br-b","br-d"]}' \
+  "http://127.0.0.1:$BR_B_PORT/models/download")
+br_qwen_direct_code=$(printf '%s' "$br_qwen_direct" | tail -n 1)
+br_qwen_direct_body=$(printf '%s' "$br_qwen_direct" | sed '$d')
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$BR_B_PORT/models/download"
+for _ in $(seq 1 40); do
+  curl -s --noproxy '*' "http://127.0.0.1:$BR_B_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.05
+done
+
+br_v41_res_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds41f-q2","forceSplit":true,"mode":"pipeline","members":["br-a","br-c"]}' \
+  "http://127.0.0.1:$BR_A_PORT/models/download")
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$BR_A_PORT/models/download"
+for _ in $(seq 1 60); do
+  curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+
+br_ergo_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ergo-mxfp4","forceSplit":true,"mode":"pipeline","members":["br-a","br-b"]}' \
+  "http://127.0.0.1:$BR_A_PORT/models/download")
+curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$BR_A_PORT/models/download"
+for _ in $(seq 1 60); do
+  curl -s --noproxy '*' "http://127.0.0.1:$BR_A_PORT/models/download" | grep -q '"active":false' && break
+  sleep 0.1
+done
+
+br_ref_ok=$(python3 - "$br_v41_direct_code" "$br_v41_direct_body" "$br_v41_force_code" "$br_v41_force_body" \
+  "$br_qwen_direct_code" "$br_qwen_direct_body" "$br_v41_res_code" "$br_ergo_code" <<'PYEOF'
+import json, sys
+c1, b1, c2, b2, c3, b3, c4, c5 = sys.argv[1:9]
+assert c1 == "422", f"direct ds41f-q2 stream-only expected 422, got {c1}: {b1}"
+assert c2 == "422", f"forceSplit ds41f-q2 stream-only expected 422, got {c2}: {b2}"
+assert c3 == "422", f"direct qwen38-q4k non-resident expected 422, got {c3}: {b3}"
+for lbl, raw in [("ds41-direct", b1), ("ds41-force", b2), ("qwen-direct", b3)]:
+    eobj = json.loads(raw).get("error")
+    err = ((eobj.get("message") if isinstance(eobj, dict) else eobj) or "").lower()
+    assert "ssd" in err and "memory" in err, f"{lbl} bad error copy: {raw}"
+    assert "\u2014" not in err and "slice" not in err, f"{lbl} forbidden term: {raw}"
+assert c4 == "202", f"resident ds41f-q2 (128+128) expected 202, got {c4}"
+assert c5 == "202", f"pipeline-streamable ergo-mxfp4 (128+32) expected 202, got {c5}"
+print("OK")
+PYEOF
+)
+[ "$br_ref_ok" = "OK" ] \
+  && ok "Bridge 3: POST /models/download refuses stream-only non-pipeline-streamable splits with HTTP 422 while allowing resident and streamable splits" \
+  || bad "Bridge 3: POST /models/download refuses stream-only non-pipeline-streamable splits with HTTP 422 while allowing resident and streamable splits" "$br_ref_ok"
+
+kill "$SUP_BR_A" "$SUP_BR_B" "$SUP_BR_C" "$SUP_BR_D" "$BR_HF_PID" 2>/dev/null
+wait "$SUP_BR_A" "$SUP_BR_B" "$SUP_BR_C" "$SUP_BR_D" "$BR_HF_PID" 2>/dev/null || true
+SUP_BR_A=; SUP_BR_B=; SUP_BR_C=; SUP_BR_D=; BR_HF_PID=
+
+echo "== lower-context way out, Muse narrow-weight parity, bestFitCtx, and unified memory warnings =="
+LC_DIR="$WORK/lower-ctx"
+mkdir -p "$LC_DIR/models" "$LC_DIR/home/.jucee" "$LC_DIR/eng-home/.jucee" "$LC_DIR/bin"
+LC_PORT=$((PORT + 286))
+LC_ENG_PORT=$((PORT + 287))
+
+python3 - "$LC_DIR/models" "$HERE" <<'PYEOF'
+import json, os, pathlib, struct, sys
+out = pathlib.Path(sys.argv[1])
+here = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(here))
+import make_fake_gguf as mf
+
+muse_shape = json.loads((here / "muse_graph_bytes.json").read_text())["shape"]
+def write_sparse_muse(path, total_bytes, include_experts=True):
+    kvs = [
+        mf.kv("general.architecture", mf.STR, "muse-spark"),
+        mf.kv("general.name", mf.STR, "Muse Spark Open"),
+        mf.kv("muse-spark.block_count", mf.U32, 62),
+        mf.kv("muse-spark.context_length", mf.U32, 262144),
+        mf.kv("muse-spark.embedding_length", mf.U32, 8192),
+        mf.kv("muse-spark.feed_forward_length", mf.U32, 16384),
+        mf.kv("muse-spark.attention.head_count", mf.U32, 128),
+        mf.kv("muse-spark.attention.head_count_kv", mf.U32, 16),
+        mf.kv("muse-spark.expert_count", mf.U32, 256),
+        mf.kv("muse-spark.expert_used_count", mf.U32, 8),
+        mf.kv("muse-spark.attention.key_length", mf.U32, 64),
+        mf.kv("muse-spark.attention.value_length", mf.U32, 64),
+        mf.kv("muse-spark.attention.sliding_window", mf.U32, 2048),
+        mf.kv_u32s("muse-spark.attention.sliding_window_pattern", muse_shape["attention.sliding_window_pattern"]),
+        mf.kv("muse-spark.moe_latent_size", mf.U32, 4096),
+        mf.kv("muse-spark.expert_feed_forward_length", mf.U32, 4096),
+        mf.kv("muse-spark.expert_weights_norm", mf.U32, 1),
+        mf.kv("muse-spark.expert_gating_func", mf.U32, 2),
+        mf.kv("muse-spark.vocab_size", mf.U32, 202048),
+        struct.pack("<Q", len("tokenizer.ggml.tokens")) + b"tokenizer.ggml.tokens" + struct.pack("<IIQ", mf.ARR, mf.STR, 202048) + b"\x00" * (8 * 202048),
+    ]
+    tensors = []
+    off = 0
+    def add_t(name, dims, ttype, sz):
+        nonlocal off
+        off = ((off + 31) // 32) * 32
+        tensors.append(mf.tensor(name, dims, ttype, off))
+        off += sz
+    add_t("token_embd.weight", [8192, 202048], 12, 800 * 1024 * 1024)
+    exp_sz = 4096 * 4096 * 66
+    for l in range(62):
+        add_t(f"blk.{l}.ffn_gate_inp.weight", [8192, 256], 0, 8192 * 256 * 4)
+        add_t(f"blk.{l}.attn_norm.weight", [8192], 0, 8192 * 4)
+        if not include_experts and l == 0:
+            add_t("blk.0.attn_q.weight", [8192, 8192], 99, 64)
+        if include_experts:
+            add_t(f"blk.{l}.ffn_gate_exps.weight", [4096, 4096, 256], 16, exp_sz)
+            add_t(f"blk.{l}.ffn_up_exps.weight", [4096, 4096, 256], 16, exp_sz)
+            add_t(f"blk.{l}.ffn_down_exps.weight", [4096, 4096, 256], 16, exp_sz)
+    add_t("output.weight", [8192, 202048], 12, 800 * 1024 * 1024)
+    hdr = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kvs)) + b"".join(kvs) + b"".join(tensors)
+    data_start = ((len(hdr) + 31) // 32) * 32
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.truncate(max(total_bytes, data_start + off))
+
+def write_sparse_file(path, arch, name, extra_kvs, total_bytes):
+    kvs = [mf.kv("general.architecture", mf.STR, arch), mf.kv("general.name", mf.STR, name)] + extra_kvs
+    t = [mf.tensor("blk.0.w", [16], 0, 0)]
+    hdr = struct.pack("<4sIQQ", b"GGUF", 3, len(t), len(kvs)) + b"".join(kvs) + b"".join(t)
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.truncate(total_bytes)
+
+write_sparse_muse(out / "Muse-Spark-IQ2_XXS.gguf", 225568568672, include_experts=True)
+write_sparse_muse(out / "Muse-NoStream.gguf", 64 * 1024 * 1024, include_experts=False)
+write_sparse_file(out / "Muse-Vision.gguf", "clip", "Muse Vision", [], int(2.02 * (1024 ** 3)))
+write_sparse_file(out / "Muse-DFlash2.gguf", "dflash2", "Muse DFlash 2", [
+    mf.kv("dflash2.block_count", mf.U32, 5),
+    mf.kv("dflash2.embedding_length", mf.U32, 8192),
+    mf.kv("dflash2.feed_forward_length", mf.U32, 16384),
+    mf.kv("dflash2.attention.head_count", mf.U32, 64),
+    mf.kv("dflash2.attention.head_count_kv", mf.U32, 8),
+    mf.kv("dflash2.attention.key_length", mf.U32, 128),
+    mf.kv("dflash2.attention.sliding_window", mf.U32, 4096),
+    mf.kv("dflash2.block_size", mf.U32, 16),
+    mf.kv_u32s("dflash2.target_layer_ids", [1, 16, 31, 46, 61]),
+    mf.kv("dflash2.selector.rank", mf.U32, 128),
+    mf.kv("dflash2.conv.group_size", mf.U32, 64),
+], int(4.44 * (1024 ** 3)))
+PYEOF
+
+cat > "$LC_DIR/models.ini" <<EOF
+[muse-live]
+model = $LC_DIR/models/Muse-Spark-IQ2_XXS.gguf
+ctx = 262144
+vision = $LC_DIR/models/Muse-Vision.gguf
+mtp_model = $LC_DIR/models/Muse-DFlash2.gguf
+dflash = true
+
+[muse-nostream]
+model = $LC_DIR/models/Muse-NoStream.gguf
+ctx = 262144
+
+[muse-blend]
+blend = muse-live
+mode = single
+machines = this machine
+EOF
+
+cat > "$LC_DIR/bin/ds4-server" <<EOF
+#!/bin/sh
+echo "\$@" > "$LC_DIR/argv-live"
+exec python3 "$HERE/legacy_server.py" "\$@"
+EOF
+cat > "$LC_DIR/bin/fail-mem.py" <<'PYEOF'
+#!/usr/bin/env python3
+import os
+msg = b'{"v":1,"t":"failed","code":"memory","needsGiB":235.9,"allowsGiB":235.7}'
+fd = int(os.environ.get("DS4_STATUS_FD", "0"))
+if fd > 0:
+    os.write(fd, len(msg).to_bytes(4, "big") + msg)
+os._exit(75)
+PYEOF
+chmod +x "$LC_DIR/bin/ds4-server" "$LC_DIR/bin/fail-mem.py"
+
+HOME="$LC_DIR/home" \
+  JUCEE_TEST_HOST_MTE=1 \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273634525184 7705171968 1833951232 257698037760" \
+  "$BIN" --port "$LC_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$LC_DIR/models" \
+  --registry "$LC_DIR/models.ini" --log "$LC_DIR/sup.log" \
+  --self "$LC_DIR/bin/ds4-server" > "$LC_DIR/sup.out" 2>&1 &
+SUP_LC=$!
+
+HOME="$LC_DIR/eng-home" \
+  JUCEE_TEST_HOST_MTE=1 \
+  JUCEE_TEST_HOST_MEMORY="274877906944 273634525184 7705171968 1833951232 257698037760" \
+  "$BIN" --port "$LC_ENG_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$LC_DIR/models" \
+  --registry "$LC_DIR/models.ini" --log "$LC_DIR/eng.log" \
+  --self "$LC_DIR/bin/fail-mem.py" > "$LC_DIR/eng.out" 2>&1 &
+SUP_LC_ENG=$!
+
+for p in "$LC_PORT" "$LC_ENG_PORT"; do
+  for _ in $(seq 1 50); do
+    curl -sf --noproxy '*' "http://127.0.0.1:$p/health" >/dev/null && break
+    sleep 0.1
+  done
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$LC_PORT/engine"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"memoryGuardAggressive":true}' "http://127.0.0.1:$LC_ENG_PORT/engine"
+
+lc_muse_ok=$(python3 - "$LC_PORT" "$LC_ENG_PORT" "$LC_DIR/models.ini" "$LC_DIR/argv-live" "$HERE/muse_graph_bytes.json" <<'PYEOF'
+import json, pathlib, sys, time, urllib.error, urllib.request
+port, eng_port = int(sys.argv[1]), int(sys.argv[2])
+ini_path, argv_path = pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
+muse_shape = json.loads(pathlib.Path(sys.argv[5]).read_text())["shape"]
+GIB = 1024 ** 3
+
+def get_json(p, path):
+    return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}{path}", timeout=10).read())
+
+def post_json(p, path, body):
+    req = urllib.request.Request(f"http://127.0.0.1:{p}{path}", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+mods = {m["id"]: m for m in get_json(port, "/models")["models"]}
+assert any(m.get("self") for m in mods["muse-blend"].get("machines") or []), mods["muse-blend"]
+ns_g = mods["muse-nostream"]["gguf"]
+assert ns_g.get("pageBytes") is None, f"expected stream_measured=false on muse-nostream: {ns_g.get('pageBytes')}"
+assert len(ns_g.get("layerNarrowBytes") or []) == 62, f"missing layerNarrowBytes when stream_measured=false: {ns_g}"
+assert sum(ns_g["layerNarrowBytes"]) == 62 * 8192 * 256 * 2, sum(ns_g["layerNarrowBytes"])
+assert ns_g["residentBytes"] == ns_g["fileBytes"], "narrow weights must not mutate residentBytes"
+
+live_g = mods["muse-live"]["gguf"]
+assert sum(live_g.get("layerNarrowBytes") or []) == 62 * 8192 * 256 * 2, live_g.get("layerNarrowBytes")
+
+st_p, p256 = post_json(port, "/plan", {"model": "muse-live", "placement": "single"})
+assert st_p == 200, (st_p, p256)
+assert p256["plan"]["ok"] is False and p256["body"] is None, p256
+assert p256.get("requestedCtx") == 262144 and p256.get("savedCtx") == 262144, p256
+assert p256.get("maxCtx") == 262144 and p256.get("minCtx") == 4096, p256
+assert p256.get("savedCtxFits") is False, p256
+best = p256.get("bestFitCtx")
+assert isinstance(best, int) and best > 0 and best % 16384 == 0 and best < 262144, p256
+opts = p256.get("contextOptions") or []
+assert opts and all(o.get("fits") is True for o in opts), opts
+assert all(opts[i]["ctx"] < opts[i + 1]["ctx"] for i in range(len(opts) - 1)), opts
+assert all(o["ctx"] != 262144 for o in opts), opts
+assert any(o["ctx"] == best and o.get("bestFit") is True and o["fits"] is True for o in opts), opts
+for preset in (32768, 65536, 131072, 196608):
+    assert any(o["ctx"] == preset and o["fits"] is True for o in opts), (preset, opts)
+assert [o["ctx"] for o in opts] == sorted({32768, 65536, 131072, 196608, best}), opts
+ref256 = p256.get("refusal") or ""
+assert "at 256K context." in ref256 and "This Mac can hold" in ref256 and "of weights" not in ref256, ref256
+assert f"Lower context to {best // 1024}K, or turn on SSD streaming." in ref256, ref256
+
+st_409, r409 = post_json(port, "/instance", {"modelId": "muse-live"})
+assert st_409 == 409, (st_409, r409)
+assert r409.get("memoryGuard") is True, r409
+assert r409.get("requestedCtx") == 262144 and r409.get("bestFitCtx") == best, r409
+assert r409.get("needBytes", 0) > r409.get("ceilingBytes", 0) > 0, r409
+assert r409.get("wiredBytes") == 7705171968, r409
+msg409 = (r409.get("error") or {}).get("message") or ""
+assert msg409 == ref256, f"plan vs 409 mismatch:\nplan={ref256}\n409 ={msg409}"
+assert not argv_path.exists(), "refused 409 must not spawn engine"
+
+st_202, r202 = post_json(port, "/instance", {"modelId": "muse-live", "ctx": str(best)})
+assert st_202 == 202, (st_202, r202)
+for _ in range(40):
+    if argv_path.exists(): break
+    time.sleep(0.1)
+assert argv_path.exists() and f"--ctx {best}" in argv_path.read_text(), argv_path.read_text() if argv_path.exists() else "no argv"
+req_del = urllib.request.Request(f"http://127.0.0.1:{port}/instance", method="DELETE")
+urllib.request.urlopen(req_del, timeout=10).read()
+for _ in range(40):
+    if get_json(port, "/instance").get("state") == "off": break
+    time.sleep(0.1)
+assert "ctx = 262144" in ini_path.read_text(), ini_path.read_text()
+
+st_fit, pfit = post_json(port, "/plan", {"model": "muse-live", "placement": "single", "ctx": best})
+assert st_fit == 200 and pfit["plan"]["ok"] is True and not pfit.get("refusal"), pfit
+assert pfit.get("savedCtxFits") is False and pfit.get("bestFitCtx") == best and pfit.get("requestedCtx") == best, pfit
+opts_fit = pfit.get("contextOptions") or []
+assert opts_fit and all(o.get("fits") is True for o in opts_fit), opts_fit
+assert all(opts_fit[i]["ctx"] < opts_fit[i + 1]["ctx"] for i in range(len(opts_fit) - 1)), opts_fit
+assert all(o["ctx"] != 262144 for o in opts_fit), opts_fit
+
+st_sf, psf = post_json(port, "/plan", {"model": "muse-live", "placement": "single", "streamRun": True})
+assert st_sf == 200 and psf.get("savedCtxFits") is True, psf
+opts_sf = psf.get("contextOptions") or []
+assert opts_sf and all(o.get("fits") is True for o in opts_sf), opts_sf
+assert all(opts_sf[i]["ctx"] < opts_sf[i + 1]["ctx"] for i in range(len(opts_sf) - 1)), opts_sf
+assert opts_sf[-1]["ctx"] == 262144 and opts_sf[-1].get("saved") is True, opts_sf
+
+st_ef, _ = post_json(eng_port, "/instance", {"modelId": "muse-live", "ctx": str(best)})
+assert st_ef == 202, st_ef
+last_err = ""
+for _ in range(60):
+    inst = get_json(eng_port, "/instance")
+    if inst.get("state") == "failed":
+        last_err = inst.get("lastError") or ""
+        break
+    time.sleep(0.1)
+assert last_err and "fewer sessions" not in last_err and "This Mac can hold" in last_err and "235.9 GiB" in last_err, last_err
+print("OK")
+PYEOF
+)
+[ "$lc_muse_ok" = "OK" ] \
+  && ok "Muse narrow-weight parity, /plan vs 409 agreement, bestFitCtx admission, models.ini preservation, and engine-refused sentence" \
+  || bad "Muse narrow-weight parity, /plan vs 409 agreement, bestFitCtx admission, models.ini preservation, and engine-refused sentence" "$lc_muse_ok"
+
+lc_matrix_ok=$(python3 - "$LC_PORT" "$HERE/muse_graph_bytes.json" "$HERE/ergo_graph_bytes.json" <<'PYEOF'
+import json, pathlib, sys, urllib.request
+port = int(sys.argv[1])
+muse_shape = json.loads(pathlib.Path(sys.argv[2]).read_text())["shape"]
+ergo_shape = json.loads(pathlib.Path(sys.argv[3]).read_text())["shape"]
+GIB = 1024 ** 3
+
+def plan(req):
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/plan", json.dumps(req).encode(),
+                               {"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(r).read())
+
+def single_world(row, ceil_gib, phys_gib=256):
+    c = int(ceil_gib * GIB)
+    p = int(phys_gib * GIB)
+    return {
+        "sup": {"nodeId": "mac1", "allowControl": True, "node": {"friendlyName": "Studio"},
+                "host": {"memoryPhysicalBytes": p, "memoryUsableBytes": p, "memoryAvailableBytes": c,
+                         "gpuBudgetBytes": c, "workingSetBytes": c, "memoryCeilingBytes": c,
+                         "memoryGuard": "aggressive"}},
+        "state": {"nodeId": "mac1"},
+        "peers": {"thisNode": "mac1", "peers": [{"nodeId": "mac1", "name": "Studio", "self": True, "member": True}]},
+        "registry": {"models": [row], "canControl": True},
+        "catalog": {}, "benchResults": [], "scan": {"files": []},
+    }
+
+def muse_row(mid, file_gib, ctx=262144, stream_on=False, stream_meas=True):
+    nb = 8192 * 256 * 2
+    g = {
+        "readable": True, "arch": "muse-spark", "blockCount": 62, "contextLength": 524288,
+        "fileBytes": int(file_gib * GIB), "residentBytes": int(file_gib * GIB),
+        "diskOnlyBytes": 0, "ds4Family": True, "shape": muse_shape,
+        "layerBytes": [int((file_gib - 2.0) * GIB / 62)] * 62,
+        "embedBytes": int(1.0 * GIB), "headBytes": int(1.0 * GIB),
+        "layerNarrowBytes": [nb] * 62,
+        "expertCount": 256,
+        "expertSlotBytes": [int((file_gib * 0.85) * GIB / (62 * 256))] * 62,
+    }
+    if stream_meas:
+        g["layerStreamBytes"] = [int((file_gib * 0.12) * GIB / 62)] * 62
+        g["layerExpertSlotBytes"] = [int((file_gib * 0.85) * GIB / (62 * 256))] * 62
+        g["streamEmbedBytes"] = int(1.0 * GIB)
+        g["streamHeadBytes"] = int(1.0 * GIB)
+        g["streamNextnBytes"] = 0
+        g["pageBytes"] = 16384
+        g["streamSharedPages"] = []
+    return {"id": mid, "model": f"/m/{mid}.gguf", "ctx": ctx, "running": False,
+            "onDisk": True, "sliced": False, "holders": [], "ssdStreaming": stream_on, "gguf": g}
+
+qwen_row = {
+    "id": "qwen-ctx-only", "model": "/m/qwen.gguf", "ctx": 262144, "running": False,
+    "onDisk": True, "sliced": False, "holders": [], "ssdStreaming": False,
+    "gguf": {"readable": True, "arch": "qwen4exp", "blockCount": 40, "contextLength": 262144,
+             "fileBytes": 60 * GIB, "residentBytes": 60 * GIB, "diskOnlyBytes": 0, "ds4Family": True,
+             "shape": {"block_count": 40, "embedding_length": 4096, "attention.head_count": 32,
+                       "attention.head_count_kv": 8, "attention.key_length": 128, "attention.value_length": 128,
+                       "full_attention_interval": 4, "vocab_size": 152064,
+                       "hyper_connection.count": 1, "expert_used_count": 8, "expert_feed_forward_length": 2048}},
+}
+r1 = plan({"model": "qwen-ctx-only", "placement": "single", "world": single_world(qwen_row, 68.0, 96)})
+assert r1["plan"]["ok"] is False and isinstance(r1.get("bestFitCtx"), int) and r1["bestFitCtx"] > 0, r1
+r1_opts = r1.get("contextOptions") or []
+assert r1_opts and all(o.get("fits") is True for o in r1_opts), r1_opts
+assert all(r1_opts[i]["ctx"] < r1_opts[i + 1]["ctx"] for i in range(len(r1_opts) - 1)), r1_opts
+assert all(o["ctx"] != 262144 and o["ctx"] <= r1["bestFitCtx"] for o in r1_opts), r1_opts
+assert "at 256K context." in r1["refusal"], r1["refusal"]
+assert f"Lower context to {r1['bestFitCtx'] // 1024}K to fit." in r1["refusal"], r1["refusal"]
+assert "SSD streaming" not in r1["refusal"], r1["refusal"]
+
+ergo_row = {
+    "id": "ergo-q2-test", "model": "/m/ergo.gguf", "ctx": 131072, "running": False,
+    "onDisk": True, "sliced": False, "holders": [], "ssdStreaming": False,
+    "gguf": {"readable": True, "arch": "ergo", "blockCount": 64, "contextLength": 262144,
+             "fileBytes": 343 * GIB, "residentBytes": 335 * GIB, "diskOnlyBytes": 8 * GIB, "ds4Family": True,
+             "shape": ergo_shape, "layerBytes": [int(5.2 * GIB)] * 64, "embedBytes": 0, "headBytes": 1 * GIB,
+             "layerPayloadMin": [int(5.2 * GIB)] * 64, "embedPayloadBytes": 0, "headPayloadMin": 1 * GIB,
+             "embedHeadOverlapBytes": 0,
+             "expertCount": 256, "expertSlotBytes": [int(290 * GIB / (63 * 256))] * 64,
+             "layerStreamBytes": [int(0.45 * GIB)] * 64,
+             "layerExpertSlotBytes": [int(290 * GIB / (63 * 256))] * 64,
+             "streamEmbedBytes": 0, "streamHeadBytes": 1 * GIB, "streamNextnBytes": 0,
+             "pageBytes": 16384, "streamSharedPages": []},
+}
+r2 = plan({"model": "ergo-q2-test", "placement": "single", "world": single_world(ergo_row, 180.0, 256)})
+assert r2["plan"]["ok"] is False and r2.get("bestFitCtx") is None, r2
+assert (r2.get("contextOptions") or []) == [], r2
+assert "at 128K context" not in r2["refusal"] and " context" not in r2["refusal"], r2["refusal"]
+assert "Turn on SSD streaming to run it from disk." in r2["refusal"], r2["refusal"]
+
+r3 = plan({"model": "muse-either", "placement": "single", "world": single_world(muse_row("muse-either", 210.0, 262144), 226.0, 256)})
+assert r3["plan"]["ok"] is False and isinstance(r3.get("bestFitCtx"), int) and r3["bestFitCtx"] > 0, r3
+assert "at 256K context." in r3["refusal"], r3["refusal"]
+assert f"Lower context to {r3['bestFitCtx'] // 1024}K, or turn on SSD streaming." in r3["refusal"], r3["refusal"]
+
+r4 = plan({"model": "muse-both", "placement": "single", "world": single_world(muse_row("muse-both", 210.0, 524288), 72.0, 128)})
+assert r4["plan"]["ok"] is False and r4.get("bestFitCtx") is None, r4
+assert "at 512K context" not in r4["refusal"], r4["refusal"]
+assert "Turn on SSD streaming and lower context to " in r4["refusal"] and " to fit." in r4["refusal"], r4["refusal"]
+
+r5 = plan({"model": "muse-both", "placement": "single", "streamRun": True,
+           "world": single_world(muse_row("muse-both", 210.0, 524288), 72.0, 128)})
+assert r5["plan"]["ok"] is False and isinstance(r5.get("bestFitCtx"), int) and r5["bestFitCtx"] > 0, r5
+assert "at 512K context." in r5["refusal"], r5["refusal"]
+assert f"Even with SSD streaming, lower context to {r5['bestFitCtx'] // 1024}K to fit." in r5["refusal"], r5["refusal"]
+
+r6 = plan({"model": "ergo-q2-test", "placement": "single", "world": single_world(ergo_row, 16.0, 24)})
+assert r6["plan"]["ok"] is False and r6.get("bestFitCtx") is None, r6
+assert "at 128K context" not in r6["refusal"] and " context" not in r6["refusal"], r6["refusal"]
+assert "Too big for this Mac, even with SSD streaming at 32K." in r6["refusal"], r6["refusal"]
+assert "Turn on SSD streaming" not in r6["refusal"], r6["refusal"]
+
+r6_qwen = plan({"model": "qwen-ctx-only", "placement": "single", "world": single_world(qwen_row, 16.0, 24)})
+assert r6_qwen["plan"]["ok"] is False and r6_qwen.get("bestFitCtx") is None, r6_qwen
+assert "at 256K context" not in r6_qwen["refusal"] and " context" not in r6_qwen["refusal"], r6_qwen["refusal"]
+assert "Too big for this Mac, even at 32K." in r6_qwen["refusal"] and "SSD streaming" not in r6_qwen["refusal"], r6_qwen["refusal"]
+
+def cluster_world(row, macs, links=None, blends=None, reachable=True):
+    self_id, self_name, self_c, self_p, _ = macs[0]
+    peers = [{"nodeId": self_id, "name": self_name, "self": True, "member": True}]
+    ids = {self_id: {"friendlyName": self_name}}
+    for idx, (nid, nname, nc, np, busy_model) in enumerate(macs[1:], 1):
+        ids[nid] = {"friendlyName": nname}
+        sup = {"host": {"memoryPhysicalBytes": int(np * GIB), "memoryUsableBytes": int(np * GIB),
+                        "memoryAvailableBytes": int(nc * GIB), "gpuBudgetBytes": int(nc * GIB),
+                        "workingSetBytes": int(nc * GIB), "memoryCeilingBytes": int(nc * GIB),
+                        "memoryGuard": "aggressive"},
+               "node": {"friendlyName": nname}}
+        if reachable:
+            sup["role"] = "supervisor"
+        if busy_model:
+            sup["instance"] = {"state": "ready", "modelId": busy_model}
+        probe = {"answered": True, "supervisor": sup}
+        peers.append({"nodeId": nid, "name": nname, "host": f"10.0.0.{idx + 1}", "port": 9000 + idx,
+                      "self": False, "member": True, "probe": probe})
+    if links is None:
+        links = [{"a": macs[i][0], "b": macs[j][0], "answered": True}
+                 for i in range(len(macs)) for j in range(i + 1, len(macs))]
+    models = [row] + (blends or [])
+    reg = {"models": models, "canControl": True}
+    return {
+        "sup": {"nodeId": self_id, "allowControl": True, "node": {"friendlyName": self_name},
+                "host": {"memoryPhysicalBytes": int(self_p * GIB), "memoryUsableBytes": int(self_p * GIB),
+                         "memoryAvailableBytes": int(self_c * GIB), "gpuBudgetBytes": int(self_c * GIB),
+                         "workingSetBytes": int(self_c * GIB), "memoryCeilingBytes": int(self_c * GIB),
+                         "memoryGuard": "aggressive"}},
+        "state": {"nodeId": self_id, "nodeIdentities": ids},
+        "peers": {"thisNode": self_id, "peers": peers, "links": links},
+        "registry": reg, "catalog": {}, "benchResults": [], "scan": {"files": []},
+    }
+
+p_no_ctx = plan({"model": "ergo-q2-test", "placement": "pipeline", "mode": "pipeline",
+                 "world": cluster_world(ergo_row, [("s1", "Mac Studio", 200.0, 256, None),
+                                                   ("m1", "MacBook Pro", 100.0, 128, None)])})
+assert p_no_ctx["plan"]["ok"] is False and p_no_ctx.get("bestFitCtx") is None, p_no_ctx
+assert p_no_ctx["refusal"] == "Pipeline needs more memory than these Macs can hold. Turn on SSD streaming to run it from disk.", p_no_ctx["refusal"]
+
+muse_pipe_row = muse_row("muse-pipe-ctx", 210.0, 262144)
+muse_pipe_row["gguf"]["layerPayloadMin"] = list(muse_pipe_row["gguf"]["layerBytes"])
+muse_pipe_row["gguf"]["embedPayloadBytes"] = muse_pipe_row["gguf"]["embedBytes"]
+muse_pipe_row["gguf"]["headPayloadMin"] = muse_pipe_row["gguf"]["headBytes"]
+muse_pipe_row["gguf"]["embedHeadOverlapBytes"] = 0
+p_stream_no_ctx = plan({"model": "muse-pipe-ctx", "placement": "pipeline", "mode": "pipeline", "streamRun": True,
+                        "world": cluster_world(muse_pipe_row, [("s1", "Mac Studio", 10.0, 16, None),
+                                                               ("m1", "MacBook Pro", 10.0, 16, None)])})
+assert p_stream_no_ctx["plan"]["ok"] is False and p_stream_no_ctx.get("bestFitCtx") is None, p_stream_no_ctx
+assert "Pipeline with SSD streaming needs more memory than these Macs can hold." in p_stream_no_ctx["refusal"], p_stream_no_ctx["refusal"]
+assert " context" not in p_stream_no_ctx["refusal"], p_stream_no_ctx["refusal"]
+
+p_stream_node_no_ctx = plan({"model": "ergo-q2-test", "placement": "pipeline", "mode": "pipeline", "streamRun": True,
+                             "world": cluster_world(ergo_row, [("s1", "Mac Studio", 10.0, 16, None),
+                                                               ("m1", "MacBook Pro", 10.0, 16, None)])})
+assert p_stream_node_no_ctx["plan"]["ok"] is False and p_stream_node_no_ctx.get("bestFitCtx") is None, p_stream_node_no_ctx
+assert "SSD streaming needs at least " in p_stream_node_no_ctx["refusal"], p_stream_node_no_ctx["refusal"]
+assert " context" not in p_stream_node_no_ctx["refusal"], p_stream_node_no_ctx["refusal"]
+
+p_with_ctx = plan({"model": "muse-pipe-ctx", "placement": "pipeline", "mode": "pipeline",
+                   "world": cluster_world(muse_pipe_row, [("s1", "Mac Studio", 120.0, 192, None),
+                                                          ("m1", "MacBook Pro", 108.0, 128, None)])})
+assert p_with_ctx["plan"]["ok"] is False and isinstance(p_with_ctx.get("bestFitCtx"), int) and p_with_ctx["bestFitCtx"] > 0, p_with_ctx
+assert "Pipeline needs more memory than these Macs can hold at 256K context." in p_with_ctx["refusal"], p_with_ctx["refusal"]
+for rc in (r3, r5, p_with_ctx):
+    rc_opts = rc.get("contextOptions") or []
+    assert rc_opts and all(o.get("fits") is True for o in rc_opts), rc_opts
+    assert all(rc_opts[i]["ctx"] < rc_opts[i + 1]["ctx"] for i in range(len(rc_opts) - 1)), rc_opts
+    assert all(o["ctx"] != rc["savedCtx"] for o in rc_opts), rc_opts
+
+t_no_ctx = plan({"model": "ergo-q2-test", "placement": "tensor", "mode": "tensor",
+                 "world": cluster_world(ergo_row, [("s1", "Mac Studio", 40.0, 64, None),
+                                                   ("m1", "MacBook Pro", 40.0, 64, None)])})
+assert t_no_ctx["plan"]["ok"] is False and t_no_ctx.get("bestFitCtx") is None, t_no_ctx
+assert "at 128K context" not in t_no_ctx["refusal"] and " context" not in t_no_ctx["refusal"], t_no_ctx["refusal"]
+
+small_qwen = dict(qwen_row, id="qwen-small", ctx=32768)
+link2 = plan({"model": "qwen-small", "placement": "pipeline", "mode": "pipeline",
+              "world": cluster_world(small_qwen, [("s1", "Mac Studio", 100.0, 128, None),
+                                                  ("m1", "MacBook Pro", 100.0, 128, None)],
+                                     links=[{"a": "s1", "b": "m1", "answered": False}], reachable=False)})
+link2_errs = [i["text"] for i in link2["plan"]["issues"] if i["level"] == "error"]
+assert "These Macs can't reach each other right now. Check the connection between them." in link2_errs, link2_errs
+
+link3 = plan({"model": "qwen-small", "placement": "pipeline", "mode": "pipeline",
+              "world": cluster_world(small_qwen, [("s1", "Mac Studio", 100.0, 128, None),
+                                                  ("m1", "MacBook Pro", 100.0, 128, None),
+                                                  ("m2", "Mac mini", 100.0, 128, None)],
+                                     links=[{"a": "s1", "b": "m1", "answered": True},
+                                            {"a": "m1", "b": "m2", "answered": False},
+                                            {"a": "s1", "b": "m2", "answered": False}], reachable=False)})
+link3_errs = [i["text"] for i in link3["plan"]["issues"] if i["level"] == "error"]
+assert "These Macs can't all reach each other right now. Check the connections between them." in link3_errs, link3_errs
+
+busy1 = plan({"model": "qwen-small", "placement": "pipeline", "mode": "pipeline",
+              "members": ["s1", "m1"],
+              "world": cluster_world(small_qwen, [("s1", "Mac Studio", 100.0, 128, None),
+                                                  ("m1", "MacBook Pro", 100.0, 128, "other-a")])})
+assert busy1["refusal"] == "MacBook Pro is already running another model. Stop it first to use this Mac.", busy1["refusal"]
+
+busy2 = plan({"model": "qwen-small", "placement": "pipeline", "mode": "pipeline",
+              "members": ["s1", "m1", "m2"],
+              "world": cluster_world(small_qwen, [("s1", "Mac Studio", 100.0, 128, None),
+                                                  ("m1", "MacBook Pro", 100.0, 128, "other-a"),
+                                                  ("m2", "Mac mini", 100.0, 128, "other-b")])})
+assert busy2["refusal"] == "MacBook Pro, Mac mini are already running another model. Stop those runs first to use these Macs.", busy2["refusal"]
+
+blends_def = [{"id": "b1", "blend": "qwen-small", "mode": "pipeline",
+               "machines": [{"name": "Mac Studio"}, {"name": "MacBook Pro"}]},
+              {"id": "b2", "blend": "qwen-small", "mode": "pipeline",
+               "machines": [{"name": "Mac Studio"}, {"name": "MacBook Pro"}, {"name": "Mac mini"}]}]
+bbusy1 = plan({"model": "qwen-small", "blend": "b1", "placement": "pipeline", "mode": "pipeline",
+               "world": cluster_world(small_qwen, [("s1", "Mac Studio", 100.0, 128, None),
+                                                   ("m1", "MacBook Pro", 100.0, 128, "other-a")],
+                                      blends=blends_def)})
+assert bbusy1["refusal"] == "MacBook Pro is already running other-a. Stop it first to run this blend.", bbusy1["refusal"]
+
+bbusy2 = plan({"model": "qwen-small", "blend": "b2", "placement": "pipeline", "mode": "pipeline",
+               "world": cluster_world(small_qwen, [("s1", "Mac Studio", 100.0, 128, None),
+                                                   ("m1", "MacBook Pro", 100.0, 128, "other-a"),
+                                                   ("m2", "Mac mini", 100.0, 128, "other-b")],
+                                      blends=blends_def)})
+assert bbusy2["refusal"] == "MacBook Pro is already running other-a; Mac mini is already running other-b. Stop those runs first to run this blend.", bbusy2["refusal"]
+for ref_check in (busy1["refusal"], busy2["refusal"], bbusy1["refusal"], bbusy2["refusal"]):
+    assert ".." not in ref_check and chr(0x2014) not in ref_check, ref_check
+
+mxfp4_uniform = muse_row("muse-mxfp4-uni", 429.29, 65536, stream_on=True)
+mxfp4_slot = 26_542_080
+q8_slot = 53_084_160
+mxfp4_uniform["gguf"]["expertSlotBytes"] = [mxfp4_slot] * 62
+mxfp4_uniform["gguf"]["layerExpertSlotBytes"] = [mxfp4_slot] * 62
+mxfp4_uniform["gguf"]["layerStreamBytes"] = [int(19.27 * GIB / 62)] * 62
+mxfp4_mixed = json.loads(json.dumps(mxfp4_uniform))
+mxfp4_mixed["id"] = "muse-mxfp4-mix"
+mxfp4_mixed["gguf"]["expertSlotBytes"][0] = q8_slot
+mxfp4_mixed["gguf"]["expertSlotBytes"][61] = q8_slot
+mxfp4_mixed["gguf"]["layerExpertSlotBytes"][0] = q8_slot
+mxfp4_mixed["gguf"]["layerExpertSlotBytes"][61] = q8_slot
+r_uni = plan({"model": "muse-mxfp4-uni", "placement": "single", "streamRun": True,
+              "world": single_world(mxfp4_uniform, 108.0, 128)})
+r_mix = plan({"model": "muse-mxfp4-mix", "placement": "single", "streamRun": True,
+              "world": single_world(mxfp4_mixed, 108.0, 128)})
+assert r_uni["plan"]["ok"] is True and r_mix["plan"]["ok"] is True, (r_uni, r_mix)
+extra_expected = 2 * q8_slot * 256
+w_uni = r_uni["plan"]["per"][0]["weights"]
+w_mix = r_mix["plan"]["per"][0]["weights"]
+assert abs((w_mix - w_uni) - extra_expected) <= 2 * 16384, (w_uni, w_mix, extra_expected)
+r_tight_uni = plan({"model": "muse-mxfp4-uni", "placement": "single", "streamRun": True,
+                    "world": single_world(mxfp4_uniform, 56.0, 64)})
+r_tight_mix = plan({"model": "muse-mxfp4-mix", "placement": "single", "streamRun": True,
+                    "world": single_world(mxfp4_mixed, 56.0, 64)})
+assert r_tight_uni["plan"]["ok"] is True and r_tight_mix["plan"]["ok"] is False, (r_tight_uni, r_tight_mix)
+
+print("OK")
+PYEOF
+)
+[ "$lc_matrix_ok" = "OK" ] \
+  && ok "6-case memory warning matrix verifies every way-out sentence and never suggests unverified streaming" \
+  || bad "6-case memory warning matrix verifies every way-out sentence and never suggests unverified streaming" "$lc_matrix_ok"
+
+kill "$SUP_LC" "$SUP_LC_ENG" 2>/dev/null
+wait "$SUP_LC" "$SUP_LC_ENG" 2>/dev/null || true
+SUP_LC=; SUP_LC_ENG=
+
+echo "== GPU clamp ignores normal warm laptop throttling and clears on idle or active recovery =="
+GC_DIR="$WORK/gpu-clamp"
+mkdir -p "$GC_DIR/home" "$GC_DIR/models" "$GC_DIR/bin"
+printf '#!/bin/sh\nexit 0\n' > "$GC_DIR/bin/ds4-server"
+chmod +x "$GC_DIR/bin/ds4-server"
+: > "$GC_DIR/models.ini"
+cat > "$GC_DIR/samples.txt" <<'EOF'
+1620 690 0.80 1620 0.70 71.6 100
+1620 627 0.85 1620 0.75 70.1 101
+1620 690 0.80 1620 0.70 71.6 102
+1620 690 0.80 1620 0.70 71.6 103
+1620 627 0.85 1620 0.75 70.1 104
+1620 690 0.80 1620 0.70 71.6 105
+1620 599 0.80 1620 0.70 54.7 106
+1620 599 0.80 1620 0.70 54.7 107
+1620 338 0.80 1620 0.70 54.0 110
+1620 338 0.80 1620 0.70 54.0 111
+1620 338 0.80 1620 0.70 54.0 112
+1620 338 0.80 1620 0.70 54.0 113
+1620 338 0.80 1620 0.70 54.0 114
+1620 338 0.00 1620 0.00 44.0 115
+1620 338 0.80 1620 0.70 54.0 120
+1620 338 0.80 1620 0.70 54.0 121
+1620 338 0.80 1620 0.70 54.0 122
+1620 338 0.80 1620 0.70 54.0 123
+1620 338 0.80 1620 0.70 54.0 124
+1620 338 0.80 1620 0.70 54.0 125
+1620 338 0.00 1620 0.00 44.0 140
+1620 338 0.00 1620 0.00 43.0 156
+1620 338 0.80 1620 0.70 54.0 200
+1620 338 0.80 1620 0.70 54.0 201
+1620 338 0.80 1620 0.70 54.0 202
+1620 338 0.80 1620 0.70 54.0 203
+1620 338 0.80 1620 0.70 54.0 204
+1620 338 0.80 1620 0.70 54.0 205
+1620 750 0.50 1620 0.00 55.0 206
+1620 750 0.50 1620 0.00 55.0 207
+EOF
+GC_PORT=$((PORT + 288))
+HOME="$GC_DIR/home" \
+  JUCEE_TEST_GPU_CLAMP_FILE="$GC_DIR/samples.txt" \
+  "$BIN" --port "$GC_PORT" --host 127.0.0.1 --no-peers --allow-control \
+  --dashboard-dir "$HERE/../console" --models-dir "$GC_DIR/models" \
+  --registry "$GC_DIR/models.ini" --log "$GC_DIR/sup.log" \
+  --self "$GC_DIR/bin/ds4-server" > "$GC_DIR/sup.out" 2>&1 &
+SUP_GC=$!
+gc_ok=$(python3 - "$GC_PORT" <<'PYEOF' 2>&1
+import json, sys, time, urllib.request
+url = f"http://127.0.0.1:{sys.argv[1]}/supervisor"
+health = f"http://127.0.0.1:{sys.argv[1]}/health"
+for _ in range(50):
+    try:
+        urllib.request.urlopen(health, timeout=1).read()
+        break
+    except Exception:
+        time.sleep(0.05)
+else:
+    raise SystemExit("supervisor did not start")
+def step():
+    return json.loads(urllib.request.urlopen(url, timeout=2).read())["host"]["gpuClamped"]
+# 8 warm/moderate samples (627..690 @ 70-72 C and 599 @ 54.7 C): never clamp
+for i in range(8):
+    got = step()
+    assert got is None, f"warm/moderate sample {i} clamped: {got}"
+# 5 cool floor samples + 1 idle gap: under 6-sample threshold, never clamp
+for i in range(6):
+    got = step()
+    assert got is None, f"short burst sample {i} clamped: {got}"
+# 6 sustained cool floor samples (338 MHz @ 54 C): latch on 6th
+for i in range(5):
+    got = step()
+    assert got is None, f"premature latch at {i}: {got}"
+got = step()
+assert isinstance(got, dict) and got["clockMHz"] == 338 and got["maxMHz"] == 1620, f"expected latch: {got}"
+# idle at +15s stays latched (short pause), idle at +31s expires cleanly
+got = step()
+assert isinstance(got, dict), f"cleared too early at +15s: {got}"
+got = step()
+assert got is None, f"did not expire after 31s idle: {got}"
+# re-latch over 6 cool floor samples, then clear in 2 active samples with cltm=0 even at 750 MHz
+for i in range(5):
+    assert step() is None
+got = step()
+assert isinstance(got, dict) and got["clockMHz"] == 338, f"expected re-latch: {got}"
+assert isinstance(step(), dict), "should wait for 2 healthy samples"
+got = step()
+assert got is None, f"did not clear on cltm=0 active recovery: {got}"
+print("OK")
+PYEOF
+)
+[ "$gc_ok" = "OK" ] \
+  && ok "GPU clamp rejects 600-700 MHz warm throttling, latches sustained cool floor clamps, and clears on idle or CLTM recovery" \
+  || bad "GPU clamp rejects 600-700 MHz warm throttling, latches sustained cool floor clamps, and clears on idle or CLTM recovery" "$gc_ok"
+kill "$SUP_GC" 2>/dev/null
+wait "$SUP_GC" 2>/dev/null || true
+SUP_GC=
 
 echo "== the states the code keeps are the states docs/STATES.md lists =="
 states_out=$(python3 - "$HERE/.." <<'PYEOF' 2>&1

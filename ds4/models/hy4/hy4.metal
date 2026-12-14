@@ -499,6 +499,102 @@ typedef decltype(kernel_hy4_norm_hc_post_mix_read_impl<true>) kernel_hy4_norm_hc
 template [[host_name("kernel_hy4_norm_hc_post_add_mix_read")]] kernel kernel_hy4_norm_hc_post_add_mix_read_t
     kernel_hy4_norm_hc_post_mix_read_impl<true>;
 
+// layer: own: HY4-Flash updates four streams and mixes up to sixteen batch rows while reading fn once per slice without device atomics
+template <bool ADD>
+kernel void kernel_hy4_norm_hc_post_mix_rows_impl(
+        constant ds4_metal_args_hy4_hc_post_mix &args [[buffer(0)]],
+        device const float *value [[buffer(1)]],
+        device const float4 *w [[buffer(2)]],
+        device const float *split [[buffer(3)]],
+        device float *normed [[buffer(4)]],
+        device float *hc [[buffer(5)]],
+        device const float *value2 [[buffer(6)]],
+        device const float *fn [[buffer(7)]],
+        device float *part [[buffer(8)]],
+        threadgroup float *shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    threadgroup float fresh[8][256];
+    threadgroup float red[8][9 * 8];
+    const uint32_t slice = tgpig.x, E = args.n_embd, nstream = args.n_hc, n = nstream * E;
+    const uint32_t lo = slice * args.width, s = lo / E, d0 = lo % E;
+    const int n4 = args.n / 4;
+    const uint32_t q = tpitg.x >> 8u;
+    const uint32_t lane256 = tpitg.x & 255u;
+    const uint32_t qsg = lane256 >> 5u;
+    const uint32_t k0 = 2u * q, k1 = k0 + 1u;
+    const uint32_t idx = lo + lane256;
+    const float f0 = fn[(uint64_t)k0 * n + idx];
+    const float f1 = fn[(uint64_t)k1 * n + idx];
+    if (sgitg == 0) shmem[tiisg] = 0.0f;
+    for (uint32_t r0 = 0; r0 < args.rows; r0 += 8u) {
+        const uint32_t cn = min(8u, args.rows - r0);
+        for (uint32_t j = 0; j < cn; j++) {
+            const uint32_t row = r0 + j;
+            device const float4 *a = (device const float4 *)(value + (uint64_t)row * E);
+            device const float4 *b = (device const float4 *)(value2 + (uint64_t)row * E);
+            float sumf = 0.0f;
+            for (int i = tpitg.x; i < n4; i += ntg.x) {
+                if (ADD) {
+                    const float4 x = a[i] + b[i];
+                    sumf += dot(x, x);
+                } else {
+                    sumf += dot(a[i], a[i]);
+                }
+            }
+            const float scale = hy4_rms_scale(sumf, shmem, sgitg, tiisg, args.n, args.eps);
+            if (tpitg.x < 64u) {
+                device float *y = normed + (uint64_t)row * E;
+                device float *out = hc + (uint64_t)row * nstream * E;
+                device const float *g = split + (uint64_t)row * 2u * nstream + nstream;
+                const int i = (int)(d0 / 4u + tpitg.x);
+                const float4 v = ADD ? ((a[i] + b[i]) * scale) * w[i] : (a[i] * scale) * w[i];
+                if (s == 0u)
+                    for (uint32_t k = 0; k < 4u; k++) y[4u * (uint32_t)i + k] = v[k];
+                for (uint32_t k = 0; k < 4u; k++) {
+                    out[(uint64_t)s * E + 4u * (uint32_t)i + k] += g[s] * v[k];
+                    fresh[j][4u * tpitg.x + k] = out[(uint64_t)s * E + 4u * (uint32_t)i + k];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint32_t j = 0; j < cn; j++) {
+            const float v = fresh[j][lane256];
+            const float t0 = simd_sum(0.0f + f0 * v);
+            const float t1 = simd_sum(0.0f + f1 * v);
+            if (tiisg == 0) {
+                red[j][k0 * 8u + qsg] = t0;
+                red[j][k1 * 8u + qsg] = t1;
+            }
+            if (q == 0u) {
+                const float t8 = simd_sum(0.0f + v * v);
+                if (tiisg == 0) red[j][8u * 8u + qsg] = t8;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tpitg.x < cn * 9u) {
+            const uint32_t j = tpitg.x / 9u, ch = tpitg.x % 9u;
+            float t = 0.0f;
+            for (uint32_t g = 0; g < 8u; g++) t += red[j][ch * 8u + g];
+            part[((uint64_t)(r0 + j) * args.slices + slice) * 9u + ch] = t;
+        }
+        if (r0 + 8u < args.rows) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+typedef decltype(kernel_hy4_norm_hc_post_mix_rows_impl<false>) kernel_hy4_norm_hc_post_mix_rows_t;
+
+template [[host_name("kernel_hy4_norm_hc_post_mix_rows")]] kernel kernel_hy4_norm_hc_post_mix_rows_t
+    kernel_hy4_norm_hc_post_mix_rows_impl<false>;
+
+typedef decltype(kernel_hy4_norm_hc_post_mix_rows_impl<true>) kernel_hy4_norm_hc_post_add_mix_rows_t;
+
+template [[host_name("kernel_hy4_norm_hc_post_add_mix_rows")]] kernel kernel_hy4_norm_hc_post_add_mix_rows_t
+    kernel_hy4_norm_hc_post_mix_rows_impl<true>;
+
 // layer: own: HY4-Flash's attention carries a sink, a window and selected keys
 struct ds4_metal_args_hy4_attn {
     uint32_t n_head;
@@ -1027,7 +1123,8 @@ kernel void kernel_hy4_attention_nax_dec(
         device const half *ring_latent,
         device const half *ring_rot,
         device const uint *selected,
-        device float *part,
+        device float2 *meta,
+        device float *vals,
         uint3 tg [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
@@ -1126,12 +1223,15 @@ kernel void kernel_hy4_attention_nax_dec(
         tsum[head] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float *pp_a = part + (((uint64_t)row * args.n_head_run + local_a) * n_tiles + tile) * (L + 4u);
-    device float *pp_b = part + (((uint64_t)row * args.n_head_run + local_b) * n_tiles + tile) * (L + 4u);
+    const uint64_t m_a = ((uint64_t)row * args.n_head_run + local_a) * n_tiles + tile;
+    const uint64_t m_b = ((uint64_t)row * args.n_head_run + local_b) * n_tiles + tile;
     if (sg == 0 && fn == 0) {
-        if (live_a) { pp_a[0] = tmax[r0]; pp_a[1] = tsum[r0]; }
-        if (live_b) { pp_b[0] = tmax[r1]; pp_b[1] = tsum[r1]; }
+        if (live_a) meta[m_a] = float2(tmax[r0], tsum[r0]);
+        if (live_b) meta[m_b] = float2(tmax[r1], tsum[r1]);
     }
+    if (!open) return;
+    device float *va_out = vals + m_a * L;
+    device float *vb_out = vals + m_b * L;
     const uint32_t dim4 = (uint32_t)sg * 32u;
     FOR_UNROLL (short pair = 0; pair < 2; pair++) {
         vec<float, 8> T[2][2], TL[2][2];
@@ -1167,54 +1267,78 @@ kernel void kernel_hy4_attention_nax_dec(
         FOR_UNROLL (short c = 0; c < 2; c++) FOR_UNROLL (short b = 0; b < 2; b++) {
             const vec<float, 8> v = T[c][b] + TL[c][b];
             const uint32_t d = (dim4 + 8u * (uint32_t)(2 * pair + c)) * 4u + 16u * (uint32_t)b + fn;
-            if (live_a) *(device float4 *)(pp_a + 4u + d) = float4(v[0], v[1], v[2], v[3]);
-            if (live_b) *(device float4 *)(pp_b + 4u + d) = float4(v[4], v[5], v[6], v[7]);
+            if (live_a) *(device float4 *)(va_out + d) = float4(v[0], v[1], v[2], v[3]);
+            if (live_b) *(device float4 *)(vb_out + d) = float4(v[4], v[5], v[6], v[7]);
         }
     }
 }
 
-// layer: own: HY4-Flash's few-row attention on twelve simdgroups: three key steps each, all their keys loaded before the products
-kernel void kernel_hy4_attention_nax_dec_wide(
-        constant ds4_metal_args_hy4_attn &args,
+struct ds4_metal_hy4_attn_batch_args {
+    uint32_t n_head;
+    uint32_t n_head_run;
+    uint32_t head0;
+    uint32_t n_latent;
+    uint32_t n_rot;
+    uint32_t rows;
+    uint32_t window;
+    uint32_t sparse;
+    uint32_t q_head;
+    uint32_t sel_stride;
+    float scale;
+    uint32_t pad0;
+};
+
+struct ds4_metal_hy4_attn_row {
+    uint64_t ring_latent;
+    uint64_t ring_rot;
+    uint32_t ring;
+    uint32_t pos0;
+    uint32_t top_k;
+    uint32_t n_tiles;
+    uint32_t part_tile0;
+    uint32_t pad0;
+};
+
+static inline void hy4_attention_nax_dec_wide_body(
+        uint32_t n_head, uint32_t n_head_run, uint32_t head0, uint32_t L, uint32_t R, uint32_t QH,
+        uint32_t ring, uint32_t p, uint32_t window, uint32_t top_k, uint32_t sparse, float scale,
+        uint32_t tile, uint32_t group0, uint32_t row, uint32_t sel_stride, uint32_t n_tiles,
+        uint64_t part_head_base,
         device const float *q_abs,
         device const float *q,
         device const half *ring_latent,
         device const half *ring_rot,
         device const uint *selected,
-        device float *part,
-        uint3 tg [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]]) {
+        device float2 *meta,
+        device float *vals,
+        threadgroup int *kpos,
+        threadgroup float (*Sp)[16u * 32u],
+        threadgroup half *Ph,
+        threadgroup half *Pl,
+        threadgroup float *tmax,
+        threadgroup float *tsum,
+        threadgroup uint &open_flag,
+        ushort tid,
+        ushort lane,
+        ushort sg) {
 #pragma clang fp reassociate(off) contract(off)
-    constexpr uint32_t G = 16u, KT = 32u, NQ = 12u, DS = 48u, NV = 8u, DV = 64u;
-    threadgroup int kpos[KT];
-    threadgroup float Sp[NQ][G * KT];
-    threadgroup half Ph[G * KT];
-    threadgroup half Pl[G * KT];
-    threadgroup float tmax[G];
-    threadgroup float tsum[G];
-    threadgroup uint open_flag;
-    const uint32_t tile = tg.x, row = tg.z, group0 = tg.y * G;
-    const uint32_t p = args.pos0 + row;
-    const uint32_t L = args.n_latent, R = args.n_rot, QH = args.q_head;
-    const uint32_t lo = p + 1u > args.window ? p + 1u - args.window : 0u;
-    const uint32_t n_list = args.sparse ? args.top_k : args.window;
-    const uint32_t n_tiles = (n_list + KT - 1u) / KT;
+    constexpr uint32_t G = 16u, KT = 32u, DS = 48u, NV = 8u, DV = 64u;
+    const uint32_t lo = p + 1u > window ? p + 1u - window : 0u;
+    const uint32_t n_list = sparse ? top_k : window;
     const short2 fc = ds4_core_frag_coord(lane);
     const uint32_t r0 = (uint32_t)fc.y, r1 = r0 + 8u, fn = (uint32_t)fc.x;
     const uint32_t local_a = group0 + r0, local_b = group0 + r1;
-    const bool live_a = local_a < args.n_head_run, live_b = local_b < args.n_head_run;
-    const uint64_t at_a = (uint64_t)row * args.n_head + args.head0 + (live_a ? local_a : 0u);
-    const uint64_t at_b = (uint64_t)row * args.n_head + args.head0 + (live_b ? local_b : 0u);
+    const bool live_a = local_a < n_head_run, live_b = local_b < n_head_run;
+    const uint64_t at_a = (uint64_t)row * n_head + head0 + (live_a ? local_a : 0u);
+    const uint64_t at_b = (uint64_t)row * n_head + head0 + (live_b ? local_b : 0u);
     device const float *qa_a = q_abs + at_a * L, *qr_a = q + at_a * QH + (QH - R);
     device const float *qa_b = q_abs + at_b * L, *qr_b = q + at_b * QH + (QH - R);
     if (sg == 0) {
         const uint32_t i = tile * KT + lane;
         int slot = -1;
         if (i < n_list) {
-            const uint32_t t = args.sparse ? selected[(uint64_t)row * args.top_k + i] : lo + i;
-            slot = t > p ? -1 : (int)(t % args.ring);
+            const uint32_t t = sparse ? selected[(uint64_t)row * sel_stride + i] : lo + i;
+            slot = t > p ? -1 : (int)(t % ring);
         }
         kpos[lane] = slot;
         const bool any = simd_any(slot >= 0);
@@ -1228,8 +1352,8 @@ kernel void kernel_hy4_attention_nax_dec_wide(
         half4 xa[3], xb[3], xc[3], xd[3];
         FOR_UNROLL (short s = 0; s < 3; s++) {
             const uint32_t d = (uint32_t)sg * DS + 16u * (uint32_t)s + fn;
-            qa[s] = hy4_nax_query4(qa_a, qr_a, live_a, d, L, args.scale);
-            qb[s] = hy4_nax_query4(qa_b, qr_b, live_b, d, L, args.scale);
+            qa[s] = hy4_nax_query4(qa_a, qr_a, live_a, d, L, scale);
+            qb[s] = hy4_nax_query4(qa_b, qr_b, live_b, d, L, scale);
             xa[s] = hy4_nax_key4(ring_latent, ring_rot, ka, d, L, R);
             xb[s] = hy4_nax_key4(ring_latent, ring_rot, kb, d, L, R);
             xc[s] = hy4_nax_key4(ring_latent, ring_rot, kc, d, L, R);
@@ -1289,15 +1413,18 @@ kernel void kernel_hy4_attention_nax_dec_wide(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg >= NV) return;
-    device float *pp_a = part + (((uint64_t)row * args.n_head_run + local_a) * n_tiles + tile) * (L + 4u);
-    device float *pp_b = part + (((uint64_t)row * args.n_head_run + local_b) * n_tiles + tile) * (L + 4u);
+    const uint64_t m_a = part_head_base + (uint64_t)local_a * n_tiles + tile;
+    const uint64_t m_b = part_head_base + (uint64_t)local_b * n_tiles + tile;
     if (sg == 0 && fn == 0) {
-        if (live_a) { pp_a[0] = tmax[r0]; pp_a[1] = tsum[r0]; }
-        if (live_b) { pp_b[0] = tmax[r1]; pp_b[1] = tsum[r1]; }
+        if (live_a) meta[m_a] = float2(tmax[r0], tsum[r0]);
+        if (live_b) meta[m_b] = float2(tmax[r1], tsum[r1]);
     }
+    if (!open) return;
+    device float *va_out = vals + m_a * L;
+    device float *vb_out = vals + m_b * L;
     vec<float, 8> T[2][2], TL[2][2];
     FOR_UNROLL (short c = 0; c < 2; c++) FOR_UNROLL (short b = 0; b < 2; b++) T[c][b] = TL[c][b] = 0.0f;
-    if (open) {
+    {
         half4 v[2][2][4];
         FOR_UNROLL (short h = 0; h < 2; h++) {
             const int va = kpos[16u * (uint32_t)h + r0], vb = kpos[16u * (uint32_t)h + r1];
@@ -1334,44 +1461,176 @@ kernel void kernel_hy4_attention_nax_dec_wide(
     FOR_UNROLL (short c = 0; c < 2; c++) FOR_UNROLL (short b = 0; b < 2; b++) {
         const vec<float, 8> o = T[c][b] + TL[c][b];
         const uint32_t d = (uint32_t)sg * DV + 32u * (uint32_t)c + 16u * (uint32_t)b + fn;
-        if (live_a) *(device float4 *)(pp_a + 4u + d) = float4(o[0], o[1], o[2], o[3]);
-        if (live_b) *(device float4 *)(pp_b + 4u + d) = float4(o[4], o[5], o[6], o[7]);
+        if (live_a) *(device float4 *)(va_out + d) = float4(o[0], o[1], o[2], o[3]);
+        if (live_b) *(device float4 *)(vb_out + d) = float4(o[4], o[5], o[6], o[7]);
     }
+}
+
+// layer: own: HY4-Flash's few-row attention on twelve simdgroups: three key steps each, all their keys loaded before the products
+kernel void kernel_hy4_attention_nax_dec_wide(
+        constant ds4_metal_args_hy4_attn &args,
+        device const float *q_abs,
+        device const float *q,
+        device const half *ring_latent,
+        device const half *ring_rot,
+        device const uint *selected,
+        device float2 *meta,
+        device float *vals,
+        uint3 tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup int kpos[32u];
+    threadgroup float Sp[12u][16u * 32u];
+    threadgroup half Ph[16u * 32u];
+    threadgroup half Pl[16u * 32u];
+    threadgroup float tmax[16u];
+    threadgroup float tsum[16u];
+    threadgroup uint open_flag;
+    const uint32_t n_list = args.sparse ? args.top_k : args.window;
+    const uint32_t n_tiles = (n_list + 31u) / 32u;
+    const uint64_t part_head_base = (uint64_t)tg.z * args.n_head_run * n_tiles;
+    hy4_attention_nax_dec_wide_body(args.n_head, args.n_head_run, args.head0, args.n_latent, args.n_rot, args.q_head,
+                                    args.ring, args.pos0 + tg.z, args.window, args.top_k, args.sparse, args.scale,
+                                    tg.x, tg.y * 16u, tg.z, args.top_k, n_tiles, part_head_base,
+                                    q_abs, q, ring_latent, ring_rot, selected, meta, vals,
+                                    kpos, Sp, Ph, Pl, tmax, tsum, open_flag, tid, lane, sg);
+}
+
+// layer: own: HY4-Flash's batched few-row attention runs heterogeneous sessions side by side in one dispatch over their own half rings
+kernel void kernel_hy4_attention_nax_dec_wide_batch(
+        constant ds4_metal_hy4_attn_batch_args &args,
+        constant ds4_metal_hy4_attn_row *desc,
+        device const float *q_abs,
+        device const float *q,
+        device const uint *selected,
+        device float2 *meta,
+        device float *vals,
+        uint3 tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup int kpos[32u];
+    threadgroup float Sp[12u][16u * 32u];
+    threadgroup half Ph[16u * 32u];
+    threadgroup half Pl[16u * 32u];
+    threadgroup float tmax[16u];
+    threadgroup float tsum[16u];
+    threadgroup uint open_flag;
+    const uint32_t row = tg.z;
+    if (row >= args.rows) return;
+    const ds4_metal_hy4_attn_row ent = desc[row];
+    if (tg.x >= ent.n_tiles) return;
+    device const half *ring_latent = reinterpret_cast<device const half *>(ent.ring_latent);
+    device const half *ring_rot = reinterpret_cast<device const half *>(ent.ring_rot);
+    const uint64_t part_head_base = (uint64_t)ent.part_tile0 * args.n_head_run;
+    hy4_attention_nax_dec_wide_body(args.n_head, args.n_head_run, args.head0, args.n_latent, args.n_rot, args.q_head,
+                                    ent.ring, ent.pos0, args.window, ent.top_k, args.sparse, args.scale,
+                                    tg.x, tg.y * 16u, row, args.sel_stride, ent.n_tiles, part_head_base,
+                                    q_abs, q, ring_latent, ring_rot, selected, meta, vals,
+                                    kpos, Sp, Ph, Pl, tmax, tsum, open_flag, tid, lane, sg);
 }
 
 constant constexpr uint32_t HY4_ATTN_DEC_MAX_TILES = 128u;
 
-// layer: own: HY4-Flash weighs its few-row attention's key tiles against their largest max, 128 value dims a threadgroup
-kernel void kernel_hy4_attention_nax_merge(
+template <uint32_t NSG>
+static inline void hy4_attention_nax_merge_body(
+        uint32_t n_head, uint32_t n_head_run, uint32_t head0, uint32_t L, uint32_t n_tiles,
+        uint32_t local, uint32_t row, uint32_t chunk_y, uint64_t part_head_base,
+        device const float *sinks,
+        device const float2 *meta,
+        device const float *vals,
+        device float *heads,
+        threadgroup float *w,
+        threadgroup float &fc_sh,
+        ushort lane,
+        ushort sg) {
+#pragma clang fp reassociate(off) contract(off)
+    if (local >= n_head_run) return;
+    const uint64_t base = part_head_base + (uint64_t)local * n_tiles;
+    device const float2 *mp = meta + base;
+    device const float *vp = vals + base * L;
+    if (sg == 0u) {
+        float mx = -FLT_MAX;
+        for (uint32_t t = lane; t < n_tiles; t += 32u) mx = max(mx, mp[t].x);
+        mx = simd_max(mx);
+        float s = 0.0f;
+        for (uint32_t t = lane; t < n_tiles; t += 32u) {
+            const float2 m = mp[t];
+            const float wt = m.x > -FLT_MAX ? precise::exp(m.x - mx) : 0.0f;
+            w[t] = wt;
+            s = fma(wt, m.y, s);
+        }
+        s = simd_sum(s);
+        if (lane == 0u) fc_sh = hy4_attn_close(mx, s, sinks[head0 + local]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t d = (chunk_y * NSG + (uint32_t)sg) * 128u + (uint32_t)lane * 4u;
+    float4 a = float4(0.0f);
+    for (uint32_t t = 0; t < n_tiles; t++) {
+        const float wt = w[t];
+        if (wt != 0.0f) a = fma(float4(wt), *(device const float4 *)(vp + (uint64_t)t * L + d), a);
+    }
+    *(device float4 *)(heads + ((uint64_t)row * n_head + head0 + local) * L + d) = a * fc_sh;
+}
+
+// layer: own: HY4-Flash weighs its few-row attention's key tiles from contiguous tile metadata across one to four simdgroups per head
+template <uint32_t NSG>
+kernel void kernel_hy4_attention_nax_merge_impl(
         constant ds4_metal_args_hy4_attn &args,
         device const float *sinks,
-        device const float *part,
+        device const float2 *meta,
+        device const float *vals,
         device float *heads,
         uint3 tg [[threadgroup_position_in_grid]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-#pragma clang fp reassociate(off) contract(off)
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float w[HY4_ATTN_DEC_MAX_TILES];
-    const uint32_t local = tg.x, row = tg.z, L = args.n_latent, S = L + 4u;
+    threadgroup float fc_sh;
     const uint32_t n_list = args.sparse ? args.top_k : args.window;
-    const uint32_t n_tiles = (n_list + 31u) / 32u, d = tg.y * 128u + (uint32_t)lane * 4u;
-    if (local >= args.n_head_run) return;
-    device const float *pp = part + ((uint64_t)row * args.n_head_run + local) * n_tiles * S;
-    float mx = -FLT_MAX;
-    for (uint32_t t = lane; t < n_tiles; t += 32u) mx = max(mx, pp[(uint64_t)t * S]);
-    mx = simd_max(mx);
-    float s = 0.0f;
-    for (uint32_t t = lane; t < n_tiles; t += 32u) {
-        const float wt = precise::exp(pp[(uint64_t)t * S] - mx);
-        w[t] = wt;
-        s = fma(wt, pp[(uint64_t)t * S + 1u], s);
-    }
-    s = simd_sum(s);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float4 a = float4(0.0f);
-    for (uint32_t t = 0; t < n_tiles; t++) a = fma(float4(w[t]), *(device const float4 *)(pp + (uint64_t)t * S + 4u + d), a);
-    const float fc = hy4_attn_close(mx, s, sinks[args.head0 + local]);
-    *(device float4 *)(heads + ((uint64_t)row * args.n_head + args.head0 + local) * L + d) = a * fc;
+    const uint32_t n_tiles = (n_list + 31u) / 32u;
+    const uint64_t part_head_base = (uint64_t)tg.z * args.n_head_run * n_tiles;
+    hy4_attention_nax_merge_body<NSG>(args.n_head, args.n_head_run, args.head0, args.n_latent, n_tiles,
+                                      tg.x, tg.z, tg.y, part_head_base, sinks, meta, vals, heads, w, fc_sh, lane, sg);
 }
+
+typedef decltype(kernel_hy4_attention_nax_merge_impl<1u>) kernel_hy4_attention_nax_merge_t;
+template [[host_name("kernel_hy4_attention_nax_merge_s1")]] kernel kernel_hy4_attention_nax_merge_t
+    kernel_hy4_attention_nax_merge_impl<1u>;
+template [[host_name("kernel_hy4_attention_nax_merge_s2")]] kernel kernel_hy4_attention_nax_merge_t
+    kernel_hy4_attention_nax_merge_impl<2u>;
+template [[host_name("kernel_hy4_attention_nax_merge_s4")]] kernel kernel_hy4_attention_nax_merge_t
+    kernel_hy4_attention_nax_merge_impl<4u>;
+
+// layer: own: HY4-Flash merges heterogeneous batch sessions' key tiles from contiguous tile metadata in one dispatch
+template <uint32_t NSG>
+kernel void kernel_hy4_attention_nax_merge_batch_impl(
+        constant ds4_metal_hy4_attn_batch_args &args,
+        constant ds4_metal_hy4_attn_row *desc,
+        device const float *sinks,
+        device const float2 *meta,
+        device const float *vals,
+        device float *heads,
+        uint3 tg [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float w[HY4_ATTN_DEC_MAX_TILES];
+    threadgroup float fc_sh;
+    const uint32_t row = tg.z;
+    if (row >= args.rows) return;
+    const ds4_metal_hy4_attn_row ent = desc[row];
+    const uint64_t part_head_base = (uint64_t)ent.part_tile0 * args.n_head_run;
+    hy4_attention_nax_merge_body<NSG>(args.n_head, args.n_head_run, args.head0, args.n_latent, ent.n_tiles,
+                                      tg.x, row, tg.y, part_head_base, sinks, meta, vals, heads, w, fc_sh, lane, sg);
+}
+
+typedef decltype(kernel_hy4_attention_nax_merge_batch_impl<1u>) kernel_hy4_attention_nax_merge_batch_t;
+template [[host_name("kernel_hy4_attention_nax_merge_batch_s1")]] kernel kernel_hy4_attention_nax_merge_batch_t
+    kernel_hy4_attention_nax_merge_batch_impl<1u>;
+template [[host_name("kernel_hy4_attention_nax_merge_batch_s2")]] kernel kernel_hy4_attention_nax_merge_batch_t
+    kernel_hy4_attention_nax_merge_batch_impl<2u>;
+template [[host_name("kernel_hy4_attention_nax_merge_batch_s4")]] kernel kernel_hy4_attention_nax_merge_batch_t
+    kernel_hy4_attention_nax_merge_batch_impl<4u>;
 #endif
 
 struct ds4_metal_args_hy4_pool {
@@ -1498,6 +1757,111 @@ kernel void kernel_hy4_pool_norm_rope(
         const float a = row[base + 2u * i], b = row[base + 2u * i + 1u];
         row[base + 2u * i] = a * c - b * s;
         row[base + 2u * i + 1u] = a * s + b * c;
+    }
+}
+
+struct ds4_metal_args_hy4_pool_step_batch {
+    uint32_t rows;
+    uint32_t width;
+    uint32_t n_rot;
+    uint32_t ratio;
+    uint32_t n_h;
+    uint32_t n_w;
+    float eps;
+    float freq_base;
+    float freq_scale;
+    uint32_t pad0;
+};
+
+struct ds4_metal_hy4_pool_step_row {
+    uint64_t pool;
+    uint64_t carry;
+    uint32_t pos0;
+    uint32_t first_pool;
+    uint32_t n_new;
+    uint32_t positioned;
+};
+
+// layer: own: HY4-Flash compresses, carries, norms and rotates each batch session's key pool in one dispatch
+kernel void kernel_hy4_pool_step_batch(
+        constant ds4_metal_args_hy4_pool_step_batch &args,
+        constant ds4_metal_hy4_pool_step_row *desc,
+        device const float *value,
+        device const float *gate,
+        device const float *ape,
+        device const float *norm,
+        device const uint32_t *pos3,
+        uint row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort n_sg [[simdgroups_per_threadgroup]]) {
+    if (row >= args.rows || args.ratio > 64u) return;
+    const ds4_metal_hy4_pool_step_row ent = desc[row];
+    device float *pool = reinterpret_cast<device float *>(ent.pool);
+    device float *carry = reinterpret_cast<device float *>(ent.carry);
+    const uint32_t W = args.width, ratio = args.ratio;
+    device const float *val = value + (uint64_t)row * W;
+    device const float *gat = gate + (uint64_t)row * W;
+    if (ent.n_new != 0u) {
+        const uint32_t c = ent.first_pool;
+        const uint32_t first = c * ratio;
+        for (uint32_t d = tid; d < W; d += 128u) {
+            float logits[64], vals[64];
+            for (uint32_t i = 0; i < ratio; i++) {
+                const uint32_t t = first + i;
+                if (t >= ent.pos0) {
+                    logits[i] = gat[d];
+                    vals[i] = val[d];
+                } else {
+                    const uint64_t at = (uint64_t)(t % ratio) * 2u * W;
+                    vals[i] = carry[at + d];
+                    logits[i] = carry[at + W + d];
+                }
+                logits[i] += ape[(uint64_t)i * W + d];
+            }
+            float mx = logits[0];
+            for (uint32_t i = 1u; i < ratio; i++) mx = max(mx, logits[i]);
+            float sum = 0.0f;
+            for (uint32_t i = 0; i < ratio; i++) {
+                logits[i] = exp(logits[i] - mx);
+                sum += logits[i];
+            }
+            const float inv = 1.0f / sum;
+            float acc = 0.0f;
+            for (uint32_t i = 0; i < ratio; i++) acc += logits[i] * inv * vals[i];
+            pool[(uint64_t)c * W + d] = acc;
+        }
+    }
+    const uint64_t cat = (uint64_t)(ent.pos0 % ratio) * 2u * W;
+    for (uint32_t d = tid; d < W; d += 128u) {
+        carry[cat + d] = val[d];
+        carry[cat + W + d] = gat[d];
+    }
+    if (ent.n_new == 0u) return;
+    threadgroup_barrier(mem_flags::mem_device);
+    device float *prow = pool + (uint64_t)ent.first_pool * W;
+    threadgroup float red[8];
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < W; i += 128u) ss += prow[i] * prow[i];
+    ss = simd_sum(ss);
+    if (tiisg == 0) red[sgitg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = 0.0f;
+    for (uint32_t i = 0; i < n_sg; i++) ss += red[i];
+    const float r = rsqrt(ss / (float)W + args.eps);
+    for (uint32_t i = tid; i < W; i += 128u) prow[i] = prow[i] * r * norm[i];
+    threadgroup_barrier(mem_flags::mem_device);
+    const uint32_t slot_pos = ent.first_pool * ratio;
+    const uint32_t base = W - args.n_rot;
+    const uint32_t n_half = args.n_rot / 2u;
+    for (uint32_t i = tid; i < n_half; i += 128u) {
+        const uint32_t at = ent.positioned ? pos3[row * 3u + hy4_mrope_plane(i, args.n_h, args.n_w)] : slot_pos;
+        const float theta = (float)at * args.freq_scale * pow(args.freq_base, -2.0f * (float)i / (float)args.n_rot);
+        const float cs = cos(theta), sn = sin(theta);
+        const float a = prow[base + 2u * i], b = prow[base + 2u * i + 1u];
+        prow[base + 2u * i] = a * cs - b * sn;
+        prow[base + 2u * i + 1u] = a * sn + b * cs;
     }
 }
 
@@ -1640,6 +2004,88 @@ kernel void kernel_hy4_select_score_nax(
         if (e < args.n_pool) dst[e] = e < live ? t1[j] : -3.402823466e+38f;
     }
 }
+
+struct ds4_metal_args_hy4_select_batch {
+    uint32_t rows;
+    uint32_t scores_stride;
+    uint32_t n_head;
+    uint32_t head_dim;
+    uint32_t ratio;
+    float scale;
+};
+
+struct ds4_metal_hy4_select_row {
+    uint64_t pool;
+    uint32_t n_pool;
+    uint32_t pos0;
+};
+
+// layer: own: HY4-Flash scores heterogeneous batch sessions' key pools through sixteen heads on the tensor units in one dispatch
+kernel void kernel_hy4_select_score_nax_batch(
+        constant ds4_metal_args_hy4_select_batch &args,
+        constant ds4_metal_hy4_select_row *desc,
+        device const float *query,
+        device const float *weights,
+        device float *scores,
+        uint2 tg [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint32_t row = tg.y;
+    if (row >= args.rows) return;
+    const ds4_metal_hy4_select_row ent = desc[row];
+    const uint32_t n_pool = ent.n_pool;
+    const uint32_t c0 = tg.x * 128u + (uint32_t)sg * 32u;
+    if (c0 >= n_pool) return;
+    device const float *pool = reinterpret_cast<device const float *>(ent.pool);
+    const short2 fc = ds4_core_frag_coord(lane);
+    const uint32_t r0 = (uint32_t)fc.y, r1 = r0 + 8u, fn = (uint32_t)fc.x;
+    device const float *qa = query + ((uint64_t)row * args.n_head + r0) * args.head_dim;
+    device const float *qb = query + ((uint64_t)row * args.n_head + r1) * args.head_dim;
+    const uint32_t ca = c0 + r0, cb = c0 + r1, cc = c0 + 16u + r0, cd = c0 + 16u + r1;
+    vec<float, 8> S0 = 0.0f, S1 = 0.0f;
+    for (uint32_t kk = 0; kk < args.head_dim; kk += 16u) {
+        const uint32_t d = kk + fn;
+        const float4 xa = *(device const float4 *)(qa + d), xb = *(device const float4 *)(qb + d);
+        const float4 pa = hy4_select_pool4(pool, ca, n_pool, args.head_dim, d);
+        const float4 pb = hy4_select_pool4(pool, cb, n_pool, args.head_dim, d);
+        const float4 pc = hy4_select_pool4(pool, cc, n_pool, args.head_dim, d);
+        const float4 pd = hy4_select_pool4(pool, cd, n_pool, args.head_dim, d);
+        const half4 ha = half4(xa), hb = half4(xb);
+        const half4 la = half4(xa - float4(ha)), lb = half4(xb - float4(hb));
+        const half4 hpa = half4(pa), hpb = half4(pb), hpc = half4(pc), hpd = half4(pd);
+        const half4 lpa = half4(pa - float4(hpa)), lpb = half4(pb - float4(hpb));
+        const half4 lpc = half4(pc - float4(hpc)), lpd = half4(pd - float4(hpd));
+        vec<half, 8> ahi, alo, bh0, bh1, bl0, bl1;
+        FOR_UNROLL (short j = 0; j < 4; j++) {
+            ahi[j] = ha[j]; ahi[4 + j] = hb[j];
+            alo[j] = la[j]; alo[4 + j] = lb[j];
+            bh0[j] = hpa[j]; bh0[4 + j] = hpb[j];
+            bh1[j] = hpc[j]; bh1[4 + j] = hpd[j];
+            bl0[j] = lpa[j]; bl0[4 + j] = lpb[j];
+            bl1[j] = lpc[j]; bl1[4 + j] = lpd[j];
+        }
+        ds4_core_frag_mma_t<true>(S0, S1, ahi, bh0, bh1);
+        ds4_core_frag_mma_t<true>(S0, S1, ahi, bl0, bl1);
+        ds4_core_frag_mma_t<true>(S0, S1, alo, bh0, bh1);
+    }
+    const float wa = weights[(uint64_t)row * args.n_head + r0] * args.scale;
+    const float wb = weights[(uint64_t)row * args.n_head + r1] * args.scale;
+    float t0[4], t1[4];
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        t0[j] = wa * max(0.0f, S0[j]) + wb * max(0.0f, S0[4 + j]);
+        t1[j] = wa * max(0.0f, S1[j]) + wb * max(0.0f, S1[4 + j]);
+        t0[j] += simd_shuffle_xor(t0[j], 2); t0[j] += simd_shuffle_xor(t0[j], 4); t0[j] += simd_shuffle_xor(t0[j], 16);
+        t1[j] += simd_shuffle_xor(t1[j], 2); t1[j] += simd_shuffle_xor(t1[j], 4); t1[j] += simd_shuffle_xor(t1[j], 16);
+    }
+    if (r0 != 0u) return;
+    const uint32_t live = ent.pos0 / args.ratio;
+    device float *dst = scores + (uint64_t)row * args.scores_stride;
+    FOR_UNROLL (short j = 0; j < 4; j++) {
+        const uint32_t c = c0 + fn + (uint32_t)j, e = c + 16u;
+        if (c < n_pool) dst[c] = c < live ? t0[j] : -3.402823466e+38f;
+        if (e < n_pool) dst[e] = e < live ? t1[j] : -3.402823466e+38f;
+    }
+}
 #endif
 
 // layer: own: HY4-Flash attends the members of the pools its indexer picked
@@ -1681,25 +2127,22 @@ static inline bool hy4_topk_before(uint ka, uint ia, uint kb, uint ib) {
     return ka > kb || (ka == kb && ia < ib);
 }
 
-// layer: own: HY4-Flash picks its key pools by score then pool index and attends their members
-kernel void kernel_hy4_topk_expand(
-        constant ds4_metal_args_hy4_topk &args,
-        device const float *scores,
-        device uint32_t *selected,
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_position_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup atomic_uint hist[256];
-    threadgroup uint part_a[16];
-    threadgroup uint part_b[16];
-    threadgroup uint pick[2];
-    threadgroup uint xs[2][512];
-    threadgroup uint xi[2][512];
-    if (row >= args.rows) return;
-    device const float *src = scores + (uint64_t)row * args.n_comp;
-    const uint n_comp = args.n_comp, n_top = args.n_top;
-
+static inline void hy4_topk_expand_body(
+        device const float *src,
+        device uint32_t *dst,
+        uint n_comp,
+        uint n_top,
+        uint pos,
+        uint ratio,
+        threadgroup atomic_uint *hist,
+        threadgroup uint *part_a,
+        threadgroup uint *part_b,
+        threadgroup uint *pick,
+        threadgroup uint (*xs)[512],
+        threadgroup uint (*xi)[512],
+        ushort tid,
+        ushort lane,
+        ushort sg) {
     uint prefix = 0u, want = n_top;
     for (uint pass = 0; pass < 4u; pass++) {
         const uint shift = 24u - 8u * pass;
@@ -1803,13 +2246,71 @@ kernel void kernel_hy4_topk_expand(
         }
     }
 
-    const uint ratio = args.ratio;
-    const uint tail = (args.pos0 + row) / ratio;
-    device uint32_t *dst = selected + (uint64_t)row * (n_top * ratio + ratio);
+    const uint tail = pos / ratio;
     if (tid < n_top)
         for (uint k = 0; k < ratio; k++) dst[tid * ratio + k] = iv < tail ? iv * ratio + k : 0xffffffffu;
     if (tid == 0u)
         for (uint k = 0; k < ratio; k++) dst[n_top * ratio + k] = tail * ratio + k;
+}
+
+// layer: own: HY4-Flash picks its key pools by score then pool index and attends their members
+kernel void kernel_hy4_topk_expand(
+        constant ds4_metal_args_hy4_topk &args,
+        device const float *scores,
+        device uint32_t *selected,
+        uint row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_position_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint part_a[16];
+    threadgroup uint part_b[16];
+    threadgroup uint pick[2];
+    threadgroup uint xs[2][512];
+    threadgroup uint xi[2][512];
+    if (row >= args.rows) return;
+    device const float *src = scores + (uint64_t)row * args.n_comp;
+    device uint32_t *dst = selected + (uint64_t)row * (args.n_top * args.ratio + args.ratio);
+    hy4_topk_expand_body(src, dst, args.n_comp, args.n_top, args.pos0 + row, args.ratio,
+                         hist, part_a, part_b, pick, xs, xi, tid, lane, sg);
+}
+
+struct ds4_metal_args_hy4_topk_batch {
+    uint32_t rows;
+    uint32_t scores_stride;
+    uint32_t sel_stride;
+    uint32_t ratio;
+};
+
+struct ds4_metal_hy4_topk_row {
+    uint32_t n_comp;
+    uint32_t n_top;
+    uint32_t pos0;
+    uint32_t pad0;
+};
+
+// layer: own: HY4-Flash selects and expands heterogeneous batch sessions' top key pools in one dispatch
+kernel void kernel_hy4_topk_expand_batch(
+        constant ds4_metal_args_hy4_topk_batch &args,
+        constant ds4_metal_hy4_topk_row *desc,
+        device const float *scores,
+        device uint32_t *selected,
+        uint row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_position_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint part_a[16];
+    threadgroup uint part_b[16];
+    threadgroup uint pick[2];
+    threadgroup uint xs[2][512];
+    threadgroup uint xi[2][512];
+    if (row >= args.rows) return;
+    const ds4_metal_hy4_topk_row ent = desc[row];
+    device const float *src = scores + (uint64_t)row * args.scores_stride;
+    device uint32_t *dst = selected + (uint64_t)row * args.sel_stride;
+    hy4_topk_expand_body(src, dst, ent.n_comp, ent.n_top, ent.pos0, args.ratio,
+                         hist, part_a, part_b, pick, xs, xi, tid, lane, sg);
 }
 
 struct ds4_metal_args_hy4_engram_apply {
@@ -1818,6 +2319,60 @@ struct ds4_metal_args_hy4_engram_apply {
     uint32_t n_hc;
     float eps;
 };
+
+struct ds4_metal_args_hy4_engram_gather {
+    uint64_t table_rows;
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t head_dim;
+    uint32_t byte_bias;
+};
+
+// layer: own: HY4-Flash gathers its E4M3FN Engram rows from the resident table on the GPU, flagging OOB or NaN codes
+kernel void kernel_hy4_engram_gather(
+        constant ds4_metal_args_hy4_engram_gather &args,
+        device const uint32_t *ids,
+        device const uchar *table,
+        device float *out,
+        device atomic_uint *bad,
+        uint2 tg [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint2 ntg [[threads_per_threadgroup]]) {
+    const uint32_t col = tg.x;
+    const uint32_t r = tg.y;
+    if (col >= args.cols || r >= args.rows) return;
+    const uint64_t slot = (uint64_t)r * args.cols + col;
+    const uint32_t id = ids[slot];
+    if ((uint64_t)id >= args.table_rows) {
+        if (tid == 0u) atomic_store_explicit(bad, 1u, memory_order_relaxed);
+        return;
+    }
+    device const uchar *src = table + (uint64_t)args.byte_bias + (uint64_t)id * args.head_dim;
+    device float *dst = out + slot * args.head_dim;
+    bool finite = true;
+    for (uint32_t i = tid; i < args.head_dim; i += ntg.x) {
+        const uint32_t code = (uint32_t)src[i];
+        if ((code & 0x7fu) == 0x7fu) {
+            finite = false;
+            dst[i] = 0.0f;
+            continue;
+        }
+        const uint32_t sign = (code & 0x80u) << 24;
+        const uint32_t e = (code >> 3) & 15u;
+        const uint32_t m = code & 7u;
+        uint32_t bits;
+        if (e != 0u) {
+            bits = sign | ((e + 120u) << 23) | (m << 20);
+        } else if (m == 0u) {
+            bits = sign;
+        } else {
+            const uint32_t shift = clz(m) - 29u;
+            bits = sign | ((120u - shift) << 23) | (((m << shift) & 3u) << 21);
+        }
+        dst[i] = as_type<float>(bits);
+    }
+    if (!finite) atomic_store_explicit(bad, 1u, memory_order_relaxed);
+}
 
 struct ds4_metal_args_hy4_engram_lookup {
     uint32_t rows;
@@ -2023,6 +2578,52 @@ template [[host_name("kernel_hy4_kv_store_h")]] kernel kernel_hy4_kv_store_h_t k
 
 // layer: own: HY4-Flash norms its KV latent, ropes its rotary values and stores both rows in one pass
 template <typename KT>
+static inline void hy4_kv_fold_one(
+        uint32_t latent_w,
+        uint32_t rot_w,
+        uint32_t ring,
+        uint32_t pos,
+        constant ds4_metal_args_core_rope_affine_pair &rope,
+        uint32_t rope_pos,
+        device const float *kv,
+        device const float4 *w,
+        device float *latent,
+        device float *rot,
+        device KT *ring_latent,
+        device KT *ring_rot,
+        float eps,
+        threadgroup float *shmem,
+        uint32_t row,
+        uint tid,
+        uint nth,
+        ushort sgitg,
+        ushort tiisg) {
+    if (sgitg == 0) shmem[tiisg] = 0.0f;
+    const uint32_t total = latent_w + rot_w;
+    const uint32_t slot = pos % ring;
+    device const float *src = kv + (uint64_t)row * total;
+    device const float4 *x = (device const float4 *)src;
+    const int n4 = (int)(latent_w / 4u);
+    float sumf = 0.0f;
+    for (int i = (int)tid; i < n4; i += (int)nth) sumf += dot(x[i], x[i]);
+    const float scale = hy4_rms_scale(sumf, shmem, sgitg, tiisg, (int32_t)latent_w, eps);
+    device float4 *y = (device float4 *)(latent + (uint64_t)row * latent_w);
+    device KT *rl = ring_latent + (uint64_t)slot * latent_w;
+    for (int i = (int)tid; i < n4; i += (int)nth) {
+        const float4 v = (x[i] * scale) * w[i];
+        y[i] = v;
+        for (uint32_t k = 0; k < 4u; k++) rl[4u * (uint32_t)i + k] = KT(v[k]);
+    }
+    device float *r = rot + (uint64_t)row * rot_w;
+    ds4_rope_tail_pair_affine_row(rope, (device const char *)(src + latent_w), (device char *)r,
+                                  rope.head_dim - rope.n_dims, rope_pos, tid, nth);
+    threadgroup_barrier(mem_flags::mem_device);
+    device KT *rr = ring_rot + (uint64_t)slot * rot_w;
+    for (uint32_t i = tid; i < rot_w; i += nth) rr[i] = KT(r[i]);
+}
+
+// layer: own: HY4-Flash norms its KV latent, ropes its rotary values and stores both rows in one pass
+template <typename KT>
 static inline void hy4_kv_fold_row(
         constant ds4_metal_args_hy4_store &args,
         constant ds4_metal_args_core_rope_affine_pair &rope,
@@ -2039,28 +2640,8 @@ static inline void hy4_kv_fold_row(
         uint nth,
         ushort sgitg,
         ushort tiisg) {
-    if (sgitg == 0) shmem[tiisg] = 0.0f;
-    const uint32_t total = args.latent + args.rot;
-    const uint32_t slot = (args.pos0 + row) % args.ring;
-    device const float *src = kv + (uint64_t)row * total;
-    device const float4 *x = (device const float4 *)src;
-    const int n4 = (int)(args.latent / 4u);
-    float sumf = 0.0f;
-    for (int i = (int)tid; i < n4; i += (int)nth) sumf += dot(x[i], x[i]);
-    const float scale = hy4_rms_scale(sumf, shmem, sgitg, tiisg, (int32_t)args.latent, eps);
-    device float4 *y = (device float4 *)(latent + (uint64_t)row * args.latent);
-    device KT *rl = ring_latent + (uint64_t)slot * args.latent;
-    for (int i = (int)tid; i < n4; i += (int)nth) {
-        const float4 v = (x[i] * scale) * w[i];
-        y[i] = v;
-        for (uint32_t k = 0; k < 4u; k++) rl[4u * (uint32_t)i + k] = KT(v[k]);
-    }
-    device float *r = rot + (uint64_t)row * args.rot;
-    ds4_rope_tail_pair_affine_row(rope, (device const char *)(src + args.latent), (device char *)r,
-                                  rope.head_dim - rope.n_dims, rope.pos0 + row * rope.pos_step, tid, nth);
-    threadgroup_barrier(mem_flags::mem_device);
-    device KT *rr = ring_rot + (uint64_t)slot * args.rot;
-    for (uint32_t i = tid; i < args.rot; i += nth) rr[i] = KT(r[i]);
+    hy4_kv_fold_one<KT>(args.latent, args.rot, args.ring, args.pos0 + row, rope, rope.pos0 + row * rope.pos_step,
+                        kv, w, latent, rot, ring_latent, ring_rot, eps, shmem, row, tid, nth, sgitg, tiisg);
 }
 
 // layer: own: HY4-Flash norms its KV latent, ropes its rotary values and stores both rows in one pass
@@ -2092,6 +2673,51 @@ template [[host_name("kernel_hy4_kv_fold")]] kernel kernel_hy4_kv_fold_t kernel_
 typedef decltype(kernel_hy4_kv_fold_impl<half>) kernel_hy4_kv_fold_h_t;
 
 template [[host_name("kernel_hy4_kv_fold_h")]] kernel kernel_hy4_kv_fold_h_t kernel_hy4_kv_fold_impl<half>;
+
+struct ds4_metal_hy4_kv_fold_row {
+    uint64_t ring_latent;
+    uint64_t ring_rot;
+    uint32_t ring;
+    uint32_t pos0;
+    uint32_t rope_pos0;
+    uint32_t pad0;
+};
+
+// layer: own: HY4-Flash norms, ropes and stores each batch session's KV row into its own ring in one dispatch
+template <typename KT>
+kernel void kernel_hy4_kv_fold_batch_impl(
+        constant ds4_metal_args_hy4_store &args,
+        constant ds4_metal_args_core_rope_affine_pair &rope,
+        constant ds4_metal_hy4_kv_fold_row *desc,
+        device const float *kv,
+        device const float4 *w,
+        device float *latent,
+        device float *rot,
+        constant float &eps,
+        threadgroup float *shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint32_t row = tgpig.x;
+    if (row >= args.rows) return;
+    const ds4_metal_hy4_kv_fold_row ent = desc[row];
+    device KT *ring_latent = reinterpret_cast<device KT *>(ent.ring_latent);
+    device KT *ring_rot = reinterpret_cast<device KT *>(ent.ring_rot);
+    hy4_kv_fold_one<KT>(args.latent, args.rot, ent.ring, ent.pos0, rope, ent.rope_pos0, kv, w, latent, rot,
+                        ring_latent, ring_rot, eps, shmem, row, tpitg.x, ntg.x, sgitg, tiisg);
+}
+
+typedef decltype(kernel_hy4_kv_fold_batch_impl<float>) kernel_hy4_kv_fold_batch_t;
+
+template [[host_name("kernel_hy4_kv_fold_batch")]] kernel kernel_hy4_kv_fold_batch_t
+    kernel_hy4_kv_fold_batch_impl<float>;
+
+typedef decltype(kernel_hy4_kv_fold_batch_impl<half>) kernel_hy4_kv_fold_batch_h_t;
+
+template [[host_name("kernel_hy4_kv_fold_batch_h")]] kernel kernel_hy4_kv_fold_batch_h_t
+    kernel_hy4_kv_fold_batch_impl<half>;
 
 // layer: own: HY4-Flash's q_b matvec carries the KV fold as one more threadgroup a row, the fold's own thread count
 template <typename KT>
@@ -2255,4 +2881,18 @@ kernel void kernel_hy4_gate_mul(
     const uint64_t i = (uint64_t)gid;
     if (i >= (uint64_t)args.rows * args.n_head * args.width) return;
     heads[i] *= 1.0f / (1.0f + exp(-gate[i]));
+}
+
+// layer: own: HY4-Flash applies per-session tail RoPE across heterogeneous batch rows in one dispatch
+kernel void kernel_hy4_rope_tail_batch(
+        constant ds4_metal_args_core_rope_affine_pair &rope [[buffer(0)]],
+        constant uint32_t *row_pos [[buffer(1)]],
+        device char *x [[buffer(2)]],
+        uint tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        uint3 tgpig [[threadgroup_position_in_grid]]) {
+    const int n_nope = rope.head_dim - rope.n_dims;
+    if (n_nope < 0) return;
+    device char *base = x + (uint64_t)tgpig.y * rope.token_bytes + (uint64_t)tgpig.x * rope.row_bytes;
+    ds4_rope_tail_pair_affine_row(rope, base, base, n_nope, row_pos[tgpig.y], tid, ntg.x);
 }

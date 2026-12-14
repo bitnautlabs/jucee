@@ -451,10 +451,6 @@
                     <span class="field-copy"><span class="field-head">Own rows in prefill</span><span class="field-hint" id="config-tp-home-help">Each machine runs every expert for its own rows of a prompt, so no rows cross to another machine. Every machine then holds every expert. Default does this where every machine keeps 16 GiB free beside them. A launch that names its split sends rows to the experts’ owners.</span></span>
                     <span class="field-control"><select id="config-tp-home" aria-describedby="config-tp-home-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
                   </label>
-                  <label class="field-row" for="config-tp-mesh">
-                    <span class="field-copy"><span class="field-head">Gate mesh</span><span class="field-hint" id="config-tp-mesh-help">Workers exchange sums directly, not through the leader</span></span>
-                    <span class="field-control"><select id="config-tp-mesh" aria-describedby="config-tp-mesh-help"><option value="">Default</option><option value="on">On</option><option value="off">Off</option></select></span>
-                  </label>
                   <label class="field-row wide" for="config-args">
                     <span class="field-copy"><span class="field-head">Engine args</span><span class="field-hint" id="config-help-args">Extra flags passed to the engine</span></span>
                     <span class="field-control"><input id="config-args" type="text" aria-describedby="config-help-args"></span>
@@ -604,7 +600,7 @@
 
         <div class="panel" id="models-slices" hidden>
           <div class="panel-head">
-            <h2>Cached slices</h2>
+            <h2>Model parts kept here</h2>
           </div>
           <div id="models-slices-list"></div>
         </div>
@@ -937,6 +933,31 @@
     <span class="blend-dialog-state" id="blend-dialog-state" role="status"></span>
     <button class="btn" type="button" id="blend-dialog-cancel">Cancel</button>
     <button class="btn btn-primary" type="button" id="blend-dialog-save" disabled>Save</button>
+  </div>
+</dialog>
+
+<dialog id="share-dialog" aria-labelledby="share-dialog-title">
+  <div class="blend-dialog-title" id="share-dialog-title">Share to jucee.ai</div>
+  <p class="blend-dialog-note">Adds this result to Community Benchmarks. Only the JSON below is sent.
+    Machine names, addresses, node ids, paths, prompts and answers stay on this Mac. A random id
+    made for Community Benchmarks lets the board count this Mac once.</p>
+  <div class="blend-dialog-field">
+    <label for="share-dialog-handle">Public name</label>
+    <input id="share-dialog-handle" type="text" autocomplete="off" spellcheck="false" maxlength="32">
+  </div>
+  <div class="blend-dialog-field">
+    <label for="share-dialog-note">Note</label>
+    <input id="share-dialog-note" type="text" autocomplete="off" maxlength="280">
+  </div>
+  <details class="bench-entry share-dialog-sent" open>
+    <summary>What is sent</summary>
+    <div class="share-dialog-wait" id="share-dialog-wait" hidden></div>
+    <pre id="share-dialog-json" tabindex="0"></pre>
+  </details>
+  <div class="blend-dialog-actions">
+    <span class="blend-dialog-state" id="share-dialog-state" role="status"></span>
+    <button class="btn" type="button" id="share-dialog-cancel">Cancel</button>
+    <button class="btn btn-primary" type="button" id="share-dialog-send" disabled>Share</button>
   </div>
 </dialog>
 

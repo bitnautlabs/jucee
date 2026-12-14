@@ -98,7 +98,8 @@ static bool machine_passes(const engine_launch *l, const char *key) {
     const char *v = l->machine_value(l->machine_ctx, key);
     if (!v || !v[0]) return false;
     if ((strcmp(key, "kv_mem_cache") == 0 || strcmp(key, "batched_session") == 0 ||
-         strcmp(key, "max_tokens") == 0)
+         strcmp(key, "max_tokens") == 0 || strcmp(key, "kv_disk_space_mb") == 0 ||
+         strcmp(key, "kv_cache_min_tokens") == 0)
         && is_zero(v))
         return false;
     return true;
@@ -503,6 +504,16 @@ static void add_placement(argv_list *v, const engine_launch *l, bool streamed) {
         const uint64_t units = streamed ? l->memory_ceiling_bytes : l->memory_ceiling_bytes / (1024ull * 1024ull);
         snprintf(cap, sizeof(cap), "%llu", (unsigned long long)units);
         argv_add_pair(v, streamed ? "--memory-ceiling-bytes" : "--memory-ceiling-mb", cap);
+    }
+    if (scores_here(l) && !runs_worker_program(l) && !l->restore_check && l->kv_memory_ceiling_bytes) {
+        const uint64_t units = streamed
+            ? l->kv_memory_ceiling_bytes
+            : l->kv_memory_ceiling_bytes / (1024ull * 1024ull);
+        if (units) {
+            char cap[32];
+            snprintf(cap, sizeof(cap), "%llu", (unsigned long long)units);
+            argv_add_pair(v, streamed ? "--kv-mem-ceiling-bytes" : "--kv-mem-ceiling-mb", cap);
+        }
     }
 }
 
