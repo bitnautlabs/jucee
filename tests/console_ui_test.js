@@ -3472,6 +3472,53 @@ async function fetchSuite() {
         && /Splits across /.test(v41FitText),
         v41FitText.slice(0, 220));
 
+      const savedModelsForPeer = fixture.models;
+      fixture.models = Object.assign({}, savedModelsForPeer, {
+        models: (savedModelsForPeer.models || []).concat([
+          {
+            id: 'ds41f-q2',
+            model: '/models/DeepSeek-V4.1-Flash-Q2_K.gguf',
+            file: 'DeepSeek-V4.1-Flash-Q2_K.gguf',
+            onDisk: false,
+            holders: [{ nodeId: 'studio-b', name: 'Studio B' }],
+            gguf: { architecture: 'deepseek2', name: 'DeepSeek V4.1 Flash', fileBytes: Math.round(340.6 * GIB) },
+          },
+          {
+            id: 'ds41f-mxfp4',
+            model: '/models/DeepSeek-V4.1-Flash-MXFP4.gguf',
+            file: 'DeepSeek-V4.1-Flash-MXFP4.gguf',
+            onDisk: false,
+            holders: [],
+            slicedHolders: [{ nodeId: 'studio-b', name: 'Studio B' }],
+            gguf: { architecture: 'deepseek2', name: 'DeepSeek V4.1 Flash', fileBytes: Math.round(467.15 * GIB) },
+          },
+        ]),
+      });
+      await sleep(2400);
+      const peerWholeRow = rowFor('ds41f-q2');
+      const peerWholeBadge = peerWholeRow && peerWholeRow.querySelector('.dl-tier-act .package-size.on-disk');
+      const peerWholePrimary = peerWholeRow && peerWholeRow.querySelector('.dl-tier-act button.btn-primary');
+      const peerWholeNote = peerWholeRow && peerWholeRow.querySelector('.dl-warn, .dl-placement');
+      const peerWholeAgain = peerWholeRow && peerWholeRow.querySelector('.dl-again button[data-action="fetch"]');
+      ok('Downloads marks a model already held on a peer Mac as On <Mac>, hides the primary Download button and placement banner, and keeps Download again in details',
+        !!peerWholeBadge && /On Studio B/.test(peerWholeBadge.textContent)
+        && !peerWholePrimary && !peerWholeNote
+        && !!peerWholeAgain && /Download again/.test(peerWholeAgain.textContent),
+        'badge=' + (peerWholeBadge && peerWholeBadge.textContent)
+        + ' primary=' + !!peerWholePrimary + ' note=' + (peerWholeNote && peerWholeNote.textContent)
+        + ' again=' + (peerWholeAgain && peerWholeAgain.textContent));
+
+      const peerSplitRow = rowFor('ds41f-mxfp4');
+      const peerSplitBadge = peerSplitRow && peerSplitRow.querySelector('.dl-tier-act .package-size.on-disk');
+      const peerSplitPrimary = peerSplitRow && peerSplitRow.querySelector('.dl-tier-act button.btn-primary');
+      const peerSplitNote = peerSplitRow && peerSplitRow.querySelector('.dl-warn, .dl-placement');
+      ok('Downloads marks a split-only model across Macs as Split across Macs without showing a primary Download button or split banner',
+        !!peerSplitBadge && /Split across Macs/.test(peerSplitBadge.textContent)
+        && !peerSplitPrimary && !peerSplitNote,
+        'badge=' + (peerSplitBadge && peerSplitBadge.textContent)
+        + ' primary=' + !!peerSplitPrimary + ' note=' + (peerSplitNote && peerSplitNote.textContent));
+
+      fixture.models = savedModelsForPeer;
       fixture.catalog = Object.assign({}, fixture.catalog, { items: savedCatalogItems });
       fixture.localBuild = savedLocalBuild;
       await sleep(2400);
@@ -8390,6 +8437,118 @@ async function topologySuite() {
           ok("the picker's red follows the lit strategy the moment it opens: under Single a model no machine holds alone is red, under Pipeline the one a pipeline places is not, and one nothing places stays red",
             singleSeg === 'single' && singleRed && pipeSeg === 'pipeline' && pipeRed,
             singleSeg + ' | ' + singleMarks + ' || ' + pipeSeg + ' | ' + pipeMarks);
+
+          {
+            const savedCatStream = fixture.catalog;
+            const savedBuildStream = fixture.localBuild;
+            const savedModelsStream = fixture.models;
+            const savedHostStream = fixture.host;
+            const savedPeersStream = fixture.peers;
+            const streamGib = 1073741824;
+            fixture.host = {
+              memoryAvailableBytes: 100 * streamGib, memoryPhysicalBytes: 128 * streamGib,
+              gpuBudgetBytes: 96 * streamGib,
+            };
+            fixture.peers = planPeers(
+              { memoryAvailableBytes: 50 * streamGib, memoryPhysicalBytes: 64 * streamGib, gpuBudgetBytes: 48 * streamGib },
+              { memoryAvailableBytes: 220 * streamGib, memoryPhysicalBytes: 256 * streamGib, gpuBudgetBytes: 210 * streamGib }
+            );
+            const museStreamRow = Object.assign({}, glm53Giant, {
+              id: 'muse-spark-mxfp4',
+              onDisk: false,
+              ssdStreaming: false,
+              streamsOffered: true,
+              holders: [{ nodeId: B.nodeId, name: B.name || 'Bravo' }],
+              gguf: Object.assign({}, glm53Giant.gguf, {
+                name: 'Muse Spark Open', fileBytes: 429 * streamGib, residentBytes: 429 * streamGib,
+              }),
+            });
+            const museTooBigRow = Object.assign({}, museStreamRow, {
+              id: 'muse-spark-512stream',
+            });
+            const museSmallHolderRow = Object.assign({}, museStreamRow, {
+              id: 'muse-spark-small-holder',
+              holders: [{ nodeId: A.nodeId, name: A.name || 'Alpha' }],
+            });
+            const museOfflineHolderRow = Object.assign({}, museStreamRow, {
+              id: 'muse-spark-offline-holder',
+              holders: [{ nodeId: 'offline-peer-id', name: 'Offline Mac' }],
+            });
+            fixture.catalog = Object.assign({}, savedCatStream, {
+              items: (savedCatStream.items || []).concat([
+                {
+                  id: 'muse-spark-mxfp4', packageName: 'Muse Spark Open', quant: 'MXFP4',
+                  label: 'Muse Spark Open MXFP4', size: '429.29 GiB',
+                  memory: '512 GB, or 128 GB + SSD streaming',
+                  runnable: true, present: false,
+                  residentBytes: 429 * streamGib, fileBytes: 429 * streamGib,
+                },
+                {
+                  id: 'muse-spark-512stream', packageName: 'Muse Spark Open', quant: 'Pure',
+                  label: 'Muse Spark Open 512', size: '429.29 GiB',
+                  memory: '512 GB, or 512 GB + SSD streaming',
+                  runnable: true, present: false,
+                  residentBytes: 429 * streamGib, fileBytes: 429 * streamGib,
+                },
+                {
+                  id: 'muse-spark-small-holder', packageName: 'Muse Spark Open', quant: 'MXFP4',
+                  label: 'Muse Spark Open Small Holder', size: '429.29 GiB',
+                  memory: '512 GB, or 128 GB + SSD streaming',
+                  runnable: true, present: false,
+                  residentBytes: 429 * streamGib, fileBytes: 429 * streamGib,
+                },
+                {
+                  id: 'muse-spark-offline-holder', packageName: 'Muse Spark Open', quant: 'MXFP4',
+                  label: 'Muse Spark Open Offline Holder', size: '429.29 GiB',
+                  memory: '512 GB, or 128 GB + SSD streaming',
+                  runnable: true, present: false,
+                  residentBytes: 429 * streamGib, fileBytes: 429 * streamGib,
+                },
+              ]),
+            });
+            fixture.localBuild = Object.assign({}, savedBuildStream || {}, { git: 'picker-ssd-stream-check' });
+            fixture.models = Object.assign({}, savedModelsStream, {
+              models: [museStreamRow, museTooBigRow, museSmallHolderRow, museOfflineHolderRow]
+                .concat(savedModelsStream.models || []),
+            });
+            await sleep(2400);
+            await reopenPicker(() => setPlacement('single'));
+            await sleep(1000);
+            const streamRowEl = rowOf('muse-spark-mxfp4');
+            const streamDotEl = streamRowEl && streamRowEl.querySelector('.state-dot');
+            const tooBigRowEl = rowOf('muse-spark-512stream');
+            const tooBigDotEl = tooBigRowEl && tooBigRowEl.querySelector('.state-dot');
+            const smallHolderRowEl = rowOf('muse-spark-small-holder');
+            const smallHolderDotEl = smallHolderRowEl && smallHolderRowEl.querySelector('.state-dot');
+            const offlineHolderRowEl = rowOf('muse-spark-offline-holder');
+            const offlineHolderDotEl = offlineHolderRowEl && offlineHolderRowEl.querySelector('.state-dot');
+            ok('the picker marks an unstreamed catalog model that fits via SSD streaming amber as needs SSD streaming instead of red won\'t run, while keeping non-fitting and offline-holder models red',
+              !!streamRowEl && !streamRowEl.classList.contains('is-unrunnable')
+              && !!streamDotEl && streamDotEl.dataset.state === 'warn'
+              && streamDotEl.textContent === 'needs SSD streaming'
+              && !!tooBigRowEl && tooBigRowEl.classList.contains('is-unrunnable')
+              && !!tooBigDotEl && tooBigDotEl.dataset.state === 'err'
+              && tooBigDotEl.textContent === "won't run"
+              && !!smallHolderRowEl && smallHolderRowEl.classList.contains('is-unrunnable')
+              && !!smallHolderDotEl && smallHolderDotEl.dataset.state === 'err'
+              && smallHolderDotEl.textContent === "won't run"
+              && !!offlineHolderRowEl && offlineHolderRowEl.classList.contains('is-unrunnable')
+              && !!offlineHolderDotEl && offlineHolderDotEl.dataset.state === 'err'
+              && offlineHolderDotEl.textContent === "won't run",
+              'stream=' + (streamRowEl && streamRowEl.className) + '/' + (streamDotEl && streamDotEl.textContent)
+              + ' | tooBig=' + (tooBigRowEl && tooBigRowEl.className) + '/' + (tooBigDotEl && tooBigDotEl.textContent)
+              + ' | smallHolder=' + (smallHolderRowEl && smallHolderRowEl.className) + '/' + (smallHolderDotEl && smallHolderDotEl.textContent)
+              + ' | offline=' + (offlineHolderRowEl && offlineHolderRowEl.className) + '/' + (offlineHolderDotEl && offlineHolderDotEl.textContent));
+
+            fixture.host = savedHostStream;
+            fixture.peers = savedPeersStream;
+            fixture.models = savedModelsStream;
+            fixture.catalog = savedCatStream;
+            fixture.localBuild = savedBuildStream;
+            setPlacement('single');
+            await sleep(2400);
+            await openPicker();
+          }
           {
             const tapRow = rowOf('glm53-giant');
             const ringBefore = $('#topo-graph .topo-node');

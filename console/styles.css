@@ -1099,7 +1099,7 @@ dialog#engine-folder-dialog::backdrop { background:#0008; }
 }
 .picker-row-tier svg { width: 1.05rem; height: 1.05rem; flex: none; }
 .picker-row.has-tier .picker-main { padding: 0.4375rem 0; }
-.picker-row.has-tier .state-dot { align-self: center; flex: 0 1 auto; min-width: 0; max-width: 8.5rem; overflow: hidden; text-overflow: ellipsis; }
+.picker-row.has-tier .state-dot { align-self: center; flex: 0 1 auto; min-width: 0; max-width: 10.5rem; overflow: hidden; text-overflow: ellipsis; }
 .picker-row:last-child { border-bottom: 0; }
 .picker-row:hover { background: var(--surface-2); }
 .picker-row.is-selected { background: var(--accent-weak); }
@@ -2481,8 +2481,9 @@ input[type="number"]::-webkit-inner-spin-button {
 [data-theme="light"] .dl-tier-col[data-tier="fresh"] { color:#c24c00; background:rgba(235,107,26,0.09); }
 [data-theme="light"] .dl-tier-col[data-tier="squeezed"] { color:#0b6fa4; background:rgba(14,145,210,0.09); }
 .dl-tier-mid { display:flex; flex-direction:column; justify-content:center; gap: 0.25rem; padding: 0.75rem 0.875rem; min-width:0; }
-.dl-tier-act { display:flex; align-items:center; padding: 0.75rem 0.95rem 0.75rem 0.25rem; flex:none; }
+.dl-tier-act { display:flex; align-items:center; padding: 0.75rem 0.95rem 0.75rem 0.25rem; flex:none; min-width:0; }
 .dl-tier-act .btn { white-space: nowrap; padding: 0.45rem 0.9rem; font-weight: 650; }
+.dl-tier-act .package-size.on-disk { max-width: 11rem; overflow: hidden; text-overflow: ellipsis; }
 .dl-ram-tier {
   display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem;
   font-size: 0.875rem; font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums;

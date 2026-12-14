@@ -2474,6 +2474,8 @@ function renderPickerList() {
   const all = pickerRows();
   const verdicts = new Map(((mainAnswer() || {}).rows || []).map((r) => [r.id, r.runnable]));
   const runsNow = clusterRuns();
+  const pickerNodes = planNodes();
+  const pickerMode = shownPlacement();
   const shown = all.filter((m) => {
     if (needle) {
       const target = m.blend ? (modelRows().find((x) => !x.blend && x.id === m.blend) || null) : m;
@@ -2611,6 +2613,21 @@ function renderPickerList() {
     const holders = entryHolders(m);
     const missingEverywhere = away && holders.length === 0 && !isSlicedOnlyRow(m);
     const planRefused = verdicts.get(m.id) === false;
+    const modeAllowsStream = pickerMode !== 'helper'
+      && (pickerMode !== 'pipeline' || m.pipelineStreamsOffered !== false)
+      && (!isSlicedOnlyRow(m) || (pickerMode === 'pipeline' && m.pipelineStreamsOffered === true));
+    const streamCat = planRefused && !m.ssdStreaming && streamsOffered(m) && !missingEverywhere && modeAllowsStream
+      ? catalogItemForModel(m) : null;
+    const streamMinGb = streamCat ? catalogStreamGb(streamCat.memory) : 0;
+    const selfNode = pickerNodes.find((n) => n.self) || null;
+    const holderNodes = isSlicedOnlyRow(m) ? pickerNodes : [
+      ...(!away && selfNode ? [selfNode] : []),
+      ...holders.map((h) => pickerNodes.find((n) => n.id === h.nodeId)).filter(Boolean),
+    ];
+    const needsSsdStream = !!(streamMinGb > 0 && holderNodes.length > 0 && holderNodes.some((node) => {
+      const gb = machineGB(node);
+      return gb === null || gb >= streamMinGb;
+    }));
 
     let dotState = 'idle';
     let dotLabel = 'ready';
@@ -2631,6 +2648,9 @@ function renderPickerList() {
       row.classList.add('is-unrunnable');
       dotState = 'err';
       dotLabel = 'not on any machine';
+    } else if (needsSsdStream) {
+      dotState = 'warn';
+      dotLabel = 'needs SSD streaming';
     } else if (planRefused) {
       row.classList.add('is-unrunnable');
       dotState = 'err';
@@ -5944,6 +5964,27 @@ function downloadPlacement(it, activeNodes, diskFree, selfNode) {
   return { mode: 'short', warn: true, text: 'This Mac has ' + fmtBytes(diskFree) + ' free.' };
 }
 
+function catalogPeerPresence(it) {
+  if (!it) return { holders: [], split: false };
+  const rows = modelRows();
+  const want = it.path ? baseName(String(it.path)).toLowerCase() : '';
+  const matched = rows.find((m) => m && !m.blend && m.id === it.id)
+    || (want ? rows.find((m) => m && !m.blend && rowFile(m).toLowerCase() === want) : null)
+    || null;
+  if (!matched) return { holders: [], split: false };
+  const me = selfId();
+  const seen = new Set();
+  const holders = [];
+  for (const h of entryHolders(matched)) {
+    if (me && h.nodeId === me) continue;
+    const key = h.nodeId || h.name;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    holders.push(h);
+  }
+  return { holders, split: isSlicedOnlyRow(matched) };
+}
+
 const openPackageFiles = new Set();
 function renderFetchPanel() {
   const nodes = clusterNodes();
@@ -5962,13 +6003,22 @@ function renderFetchPanel() {
   const selfNode = nodes.find((n) => n.self) || null;
   const groups = catalogPackages();
   const placementById = new Map();
+  const peerById = new Map();
   const placementKeys = [];
+  const peerKeys = [];
   for (const g of groups) {
     for (const it of g.items) {
-      const pl = downloadPlacement(it, activeNodes, diskFree, selfNode);
-      if (pl) {
-        placementById.set(it.id, pl);
-        placementKeys.push([it.id, pl.mode, pl.warn, !!pl.blockSplit, pl.targetName || '', pl.relayName || '']);
+      const peer = (it.present || it.weightsPresent) ? { holders: [], split: false } : catalogPeerPresence(it);
+      const onPeer = peer.holders.length > 0 || peer.split;
+      if (onPeer) {
+        peerById.set(it.id, peer);
+        peerKeys.push([it.id, peer.split, peer.holders.map((h) => h.name || h.nodeId)]);
+      } else {
+        const pl = downloadPlacement(it, activeNodes, diskFree, selfNode);
+        if (pl) {
+          placementById.set(it.id, pl);
+          placementKeys.push([it.id, pl.mode, pl.warn, !!pl.blockSplit, pl.targetName || '', pl.relayName || '']);
+        }
       }
     }
   }
@@ -5980,7 +6030,7 @@ function renderFetchPanel() {
     registry && registry.canControl, registry && registry.canDownload,
     Array.isArray(ui.members) ? ui.members.slice().sort() : null,
     nodes.map((n) => [n.self, n.name, machineGB(n), ceilingGB(n)]),
-    placementKeys]);
+    placementKeys, peerKeys]);
   const drawn = lastFetchDraw;
   if (catalog === drawn.catalog && catalogPlan === drawn.plan
       && dlKey === drawn.dlKey && uiKey === drawn.ui) {
@@ -6096,10 +6146,12 @@ function renderFetchPanel() {
     if (placement && placement.text) {
       mid.append(el('p', placement.warn ? 'dl-warn' : 'dl-placement', placement.text));
     }
+    const peer = peerById.get(it.id) || null;
+    const onPeer = !!peer && (peer.holders.length > 0 || peer.split);
     const files = Array.isArray(it.files) ? it.files : [];
     const facts = [['Context', it.context ? fmtInt(it.context) + ' tokens' : ''],
       ['Engine arguments', it.extraArgs], ['Requirements', it.requirements]].filter(([, v]) => v);
-    if (files.length > 1 || facts.length || it.present) {
+    if (files.length > 1 || facts.length || it.present || onPeer) {
       const more = document.createElement('details'); more.className = 'package-files';
       more.open = openPackageFiles.has(it.id);
       more.addEventListener('toggle', () => {
@@ -6119,7 +6171,7 @@ function renderFetchPanel() {
         files.forEach((f) => fileList.append(el('li', null, f)));
         more.append(fileList);
       }
-      if (it.present) {
+      if (it.present || onPeer) {
         const again = el('div', 'dl-again');
         again.append(fetchButton(it.id, 'Download again', false));
         more.append(again);
@@ -6133,6 +6185,17 @@ function renderFetchPanel() {
       const here = el('span', 'package-size on-disk', '\u2713 On disk');
       if (it.size) here.title = 'On disk · ' + it.size;
       act.append(here);
+    } else if (onPeer) {
+      const peerLabel = peer.holders.length === 1
+        ? '\u2713 On ' + (peer.holders[0].name || 'peer Mac')
+        : peer.holders.length > 1
+          ? '\u2713 On ' + peer.holders.length + ' Macs'
+          : '\u2713 Split across Macs';
+      const awayBadge = el('span', 'package-size on-disk', peerLabel);
+      awayBadge.title = peer.holders.length
+        ? ('On ' + peer.holders.map((h) => h.name || h.nodeId).join(', ') + (it.size ? ' · ' + it.size : ''))
+        : 'Split across your Macs';
+      act.append(awayBadge);
     } else {
       const btn = fetchButton(it.id, 'Download', true);
       if (placement && placement.blockSplit) {
