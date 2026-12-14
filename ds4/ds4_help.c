@@ -416,6 +416,7 @@ static void print_server_thinking(FILE *fp, const help_colors *c) {
 static void print_kv_cache(FILE *fp, const help_colors *c) {
     title(fp, c, "KV Cache");
     opt(fp, c, "--kv-mem-cache SIZE", "Keep KV checkpoints in RAM (512MB, 5GB). Nothing is written to disk.");
+    opt(fp, c, "--kv-mem-ceiling-mb N", "RAM ceiling in MiB used to size --kv-mem-cache when unwired CPU RAM exceeds --memory-ceiling-mb. The app passes its non-MTE RAM ceiling.");
     opt(fp, c, "--image-cache SIZE", "RAM budget for decoded vision embeddings. Default: 512MB");
     opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR.");
     opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");

@@ -512,13 +512,14 @@ static void *compact_exchange(void *ud) {
         assert(ds4_tp_batch_gate_allreduce(tp, gate, DS4_TP_BATCH_MAX_ROWS, 2));
         compact_rows(tp->rank == 0 ? out : in, DS4_TP_BATCH_MAX_ROWS, source, true);
     } else {
-        const uint64_t off = 6u * 13824u;
-        assert(!ds4_tp_batch_gate_exchange_rows(tp, gate, 7, 2, 2));
-        assert(!ds4_tp_batch_gate_exchange_rows(tp, gate, 6, UINT32_MAX, 2));
-        assert(!ds4_tp_batch_gate_exchange_rows(tp, tp->n_slots, 6, 2, 2));
+        const uint32_t tail0 = DS4_TP_BATCH_MAX_ROWS - 2u;
+        const uint64_t off = (uint64_t)tail0 * 13824u;
+        assert(!ds4_tp_batch_gate_exchange_rows(tp, gate, DS4_TP_BATCH_MAX_ROWS - 1u, 2, 2));
+        assert(!ds4_tp_batch_gate_exchange_rows(tp, gate, tail0, UINT32_MAX, 2));
+        assert(!ds4_tp_batch_gate_exchange_rows(tp, tp->n_slots, tail0, 2, 2));
         memset(in, 0xA5, (size_t)off);
         compact_rows(out + off, 2, (uint32_t)tp->rank, false);
-        assert(ds4_tp_batch_gate_exchange_rows(tp, gate, 6, 2, 2));
+        assert(ds4_tp_batch_gate_exchange_rows(tp, gate, tail0, 2, 2));
         compact_rows(in + off, 2, source, true);
         for (uint64_t i = 0; i < off; i++) assert(in[i] == 0xA5);
     }
@@ -636,7 +637,8 @@ static void check_compact_tcp(uint32_t world, ds4_tp_sched_kind kind) {
         assert(tp->slab_bytes == ds4_tp_slab_layout_bytes(1, 3072, 13824, world - 1u));
         assert(ds4_tp_slab_out_offset(tp, 0, DS4_TP_GATE_SELECT) == 26112);
         assert(tp->batch_out_off % 8u == 0);
-        assert(ds4_tp_slab_batch_out_offset(tp, DS4_TP_GATE_SELECT) == tp->batch_out_off + 8u * 26112u);
+        assert(ds4_tp_slab_batch_out_offset(tp, DS4_TP_GATE_SELECT) ==
+               tp->batch_out_off + (uint64_t)DS4_TP_BATCH_MAX_ROWS * 26112u);
         tp->slab = calloc(1, tp->slab_bytes);
         assert(tp->slab);
     }

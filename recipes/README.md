@@ -9,8 +9,11 @@ Reproducible shell scripts that build model and drafter GGUFs from upstream weig
 - `glm53-flash-q4-q8attn.sh` — GLM-5.3 Flash Q4_K with Q8_0 attention (shipped directly as `download_model.sh glm53-q4`).
 - `glm53-dflash2-q8.sh` — Full GLM-5.3 DFlash 2 Q8_0 drafter (`glm53full-dflash2`).
 - `muse-spark-dflash2-q8.sh` — Muse Spark Open DFlash 2 Q8_0 drafter (`muse-spark-dflash2`).
+- `muse-spark-mxfp4/muse-spark-mxfp4.sh` - Muse Spark Open MXFP4 routed experts (layers 1..60) with Q8_0 edge layers (0, 61) and Q8_0 dense projections (`muse-spark-mxfp4`, from `intel-ai/Muse-Spark-Open-816B-A42B-MXFP4`).
 - `hy4-dfly2/hy4-dfly2.sh` — HY4-Flash DFly2 Q8_0 drafter (`hy4-dfly2`).
 - `ergo-mxfp4/ergo-mxfp4.sh` — Amazon Ergo lossless native MXFP4 GGUF (`ergo-mxfp4`).
+- `ergo-iq2-mxfp4/ergo-iq2-mxfp4.sh` - Amazon Ergo Fresh tier (`ergo-iq2-mxfp4`): IQ2_XXS up + lossless native MXFP4 down routed experts with Q8_0 dense projections (10 shards, 428.92 GiB joined).
+- `ergo-q2-dense-q8.sh` - Amazon Ergo Squeezed tier (`ergo-q2`): IQ2_XXS/Q2_K with Q8_0 attention, shared-expert and leading dense projections (326.54 GiB).
 - `ergo-dspark/ergo-dspark-q8.sh` — Amazon Ergo DSpark Q8_0 drafter (`ergo-dspark`).
 
 ## Experimental / Candidate Recipes

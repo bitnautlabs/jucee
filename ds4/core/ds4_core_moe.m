@@ -920,12 +920,13 @@ static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
         const uint64_t value = ++g_selected_readback_event_value;
         [cb encodeSignalEvent:g_selected_readback_event value:value];
         g_batch_has_work = YES;
+        ds4_gpu_note_engine_activity();
         [cb commit];
         g_engine_commits++;
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const BOOL signaled = [g_selected_readback_event waitUntilSignaledValue:value timeoutMS:60000];
-        [g_pending_cbs addObject:cb];
+        ds4_gpu_track_pending_cb(cb);
         ds4_gpu_note_commit(cb, "selected-id readback");
         if (!signaled) {
             fprintf(stderr, "ds4: timeout waiting for Metal shared event in %s\n",
@@ -8975,7 +8976,10 @@ enum {
     DS4_CORE_MOE_K_ACTIVE_TILES,
     DS4_CORE_MOE_K_MV_MID_Q4K_TILED,
     DS4_CORE_MOE_K_MV_MID_Q4K_TILED_NR1,
+    DS4_CORE_MOE_K_MV_MID_MXFP4_TILED,
+    DS4_CORE_MOE_K_MV_MID_MXFP4_TILED_NR1,
     DS4_CORE_MOE_K_MV_DOWN_Q4K_TILED,
+    DS4_CORE_MOE_K_MV_DOWN_Q6K_TILED,
     DS4_CORE_MOE_K_MV_DOWN_MXFP4_TILED,
     DS4_CORE_MOE_K_MV_MID_IQ2XXS_TILED,
     DS4_CORE_MOE_K_MV_MID_IQ2XXS_TILED_NR2,
@@ -8987,6 +8991,14 @@ enum {
     DS4_CORE_MOE_K_MV_DOWN_Q2K_EXACT_TILED,
     DS4_CORE_MOE_K_MV_SHARED_MID,
     DS4_CORE_MOE_K_MV_SHARED_DOWN,
+    DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T2,
+    DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T4,
+    DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T8,
+    DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T16,
+    DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T2,
+    DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T4,
+    DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T8,
+    DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T16,
     DS4_CORE_MOE_K_MOE_GATHER_SORTED_BF16,
     DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAXSG_DB_BF16_IQ2,
     DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAXSG_DB_BF16_Q2K,
@@ -9012,6 +9024,34 @@ enum {
     DS4_CORE_MOE_K_QUANT_MM_BF16_M3_IQ2,
     DS4_CORE_MOE_K_QUANT_MM_BF16_M3_Q2K,
     DS4_CORE_MOE_K_QUANT_MM_BF16_M3_MXFP4,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_BM16_IQ2,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_BM16_Q2K,
+    DS4_CORE_MOE_K_QUANT_MM_BF16_BM16_MXFP4,
+    DS4_CORE_MOE_K_MOE_NAX16_TILES,
+    DS4_CORE_MOE_K_MOE_NAX16_GATHER_H16,
+    DS4_CORE_MOE_K_MOE_NAX16_GATHER_F16,
+    DS4_CORE_MOE_K_MOE_NAX16_GATHER_BF16,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_Q4K,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_Q8_0,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_Q4K,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_Q8_0,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAX16_BF16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAX16_BF16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAX16_BF16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_Q4K,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_MXFP4,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_Q8_0,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_BF16_IQ2,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_BF16_Q2K,
+    DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_BF16_MXFP4,
     DS4_CORE_MOE_K_COUNT,
 };
 
@@ -9084,7 +9124,10 @@ static const char *const core_moe_kernel_names[DS4_CORE_MOE_K_COUNT] = {
     "kernel_core_moe_active_tiles",
     "kernel_core_moe_mv_mid_q4k_tiled",
     "kernel_core_moe_mv_mid_q4k_tiled_nr1",
+    "kernel_core_moe_mv_mid_mxfp4_tiled",
+    "kernel_core_moe_mv_mid_mxfp4_tiled_nr1",
     "kernel_core_moe_mv_down_q4k_tiled",
+    "kernel_core_moe_mv_down_q6k_tiled",
     "kernel_core_moe_mv_down_mxfp4_tiled",
     "kernel_core_moe_mv_mid_iq2xxs_tiled",
     "kernel_core_moe_mv_mid_iq2xxs_tiled_nr2",
@@ -9096,6 +9139,14 @@ static const char *const core_moe_kernel_names[DS4_CORE_MOE_K_COUNT] = {
     "kernel_core_moe_mv_down_q2k_exact_tiled",
     "kernel_core_moe_mv_shared_mid",
     "kernel_core_moe_mv_shared_down",
+    "kernel_core_moe_mv_shared_mid_q8_0_t2",
+    "kernel_core_moe_mv_shared_mid_q8_0_t4",
+    "kernel_core_moe_mv_shared_mid_q8_0_t8",
+    "kernel_core_moe_mv_shared_mid_q8_0_t16",
+    "kernel_core_moe_mv_shared_down_q8_0_t2",
+    "kernel_core_moe_mv_shared_down_q8_0_t4",
+    "kernel_core_moe_mv_shared_down_q8_0_t8",
+    "kernel_core_moe_mv_shared_down_q8_0_t16",
     "kernel_core_moe_gather_sorted_bf16",
     "kernel_core_moe_mm_up_relu2_naxsg_db_bf16_iq2",
     "kernel_core_moe_mm_up_relu2_naxsg_db_bf16_q2k",
@@ -9121,6 +9172,34 @@ static const char *const core_moe_kernel_names[DS4_CORE_MOE_K_COUNT] = {
     "kernel_core_quant_mm_bf16_m3_iq2",
     "kernel_core_quant_mm_bf16_m3_q2k",
     "kernel_core_quant_mm_bf16_m3_mxfp4",
+    "kernel_core_quant_mm_bf16_bm16_iq2",
+    "kernel_core_quant_mm_bf16_bm16_q2k",
+    "kernel_core_quant_mm_bf16_bm16_mxfp4",
+    "kernel_core_moe_nax16_tiles",
+    "kernel_core_moe_nax16_gather_h16",
+    "kernel_core_moe_nax16_gather_f16",
+    "kernel_core_moe_nax16_gather_bf16",
+    "kernel_core_moe_mm_mid_nax16_q4k",
+    "kernel_core_moe_mm_mid_nax16_mxfp4",
+    "kernel_core_moe_mm_mid_nax16_iq2",
+    "kernel_core_moe_mm_mid_nax16_q2k",
+    "kernel_core_moe_mm_mid_nax16_q8_0",
+    "kernel_core_moe_mm_mid_nax16_all_q4k",
+    "kernel_core_moe_mm_mid_nax16_all_mxfp4",
+    "kernel_core_moe_mm_mid_nax16_all_iq2",
+    "kernel_core_moe_mm_mid_nax16_all_q2k",
+    "kernel_core_moe_mm_mid_nax16_all_q8_0",
+    "kernel_core_moe_mm_up_relu2_nax16_bf16_iq2",
+    "kernel_core_moe_mm_up_relu2_nax16_bf16_q2k",
+    "kernel_core_moe_mm_up_relu2_nax16_bf16_mxfp4",
+    "kernel_core_moe_mm_down_nax16_q4k",
+    "kernel_core_moe_mm_down_nax16_mxfp4",
+    "kernel_core_moe_mm_down_nax16_iq2",
+    "kernel_core_moe_mm_down_nax16_q2k",
+    "kernel_core_moe_mm_down_nax16_q8_0",
+    "kernel_core_moe_mm_down_nax16_bf16_iq2",
+    "kernel_core_moe_mm_down_nax16_bf16_q2k",
+    "kernel_core_moe_mm_down_nax16_bf16_mxfp4",
 };
 static id<MTLComputePipelineState> g_core_moe_pipelines[DS4_CORE_MOE_K_COUNT];
 
@@ -9135,7 +9214,7 @@ typedef struct {
 
 typedef struct {
     uint32_t n_tokens, n_slots, n_total_expert, own_first, own_count;
-    uint32_t mid_row_groups, down_row_groups, pad0;
+    uint32_t mid_row_groups, down_row_groups, tile_w;
 } core_moe_tiles_args;
 
 static uint32_t core_moe_shared_rows(bool has_shared, uint32_t n_tokens) {
@@ -9311,9 +9390,10 @@ static int core_moe_dispatch(int kernel, const void *args, size_t args_len,
     return core_moe_dispatch_res(kernel, args, args_len, binds, n_binds, grid, tg, tg_mem, NULL, 0);
 }
 
-static int core_moe_dispatch_indirect(int kernel, const void *args, size_t args_len,
-                                      const ds4_core_bind *binds, int n_binds,
-                                      id<MTLBuffer> indirect_buf, NSUInteger indirect_off, MTLSize tg) {
+static int core_moe_dispatch_indirect_mem(int kernel, const void *args, size_t args_len,
+                                          const ds4_core_bind *binds, int n_binds,
+                                          id<MTLBuffer> indirect_buf, NSUInteger indirect_off,
+                                          MTLSize tg, NSUInteger tg_mem) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
         if (!g_core_moe_pipelines[kernel]) {
@@ -9333,12 +9413,20 @@ static int core_moe_dispatch_indirect(int kernel, const void *args, size_t args_
         for (int i = 0; i < n_binds; i++) {
             [enc setBuffer:binds[i].buf offset:binds[i].off atIndex:(NSUInteger)(i + 1)];
         }
+        if (tg_mem) [enc setThreadgroupMemoryLength:tg_mem atIndex:0];
         [enc dispatchThreadgroupsWithIndirectBuffer:indirect_buf
                                indirectBufferOffset:indirect_off
                               threadsPerThreadgroup:tg];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, core_moe_kernel_names[kernel]);
     }
+}
+
+static int core_moe_dispatch_indirect(int kernel, const void *args, size_t args_len,
+                                      const ds4_core_bind *binds, int n_binds,
+                                      id<MTLBuffer> indirect_buf, NSUInteger indirect_off, MTLSize tg) {
+    return core_moe_dispatch_indirect_mem(kernel, args, args_len, binds, n_binds,
+                                          indirect_buf, indirect_off, tg, 0);
 }
 
 static id<MTLBuffer> g_core_moe_tiles_pairs;
@@ -9370,6 +9458,11 @@ static bool core_moe_tiles_scratch_ready(void) {
 
 static uint32_t core_moe_tiled_mid_rows_tg(uint32_t gate_type) {
     if (gate_type == 16u) return 8u * core_moe_iq2_nr("DS4_CORE_MOE_IQ2_MID_NR", 1u);
+    if (gate_type == 39u) {
+        const uint32_t nr = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_MXFP4_MID_NR", 1u, 1u, 2u);
+        const uint32_t nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_MXFP4_MID_NSG", 4u, 1u, 8u);
+        return nr * nsg;
+    }
     const uint32_t nr = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_Q4K_MID_NR", 2u, 1u, 2u);
     const uint32_t nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_Q4K_MID_NSG", 4u, 1u, 8u);
     return nr * nsg;
@@ -9379,6 +9472,7 @@ static uint32_t core_moe_tiled_down_rows_tg(uint32_t down_type) {
     if (down_type == 16u) return 8u * core_moe_iq2_nr("DS4_CORE_MOE_IQ2_DOWN_NR", 2u);
     if (down_type == 39u) return 8u;
     if (down_type == 10u) return 8u;
+    if (down_type == 14u) return 8u;
     const uint32_t nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_Q4K_DOWN_NSG", 4u, 1u, 8u);
     return 2u * nsg;
 }
@@ -9445,6 +9539,11 @@ void ds4_gpu_core_moe_set_expert_window(uint32_t first, uint32_t count) {
 static uint32_t core_moe_window_first(uint32_t n_total) {
     return g_core_moe_expert_count && g_core_moe_expert_first + g_core_moe_expert_count <= n_total
         ? g_core_moe_expert_first : 0u;
+}
+
+static uint32_t core_moe_window_count(uint32_t n_total) {
+    return g_core_moe_expert_count && g_core_moe_expert_first + g_core_moe_expert_count <= n_total
+        ? g_core_moe_expert_count : n_total;
 }
 
 static bool core_moe_bind_experts(ds4_core_bind *b, const void *map, uint64_t size, uint64_t offset,
@@ -9525,6 +9624,11 @@ static ds4_gpu_tensor *g_core_moe_nax_sorted_x, *g_core_moe_nax_sorted_offs, *g_
 static uint64_t g_core_moe_nax_sorted_x_bytes, g_core_moe_nax_sorted_offs_bytes, g_core_moe_nax_sorted_mid_bytes;
 static const ds4_gpu_tensor *g_core_moe_nax_sorted_mid_for, *g_core_moe_nax_half_mid_for;
 static uint64_t g_core_moe_nax_sorted_mid_rows, g_core_moe_nax_half_mid_count;
+static ds4_gpu_tensor *g_core_moe_nax16_tiles, *g_core_moe_nax16_indirect;
+static uint64_t g_core_moe_nax16_tiles_bytes, g_core_moe_nax16_indirect_bytes;
+static const ds4_gpu_tensor *g_core_moe_nax16_mid_for;
+static uint64_t g_core_moe_nax16_mid_rows;
+static uint32_t g_core_moe_nax16_down_cols;
 
 static void core_moe_release_scratch_tensor(ds4_gpu_tensor **slot, uint64_t *slot_bytes) {
     ds4_gpu_tensor_free(*slot);
@@ -9537,6 +9641,11 @@ static void core_moe_release_scratch(void) {
     g_core_moe_nax_half_mid_for = NULL;
     g_core_moe_nax_sorted_mid_rows = 0;
     g_core_moe_nax_half_mid_count = 0;
+    g_core_moe_nax16_mid_for = NULL;
+    g_core_moe_nax16_mid_rows = 0;
+    g_core_moe_nax16_down_cols = 0;
+    core_moe_release_scratch_tensor(&g_core_moe_nax16_tiles, &g_core_moe_nax16_tiles_bytes);
+    core_moe_release_scratch_tensor(&g_core_moe_nax16_indirect, &g_core_moe_nax16_indirect_bytes);
     core_moe_release_scratch_tensor(&g_core_moe_list_blocks, &g_core_moe_list_blocks_bytes);
     core_moe_release_scratch_tensor(&g_core_moe_routed_tiles, &g_core_moe_routed_tiles_bytes);
     core_moe_release_scratch_tensor(&g_core_moe_routed_tile_count, &g_core_moe_routed_tile_count_bytes);
@@ -9726,15 +9835,107 @@ static uint32_t core_moe_mm_nt(uint32_t n_tokens, uint32_t type, const char *env
 
 static long core_moe_mm_nax_level(uint32_t type) {
     const char *v = getenv("DS4_QWEN4_MOE_MM_NAX");
-    if (!v || !v[0]) return (type == 12u || type == 39u || type == 16u || type == 10u) ? 2 : 0;
+    if (!v || !v[0]) return (type == 12u || type == 39u || type == 16u || type == 10u || type == 8u) ? 2 : 0;
     return strtol(v, NULL, 10);
 }
 static uint32_t core_moe_mm_nax(uint32_t type) {
     if (!ds4_gpu_mpp_available()) return 0;
-    if (!(type == 12u || type == 39u || type == 16u || type == 10u)) return 0;
+    if (!(type == 12u || type == 39u || type == 16u || type == 10u || type == 8u)) return 0;
     const long n = core_moe_mm_nax_level(type);
     if (n <= 0) return 0;
     return (n == 1 || n == 4 || n == 6) ? 32u : 64u;
+}
+
+typedef struct {
+    uint32_t n_expert, expert_first, expert_count, gather_x;
+    uint32_t mid_cols, down_cols, max_tiles, update_down_only;
+} core_moe_nax16_tiles_args;
+
+static bool g_core_moe_mm_skip_nax16;
+
+static uint32_t core_moe_nax_min_tokens(void) {
+    return (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_NAX_MIN_TOKENS", 8u, 1u, 65536u);
+}
+
+static bool core_moe_use_nax16(uint32_t n_tokens, uint32_t n_slots, uint32_t active_expert_span) {
+    if (!ds4_gpu_mpp_available()) return false;
+    const int ov = ds4_gpu_env_bool("DS4_CORE_MOE_NAX16");
+    if (ov >= 0) return ov != 0;
+    if (n_tokens >= 96u) return false;
+    const uint64_t max_avg = ds4_gpu_env_u64("DS4_CORE_MOE_NAX16_MAX_AVG", 12u, 1u, 64u);
+    const uint64_t span = active_expert_span ? active_expert_span : 1u;
+    return (uint64_t)n_tokens * n_slots <= max_avg * span;
+}
+
+static bool core_moe_auto_nax16_mid(uint32_t weight_type, uint32_t ff_dim,
+                                    uint32_t n_tokens, uint32_t n_slots, uint32_t win_count) {
+    if (!ds4_gpu_mpp_available()) return false;
+    const int ov = ds4_gpu_env_bool("DS4_CORE_MOE_NAX16");
+    if (ov >= 0) return ov != 0;
+    if (g_core_moe_mm_skip_nax16 || weight_type == 39u ||
+        (weight_type == 12u && ff_dim < 1024u) || n_tokens > 32u) {
+        return false;
+    }
+    return core_moe_use_nax16(n_tokens, n_slots, win_count);
+}
+
+static bool core_moe_naxsg_pinned(uint32_t weight_type) {
+    if (ds4_gpu_env_bool("DS4_CORE_MOE_NAX16") >= 0) return false;
+    if (core_moe_mm_nax_level(weight_type) != 2) return true;
+    if (ds4_gpu_env_bool("DS4_QWEN4_MOE_MID_NAXSG") == 0) return true;
+    if (ds4_gpu_env_bool("DS4_QWEN4_MOE_DOWN_NAXSG") == 0) return true;
+    return getenv("DS4_QWEN4_MOE_MID_ROUTED") != NULL ||
+           getenv("DS4_QWEN4_MOE_DOWN_ROUTED") != NULL ||
+           getenv("DS4_QWEN4_MOE_MID_PAIR") != NULL ||
+           getenv("DS4_QWEN4_MOE_DOWN_DB") != NULL ||
+           getenv("DS4_CORE_MOE_ROUTED_IQ2") != NULL ||
+           getenv("DS4_CORE_MOE_NAXSG_DB_IQ2") != NULL ||
+           getenv("DS4_QWEN4_MOE_MID_NAX_WIDTH") != NULL;
+}
+
+static bool core_moe_nax16_type_ok(uint32_t wt, uint32_t in_dim, uint32_t out_rows,
+                                   NSUInteger w_off, bool is_down) {
+    if ((in_dim % 64u) != 0u || (out_rows % 4u) != 0u) return false;
+    switch (wt) {
+    case 12u: return (in_dim % 256u) == 0u && (w_off & 3u) == 0u;
+    case 10u: return (is_down || (in_dim % 256u) == 0u) && (w_off & 3u) == 0u;
+    case 16u: return (in_dim % 256u) == 0u && (w_off & 1u) == 0u;
+    case 39u: return true;
+    case 8u:  return (w_off & 1u) == 0u;
+    default:  return false;
+    }
+}
+
+static int core_moe_nax16_mid_kernel(uint32_t wt, bool write_all) {
+    if (write_all) {
+        switch (wt) {
+        case 12u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_Q4K;
+        case 39u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_MXFP4;
+        case 16u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_IQ2;
+        case 10u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_Q2K;
+        case 8u:  return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_ALL_Q8_0;
+        default:  return -1;
+        }
+    }
+    switch (wt) {
+    case 12u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_Q4K;
+    case 39u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_MXFP4;
+    case 16u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_IQ2;
+    case 10u: return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_Q2K;
+    case 8u:  return DS4_CORE_MOE_K_MOE_MM_MID_NAX16_Q8_0;
+    default:  return -1;
+    }
+}
+
+static int core_moe_nax16_down_kernel(uint32_t wt) {
+    switch (wt) {
+    case 12u: return DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_Q4K;
+    case 39u: return DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_MXFP4;
+    case 16u: return DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_IQ2;
+    case 10u: return DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_Q2K;
+    case 8u:  return DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_Q8_0;
+    default:  return -1;
+    }
 }
 static bool core_moe_mm_nax_fx(uint32_t type) {
     const long n = core_moe_mm_nax_level(type);
@@ -9772,7 +9973,7 @@ static int core_moe_mm_mid_impl(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
         const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
         uint32_t weight_type, uint32_t n_expert, uint32_t n_tokens, uint32_t n_slots, uint32_t n_out,
-        uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap, float swiglu_limit);
+        uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap, float swiglu_limit, bool write_all);
 
 int ds4_gpu_core_moe_mm_mid_tensor(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
@@ -9781,14 +9982,18 @@ int ds4_gpu_core_moe_mm_mid_tensor(
         uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap) {
     return core_moe_mm_mid_impl(mid, x, lists, counts, model_map, model_size, gate_offset, up_offset,
                                  weight_type, n_expert, n_tokens, n_slots, n_out, in_dim, ff_dim,
-                                 list_cap, 0.0f);
+                                 list_cap, 0.0f, true);
 }
 
 static int core_moe_mm_mid_impl(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
         const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
         uint32_t weight_type, uint32_t n_expert, uint32_t n_tokens, uint32_t n_slots, uint32_t n_out,
-        uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap, float swiglu_limit) {
+        uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap, float swiglu_limit, bool write_all) {
+    g_core_moe_nax16_mid_for = NULL;
+    g_core_moe_nax_sorted_mid_for = NULL;
+    g_core_moe_nax_half_mid_for = NULL;
+    g_core_moe_nax_half_mid_count = 0;
     const uint32_t row_bytes = core_moe_expert_row_bytes(weight_type, in_dim);
     const uint64_t expert_bytes = (uint64_t)row_bytes * ff_dim;
     const uint32_t tiles = core_moe_mm_tiles(n_tokens, true);
@@ -9827,6 +10032,83 @@ static int core_moe_mm_mid_impl(
     if (nax) {
         args.tail_base = 0;
         const uint64_t mid_count = (uint64_t)n_tokens * n_out * ff_dim;
+        const uint32_t win_count = core_moe_window_count(n_expert);
+        const int mid16_k = core_moe_nax16_mid_kernel(weight_type, write_all);
+        if (!nax_comp && !nax_fx && mid16_k >= 0 && !core_moe_naxsg_pinned(weight_type) &&
+            core_moe_auto_nax16_mid(weight_type, ff_dim, n_tokens, n_slots, win_count) &&
+            core_moe_nax16_type_ok(weight_type, in_dim, ff_dim, b[0].off, false) &&
+            core_moe_nax16_type_ok(weight_type, in_dim, ff_dim, b[1].off, false) &&
+            (!write_all || (b[5].off & 15u) == 0u)) {
+            ds4_gpu_tensor *xh_reg = (ds4_gpu_tensor *)ds4_core_mm_half_rows_of(x, (uint64_t)n_tokens * in_dim);
+            ds4_core_bind x_src = b[4];
+            int gather_k = DS4_CORE_MOE_K_MOE_NAX16_GATHER_F16;
+            bool x_ok = (x_src.off & 15u) == 0u;
+            if (xh_reg) {
+                x_ok = ds4_core_bind_tensor(&x_src, xh_reg, (uint64_t)n_tokens * in_dim * sizeof(uint16_t),
+                                            "moe input half") && (x_src.off & 15u) == 0u;
+                gather_k = DS4_CORE_MOE_K_MOE_NAX16_GATHER_H16;
+            }
+            if (x_ok) {
+                const uint64_t slots = (uint64_t)n_tokens * n_slots;
+                const uint32_t max_tiles = (uint32_t)(slots / 16u) + win_count + 1u;
+                const uint32_t down_cols = (in_dim + 63u) / 64u;
+                ds4_gpu_tensor *xs = core_moe_nax_scratch(&g_core_moe_nax_sorted_x, &g_core_moe_nax_sorted_x_bytes,
+                                                          slots * in_dim * sizeof(uint16_t));
+                ds4_gpu_tensor *offs = core_moe_nax_scratch(&g_core_moe_nax_sorted_offs, &g_core_moe_nax_sorted_offs_bytes,
+                                                            (uint64_t)n_expert * sizeof(uint32_t));
+                ds4_gpu_tensor *ms = core_moe_nax_scratch(&g_core_moe_nax_sorted_mid, &g_core_moe_nax_sorted_mid_bytes,
+                                                          slots * ff_dim * sizeof(uint16_t));
+                ds4_gpu_tensor *tl = core_moe_nax_scratch(&g_core_moe_nax16_tiles, &g_core_moe_nax16_tiles_bytes,
+                                                          (uint64_t)max_tiles * 16u);
+                ds4_gpu_tensor *ind = core_moe_nax_scratch(&g_core_moe_nax16_indirect, &g_core_moe_nax16_indirect_bytes,
+                                                           64u);
+                ds4_gpu_tensor *mh = write_all
+                    ? core_moe_nax_scratch(&g_core_moe_nax_half_mid, &g_core_moe_nax_half_mid_bytes,
+                                           mid_count * sizeof(uint16_t))
+                    : ms;
+                if (!xs || !offs || !ms || !tl || !ind || !mh) return 0;
+                const core_moe_nax16_tiles_args targs = {
+                    n_expert, args.expert_first, win_count, 1u,
+                    (ff_dim + 31u) / 32u, down_cols, max_tiles, 0u
+                };
+                ds4_core_bind tb[4], gb[4], mb16[8];
+                tb[0] = b[3];
+                if (!ds4_core_bind_tensor(&tb[1], offs, (uint64_t)n_expert * sizeof(uint32_t), "moe nax16 offs") ||
+                    !ds4_core_bind_tensor(&tb[2], tl, (uint64_t)max_tiles * 16u, "moe nax16 tiles") ||
+                    !ds4_core_bind_tensor(&tb[3], ind, 9u * sizeof(uint32_t), "moe nax16 indirect")) return 0;
+                if (!core_moe_dispatch(DS4_CORE_MOE_K_MOE_NAX16_TILES, &targs, sizeof(targs), tb, 4,
+                                       MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1), 0)) return 0;
+                gb[0] = b[2];
+                gb[1] = x_src;
+                if (!ds4_core_bind_tensor(&gb[2], xs, slots * in_dim * sizeof(uint16_t), "moe nax16 sorted x")) return 0;
+                gb[3] = tb[2];
+                if (!core_moe_dispatch_indirect_mem(gather_k, &args, sizeof(args), gb, 4,
+                                                    tb[3].buf, tb[3].off, MTLSizeMake(128, 1, 1), 0)) return 0;
+                mb16[0] = b[0];
+                mb16[1] = b[1];
+                mb16[2] = b[2];
+                mb16[3] = gb[2];
+                mb16[4] = b[5];
+                if (write_all) {
+                    if (!ds4_core_bind_tensor(&mb16[5], mh, mid_count * sizeof(uint16_t), "moe mid half")) return 0;
+                } else {
+                    mb16[5] = b[5];
+                }
+                if (!ds4_core_bind_tensor(&mb16[6], ms, slots * ff_dim * sizeof(uint16_t), "moe nax16 sorted mid")) return 0;
+                mb16[7] = tb[2];
+                if (!core_moe_dispatch_indirect_mem(mid16_k, &args, sizeof(args), mb16, 8,
+                                                    tb[3].buf, tb[3].off + 3u * sizeof(uint32_t),
+                                                    MTLSizeMake(64, 1, 1), 2u * 64u * 72u * sizeof(uint16_t))) return 0;
+                g_core_moe_nax16_mid_for = mid;
+                g_core_moe_nax16_mid_rows = slots;
+                g_core_moe_nax16_down_cols = down_cols;
+                if (write_all) {
+                    g_core_moe_nax_half_mid_for = mid;
+                    g_core_moe_nax_half_mid_count = mid_count;
+                }
+                return 1;
+            }
+        }
         if (nax_comp) {
             ds4_gpu_tensor *mh = core_moe_nax_scratch(&g_core_moe_nax_half_mid, &g_core_moe_nax_half_mid_bytes, mid_count * sizeof(uint16_t));
             ds4_gpu_tensor *mr = core_moe_nax_scratch(&g_core_moe_nax_half_midr, &g_core_moe_nax_half_midr_bytes, mid_count * sizeof(uint16_t));
@@ -9988,6 +10270,47 @@ int ds4_gpu_core_moe_mm_down_tensor(
     const uint32_t nax = core_moe_mm_nax(weight_type);
     const bool nax_fx = core_moe_mm_nax_fx(weight_type);
     bool nax_comp = core_moe_mm_nax_comp(weight_type);
+    if (g_core_moe_nax16_mid_for == mid) {
+        const uint64_t rows16 = g_core_moe_nax16_mid_rows;
+        const uint32_t prev_cols = g_core_moe_nax16_down_cols;
+        g_core_moe_nax16_mid_for = NULL;
+        const int down16_k = core_moe_nax16_down_kernel(weight_type);
+        if (nax && !nax_comp && !nax_fx && down16_k >= 0 && !core_moe_naxsg_pinned(weight_type) &&
+            g_core_moe_nax_sorted_mid && g_core_moe_nax_sorted_offs &&
+            g_core_moe_nax16_tiles && g_core_moe_nax16_indirect &&
+            (b[4].off & 15u) == 0u &&
+            core_moe_nax16_type_ok(weight_type, ff_dim, out_dim, b[0].off, true)) {
+            args.tail_base = 0;
+            g_core_moe_nax_half_mid_for = NULL;
+            g_core_moe_nax_half_mid_count = 0;
+            const uint32_t want_cols = (out_dim + 63u) / 64u;
+            ds4_core_bind tb[4], db16[5];
+            tb[0] = b[2];
+            if (!ds4_core_bind_tensor(&tb[1], g_core_moe_nax_sorted_offs, (uint64_t)n_expert * sizeof(uint32_t),
+                                      "moe nax16 offs") ||
+                !ds4_core_bind_tensor(&tb[2], g_core_moe_nax16_tiles, g_core_moe_nax16_tiles_bytes,
+                                      "moe nax16 tiles") ||
+                !ds4_core_bind_tensor(&tb[3], g_core_moe_nax16_indirect, 9u * sizeof(uint32_t),
+                                      "moe nax16 indirect")) return 0;
+            if (want_cols != prev_cols) {
+                const core_moe_nax16_tiles_args uargs = {
+                    n_expert, args.expert_first, core_moe_window_count(n_expert), 1u,
+                    0u, want_cols, 0u, 1u
+                };
+                if (!core_moe_dispatch(DS4_CORE_MOE_K_MOE_NAX16_TILES, &uargs, sizeof(uargs), tb, 4,
+                                       MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1), 0)) return 0;
+            }
+            db16[0] = b[0];
+            db16[1] = b[1];
+            if (!ds4_core_bind_tensor(&db16[2], g_core_moe_nax_sorted_mid, rows16 * ff_dim * sizeof(uint16_t),
+                                      "moe nax16 sorted mid")) return 0;
+            db16[3] = b[4];
+            db16[4] = tb[2];
+            return core_moe_dispatch_indirect_mem(down16_k, &args, sizeof(args), db16, 5,
+                                                  tb[3].buf, tb[3].off + 6u * sizeof(uint32_t),
+                                                  MTLSizeMake(64, 1, 1), 2u * 64u * 72u * sizeof(uint16_t));
+        }
+    }
     if (nax && !nax_comp && !nax_fx && g_core_moe_nax_sorted_mid_for == mid && g_core_moe_nax_sorted_mid &&
         g_core_moe_nax_sorted_offs && ds4_gpu_env_bool("DS4_QWEN4_MOE_DOWN_NAXSG") != 0) {
         ds4_core_bind db[6];
@@ -10537,6 +10860,21 @@ int ds4_gpu_core_moe_mv_down_direct_tensor(
                           MTLSizeMake(32u * nsg, 1, 1), 0);
 }
 
+static uint64_t g_core_moe_tiled_shared_fast_calls;
+
+uint64_t ds4_gpu_core_moe_mv_tiled_shared_fast_calls(void) {
+    return g_core_moe_tiled_shared_fast_calls;
+}
+
+static bool core_moe_mv_tiled_shared_fast(uint32_t shared_type, uint32_t in_dim,
+                                          uint32_t sh_row_bytes, NSUInteger act_off,
+                                          NSUInteger w0_off, NSUInteger w1_off) {
+    return shared_type == 8u && (in_dim % 32u) == 0u &&
+           sh_row_bytes == (in_dim / 32u) * 34u &&
+           (act_off & 7u) == 0u && (w0_off & 1u) == 0u && (w1_off & 1u) == 0u &&
+           ds4_gpu_env_bool("DS4_METAL_MOE_TILED_SHARED_FAST") != 0;
+}
+
 bool ds4_gpu_core_moe_mv_tiled_enabled(void) {
     if (g_quality_mode) return false;
     static int on = -1;
@@ -10550,13 +10888,27 @@ bool ds4_gpu_core_moe_mv_tiled_enabled(void) {
 bool ds4_gpu_core_moe_mv_tiled_supported(uint32_t gate_type, uint32_t down_type,
                                          uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
                                          uint32_t in_dim, uint32_t ff_dim) {
-    const bool gate_ok = (gate_type == 12u || gate_type == 16u) && (in_dim % 256u) == 0u;
+    const bool gate_ok = ((gate_type == 12u || gate_type == 16u) && (in_dim % 256u) == 0u) ||
+                         (gate_type == 39u && (in_dim % 32u) == 0u &&
+                          ds4_gpu_env_bool("DS4_METAL_MOE_TILED_MXFP4") != 0);
     const bool down_ok = (down_type == 12u && (ff_dim % 256u) == 0u) ||
+                         (down_type == 14u && (ff_dim % 256u) == 0u &&
+                          ds4_gpu_env_bool("DS4_METAL_MOE_TILED_Q6K") != 0) ||
                          (down_type == 16u && (ff_dim % 256u) == 0u) ||
                          (down_type == 10u && (ff_dim % 32u) == 0u) ||
                          (down_type == 39u && (ff_dim % 32u) == 0u);
     return gate_ok && down_ok && n_tokens >= 2u && n_slots > 0u &&
            (uint64_t)n_tokens * n_slots <= 256u && n_total_expert > 0u && n_total_expert <= 512u;
+}
+
+static uint32_t core_moe_tiled_width(uint32_t n_tokens, uint32_t gate_type, uint32_t down_type) {
+    const bool tw8_ok = (gate_type == 12u || gate_type == 39u) &&
+                        (down_type == 12u || down_type == 39u);
+    if (!tw8_ok) return 4u;
+    const uint32_t def = ((gate_type == 39u && down_type == 39u && n_tokens >= 5u) ||
+                          (gate_type == 12u && down_type == 12u && n_tokens >= 5u) ||
+                          (gate_type == 12u && down_type == 39u && n_tokens >= 9u)) ? 8u : 4u;
+    return ds4_gpu_env_u64("DS4_METAL_MOE_TILED_WIDTH", def, 4u, 8u) >= 8u ? 8u : 4u;
 }
 
 int ds4_gpu_core_moe_mv_tiles_plan_tensor(
@@ -10570,9 +10922,10 @@ int ds4_gpu_core_moe_mv_tiles_plan_tensor(
     }
     const uint32_t mid_rtg = core_moe_tiled_mid_rows_tg(gate_type);
     const uint32_t down_rtg = core_moe_tiled_down_rows_tg(down_type);
+    const uint32_t tile_w = core_moe_tiled_width(n_tokens, gate_type, down_type);
     const core_moe_tiles_args args = {
         n_tokens, n_slots, n_total_expert, own_first, own_count,
-        (ff_dim + mid_rtg - 1u) / mid_rtg, (out_dim + down_rtg - 1u) / down_rtg, 0u,
+        (ff_dim + mid_rtg - 1u) / mid_rtg, (out_dim + down_rtg - 1u) / down_rtg, tile_w,
     };
     ds4_core_bind b[4];
     if (!ds4_core_bind_tensor(&b[0], selected, (uint64_t)n_tokens * n_slots * sizeof(int32_t), "moe selected")) {
@@ -10591,7 +10944,8 @@ int ds4_gpu_core_moe_mv_mid_tiled_tensor(
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t in_dim, uint32_t ff_dim, float swiglu_clamp,
         uint64_t shared_gate_offset, uint64_t shared_up_offset, uint32_t shared_type) {
-    if ((weight_type != 12u && weight_type != 16u) || (in_dim % 256u) != 0u || !core_moe_tiles_scratch_ready()) {
+    if (!(((weight_type == 12u || weight_type == 16u) && (in_dim % 256u) == 0u) ||
+          (weight_type == 39u && (in_dim % 32u) == 0u)) || !core_moe_tiles_scratch_ready()) {
         return 0;
     }
     const uint32_t row_bytes = core_moe_expert_row_bytes(weight_type, in_dim);
@@ -10618,6 +10972,10 @@ int ds4_gpu_core_moe_mv_mid_tiled_tensor(
         const uint32_t inr = core_moe_iq2_nr("DS4_CORE_MOE_IQ2_MID_NR", 1u);
         kernel = inr == 2u ? DS4_CORE_MOE_K_MV_MID_IQ2XXS_TILED_NR2 : DS4_CORE_MOE_K_MV_MID_IQ2XXS_TILED;
         nsg = 8u;
+    } else if (weight_type == 39u) {
+        const uint32_t nr = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_MXFP4_MID_NR", 1u, 1u, 2u);
+        kernel = nr == 2u ? DS4_CORE_MOE_K_MV_MID_MXFP4_TILED : DS4_CORE_MOE_K_MV_MID_MXFP4_TILED_NR1;
+        nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_MXFP4_MID_NSG", 4u, 1u, 8u);
     } else {
         const uint32_t nr = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_Q4K_MID_NR", 2u, 1u, 2u);
         kernel = nr == 1u ? DS4_CORE_MOE_K_MV_MID_Q4K_TILED_NR1 : DS4_CORE_MOE_K_MV_MID_Q4K_TILED;
@@ -10636,6 +10994,22 @@ int ds4_gpu_core_moe_mv_mid_tiled_tensor(
         }
         sb[2] = b[4];
         sb[3] = b[5];
+        if (core_moe_mv_tiled_shared_fast(shared_type, in_dim, sh_row_bytes, sb[2].off, sb[0].off, sb[1].off)) {
+            const uint32_t nt = n_tokens <= 2u ? 2u :
+                                n_tokens <= 4u ? 4u :
+                                (n_tokens <= 8u || getenv("DS4_METAL_DISABLE_MOE_SHARED_T16") != NULL) ? 8u : 16u;
+            const int sk = nt == 2u ? DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T2 :
+                           nt == 4u ? DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T4 :
+                           nt == 8u ? DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T8 :
+                                      DS4_CORE_MOE_K_MV_SHARED_MID_Q8_0_T16;
+            const uint32_t s_nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_SHARED_NSG", 4u, 1u, 8u);
+            const int ok = core_moe_dispatch(sk, &args, sizeof(args), sb, 4,
+                                             MTLSizeMake((ff_dim + s_nsg - 1u) / s_nsg,
+                                                         (n_tokens + nt - 1u) / nt, 1),
+                                             MTLSizeMake(32u * s_nsg, 1, 1), 0);
+            if (ok) g_core_moe_tiled_shared_fast_calls++;
+            return ok;
+        }
         const uint32_t s_nsg = 4u, s_rtg = 2u * s_nsg;
         return core_moe_dispatch(DS4_CORE_MOE_K_MV_SHARED_MID, &args, sizeof(args), sb, 4,
                                  MTLSizeMake((ff_dim + s_rtg - 1u) / s_rtg, 1, 1),
@@ -10679,12 +11053,14 @@ int ds4_gpu_core_moe_mv_down_tiled_tensor(
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t ff_dim, uint32_t out_dim,
         uint64_t shared_down_offset, uint32_t shared_type) {
-    if ((weight_type != 12u && weight_type != 16u && weight_type != 10u && weight_type != 39u) ||
+    if ((weight_type != 12u && weight_type != 14u && weight_type != 16u && weight_type != 10u && weight_type != 39u) ||
         !core_moe_tiles_scratch_ready()) {
         return 0;
     }
     const uint32_t weight_dim = weight_type == 10u ? (ff_dim + 255u) / 256u * 256u : ff_dim;
-    const uint32_t row_bytes = core_moe_expert_row_bytes(weight_type, weight_dim);
+    const uint32_t row_bytes = weight_type == 14u
+        ? ((weight_dim % 256u) == 0u ? (weight_dim / 256u) * 210u : 0u)
+        : core_moe_expert_row_bytes(weight_type, weight_dim);
     const uint64_t expert_bytes = (uint64_t)row_bytes * out_dim;
     const bool has_shared = shared_type != UINT32_MAX;
     const uint32_t sh_row_bytes = has_shared ? core_moe_expert_row_bytes(shared_type, ff_dim) : 0u;
@@ -10696,6 +11072,7 @@ int ds4_gpu_core_moe_mv_down_tiled_tensor(
     if (n_tokens == 0 || n_slots == 0 || row_bytes == 0 || (ff_dim % 32u) != 0 || out_dim == 0 ||
         (has_shared && sh_row_bytes == 0) ||
         !core_moe_bind_experts(&b[0], model_map, model_size, down_offset, expert_bytes, n_total_expert, "moe down experts") ||
+        (weight_type == 14u && (b[0].off & 1u) != 0u) ||
         !ds4_core_bind_tensor(&b[3], mid, (uint64_t)n_tokens * n_out * ff_dim * sizeof(float), "moe mid") ||
         !ds4_core_bind_tensor(&b[4], part, (uint64_t)n_tokens * n_out * out_dim * sizeof(float), "moe partial")) {
         return 0;
@@ -10714,6 +11091,9 @@ int ds4_gpu_core_moe_mv_down_tiled_tensor(
     } else if (weight_type == 10u) {
         kernel = (ff_dim % 256u) == 0u ? DS4_CORE_MOE_K_MV_DOWN_Q2K_EXACT_TILED : DS4_CORE_MOE_K_MV_DOWN_Q2K_TILED;
         nsg = 4u;
+    } else if (weight_type == 14u) {
+        kernel = DS4_CORE_MOE_K_MV_DOWN_Q6K_TILED;
+        nsg = 4u;
     } else {
         kernel = DS4_CORE_MOE_K_MV_DOWN_Q4K_TILED;
         nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_TILED_Q4K_DOWN_NSG", 4u, 1u, 8u);
@@ -10730,6 +11110,22 @@ int ds4_gpu_core_moe_mv_down_tiled_tensor(
         }
         sb[1] = b[3];
         sb[2] = b[4];
+        if (core_moe_mv_tiled_shared_fast(shared_type, ff_dim, sh_row_bytes, sb[1].off, sb[0].off, 0u)) {
+            const uint32_t nt = n_tokens <= 2u ? 2u :
+                                n_tokens <= 4u ? 4u :
+                                (n_tokens <= 8u || getenv("DS4_METAL_DISABLE_MOE_SHARED_T16") != NULL) ? 8u : 16u;
+            const int sk = nt == 2u ? DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T2 :
+                           nt == 4u ? DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T4 :
+                           nt == 8u ? DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T8 :
+                                      DS4_CORE_MOE_K_MV_SHARED_DOWN_Q8_0_T16;
+            const uint32_t s_nsg = (uint32_t)ds4_gpu_env_u64("DS4_CORE_MOE_SHARED_NSG", 4u, 1u, 8u);
+            const int ok = core_moe_dispatch(sk, &args, sizeof(args), sb, 3,
+                                             MTLSizeMake((out_dim + s_nsg - 1u) / s_nsg,
+                                                         (n_tokens + nt - 1u) / nt, 1),
+                                             MTLSizeMake(32u * s_nsg, 1, 1), 0);
+            if (ok) g_core_moe_tiled_shared_fast_calls++;
+            return ok;
+        }
         const uint32_t s_nsg = 4u, s_rtg = 2u * s_nsg;
         return core_moe_dispatch(DS4_CORE_MOE_K_MV_SHARED_DOWN, &args, sizeof(args), sb, 3,
                                  MTLSizeMake((out_dim + s_rtg - 1u) / s_rtg, 1, 1),
@@ -10763,16 +11159,12 @@ int ds4_gpu_core_moe_mm_tensor(
         float                 swiglu_clamp,
         const ds4_gpu_tensor *x,
         uint32_t              n_tokens) {
-    if (getenv("DS4_METAL_DISABLE_GLM_MOE_NAX") != NULL) return 0;
+    if (g_quality_mode || getenv("DS4_METAL_DISABLE_GLM_MOE_NAX") != NULL) return 0;
     const bool tp = g_tp_split_world > 1;
-    if (tp) {
-        static int tp_nax = -1;
-        if (tp_nax < 0) { const char *e = getenv("DS4_GLM_TP_MOE_NAX"); tp_nax = !(e && strcmp(e, "0") == 0); }
-        if (!tp_nax) return 0;
-    }
+    if (tp && ds4_gpu_env_bool("DS4_GLM_TP_MOE_NAX") == 0) return 0;
     if (gate_type != up_type || !core_moe_mm_nax(gate_type) || !core_moe_mm_nax(down_type)) return 0;
     if (core_moe_mm_nax_comp(gate_type) || core_moe_mm_nax_comp(down_type)) return 0;
-    if (n_tokens < 32u || n_expert == 0 || n_expert > 8u || n_total_expert > 512u ||
+    if (n_tokens < core_moe_nax_min_tokens() || n_expert == 0 || n_expert > 16u || n_total_expert > 512u ||
         (in_dim % 64u) != 0 || (mid_dim % 64u) != 0) return 0;
     const uint32_t gate_rb = core_moe_expert_row_bytes(gate_type, in_dim);
     const uint32_t down_dim = down_type == 10u ? (mid_dim + 255u) / 256u * 256u : mid_dim;
@@ -10780,6 +11172,10 @@ int ds4_gpu_core_moe_mm_tensor(
     if (gate_rb != gate_row_bytes || (uint64_t)gate_rb * mid_dim != gate_expert_bytes ||
         up_expert_bytes != gate_expert_bytes ||
         down_rb != down_row_bytes || (uint64_t)down_rb * out_dim != down_expert_bytes) return 0;
+    if (tp) {
+        selected = ds4_gpu_tp_slot_mask(selected, n_tokens, n_expert, 0u);
+        if (!selected) return 0;
+    }
 
     const uint64_t list_cap = n_tokens;
     ds4_gpu_tensor *lists = core_moe_nax_scratch(&g_core_moe_mm_lists, &g_core_moe_mm_lists_bytes,
@@ -10791,12 +11187,19 @@ int ds4_gpu_core_moe_mm_tensor(
     ds4_gpu_tensor *part = core_moe_nax_scratch(&g_core_moe_mm_part, &g_core_moe_mm_part_bytes,
                                              (uint64_t)n_tokens * n_expert * out_dim * sizeof(float));
     if (!lists || !counts || !mid || !part) return 0;
+    const bool write_all = (out_dim % 4u) != 0u || (ds4_gpu_tensor_offset(part) & 15u) != 0u ||
+                           core_moe_nax16_down_kernel(down_type) < 0 ||
+                           core_moe_naxsg_pinned(gate_type) || core_moe_naxsg_pinned(down_type);
+    const bool skip_nax16 = down_type == 39u && ds4_gpu_env_bool("DS4_CORE_MOE_NAX16") < 0;
     if (!tp) {
-        return ds4_gpu_core_moe_build_lists_tensor(lists, counts, selected, n_tokens, n_expert,
-                                                    n_total_expert, (uint32_t)list_cap) &&
-               core_moe_mm_mid_impl(mid, x, lists, counts, model_map, model_size, gate_offset, up_offset,
-                                     gate_type, n_total_expert, n_tokens, n_expert, n_expert,
-                                     in_dim, mid_dim, (uint32_t)list_cap, swiglu_clamp) &&
+        if (!ds4_gpu_core_moe_build_lists_tensor(lists, counts, selected, n_tokens, n_expert,
+                                                 n_total_expert, (uint32_t)list_cap)) return 0;
+        g_core_moe_mm_skip_nax16 = skip_nax16;
+        const int mid_ok = core_moe_mm_mid_impl(mid, x, lists, counts, model_map, model_size, gate_offset, up_offset,
+                                                gate_type, n_total_expert, n_tokens, n_expert, n_expert,
+                                                in_dim, mid_dim, (uint32_t)list_cap, swiglu_clamp, write_all);
+        g_core_moe_mm_skip_nax16 = false;
+        return mid_ok &&
                ds4_gpu_core_moe_mm_down_tensor(part, mid, lists, counts, model_map, model_size, down_offset,
                                                 down_type, n_total_expert, n_tokens, n_expert, n_expert,
                                                 mid_dim, out_dim, (uint32_t)list_cap) &&
@@ -10807,33 +11210,48 @@ int ds4_gpu_core_moe_mm_tensor(
     int32_t own_first = 0, own_count = 0;
     ds4_gpu_tp_expert_range(n_total_expert, &window_first, &window_count);
     ds4_gpu_tp_own_fill(n_total_expert, &own_first, &own_count);
-    if (window_count == 0 || own_count <= 0 ||
-        (uint32_t)own_first < window_first ||
-        (uint32_t)(own_first + own_count) > window_first + window_count) return 0;
+    const uint32_t per = n_total_expert / (uint32_t)g_tp_split_world;
+    const uint32_t mask_first = own_count > 0 ? (uint32_t)own_first : (uint32_t)g_tp_split_rank * per;
+    const uint32_t mask_count = own_count > 0 ? (uint32_t)own_count
+        : g_tp_split_rank + 1 == g_tp_split_world ? n_total_expert - mask_first : per;
+    if (window_count == 0 || mask_count == 0 ||
+        mask_first < window_first ||
+        mask_first + mask_count > window_first + window_count) return 0;
     const uint64_t slots = (uint64_t)n_tokens * n_expert;
-    ds4_gpu_tensor *owned = core_moe_nax_scratch(&g_core_moe_mm_owned, &g_core_moe_mm_owned_bytes, slots * sizeof(int32_t));
-    if (!owned) return 0;
+    const ds4_gpu_tensor *ids = selected;
+    if (mask_count < n_total_expert) {
+        ds4_gpu_tensor *owned = core_moe_nax_scratch(&g_core_moe_mm_owned, &g_core_moe_mm_owned_bytes,
+                                                     slots * sizeof(int32_t));
+        if (!owned ||
+            !ds4_gpu_zero_or_copy_tensor_ordered(owned, selected, slots * sizeof(int32_t), "moe_tp_owned_copy") ||
+            !ds4_gpu_core_moe_tp_owner_mask_tensor(owned, (uint32_t)slots, mask_first, mask_count)) {
+            return 0;
+        }
+        ids = owned;
+    }
     static int said;
     if (!said) {
         said = 1;
-        fprintf(stderr, "ds4: routed prefill on the tensor units: rank %d computes experts %d+%d "
-                        "of the window %u+%u\n", (int)g_tp_split_rank, own_first, own_count,
+        fprintf(stderr, "ds4: routed prefill on the tensor units: rank %d computes experts %u+%u "
+                        "of the window %u+%u\n", (int)g_tp_split_rank, mask_first, mask_count,
                 window_first, window_count);
     }
     const uint32_t was_first = g_core_moe_expert_first, was_count = g_core_moe_expert_count;
     ds4_gpu_core_moe_set_expert_window(window_first, window_count);
-    const int ok =
-        ds4_gpu_tensor_copy(owned, 0, selected, 0, slots * sizeof(int32_t)) &&
-        ds4_gpu_core_moe_tp_owner_mask_tensor(owned, (uint32_t)slots, (uint32_t)own_first, (uint32_t)own_count) &&
-        ds4_gpu_core_moe_build_lists_tensor(lists, counts, owned, n_tokens, n_expert,
-                                             n_total_expert, (uint32_t)list_cap) &&
-        core_moe_mm_mid_impl(mid, x, lists, counts, model_map, model_size, gate_offset, up_offset,
-                              gate_type, n_total_expert, n_tokens, n_expert, n_expert,
-                              in_dim, mid_dim, (uint32_t)list_cap, swiglu_clamp) &&
+    int ok = ds4_gpu_core_moe_build_lists_tensor(lists, counts, ids, n_tokens, n_expert,
+                                                 n_total_expert, (uint32_t)list_cap);
+    if (ok) {
+        g_core_moe_mm_skip_nax16 = skip_nax16;
+        ok = core_moe_mm_mid_impl(mid, x, lists, counts, model_map, model_size, gate_offset, up_offset,
+                                  gate_type, n_total_expert, n_tokens, n_expert, n_expert,
+                                  in_dim, mid_dim, (uint32_t)list_cap, swiglu_clamp, write_all);
+        g_core_moe_mm_skip_nax16 = false;
+    }
+    ok = ok &&
         ds4_gpu_core_moe_mm_down_tensor(part, mid, lists, counts, model_map, model_size, down_offset,
                                          down_type, n_total_expert, n_tokens, n_expert, n_expert,
                                          mid_dim, out_dim, (uint32_t)list_cap) &&
-        ds4_gpu_core_moe_reduce_owned_tensor(out, part, weights, NULL, NULL, owned,
+        ds4_gpu_core_moe_reduce_owned_tensor(out, part, weights, NULL, NULL, ids,
                                               n_tokens, n_expert, n_expert, out_dim);
     ds4_gpu_core_moe_set_expert_window(was_first, was_count);
     return ok;
@@ -10872,11 +11290,17 @@ static int ds4_core_quant_mm_bf16_encode(
         return 0;
     }
     const bool mpp = ds4_gpu_mpp_available() != 0;
-    const uint32_t bm = mpp ? 64u : 32u;
+    const bool use_bm16 = mpp && batch <= 32u && ds4_gpu_env_bool("DS4_CORE_QUANT_MM_BF16_BM16") != 0;
+    const uint32_t bm = mpp ? (use_bm16 ? 16u : 64u) : 32u;
+    const NSUInteger n_threads = use_bm16 ? 64u : 128u;
     const int kernel = mpp
-        ? (qt == 16u ? DS4_CORE_MOE_K_QUANT_MM_BF16_IQ2
-         : qt == 10u ? DS4_CORE_MOE_K_QUANT_MM_BF16_Q2K
-                     : DS4_CORE_MOE_K_QUANT_MM_BF16_MXFP4)
+        ? (use_bm16
+           ? (qt == 16u ? DS4_CORE_MOE_K_QUANT_MM_BF16_BM16_IQ2
+            : qt == 10u ? DS4_CORE_MOE_K_QUANT_MM_BF16_BM16_Q2K
+                        : DS4_CORE_MOE_K_QUANT_MM_BF16_BM16_MXFP4)
+           : (qt == 16u ? DS4_CORE_MOE_K_QUANT_MM_BF16_IQ2
+            : qt == 10u ? DS4_CORE_MOE_K_QUANT_MM_BF16_Q2K
+                        : DS4_CORE_MOE_K_QUANT_MM_BF16_MXFP4))
         : (qt == 16u ? DS4_CORE_MOE_K_QUANT_MM_BF16_M3_IQ2
          : qt == 10u ? DS4_CORE_MOE_K_QUANT_MM_BF16_M3_Q2K
                      : DS4_CORE_MOE_K_QUANT_MM_BF16_M3_MXFP4);
@@ -10900,7 +11324,7 @@ static int ds4_core_quant_mm_bf16_encode(
     [enc setBuffer:outbuf offset:outoff atIndex:3];
     [enc setThreadgroupMemoryLength:tg_mem atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake((out_dim + 63u) / 64u, (batch + bm - 1u) / bm, 1)
-         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+         threadsPerThreadgroup:MTLSizeMake(n_threads, 1, 1)];
     ds4_gpu_end_compute_encoder(cb, enc);
     return 1;
 }
@@ -11008,13 +11432,13 @@ int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
         ds4_gpu_tensor *owned = owned_out ? owned_out
             : core_moe_nax_scratch(&g_core_moe_mm_owned, &g_core_moe_mm_owned_bytes, slots * sizeof(int32_t));
         if (!owned ||
-            !ds4_gpu_tensor_copy(owned, 0, selected, 0, slots * sizeof(int32_t)) ||
+            !ds4_gpu_zero_or_copy_tensor_ordered(owned, selected, slots * sizeof(int32_t), "moe_tp_owned_copy") ||
             !ds4_gpu_core_moe_tp_owner_mask_tensor(owned, (uint32_t)slots, own_first, own_count)) {
             return 0;
         }
         ids = owned;
     } else if (owned_out && owned_out != selected) {
-        if (!ds4_gpu_tensor_copy(owned_out, 0, selected, 0, slots * sizeof(int32_t))) return 0;
+        if (!ds4_gpu_zero_or_copy_tensor_ordered(owned_out, selected, slots * sizeof(int32_t), "moe_tp_owned_copy")) return 0;
     }
 
     if (!ds4_gpu_core_moe_build_lists_tensor(lists, counts, ids, n_tokens, n_slots, n_total_expert, list_cap)) {
@@ -11024,12 +11448,19 @@ int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
     const bool mpp = ds4_gpu_mpp_available() != 0;
     const uint64_t avg_tok = ((uint64_t)n_tokens * n_slots) / n_total_expert;
     int routed_req = 0;
+    bool want_nax16 = false;
     if (mpp) {
         const char *me = getenv("DS4_CORE_MOE_RELU2_NAX_MODE");
         if (me && !strcmp(me, "old")) routed_req = 0;
         else if (me && !strcmp(me, "routed64")) routed_req = 1;
         else if (me && !strcmp(me, "routed128")) routed_req = 2;
+        else if (me && !strcmp(me, "nax16")) want_nax16 = true;
         else {
+            const int ov16 = ds4_gpu_env_bool("DS4_CORE_MOE_NAX16");
+            want_nax16 = ov16 >= 0
+                ? ov16 != 0
+                : (up_type != 39u && down_type != 39u && n_tokens <= 24u &&
+                   core_moe_use_nax16(n_tokens, n_slots, own_count));
             const bool mxfp4_only = up_type == 39u && down_type == 39u;
             routed_req = avg_tok >= (mxfp4_only ? 96u : 16u) ? 2 : 0;
         }
@@ -11049,6 +11480,53 @@ int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
         n_tokens, n_slots, n_slots, in_dim, ff_dim, up_type, up_rb, list_cap,
         up_exp_bytes, n_total_expert, tiles, 0u, exp_major, own_first, 0u
     };
+    const int up_q_idx = up_type == 16u ? 0 : up_type == 10u ? 1 : 2;
+    const int dn_q_idx = down_type == 16u ? 0 : down_type == 10u ? 1 : 2;
+    core_moe_mm_args dargs = {
+        n_tokens, n_slots, n_slots, ff_dim, out_dim, down_type, dn_rb, list_cap,
+        dn_exp_bytes, n_total_expert, tiles, 0u, exp_major, own_first, 0u
+    };
+    if (mpp && want_nax16) {
+        const uint32_t max_tiles = (uint32_t)(slots / 16u) + own_count + 1u;
+        ds4_gpu_tensor *tl = core_moe_nax_scratch(&g_core_moe_nax16_tiles, &g_core_moe_nax16_tiles_bytes,
+                                                  (uint64_t)max_tiles * 16u);
+        ds4_gpu_tensor *ind = core_moe_nax_scratch(&g_core_moe_nax16_indirect, &g_core_moe_nax16_indirect_bytes, 64u);
+        if (!tl || !ind) return 0;
+        const core_moe_nax16_tiles_args targs = {
+            n_total_expert, own_first, own_count, 1u,
+            (ff_dim + 63u) / 64u, (out_dim + 63u) / 64u, max_tiles, 0u
+        };
+        ds4_core_bind tb[4], gb16[4], ub16[4], db16[5];
+        if (!ds4_core_bind_tensor(&tb[0], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts") ||
+            !ds4_core_bind_tensor(&tb[1], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "moe sorted offsets") ||
+            !ds4_core_bind_tensor(&tb[2], tl, (uint64_t)max_tiles * 16u, "moe nax16 tiles") ||
+            !ds4_core_bind_tensor(&tb[3], ind, 9u * sizeof(uint32_t), "moe nax16 indirect")) return 0;
+        if (!core_moe_dispatch(DS4_CORE_MOE_K_MOE_NAX16_TILES, &targs, sizeof(targs), tb, 4,
+                               MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1), 0)) return 0;
+        if (!ds4_core_bind_tensor(&gb16[0], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
+            !ds4_core_bind_tensor(&gb16[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "moe input") ||
+            !ds4_core_bind_tensor(&gb16[2], xs, xs_bytes, "moe sorted bf16 input")) return 0;
+        gb16[3] = tb[2];
+        if (!core_moe_dispatch_indirect_mem(DS4_CORE_MOE_K_MOE_NAX16_GATHER_BF16, &gargs, sizeof(gargs), gb16, 4,
+                                            tb[3].buf, tb[3].off, MTLSizeMake(128, 1, 1), 0)) return 0;
+        ub16[0] = ub[0];
+        ub16[1] = gb16[2];
+        if (!ds4_core_bind_tensor(&ub16[2], mids, mids_bytes, "moe sorted bf16 mid")) return 0;
+        ub16[3] = tb[2];
+        if (!core_moe_dispatch_indirect_mem(DS4_CORE_MOE_K_MOE_MM_UP_RELU2_NAX16_BF16_IQ2 + up_q_idx,
+                                            &gargs, sizeof(gargs), ub16, 4,
+                                            tb[3].buf, tb[3].off + 3u * sizeof(uint32_t),
+                                            MTLSizeMake(64, 1, 1), tg_mem)) return 0;
+        db16[0] = db[0];
+        db16[1] = gb16[0];
+        db16[2] = ub16[2];
+        if (!ds4_core_bind_tensor(&db16[3], part, part_bytes, "moe partial")) return 0;
+        db16[4] = tb[2];
+        return core_moe_dispatch_indirect_mem(DS4_CORE_MOE_K_MOE_MM_DOWN_NAX16_BF16_IQ2 + dn_q_idx,
+                                              &dargs, sizeof(dargs), db16, 5,
+                                              tb[3].buf, tb[3].off + 6u * sizeof(uint32_t),
+                                              MTLSizeMake(64, 1, 1), tg_mem);
+    }
     ds4_core_bind gb[5];
     if (!ds4_core_bind_tensor(&gb[0], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
         !ds4_core_bind_tensor(&gb[1], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts") ||
@@ -11069,11 +11547,6 @@ int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
         !ds4_core_bind_tensor(&ub[4], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "moe sorted offsets")) {
         return 0;
     }
-    const int up_q_idx = up_type == 16u ? 0 : up_type == 10u ? 1 : 2;
-    core_moe_mm_args dargs = {
-        n_tokens, n_slots, n_slots, ff_dim, out_dim, down_type, dn_rb, list_cap,
-        dn_exp_bytes, n_total_expert, tiles, 0u, exp_major, own_first, 0u
-    };
     if (!ds4_core_bind_tensor(&db[1], lists, (uint64_t)n_total_expert * list_cap * sizeof(int32_t), "moe lists") ||
         !ds4_core_bind_tensor(&db[2], counts, (uint64_t)n_total_expert * sizeof(int32_t), "moe counts") ||
         !ds4_core_bind_tensor(&db[3], mids, mids_bytes, "moe sorted bf16 mid") ||
@@ -11081,7 +11554,6 @@ int ds4_gpu_core_moe_mm_relu2_bf16_tensor(
         !ds4_core_bind_tensor(&db[5], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "moe sorted offsets")) {
         return 0;
     }
-    const int dn_q_idx = down_type == 16u ? 0 : down_type == 10u ? 1 : 2;
     const uint32_t up_off_align = up_type == 10u ? 3u : up_type == 16u ? 1u : 0u;
     const uint32_t dn_off_align = down_type == 10u ? 3u : down_type == 16u ? 1u : 0u;
     if (mpp && routed_req > 0 && ff_dim % 64u == 0u && out_dim % 64u == 0u && n_total_expert <= 1024u &&

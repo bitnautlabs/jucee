@@ -1,6 +1,20 @@
 #define CORE_MOE_HC_CHUNKS 8
 #define CORE_MOE_ROUTER_MAX_EXPERT 512
 
+template [[host_name("kernel_mul_mm_q2_K_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_q2_K, 16, dequantize_q2_K, float, float4x4, float, float2x4>;
+template [[host_name("kernel_mul_mm_iq2_xxs_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_iq2_xxs, 16, dequantize_iq2_xxs, float, float4x4, float, float2x4>;
+template [[host_name("kernel_mul_mm_mxfp4_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_mxfp4, 2, dequantize_mxfp4, float, float4x4, float, float2x4>;
+
+#ifdef DS4_METAL_HAS_TENSOR
+typedef ds4_core_stage_deq<block_q2_K,    dequantize_q2_K>    ds4_core_stage_q2_K;
+typedef ds4_core_stage_deq<block_iq2_xxs, dequantize_iq2_xxs> ds4_core_stage_iq2_xxs;
+typedef ds4_core_stage_deq<block_mxfp4,   dequantize_mxfp4>   ds4_core_stage_mxfp4;
+
+DS4_CORE_MM("q2_K",    block_q2_K,    16, dequantize_q2_K,    ds4_core_stage_q2_K)
+DS4_CORE_MM("iq2_xxs", block_iq2_xxs, 16, dequantize_iq2_xxs, ds4_core_stage_iq2_xxs)
+DS4_CORE_MM("mxfp4",   block_mxfp4,   2,  dequantize_mxfp4,   ds4_core_stage_mxfp4)
+#endif
+
 static inline float core_moe_sigmoid(float x) {
     if (x >= 0.0f) {
         const float e = exp(-x);
@@ -2026,6 +2040,638 @@ template [[host_name("kernel_core_moe_mm_up_relu2_naxsg_db_bf16_mxfp4")]] kernel
 template [[host_name("kernel_core_quant_mm_bf16_iq2")]] kernel void kernel_core_quant_mm_bf16_t<16>(CORE_QUANT_MM_BF16_SIG);
 template [[host_name("kernel_core_quant_mm_bf16_q2k")]] kernel void kernel_core_quant_mm_bf16_t<10>(CORE_QUANT_MM_BF16_SIG);
 template [[host_name("kernel_core_quant_mm_bf16_mxfp4")]] kernel void kernel_core_quant_mm_bf16_t<39>(CORE_QUANT_MM_BF16_SIG);
+
+template <uint WT, typename DT> struct core_moe_nax16_stage;
+
+template <> struct core_moe_nax16_stage<12u, half> {
+    uint4 hdr, q;
+    inline void fetch(device const char *row, uint ks, uint aq) thread {
+        core_moe_q4k_fetch(row, ks, aq, hdr, q);
+    }
+    inline void store(uint ks, uint aq, threadgroup half *dst) const thread {
+        (void)aq;
+        core_moe_q4k_store16(ks, hdr, q, dst);
+    }
+};
+
+template <typename DT> struct core_moe_nax16_stage<16u, DT> {
+    ushort d_bits;
+    uint4 q;
+    inline void fetch(device const char *row, uint ks, uint aq) thread {
+        (void)aq;
+        core_moe_iq2_fetch(row, ks, d_bits, q);
+    }
+    inline void store(uint ks, uint aq, threadgroup DT *dst) const thread {
+        (void)ks;
+        core_moe_iq2_store16(d_bits, q, aq, dst);
+    }
+};
+
+template <typename DT> struct core_moe_nax16_stage<10u, DT> {
+    uint4 hdr, q;
+    uint dm_bits;
+    inline void fetch(device const char *row, uint ks, uint aq) thread {
+        core_moe_q2k_fetch(row, ks, aq, hdr, dm_bits, q);
+    }
+    inline void store(uint ks, uint aq, threadgroup DT *dst) const thread {
+        core_moe_q2k_store16(ks, aq, hdr, dm_bits, q, dst);
+    }
+};
+
+template <typename DT> struct core_moe_nax16_stage<39u, DT> {
+    uchar mx[34];
+    inline void fetch(device const char *row, uint ks, uint aq) thread {
+        (void)aq;
+        core_moe_mxfp4_fetch(row, ks, mx);
+    }
+    inline void store(uint ks, uint aq, threadgroup DT *dst) const thread {
+        (void)ks;
+        core_moe_mxfp4_store16(mx, aq, dst);
+    }
+};
+
+template <typename DT> struct core_moe_nax16_stage<8u, DT> {
+    ushort d0, d1;
+    uchar q0[16], q1[16];
+    inline void fetch(device const char *row, uint ks, uint aq) thread {
+        device const uchar *b0 = (device const uchar *)(row + (uint64_t)(ks * 2u) * 34u);
+        device const uchar *b1 = b0 + 34u;
+        d0 = *(device const ushort *)b0;
+        d1 = *(device const ushort *)b1;
+#pragma unroll
+        for (uint i = 0; i < 16u; i++) {
+            q0[i] = b0[2u + aq * 16u + i];
+            q1[i] = b1[2u + aq * 16u + i];
+        }
+    }
+    inline void store(uint ks, uint aq, threadgroup DT *dst) const thread {
+        (void)ks;
+        (void)aq;
+        const float s0 = (float)as_type<half>(d0), s1 = (float)as_type<half>(d1);
+#pragma unroll
+        for (uint i = 0; i < 16u; i++) {
+            dst[i] = (DT)((float)as_type<char>(q0[i]) * s0);
+            dst[32u + i] = (DT)((float)as_type<char>(q1[i]) * s1);
+        }
+    }
+};
+
+template <uint WT>
+kernel void kernel_core_quant_mm_bf16_bm16_t(
+        constant ds4_core_args_moe_mm & args,
+        device const char    *w_base,
+        device bfloat        *x_bf,
+        device float         *out_buf,
+        threadgroup char     *shmem [[threadgroup(0)]],
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 16u, BN = 64u, BK = 64u, BKP = BK + 8u, TILE = BN * BKP;
+    const uint row0 = tgpig.x * BN;
+    const uint t0 = tgpig.y * BM;
+    if (row0 >= args.out_rows || t0 >= args.n_tokens) return;
+    const uint n_tile = min(BM, args.n_tokens - t0);
+    threadgroup bfloat *Wd = (threadgroup bfloat *)shmem;
+    const uint nks = args.in_dim / BK;
+    const uint ar0 = (uint)tid >> 1u, ar1 = ar0 + 32u, aq = (uint)tid & 1u;
+    const bool a_row0 = row0 + ar0 < args.out_rows;
+    const bool a_row1 = row0 + ar1 < args.out_rows;
+    device const char *drow0 = w_base + (uint64_t)min(row0 + ar0, args.out_rows - 1u) * args.row_bytes;
+    device const char *drow1 = w_base + (uint64_t)min(row0 + ar1, args.out_rows - 1u) * args.row_bytes;
+    const uint doff0 = ar0 * BKP + aq * 16u;
+    const uint doff1 = ar1 * BKP + aq * 16u;
+    core_moe_nax16_stage<WT, bfloat> st0, st1;
+
+    const uint tn = (uint)sgitg * 32u;
+    const short2 fc = ds4_core_frag_coord(tiisg);
+    const uint r0 = min((uint)fc.y, n_tile - 1u);
+    const uint r1 = min((uint)fc.y + 8u, n_tile - 1u);
+    device const bfloat *x0 = x_bf + (uint64_t)(t0 + r0) * args.in_dim + fc.x;
+    device const bfloat *x1 = x_bf + (uint64_t)(t0 + r1) * args.in_dim + fc.x;
+    vec<float, 8> acc0 = 0.0f, acc1 = 0.0f;
+
+    if (a_row0) { st0.fetch(drow0, 0u, aq); st0.store(0u, aq, Wd + doff0); }
+    else for (uint i = 0; i < 16u; i++) { Wd[doff0 + i] = bfloat(0); Wd[doff0 + 32u + i] = bfloat(0); }
+    if (a_row1) { st1.fetch(drow1, 0u, aq); st1.store(0u, aq, Wd + doff1); }
+    else for (uint i = 0; i < 16u; i++) { Wd[doff1 + i] = bfloat(0); Wd[doff1 + 32u + i] = bfloat(0); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ks = 0; ks < nks; ks++) {
+        const bool more = ks + 1u < nks;
+        if (more) {
+            if (a_row0) st0.fetch(drow0, ks + 1u, aq);
+            if (a_row1) st1.fetch(drow1, ks + 1u, aq);
+        }
+        threadgroup const bfloat *ws = Wd + (ks & 1u) * TILE + (tn + (uint)fc.y) * BKP + (uint)fc.x;
+        FOR_UNROLL (uint s = 0; s < 4u; s++) {
+            const bfloat4 v0 = *(device const bfloat4 *)(x0 + ks * BK + s * 16u);
+            const bfloat4 v1 = *(device const bfloat4 *)(x1 + ks * BK + s * 16u);
+            vec<bfloat, 8> a;
+            FOR_UNROLL (short c = 0; c < 4; c++) { a[c] = v0[c]; a[4 + c] = v1[c]; }
+            threadgroup const bfloat *p0 = ws + s * 16u;
+            threadgroup const bfloat *p1 = p0 + 16u * BKP;
+            vec<bfloat, 8> b0, b1;
+            FOR_UNROLL (short c = 0; c < 4; c++) {
+                b0[c] = p0[c]; b0[4 + c] = p0[8u * BKP + c];
+                b1[c] = p1[c]; b1[4 + c] = p1[8u * BKP + c];
+            }
+            ds4_core_frag_mma(acc0, acc1, a, b0, b1);
+        }
+        if (more) {
+            threadgroup bfloat *wn = Wd + ((ks + 1u) & 1u) * TILE;
+            if (a_row0) st0.store(ks + 1u, aq, wn + doff0);
+            else for (uint i = 0; i < 16u; i++) { wn[doff0 + i] = bfloat(0); wn[doff0 + 32u + i] = bfloat(0); }
+            if (a_row1) st1.store(ks + 1u, aq, wn + doff1);
+            else for (uint i = 0; i < 16u; i++) { wn[doff1 + i] = bfloat(0); wn[doff1 + 32u + i] = bfloat(0); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint out_stride = args.n_out;
+    const uint out_col0 = args.n_slots;
+    const uint c0 = row0 + tn + (uint)fc.x;
+    const uint c1 = c0 + 16u;
+    FOR_UNROLL (uint rp = 0; rp < 2u; rp++) {
+        const uint j = (uint)fc.y + rp * 8u;
+        if (j < n_tile) {
+            device float *out = out_buf + (uint64_t)(t0 + j) * out_stride + out_col0;
+            const uint base = rp * 4u;
+            if (c0 < args.out_rows)
+                *(device float4 *)(out + c0) = float4(acc0[base], acc0[base + 1], acc0[base + 2], acc0[base + 3]);
+            if (c1 < args.out_rows)
+                *(device float4 *)(out + c1) = float4(acc1[base], acc1[base + 1], acc1[base + 2], acc1[base + 3]);
+        }
+    }
+}
+
+template [[host_name("kernel_core_quant_mm_bf16_bm16_iq2")]] kernel void kernel_core_quant_mm_bf16_bm16_t<16>(CORE_QUANT_MM_BF16_SIG);
+template [[host_name("kernel_core_quant_mm_bf16_bm16_q2k")]] kernel void kernel_core_quant_mm_bf16_bm16_t<10>(CORE_QUANT_MM_BF16_SIG);
+template [[host_name("kernel_core_quant_mm_bf16_bm16_mxfp4")]] kernel void kernel_core_quant_mm_bf16_bm16_t<39>(CORE_QUANT_MM_BF16_SIG);
+
+struct ds4_core_args_moe_nax16_tiles {
+    uint32_t n_expert;
+    uint32_t expert_first;
+    uint32_t expert_count;
+    uint32_t gather_x;
+    uint32_t mid_cols;
+    uint32_t down_cols;
+    uint32_t max_tiles;
+    uint32_t update_down_only;
+};
+
+kernel void kernel_core_moe_nax16_tiles(
+        constant ds4_core_args_moe_nax16_tiles & args,
+        device const int32_t *counts,
+        device uint32_t      *offs,
+        device uint4         *tiles,
+        device uint32_t      *indirect,
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    if (args.update_down_only != 0u) {
+        if (tid == 0u) {
+            const uint tot = indirect[4];
+            indirect[6] = tot ? args.down_cols : 0u;
+            indirect[7] = tot;
+            indirect[8] = 1u;
+        }
+        return;
+    }
+    threadgroup uint sh_rows[16];
+    threadgroup uint sh_tiles[16];
+    const uint e = (uint)tid;
+    const bool active = e >= args.expert_first && e < args.expert_first + args.expert_count && e < args.n_expert;
+    const uint c = active ? (uint)max(counts[e], 0) : 0u;
+    const uint nt = (c + 15u) >> 4u;
+    const uint sg_row_ex = simd_prefix_exclusive_sum(c);
+    const uint sg_tile_ex = simd_prefix_exclusive_sum(nt);
+    if (lane == 31u) {
+        sh_rows[sgitg] = sg_row_ex + c;
+        sh_tiles[sgitg] = sg_tile_ex + nt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0u) {
+        const uint r = lane < 16u ? sh_rows[lane] : 0u;
+        const uint t = lane < 16u ? sh_tiles[lane] : 0u;
+        const uint r_ex = simd_prefix_exclusive_sum(r);
+        const uint t_ex = simd_prefix_exclusive_sum(t);
+        if (lane < 16u) {
+            sh_rows[lane] = r_ex;
+            sh_tiles[lane] = t_ex;
+        }
+        if (lane == 15u) {
+            const uint tot = t_ex + t;
+            indirect[0] = tot ? args.gather_x : 0u;
+            indirect[1] = tot;
+            indirect[2] = 1u;
+            indirect[3] = tot ? args.mid_cols : 0u;
+            indirect[4] = tot;
+            indirect[5] = 1u;
+            indirect[6] = tot ? args.down_cols : 0u;
+            indirect[7] = tot;
+            indirect[8] = 1u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row_off = sh_rows[sgitg] + sg_row_ex;
+    const uint tile_off = sh_tiles[sgitg] + sg_tile_ex;
+    if (e < args.n_expert) offs[e] = row_off;
+    for (uint k = 0; k < nt; k++) {
+        const uint t0 = k * 16u;
+        if (tile_off + k < args.max_tiles) {
+            tiles[tile_off + k] = uint4(row_off + t0, e, min(16u, c - t0), t0);
+        }
+    }
+}
+
+template <typename SRC_T, typename DST_T>
+kernel void kernel_core_moe_nax16_gather_t(
+        constant ds4_core_args_moe_mm & args,
+        device const int32_t *lists,
+        device const SRC_T   *x,
+        device DST_T         *xs,
+        device const uint4   *tiles,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]]) {
+    const uint4 tile = tiles[tgpig.y];
+    const uint xoff_t0 = tile.x, e = tile.y, n_tile = tile.z, t0 = tile.w;
+    if (n_tile == 0u || e >= args.n_expert) return;
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    const uint n8 = args.in_dim / 8u;
+    for (uint idx = tid; idx < n_tile * n8; idx += 128u) {
+        const uint r = idx / n8, c = idx % n8;
+        const uint tok = (uint)list[t0 + r] / args.n_slots;
+        if constexpr (is_same<SRC_T, half>::value && is_same<DST_T, half>::value) {
+            ((device uint4 *)(xs + (uint64_t)(xoff_t0 + r) * args.in_dim))[c] =
+                ((device const uint4 *)(x + (uint64_t)tok * args.in_dim))[c];
+        } else {
+            device const float4 *sp = (device const float4 *)(x + (uint64_t)tok * args.in_dim + c * 8u);
+            const vec<DST_T, 4> lo = vec<DST_T, 4>(sp[0]);
+            const vec<DST_T, 4> hi = vec<DST_T, 4>(sp[1]);
+            ((device uint4 *)(xs + (uint64_t)(xoff_t0 + r) * args.in_dim))[c] =
+                uint4(as_type<uint>(lo.xy), as_type<uint>(lo.zw), as_type<uint>(hi.xy), as_type<uint>(hi.zw));
+        }
+    }
+}
+
+template [[host_name("kernel_core_moe_nax16_gather_h16")]] kernel void kernel_core_moe_nax16_gather_t<half, half>(
+        constant ds4_core_args_moe_mm &, device const int32_t *, device const half *, device half *, device const uint4 *, uint3, ushort);
+template [[host_name("kernel_core_moe_nax16_gather_f16")]] kernel void kernel_core_moe_nax16_gather_t<float, half>(
+        constant ds4_core_args_moe_mm &, device const int32_t *, device const float *, device half *, device const uint4 *, uint3, ushort);
+template [[host_name("kernel_core_moe_nax16_gather_bf16")]] kernel void kernel_core_moe_nax16_gather_t<float, bfloat>(
+        constant ds4_core_args_moe_mm &, device const int32_t *, device const float *, device bfloat *, device const uint4 *, uint3, ushort);
+
+template <bool ALL, uint WT>
+kernel void kernel_core_moe_mm_mid_nax16_t(
+        constant ds4_core_args_moe_mm & args,
+        device const char    *gate_base,
+        device const char    *up_base,
+        device const int32_t *lists,
+        device const half    *xs,
+        device float         *mid,
+        device half          *midh,
+        device half          *mids,
+        device const uint4   *tiles,
+        threadgroup char     *shmem [[threadgroup(0)]],
+        uint3 tgpig  [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BO = 32u, BK = 64u, BKP = BK + 8u, TILE = 64u * BKP;
+    const uint4 tile = tiles[tgpig.y];
+    const uint xoff_t0 = tile.x, e = tile.y, n_tile = tile.z, t0 = tile.w;
+    const uint row0 = tgpig.x * BO;
+    if (n_tile == 0u || row0 >= args.out_rows || e < args.expert_first || e >= args.n_expert) return;
+
+    threadgroup half *W = (threadgroup half *)shmem;
+    const uint nks = args.in_dim / BK;
+    const uint r_half = (uint)tid >> 1u, aq = (uint)tid & 1u;
+    const uint wrow = row0 + r_half;
+    const bool a_row = wrow < args.out_rows;
+    const uint pr_g = (r_half & 16u) * 2u + (r_half & 15u);
+    const uint pr_u = pr_g + 16u;
+    const uint doff_g = pr_g * BKP + aq * 16u;
+    const uint doff_u = pr_u * BKP + aq * 16u;
+    const uint64_t exp_off = (uint64_t)(e - args.expert_first) * args.expert_bytes;
+    const uint64_t row_off = (uint64_t)min(wrow, args.out_rows - 1u) * args.row_bytes;
+    device const char *grow = gate_base + exp_off + row_off;
+    device const char *urow = up_base + exp_off + row_off;
+    core_moe_nax16_stage<WT, half> st_g, st_u;
+
+    const uint tn = (uint)sgitg * 32u;
+    const short2 fc = ds4_core_frag_coord(tiisg);
+    const uint r0 = min((uint)fc.y, n_tile - 1u);
+    const uint r1 = min((uint)fc.y + 8u, n_tile - 1u);
+    device const half *x0 = xs + (uint64_t)(xoff_t0 + r0) * args.in_dim + fc.x;
+    device const half *x1 = xs + (uint64_t)(xoff_t0 + r1) * args.in_dim + fc.x;
+    vec<float, 8> acc_g = 0.0f, acc_u = 0.0f;
+
+    if (a_row) {
+        st_g.fetch(grow, 0u, aq); st_g.store(0u, aq, W + doff_g);
+        st_u.fetch(urow, 0u, aq); st_u.store(0u, aq, W + doff_u);
+    } else {
+        for (uint i = 0; i < 16u; i++) {
+            W[doff_g + i] = 0.0h; W[doff_g + 32u + i] = 0.0h;
+            W[doff_u + i] = 0.0h; W[doff_u + 32u + i] = 0.0h;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ks = 0; ks < nks; ks++) {
+        const bool more = ks + 1u < nks;
+        if (more && a_row) {
+            st_g.fetch(grow, ks + 1u, aq);
+            st_u.fetch(urow, ks + 1u, aq);
+        }
+        threadgroup const half *ws = W + (ks & 1u) * TILE + (tn + (uint)fc.y) * BKP + (uint)fc.x;
+        FOR_UNROLL (uint s = 0; s < 4u; s++) {
+            const half4 v0 = *(device const half4 *)(x0 + ks * BK + s * 16u);
+            const half4 v1 = *(device const half4 *)(x1 + ks * BK + s * 16u);
+            vec<half, 8> a;
+            FOR_UNROLL (short c = 0; c < 4; c++) { a[c] = v0[c]; a[4 + c] = v1[c]; }
+            threadgroup const half *p0 = ws + s * 16u;
+            threadgroup const half *p1 = p0 + 16u * BKP;
+            vec<half, 8> bg, bu;
+            FOR_UNROLL (short c = 0; c < 4; c++) {
+                bg[c] = p0[c]; bg[4 + c] = p0[8u * BKP + c];
+                bu[c] = p1[c]; bu[4 + c] = p1[8u * BKP + c];
+            }
+            ds4_core_frag_mma(acc_g, acc_u, a, bg, bu);
+        }
+        if (more) {
+            threadgroup half *wn = W + ((ks + 1u) & 1u) * TILE;
+            if (a_row) {
+                st_g.store(ks + 1u, aq, wn + doff_g);
+                st_u.store(ks + 1u, aq, wn + doff_u);
+            } else {
+                for (uint i = 0; i < 16u; i++) {
+                    wn[doff_g + i] = 0.0h; wn[doff_g + 32u + i] = 0.0h;
+                    wn[doff_u + i] = 0.0h; wn[doff_u + 32u + i] = 0.0h;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint o0 = row0 + (uint)sgitg * 16u + (uint)fc.x;
+    if (o0 >= args.out_rows) return;
+    const float swiglu_limit = as_type<float>(args.pad);
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    FOR_UNROLL (uint rp = 0; rp < 2u; rp++) {
+        const uint j = (uint)fc.y + rp * 8u;
+        if (j < n_tile) {
+            const uint base = rp * 4u;
+            float4 v;
+            FOR_UNROLL (uint c = 0; c < 4u; c++) {
+                const float gv = acc_g[base + c], uv = acc_u[base + c];
+                v[c] = swiglu_limit > 1.0e-6f
+                    ? core_moe_silu(min(gv, swiglu_limit)) * clamp(uv, -swiglu_limit, swiglu_limit)
+                    : core_moe_silu(gv) * uv;
+            }
+            *(device half4 *)(mids + (uint64_t)(xoff_t0 + j) * args.out_rows + o0) = half4(v);
+            if (ALL) {
+                const int pair = list[t0 + j];
+                const uint t = (uint)pair / args.n_slots, slot = (uint)pair % args.n_slots;
+                const uint64_t dst_idx = ((uint64_t)t * args.n_out + slot) * args.out_rows + o0;
+                *(device float4 *)(mid + dst_idx) = v;
+                *(device half4 *)(midh + dst_idx) = half4(v);
+            }
+        }
+    }
+}
+
+template <uint WT>
+kernel void kernel_core_moe_mm_up_relu2_nax16_bf16_t(
+        constant ds4_core_args_moe_mm & args,
+        device const char    *up_base,
+        device const bfloat  *xs,
+        device bfloat        *mids,
+        device const uint4   *tiles,
+        threadgroup char     *shmem [[threadgroup(0)]],
+        uint3 tgpig  [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BN = 64u, BK = 64u, BKP = BK + 8u, TILE = BN * BKP;
+    const uint4 tile = tiles[tgpig.y];
+    const uint xoff_t0 = tile.x, e = tile.y, n_tile = tile.z;
+    const uint row0 = tgpig.x * BN;
+    if (n_tile == 0u || row0 >= args.out_rows || e < args.expert_first || e >= args.n_expert) return;
+
+    threadgroup bfloat *Wu = (threadgroup bfloat *)shmem;
+    device const char *ubase = up_base + (uint64_t)(e - args.expert_first) * args.expert_bytes;
+    const uint nks = args.in_dim / BK;
+    const uint ar0 = (uint)tid >> 1u, ar1 = ar0 + 32u, aq = (uint)tid & 1u;
+    const bool a_row0 = row0 + ar0 < args.out_rows;
+    const bool a_row1 = row0 + ar1 < args.out_rows;
+    device const char *urow0 = ubase + (uint64_t)min(row0 + ar0, args.out_rows - 1u) * args.row_bytes;
+    device const char *urow1 = ubase + (uint64_t)min(row0 + ar1, args.out_rows - 1u) * args.row_bytes;
+    const uint doff0 = ar0 * BKP + aq * 16u;
+    const uint doff1 = ar1 * BKP + aq * 16u;
+    core_moe_nax16_stage<WT, bfloat> st0, st1;
+
+    const uint tn = (uint)sgitg * 32u;
+    const short2 fc = ds4_core_frag_coord(tiisg);
+    const uint r0 = min((uint)fc.y, n_tile - 1u);
+    const uint r1 = min((uint)fc.y + 8u, n_tile - 1u);
+    device const bfloat *x0 = xs + (uint64_t)(xoff_t0 + r0) * args.in_dim + fc.x;
+    device const bfloat *x1 = xs + (uint64_t)(xoff_t0 + r1) * args.in_dim + fc.x;
+    vec<float, 8> acc0 = 0.0f, acc1 = 0.0f;
+
+    if (a_row0) { st0.fetch(urow0, 0u, aq); st0.store(0u, aq, Wu + doff0); }
+    else for (uint i = 0; i < 16u; i++) { Wu[doff0 + i] = bfloat(0); Wu[doff0 + 32u + i] = bfloat(0); }
+    if (a_row1) { st1.fetch(urow1, 0u, aq); st1.store(0u, aq, Wu + doff1); }
+    else for (uint i = 0; i < 16u; i++) { Wu[doff1 + i] = bfloat(0); Wu[doff1 + 32u + i] = bfloat(0); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ks = 0; ks < nks; ks++) {
+        const bool more = ks + 1u < nks;
+        if (more) {
+            if (a_row0) st0.fetch(urow0, ks + 1u, aq);
+            if (a_row1) st1.fetch(urow1, ks + 1u, aq);
+        }
+        threadgroup const bfloat *ws = Wu + (ks & 1u) * TILE + (tn + (uint)fc.y) * BKP + (uint)fc.x;
+        FOR_UNROLL (uint s = 0; s < 4u; s++) {
+            const bfloat4 v0 = *(device const bfloat4 *)(x0 + ks * BK + s * 16u);
+            const bfloat4 v1 = *(device const bfloat4 *)(x1 + ks * BK + s * 16u);
+            vec<bfloat, 8> a;
+            FOR_UNROLL (short c = 0; c < 4; c++) { a[c] = v0[c]; a[4 + c] = v1[c]; }
+            threadgroup const bfloat *p0 = ws + s * 16u;
+            threadgroup const bfloat *p1 = p0 + 16u * BKP;
+            vec<bfloat, 8> b0, b1;
+            FOR_UNROLL (short c = 0; c < 4; c++) {
+                b0[c] = p0[c]; b0[4 + c] = p0[8u * BKP + c];
+                b1[c] = p1[c]; b1[4 + c] = p1[8u * BKP + c];
+            }
+            ds4_core_frag_mma(acc0, acc1, a, b0, b1);
+        }
+        if (more) {
+            threadgroup bfloat *wn = Wu + ((ks + 1u) & 1u) * TILE;
+            if (a_row0) st0.store(ks + 1u, aq, wn + doff0);
+            else for (uint i = 0; i < 16u; i++) { wn[doff0 + i] = bfloat(0); wn[doff0 + 32u + i] = bfloat(0); }
+            if (a_row1) st1.store(ks + 1u, aq, wn + doff1);
+            else for (uint i = 0; i < 16u; i++) { wn[doff1 + i] = bfloat(0); wn[doff1 + 32u + i] = bfloat(0); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint c0 = row0 + tn + (uint)fc.x;
+    const uint c1 = c0 + 16u;
+    FOR_UNROLL (uint rp = 0; rp < 2u; rp++) {
+        const uint j = (uint)fc.y + rp * 8u;
+        if (j < n_tile) {
+            device bfloat *out = mids + (uint64_t)(xoff_t0 + j) * args.out_rows;
+            const uint base = rp * 4u;
+            if (c0 < args.out_rows) {
+                bfloat4 v;
+                FOR_UNROLL (uint c = 0; c < 4u; c++) {
+                    const float a = fmax((float)bfloat(acc0[base + c]), 0.0f);
+                    v[c] = bfloat(a * a);
+                }
+                *(device bfloat4 *)(out + c0) = v;
+            }
+            if (c1 < args.out_rows) {
+                bfloat4 v;
+                FOR_UNROLL (uint c = 0; c < 4u; c++) {
+                    const float a = fmax((float)bfloat(acc1[base + c]), 0.0f);
+                    v[c] = bfloat(a * a);
+                }
+                *(device bfloat4 *)(out + c1) = v;
+            }
+        }
+    }
+}
+
+template <uint WT, typename DT>
+kernel void kernel_core_moe_mm_down_nax16_t(
+        constant ds4_core_args_moe_mm & args,
+        device const char    *down_base,
+        device const int32_t *lists,
+        device const DT      *mids,
+        device float         *part,
+        device const uint4   *tiles,
+        threadgroup char     *shmem [[threadgroup(0)]],
+        uint3 tgpig  [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BN = 64u, BK = 64u, BKP = BK + 8u, TILE = BN * BKP;
+    const uint4 tile = tiles[tgpig.y];
+    const uint xoff_t0 = tile.x, e = tile.y, n_tile = tile.z, t0 = tile.w;
+    const uint row0 = tgpig.x * BN;
+    if (n_tile == 0u || row0 >= args.out_rows || e < args.expert_first || e >= args.n_expert) return;
+
+    threadgroup DT *Wd = (threadgroup DT *)shmem;
+    device const char *dbase = down_base + (uint64_t)(e - args.expert_first) * args.expert_bytes;
+    const uint nks = args.in_dim / BK;
+    const uint ar0 = (uint)tid >> 1u, ar1 = ar0 + 32u, aq = (uint)tid & 1u;
+    const bool a_row0 = row0 + ar0 < args.out_rows;
+    const bool a_row1 = row0 + ar1 < args.out_rows;
+    device const char *drow0 = dbase + (uint64_t)min(row0 + ar0, args.out_rows - 1u) * args.row_bytes;
+    device const char *drow1 = dbase + (uint64_t)min(row0 + ar1, args.out_rows - 1u) * args.row_bytes;
+    const uint doff0 = ar0 * BKP + aq * 16u;
+    const uint doff1 = ar1 * BKP + aq * 16u;
+    core_moe_nax16_stage<WT, DT> st0, st1;
+
+    const uint tn = (uint)sgitg * 32u;
+    const short2 fc = ds4_core_frag_coord(tiisg);
+    const uint r0 = min((uint)fc.y, n_tile - 1u);
+    const uint r1 = min((uint)fc.y + 8u, n_tile - 1u);
+    device const DT *x0 = mids + (uint64_t)(xoff_t0 + r0) * args.in_dim + fc.x;
+    device const DT *x1 = mids + (uint64_t)(xoff_t0 + r1) * args.in_dim + fc.x;
+    vec<float, 8> acc0 = 0.0f, acc1 = 0.0f;
+
+    if (a_row0) { st0.fetch(drow0, 0u, aq); st0.store(0u, aq, Wd + doff0); }
+    else for (uint i = 0; i < 16u; i++) { Wd[doff0 + i] = DT(0); Wd[doff0 + 32u + i] = DT(0); }
+    if (a_row1) { st1.fetch(drow1, 0u, aq); st1.store(0u, aq, Wd + doff1); }
+    else for (uint i = 0; i < 16u; i++) { Wd[doff1 + i] = DT(0); Wd[doff1 + 32u + i] = DT(0); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ks = 0; ks < nks; ks++) {
+        const bool more = ks + 1u < nks;
+        if (more) {
+            if (a_row0) st0.fetch(drow0, ks + 1u, aq);
+            if (a_row1) st1.fetch(drow1, ks + 1u, aq);
+        }
+        threadgroup const DT *ws = Wd + (ks & 1u) * TILE + (tn + (uint)fc.y) * BKP + (uint)fc.x;
+        FOR_UNROLL (uint s = 0; s < 4u; s++) {
+            const vec<DT, 4> v0 = *(device const vec<DT, 4> *)(x0 + ks * BK + s * 16u);
+            const vec<DT, 4> v1 = *(device const vec<DT, 4> *)(x1 + ks * BK + s * 16u);
+            vec<DT, 8> a;
+            FOR_UNROLL (short c = 0; c < 4; c++) { a[c] = v0[c]; a[4 + c] = v1[c]; }
+            threadgroup const DT *p0 = ws + s * 16u;
+            threadgroup const DT *p1 = p0 + 16u * BKP;
+            vec<DT, 8> b0, b1;
+            FOR_UNROLL (short c = 0; c < 4; c++) {
+                b0[c] = p0[c]; b0[4 + c] = p0[8u * BKP + c];
+                b1[c] = p1[c]; b1[4 + c] = p1[8u * BKP + c];
+            }
+            ds4_core_frag_mma(acc0, acc1, a, b0, b1);
+        }
+        if (more) {
+            threadgroup DT *wn = Wd + ((ks + 1u) & 1u) * TILE;
+            if (a_row0) st0.store(ks + 1u, aq, wn + doff0);
+            else for (uint i = 0; i < 16u; i++) { wn[doff0 + i] = DT(0); wn[doff0 + 32u + i] = DT(0); }
+            if (a_row1) st1.store(ks + 1u, aq, wn + doff1);
+            else for (uint i = 0; i < 16u; i++) { wn[doff1 + i] = DT(0); wn[doff1 + 32u + i] = DT(0); }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    const uint c0 = row0 + tn + (uint)fc.x;
+    const uint c1 = c0 + 16u;
+    FOR_UNROLL (uint rp = 0; rp < 2u; rp++) {
+        const uint j = (uint)fc.y + rp * 8u;
+        if (j < n_tile) {
+            const int pair = list[t0 + j];
+            const uint t = (uint)pair / args.n_slots, slot = (uint)pair % args.n_slots;
+            device float *out = part + ((uint64_t)t * args.n_out + slot) * args.out_rows;
+            const uint base = rp * 4u;
+            if (c0 < args.out_rows)
+                *(device float4 *)(out + c0) = float4(acc0[base], acc0[base + 1], acc0[base + 2], acc0[base + 3]);
+            if (c1 < args.out_rows)
+                *(device float4 *)(out + c1) = float4(acc1[base], acc1[base + 1], acc1[base + 2], acc1[base + 3]);
+        }
+    }
+}
+
+#define CORE_MOE_NAX16_MID_SIG constant ds4_core_args_moe_mm &, device const char *, device const char *, device const int32_t *, device const half *, device float *, device half *, device half *, device const uint4 *, threadgroup char *, uint3, ushort, ushort, ushort
+#define CORE_MOE_NAX16_UP_RELU2_SIG constant ds4_core_args_moe_mm &, device const char *, device const bfloat *, device bfloat *, device const uint4 *, threadgroup char *, uint3, ushort, ushort, ushort
+#define CORE_MOE_NAX16_DOWN_HALF_SIG constant ds4_core_args_moe_mm &, device const char *, device const int32_t *, device const half *, device float *, device const uint4 *, threadgroup char *, uint3, ushort, ushort, ushort
+#define CORE_MOE_NAX16_DOWN_BF16_SIG constant ds4_core_args_moe_mm &, device const char *, device const int32_t *, device const bfloat *, device float *, device const uint4 *, threadgroup char *, uint3, ushort, ushort, ushort
+
+template [[host_name("kernel_core_moe_mm_mid_nax16_q4k")]] kernel void kernel_core_moe_mm_mid_nax16_t<false, 12>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_mxfp4")]] kernel void kernel_core_moe_mm_mid_nax16_t<false, 39>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_iq2")]] kernel void kernel_core_moe_mm_mid_nax16_t<false, 16>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_q2k")]] kernel void kernel_core_moe_mm_mid_nax16_t<false, 10>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_q8_0")]] kernel void kernel_core_moe_mm_mid_nax16_t<false, 8>(CORE_MOE_NAX16_MID_SIG);
+
+template [[host_name("kernel_core_moe_mm_mid_nax16_all_q4k")]] kernel void kernel_core_moe_mm_mid_nax16_t<true, 12>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_all_mxfp4")]] kernel void kernel_core_moe_mm_mid_nax16_t<true, 39>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_all_iq2")]] kernel void kernel_core_moe_mm_mid_nax16_t<true, 16>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_all_q2k")]] kernel void kernel_core_moe_mm_mid_nax16_t<true, 10>(CORE_MOE_NAX16_MID_SIG);
+template [[host_name("kernel_core_moe_mm_mid_nax16_all_q8_0")]] kernel void kernel_core_moe_mm_mid_nax16_t<true, 8>(CORE_MOE_NAX16_MID_SIG);
+
+template [[host_name("kernel_core_moe_mm_up_relu2_nax16_bf16_iq2")]] kernel void kernel_core_moe_mm_up_relu2_nax16_bf16_t<16>(CORE_MOE_NAX16_UP_RELU2_SIG);
+template [[host_name("kernel_core_moe_mm_up_relu2_nax16_bf16_q2k")]] kernel void kernel_core_moe_mm_up_relu2_nax16_bf16_t<10>(CORE_MOE_NAX16_UP_RELU2_SIG);
+template [[host_name("kernel_core_moe_mm_up_relu2_nax16_bf16_mxfp4")]] kernel void kernel_core_moe_mm_up_relu2_nax16_bf16_t<39>(CORE_MOE_NAX16_UP_RELU2_SIG);
+
+template [[host_name("kernel_core_moe_mm_down_nax16_q4k")]] kernel void kernel_core_moe_mm_down_nax16_t<12, half>(CORE_MOE_NAX16_DOWN_HALF_SIG);
+template [[host_name("kernel_core_moe_mm_down_nax16_mxfp4")]] kernel void kernel_core_moe_mm_down_nax16_t<39, half>(CORE_MOE_NAX16_DOWN_HALF_SIG);
+template [[host_name("kernel_core_moe_mm_down_nax16_iq2")]] kernel void kernel_core_moe_mm_down_nax16_t<16, half>(CORE_MOE_NAX16_DOWN_HALF_SIG);
+template [[host_name("kernel_core_moe_mm_down_nax16_q2k")]] kernel void kernel_core_moe_mm_down_nax16_t<10, half>(CORE_MOE_NAX16_DOWN_HALF_SIG);
+template [[host_name("kernel_core_moe_mm_down_nax16_q8_0")]] kernel void kernel_core_moe_mm_down_nax16_t<8, half>(CORE_MOE_NAX16_DOWN_HALF_SIG);
+
+template [[host_name("kernel_core_moe_mm_down_nax16_bf16_iq2")]] kernel void kernel_core_moe_mm_down_nax16_t<16, bfloat>(CORE_MOE_NAX16_DOWN_BF16_SIG);
+template [[host_name("kernel_core_moe_mm_down_nax16_bf16_q2k")]] kernel void kernel_core_moe_mm_down_nax16_t<10, bfloat>(CORE_MOE_NAX16_DOWN_BF16_SIG);
+template [[host_name("kernel_core_moe_mm_down_nax16_bf16_mxfp4")]] kernel void kernel_core_moe_mm_down_nax16_t<39, bfloat>(CORE_MOE_NAX16_DOWN_BF16_SIG);
+
+#undef CORE_MOE_NAX16_MID_SIG
+#undef CORE_MOE_NAX16_UP_RELU2_SIG
+#undef CORE_MOE_NAX16_DOWN_HALF_SIG
+#undef CORE_MOE_NAX16_DOWN_BF16_SIG
 #undef CORE_MOE_NAXSG_DOWN_BF16_SIG
 #undef CORE_MOE_NAXSG_UP_RELU2_BF16_SIG
 #undef CORE_QUANT_MM_BF16_SIG

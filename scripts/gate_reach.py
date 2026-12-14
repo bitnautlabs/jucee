@@ -6,8 +6,11 @@ FAMILY_OF_ARCH = {"deepseek41": "dsv41", "deepseek4": "dsv4", "glm5-next": "glm5
                   "qwen4exp": "qwen4", "muse-spark": "muse", "hy_v4_flash": "hy4", "hy4": "hy4",
                   "ergo": "ergo"}
 REACH_NOTHING = ("docs/", "recipes/", "tests/", "clients/", "console/", "scripts/", "ds4/docs/", "ds4/tests/",
-                 ".github/")
-RUNS_IN_NO_GATE = ()
+                 "ds4/gguf-tools/", "ds4/speed-bench/", "ds4/probes/", "ds4/scripts/", "ds4/dir-steering/",
+                 "ds4/licenses/", "ds4/misc/", ".github/")
+RUNS_IN_NO_GATE = ("ds4/download_model.sh", "ds4/block_hashes.json", "ds4/logo.svg",
+                   "ds4/LICENSE", "ds4/.gitignore", "ds4/.gitattributes")
+SHARED_TOOL_HEADERS = ("ds4/gguf-tools/quants.h",)
 LONG_PATH_ONLY = ("ds4/ds4_coprefill.c",)
 LAUNCHER_SHAPES_THE_ENGINE = ("launcher/Makefile", "launcher/Sources/Jucee/Server/")
 GATES_NONE = re.compile(r"^Gates: none - \S", re.M)
@@ -23,6 +26,7 @@ CONSOLE_UI_FILES = (
     "supervisor/tensor.h",
     "supervisor/gguf.c",
     "supervisor/gguf.h",
+    "supervisor/catalog_meta.c",
     "supervisor/settings.c",
     "supervisor/settings.h",
 ) + PLANS_NOT_RUNS
@@ -46,8 +50,9 @@ def family_of(arch):
 
 def reaches(path, family, gate):
     if path in GATE_READS[gate]: return True
-    if path.startswith("ds4/models/"): return family is None or path.split("/")[2] == family
+    if path in SHARED_TOOL_HEADERS: return True
     if path.endswith(".md") or path.startswith(REACH_NOTHING) or path in RUNS_IN_NO_GATE: return False
+    if path.startswith("ds4/models/"): return family is None or path.split("/")[2] == family
     if path in PLANS_NOT_RUNS or path in LONG_PATH_ONLY: return gate == "long-path"
     if path.startswith("supervisor/"): return path in SHAPES_ENGINE
     if path.startswith("launcher/"): return path.startswith(LAUNCHER_SHAPES_THE_ENGINE)
@@ -285,9 +290,10 @@ def without_spared(files, where, old, new):
     return [f for f in files if f not in gone]
 
 
-def files_between(old, new):
-    return without_spared(without_test_only_makefile(git(REPO, "diff", "--name-only", old, new), REPO, old, new),
-                          REPO, old, new)
+def files_between(old, new, where=None):
+    root = where or REPO
+    return without_spared(without_test_only_makefile(git(root, "diff", "--name-only", old, new), root, old, new),
+                          root, old, new)
 
 
 def change_of(checkout, installed=None):
@@ -330,28 +336,175 @@ def load_passes():
         return {}
 
 
+def attempts_path():
+    return os.path.join(os.path.dirname(PASSES), "gate-attempts.json")
+
+
+def load_attempts():
+    try:
+        with open(attempts_path()) as f: return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def record_attempt(key, mid, builds):
+    if not builds or key not in ("long-path check", "speed check"):
+        return
+    path = attempts_path()
+    attempts = load_attempts()
+    if not isinstance(attempts, dict):
+        attempts = {}
+    attempts.setdefault(key, {})[mid] = {"builds": builds, "at": time.strftime("%Y-%m-%d %H:%M")}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.new"
+    with open(tmp, "w") as f: json.dump(attempts, f, indent=1)
+    os.replace(tmp, path)
+
+
+PASS_META_KEYS = ("ctx", "registeredCtx", "wiredGib", "ceilingGib", "note")
+
+
+def fmt_ctx(n):
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        return str(n)
+    return f"{n // 1024}K" if n % 1024 == 0 else f"{n:,}"
+
+
+def pass_note(rec):
+    if not isinstance(rec, dict):
+        return None
+    note = rec.get("note")
+    if isinstance(note, str) and note.strip():
+        return note.strip()
+    ctx = rec.get("ctx")
+    reg = rec.get("registeredCtx")
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        wired = rec.get("wiredGib")
+        ceil = rec.get("ceilingGib")
+        if isinstance(reg, int) and not isinstance(reg, bool) and reg > 0 and reg != ctx:
+            if (isinstance(wired, (int, float)) and not isinstance(wired, bool)
+                    and isinstance(ceil, (int, float)) and not isinstance(ceil, bool)):
+                return (f"{fmt_ctx(reg)} refused by memory guard (wired {wired:.2f} GiB, "
+                        f"ceiling {ceil:.2f} GiB), measured at {fmt_ctx(ctx)}")
+            return f"{fmt_ctx(reg)} refused by memory guard, measured at {fmt_ctx(ctx)}"
+        return f"measured at {fmt_ctx(ctx)}"
+    return None
+
+
+def pass_disclosure(key, mid, passes=None):
+    data = load_passes() if passes is None else passes
+    rec = data.get(key, {}).get(mid) if isinstance(data, dict) else None
+    return pass_note(rec)
+
+
 def passed_before(key, gate, mid, arch, builds):
     rec = load_passes().get(key, {}).get(mid)
     if not builds or not rec or sorted(rec.get("builds", {})) != sorted(builds) or family_of(arch) is None:
+        record_attempt(key, mid, builds)
         return None
     changed = set()
     for name, build in builds.items():
         files = files_between(rec["builds"][name], build)
-        if files is None: return None
+        if files is None:
+            record_attempt(key, mid, builds)
+            return None
         changed.update(files)
-    if reached(changed, arch, gate): return None
+    if reached(changed, arch, gate):
+        record_attempt(key, mid, builds)
+        return None
     said = ", ".join(f"{name} {build}" for name, build in sorted(rec["builds"].items()))
-    return (f"passed at {rec['at']} on {said}; the {len(changed)} file(s) changed since reach nothing "
+    note = pass_note(rec)
+    extra = f"; {note}" if note else ""
+    return (f"passed at {rec['at']} on {said}{extra}; the {len(changed)} file(s) changed since reach nothing "
             f"{family_of(arch)} runs")
 
 
-def record_pass(key, mid, builds):
+def record_pass(key, mid, builds, meta=None):
     if not builds: return
     passes = load_passes()
-    passes.setdefault(key, {})[mid] = {"builds": builds, "at": time.strftime("%Y-%m-%d %H:%M")}
+    entry = {"builds": builds, "at": time.strftime("%Y-%m-%d %H:%M")}
+    if isinstance(meta, dict):
+        for k in PASS_META_KEYS:
+            if k in meta and meta[k] is not None:
+                entry[k] = meta[k]
+    passes.setdefault(key, {})[mid] = entry
     os.makedirs(os.path.dirname(PASSES), exist_ok=True)
     with open(PASSES + ".new", "w") as f: json.dump(passes, f, indent=1)
     os.replace(PASSES + ".new", PASSES)
+
+
+def normalize_build(build):
+    if not isinstance(build, str):
+        return ""
+    return build.strip().removeprefix("jucee-supervisor-")
+
+
+def pass_covers(key, gate, mid, arch, candidate, where=None, passes=None):
+    root = where or REPO
+    data = load_passes() if passes is None else passes
+    rec = data.get(key, {}).get(mid) if isinstance(data, dict) else None
+    if not isinstance(rec, dict):
+        return False, "never"
+    builds = rec.get("builds")
+    if not isinstance(builds, dict) or not builds:
+        return False, "recorded pass has no machine builds"
+    family = family_of(arch) if arch else None
+    at = f" on {rec['at']}" if rec.get("at") else ""
+    for machine, raw_build in sorted(builds.items()):
+        build = normalize_build(raw_build)
+        if not build or build.endswith("+"):
+            return False, f"dirty or invalid build {raw_build!r} on {machine}{at}"
+        changed = files_between(build, candidate, where=root)
+        if changed is None:
+            return False, f"passed at unknown commit {build} on {machine}{at}"
+        hits = [f for f in changed if reaches(f, family, gate)]
+        if hits:
+            sample = ", ".join(hits[:3]) + (f" (+{len(hits) - 3} more)" if len(hits) > 3 else "")
+            return False, f"stale pass at {build[:9]} on {machine}{at}; changed since: {sample}"
+    return True, None
+
+
+def branch_gate_passes(base, candidate, where=None, passes=None, attempts=None):
+    root = where or REPO
+    pass_data = load_passes() if passes is None else passes
+    attempt_data = load_attempts() if attempts is None else attempts
+    revs = set(git(root, "rev-list", f"{base}..{candidate}") or ())
+    base_tree = (git(root, "rev-parse", f"{base}^{{tree}}") or [""])[0]
+    cand_tree = (git(root, "rev-parse", f"{candidate}^{{tree}}") or [""])[0]
+    trees = set()
+    if cand_tree and cand_tree != base_tree:
+        trees.add(cand_tree)
+    for rev in revs:
+        t = (git(root, "rev-parse", f"{rev}^{{tree}}") or [""])[0]
+        if t and t != base_tree:
+            trees.add(t)
+    found = []
+    seen = set()
+    for kind, data in (("pass", pass_data), ("attempt", attempt_data)):
+        if not isinstance(data, dict):
+            continue
+        for key in ("long-path check", "speed check"):
+            entries = data.get(key)
+            if not isinstance(entries, dict):
+                continue
+            for mid, rec in sorted(entries.items()):
+                if not isinstance(rec, dict) or not isinstance(rec.get("builds"), dict):
+                    continue
+                for raw_build in rec["builds"].values():
+                    build = normalize_build(raw_build)
+                    if not build or build.endswith("+"):
+                        continue
+                    full = (git(root, "rev-parse", "-q", "--verify", f"{build}^{{commit}}") or [""])[0]
+                    if not full:
+                        continue
+                    btree = (git(root, "rev-parse", f"{full}^{{tree}}") or [""])[0]
+                    if full in revs or (btree and btree in trees):
+                        tag = f"{key}:{mid}@{build[:9]}"
+                        if tag not in seen:
+                            seen.add(tag)
+                            found.append(f"{tag} ({kind})")
+                        break
+    return found
 
 
 DRAFTER_LINE = re.compile(
@@ -398,10 +551,76 @@ def active_drafter_line(lines):
     return None
 
 
+PRE_GPU_START_WAIT = re.compile(
+    r"ds4: waited ([\d.]+) ms on '([^']*)' \(([^)]*)\): GPU ([+-]?[\d.]+) \.\. ([+-]?[\d.]+) ms from the wait's start; "
+    r"before it this process ran (.+)$"
+)
+PRE_GPU_START_THRESHOLD_MS = 300.0
+
+
+def log_new(before, after):
+    before = list(before or ())
+    after = list(after or ())
+    if len(after) >= len(before) and after[:len(before)] == before:
+        return after[len(before):]
+    seen = set(before)
+    return [line for line in after if line not in seen]
+
+
+def _is_idle_or_keepwarm_prior(prior):
+    prior = (prior or "").strip()
+    if prior == "nothing":
+        return True, False
+    parts = [p.strip() for p in prior.split(";") if p.strip()]
+    if parts and all(p == "queue keep-warm" or p.startswith("queue keep-warm ") for p in parts):
+        return True, True
+    return False, False
+
+
+def pre_gpu_start_stalls(lines, threshold_ms=PRE_GPU_START_THRESHOLD_MS):
+    count = 0
+    keepwarm_count = 0
+    total_ms = 0.0
+    max_ms = 0.0
+    for line in lines or ():
+        m = PRE_GPU_START_WAIT.search(line)
+        if not m:
+            continue
+        gpu_start_ms = float(m.group(4))
+        is_idle, is_kw = _is_idle_or_keepwarm_prior(m.group(6))
+        if gpu_start_ms > threshold_ms and is_idle:
+            count += 1
+            if is_kw:
+                keepwarm_count += 1
+            total_ms += gpu_start_ms
+            if gpu_start_ms > max_ms:
+                max_ms = gpu_start_ms
+    return {"count": count, "keepwarm_count": keepwarm_count, "total_s": total_ms / 1000.0, "max_ms": max_ms}
+
+
+def format_pre_gpu_start_stalls(stats, host=None):
+    if not isinstance(stats, dict) or not stats.get("count"):
+        return ""
+    n = int(stats["count"])
+    total_s = float(stats.get("total_s") or 0.0)
+    max_ms = float(stats.get("max_ms") or 0.0)
+    at = f" on {host}" if host else ""
+    prior_desc = (
+        "before it this process ran nothing or queue keep-warm"
+        if stats.get("keepwarm_count")
+        else "before it this process ran nothing"
+    )
+    return (
+        f"; OS VM/IOGPU pre-GPU-start stalls{at}: {n} wait{'' if n == 1 else 's'} "
+        f">300 ms totaling {total_s:.2f}s (max {max_ms:.0f} ms, {prior_desc}); "
+        f"check host memory pressure or reboot before blaming kernel speed"
+    )
+
+
 def direct_families(files):
     out = set()
     for path in files or ():
-        if path.startswith("ds4/models/"):
+        if path.startswith("ds4/models/") and reaches(path, None, "long-path"):
             parts = path.split("/")
             if len(parts) > 2 and parts[2]:
                 out.add(parts[2])

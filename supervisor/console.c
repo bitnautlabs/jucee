@@ -77,6 +77,7 @@
 #include "relay.h"
 
 #include "settings.h"
+#include "share.h"
 
 #include "setup.h"
 
@@ -209,6 +210,7 @@ static uint64_t models_slice_cache_bytes(const char *dir) {
         struct stat st;
         if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_blocks <= 0) continue;
         if (!slice_load(path, m)) continue;
+        if (slice_identity_is_content(m->identity)) continue;
         bool has_layer = false;
         for (int i = 0; i < m->count && !has_layer; i++)
             if (strcmp(m->r[i].label, "header") != 0) has_layer = true;
@@ -318,6 +320,8 @@ void payload_supervisor(buf *b) {
         here_digest(digest, sizeof(digest));
         buf_puts(b, ",\"here\":");
         json_escape(b, digest);
+        buf_puts(b, ",\"slicedHere\":");
+        sliced_here_json(b);
     }
     payload_replaced_fields(b);
     buf_puts(b, ",\"build\":{\"git\":");
@@ -362,7 +366,7 @@ void payload_supervisor(buf *b) {
         char bs[32];
         engine_setting_copy("batched_session", bs, sizeof(bs));
         const long n = bs[0] ? strtol(bs, NULL, 10) : 0;
-        if (bs[0]) buf_printf(b, ",\"batchedSession\":%ld", n > 1 ? n : 1);
+        if (bs[0]) buf_printf(b, ",\"batchedSession\":%ld", n > 0 ? n : 0);
     }
     buf_puts(b, ",\"metrics\":");
     metrics_json(b);
@@ -385,17 +389,29 @@ void payload_supervisor(buf *b) {
                (unsigned long long)m.gpu_budget, (unsigned long long)metal_working_set_bytes());
     {
         struct statvfs models_vfs;
-        if (g_cfg.models_dir[0] && statvfs(g_cfg.models_dir, &models_vfs) == 0)
-            buf_printf(b, ",\"modelsDiskFreeBytes\":%llu,\"modelsSliceCacheBytes\":%llu",
-                       (unsigned long long)models_vfs.f_bavail * (unsigned long long)models_vfs.f_frsize,
+        struct statfs models_fs;
+        const char *test_df = getenv("JUCEE_TEST_DISK_FREE");
+        if (test_df && test_df[0]) {
+            buf_printf(b, ",\"modelsDiskFreeBytes\":%llu,\"modelsSliceCacheBytes\":%llu,\"modelsDiskFloorBytes\":0",
+                       strtoull(test_df, NULL, 10),
                        (unsigned long long)models_slice_cache_bytes(g_cfg.models_dir));
+        } else if (g_cfg.models_dir[0] && statvfs(g_cfg.models_dir, &models_vfs) == 0) {
+            const unsigned long long floor_b = statfs(g_cfg.models_dir, &models_fs) == 0 ? slice_disk_floor(&models_fs) : 0;
+            buf_printf(b, ",\"modelsDiskFreeBytes\":%llu,\"modelsSliceCacheBytes\":%llu,\"modelsDiskFloorBytes\":%llu",
+                       (unsigned long long)models_vfs.f_bavail * (unsigned long long)models_vfs.f_frsize,
+                       (unsigned long long)models_slice_cache_bytes(g_cfg.models_dir),
+                       floor_b);
+        }
     }
     {
-        const uint64_t ceiling = memory_ceiling_bytes(&m);
+        uint64_t ceiling = 0, ram_ceiling = 0;
+        memory_ceilings_bytes(&m, &ceiling, &ram_ceiling);
         const uint64_t sys_wired = __atomic_load_n(&g_system_wired, __ATOMIC_RELAXED);
         const uint64_t sys_app = __atomic_load_n(&g_system_app, __ATOMIC_RELAXED);
         buf_puts(b, ",\"memoryCeilingBytes\":");
         if (ceiling) buf_printf(b, "%llu", (unsigned long long)ceiling); else buf_puts(b, "null");
+        buf_puts(b, ",\"memoryRamCeilingBytes\":");
+        if (ram_ceiling) buf_printf(b, "%llu", (unsigned long long)ram_ceiling); else buf_puts(b, "null");
         buf_printf(b, ",\"memoryGuard\":\"%s\"", memory_guard_aggressive() ? "aggressive" : "balanced");
         buf_puts(b, ",\"systemWiredBytes\":");
         if (sys_wired) buf_printf(b, "%llu", (unsigned long long)sys_wired); else buf_puts(b, "null");
@@ -484,6 +500,71 @@ void payload_partials(buf *b) {
         buf_puts(b, "}");
     }
     if (d) closedir(d);
+    d = opendir(g_cfg.models_dir);
+    while (d && (de = readdir(d)) != NULL) {
+        const size_t nlen = strlen(de->d_name);
+        if (nlen <= 11 || strcmp(de->d_name + nlen - 11, ".split.json") != 0) continue;
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "%s/%s", g_cfg.models_dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        buf raw = {0};
+        if (!read_file(path, &raw) || !raw.ptr) { buf_free(&raw); continue; }
+        jv *doc = jv_parse(raw.ptr);
+        buf_free(&raw);
+        if (!doc) continue;
+        const char *sid = jv_s(jv_get(doc, "id"));
+        const char *output = jv_s(jv_get(doc, "output"));
+        bool active_now = false;
+        pthread_mutex_lock(&g_dl.mu);
+        if (g_dl.active && g_dl.split && sid[0] && strcmp(g_dl.id, sid) == 0) active_now = true;
+        pthread_mutex_unlock(&g_dl.mu);
+        if (active_now || !output[0]) { jv_free(doc); continue; }
+        char sfile[512];
+        snprintf(sfile, sizeof(sfile), "%s.split", output);
+        const long long bytes = (long long)jv_num(jv_get(doc, "bytes"), 0);
+        const long long total = (long long)jv_num(jv_get(doc, "totalBytes"), 0);
+        const long long mod = (long long)jv_num(jv_get(doc, "modifiedAt"), (double)st.st_mtime);
+        if (!first) buf_putc_write(b, ',');
+        first = false;
+        buf_puts(b, "{\"file\":");
+        json_escape(b, sfile);
+        buf_puts(b, ",\"base\":");
+        json_escape(b, output);
+        buf_puts(b, ",\"kind\":\"split\",\"grouped\":true");
+        buf_printf(b, ",\"bytes\":%lld,\"modifiedAt\":%lld", bytes, mod);
+        if (total > 0) buf_printf(b, ",\"totalBytes\":%lld", total);
+        if (sid[0]) {
+            buf_puts(b, ",\"catalogId\":");
+            json_escape(b, sid);
+        }
+        const char *smode = jv_s(jv_get(doc, "mode"));
+        if (smode[0]) {
+            buf_puts(b, ",\"mode\":");
+            json_escape(b, smode);
+        }
+        const jv *mids = jv_get(doc, "memberIds");
+        if (jv_is_arr(mids) && jv_len(mids) > 0) {
+            buf_puts(b, ",\"memberIds\":[");
+            for (int i = 0; i < jv_len(mids); i++) {
+                if (i) buf_putc_write(b, ',');
+                json_escape(b, jv_s(jv_at(mids, i)));
+            }
+            buf_putc_write(b, ']');
+        }
+        const jv *nodes = jv_get(doc, "nodes");
+        if (jv_is_arr(nodes) && jv_len(nodes) > 0) {
+            buf_puts(b, ",\"nodes\":[");
+            for (int i = 0; i < jv_len(nodes); i++) {
+                if (i) buf_putc_write(b, ',');
+                json_escape(b, jv_s(jv_at(nodes, i)));
+            }
+            buf_putc_write(b, ']');
+        }
+        buf_puts(b, "}");
+        jv_free(doc);
+    }
+    if (d) closedir(d);
     buf_puts(b, "]}");
 }
 
@@ -518,12 +599,17 @@ void payload_download(buf *b) {
     long long have = 0, total = 0;
     pthread_mutex_lock(&g_dl.mu);
     const bool fetching = g_dl.active;
+    const bool is_split = g_dl.split;
     const pid_t fetch_pid = g_dl.pid;
     const int fetch_gen = g_dl.generation;
     char fetch_id[128];
     snprintf(fetch_id, sizeof(fetch_id), "%s", g_dl.id);
+    if (is_split) {
+        have = g_dl.split_have;
+        total = g_dl.split_total;
+    }
     pthread_mutex_unlock(&g_dl.mu);
-    if (fetching) {
+    if (fetching && !is_split) {
         int count = 0;
         const catalog_item *items = catalog_lock(&count);
         const catalog_item *it = catalog_find(items, count, fetch_id);
@@ -575,7 +661,12 @@ void payload_download(buf *b) {
         pthread_mutex_unlock(&g_dl.mu);
         return;
     }
-    const bool paused = g_dl.active && download_is_paused(g_dl.pid);
+    if (!g_dl.active && g_dl.queue_n == 0) {
+        pthread_mutex_unlock(&g_dl.mu);
+        if (split_handoff_payload(b)) return;
+        pthread_mutex_lock(&g_dl.mu);
+    }
+    const bool paused = g_dl.active && (g_dl.split ? g_dl.paused : download_is_paused(g_dl.pid));
     double seconds = g_dl.active && g_dl.started_at > 0 ? now_sec() - g_dl.started_at
                      : (g_dl.started_at > 0 ? g_dl.started_at : 0.0);
     buf_puts(b, "{\"state\":");
@@ -601,6 +692,17 @@ void payload_download(buf *b) {
                g_dl.registered ? "true" : "false", seconds);
     buf_puts(b, ",\"paused\":");
     buf_puts(b, paused ? "true" : "false");
+    if (g_dl.split) {
+        buf_puts(b, ",\"split\":true");
+        if (g_dl.waiting_for[0]) {
+            buf_puts(b, ",\"waitingFor\":");
+            json_escape(b, g_dl.waiting_for);
+        }
+        if (g_dl.split_summary[0]) {
+            buf_puts(b, ",\"summary\":");
+            json_escape(b, g_dl.split_summary);
+        }
+    }
     buf_puts(b, ",\"bytesPerSecond\":");
     if (g_dl.active && !paused && g_dl.rate > 0) buf_printf(b, "%.0f", g_dl.rate);
     else buf_puts(b, "null");
@@ -921,6 +1023,7 @@ void payload_slices(buf *b) {
         snprintf(path, sizeof(path), "%s/%.*s", g_cfg.models_dir, (int)(len - 6), de->d_name);
         struct stat st;
         if (stat(path, &st) != 0 || !slice_load(path, m)) continue;
+        if (split_slice_incomplete(path)) continue;
         long long oldest = 0;
         for (int i = 0; i < m->count; i++)
             if (strcmp(m->r[i].label, "header") && (!oldest || m->r[i].used < oldest)) oldest = m->r[i].used;
@@ -950,6 +1053,8 @@ void payload_slices(buf *b) {
             slice_layers_text(m, b);
             buf_puts(b, "\"");
         }
+        if (slice_identity_is_content(m->identity) && !peers_hold_model_whole(model_id))
+            buf_puts(b, ",\"onlyCopy\":true");
         buf_puts(b, "}");
     }
     if (d) closedir(d);
@@ -1131,6 +1236,7 @@ void payload_bench_results(buf *b, bool all, int limit) {
                     buf_puts(b, ",\"link\":");
                     json_escape(b, link);
                 }
+                share_upload_json(names[i], b);
                 buf_putc_write(b, '}');
             }
             free(summary);

@@ -3016,7 +3016,7 @@ static int ds4_gpu_matmul_q8_0_hc_expand_rows_impl(
         int                     rbf16) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out_hc || !block_out || !model_map || !x || !residual_hc || !split ||
-        n_rows < 2 || n_rows > 8 || n_hc != 4 || out_dim != n_embd ||
+        n_rows < 2 || n_rows > 16 || n_hc != 4 || out_dim != n_embd ||
         (in_dim & 31u) != 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX ||
         !ds4_gpu_device_is_m5_apple_silicon() ||
         getenv("DS4_METAL_DISABLE_M5_Q8_HC_VEC") != NULL) {
@@ -3067,29 +3067,48 @@ static int ds4_gpu_matmul_q8_0_hc_expand_rows_impl(
             .has_add = 0,
         };
         const NSUInteger rows_tg = g_rows_r8 ? 8u : (NSUInteger)mv_dispatch.nr0;
-        char fn[64];
-        snprintf(fn, sizeof(fn), "kernel_core_q8_hc_expand4_q8_0_vec_hc_tok%u%s%s", n_rows,
-                 g_rows_r8 ? "_r8" : "", rbf16 ? "_rbf16" : "");
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, mv_dispatch.nsg);
-        if (!pipeline) return 0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLBuffer> splitbuf = ds4_gpu_tensor_buffer(split);
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
-        [enc setBytes:&hc_args length:sizeof(hc_args) atIndex:1];
-        [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:2];
-        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:3];
-        [enc setBuffer:ds4_gpu_tensor_buffer(block_out) offset:ds4_gpu_tensor_offset(block_out) atIndex:4];
-        [enc setBuffer:ds4_gpu_tensor_buffer(residual_hc) offset:ds4_gpu_tensor_offset(residual_hc) atIndex:5];
-        [enc setBuffer:splitbuf offset:split_offset + (NSUInteger)n_hc * sizeof(float) atIndex:6];
-        [enc setBuffer:splitbuf offset:split_offset + (NSUInteger)(2u * n_hc) * sizeof(float) atIndex:7];
-        [enc setBuffer:ds4_gpu_tensor_buffer(out_hc) offset:ds4_gpu_tensor_offset(out_hc) atIndex:8];
-        [enc setThreadgroupMemoryLength:32u * rows_tg * sizeof(float) * (NSUInteger)n_rows atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_tg - 1u) / rows_tg, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+        for (uint32_t done = 0u; done < n_rows; ) {
+            const uint32_t rem = n_rows - done;
+            const uint32_t chunk = rem <= 8u ? rem : (rem + 1u) / 2u;
+            char fn[64];
+            snprintf(fn, sizeof(fn), "kernel_core_q8_hc_expand4_q8_0_vec_hc_tok%u%s%s", chunk,
+                     g_rows_r8 ? "_r8" : "", rbf16 ? "_rbf16" : "");
+            id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline(fn, mv_dispatch.nsg);
+            if (!pipeline) {
+                ds4_gpu_end_compute_encoder(cb, enc);
+                return 0;
+            }
+            hc_args.n_tokens = chunk;
+            const NSUInteger x_off = ds4_gpu_tensor_offset(x) +
+                (NSUInteger)((uint64_t)done * in_dim * sizeof(float));
+            const NSUInteger blk_off = ds4_gpu_tensor_offset(block_out) +
+                (NSUInteger)((uint64_t)done * out_dim * sizeof(float));
+            const NSUInteger res_off = ds4_gpu_tensor_offset(residual_hc) +
+                (NSUInteger)((uint64_t)done * hc_bytes);
+            const NSUInteger sp_off = split_offset +
+                (NSUInteger)((uint64_t)done * mix_hc * sizeof(float));
+            const NSUInteger out_off = ds4_gpu_tensor_offset(out_hc) +
+                (NSUInteger)((uint64_t)done * hc_bytes);
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&mv_args length:sizeof(mv_args) atIndex:0];
+            [enc setBytes:&hc_args length:sizeof(hc_args) atIndex:1];
+            [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:2];
+            [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:x_off atIndex:3];
+            [enc setBuffer:ds4_gpu_tensor_buffer(block_out) offset:blk_off atIndex:4];
+            [enc setBuffer:ds4_gpu_tensor_buffer(residual_hc) offset:res_off atIndex:5];
+            [enc setBuffer:splitbuf offset:sp_off + (NSUInteger)n_hc * sizeof(float) atIndex:6];
+            [enc setBuffer:splitbuf offset:sp_off + (NSUInteger)(2u * n_hc) * sizeof(float) atIndex:7];
+            [enc setBuffer:ds4_gpu_tensor_buffer(out_hc) offset:out_off atIndex:8];
+            [enc setThreadgroupMemoryLength:32u * rows_tg * sizeof(float) * (NSUInteger)chunk atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + rows_tg - 1u) / rows_tg, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
+            done += chunk;
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "Q8 HC expand rows")) return 0;
     }
@@ -3204,6 +3223,28 @@ typedef struct {
     uint32_t split_out_stride;
 } core_hc_expand_pre_bf16_args;
 
+typedef struct {
+    core_hc_expand_pre_bf16_args base;
+    uint32_t row0;
+    uint32_t ntgs;
+} core_hc_expand_pre_bf16_rows_args;
+
+static id<MTLComputePipelineState> ds4_gpu_hc_pre_p1_pipeline(uint32_t r) {
+    static const char *const k_names[9] = {
+        NULL,
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r1",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r2",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r3",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r4",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r5",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r6",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r7",
+        "kernel_core_hc_expand_pre_bf16_rows_p1_r8",
+    };
+    if (r < 1u || r > 8u) return nil;
+    return ds4_gpu_get_pipeline(k_names[r]);
+}
+
 static id<MTLBuffer> g_core_hc_pre_partials;
 static id<MTLBuffer> g_core_hc_pre_completion;
 
@@ -3287,31 +3328,98 @@ int ds4_gpu_hc_expand_pre_bf16_tensor(
             .split_in_stride = 24u,
             .split_out_stride = 24u,
         };
+        id<MTLComputePipelineState> p2 = nil;
+        uint32_t max_chunk = 0u;
+        if (rows >= 3u && getenv("DS4_METAL_DISABLE_HC_PRE_ROWS_SHARED") == NULL) {
+            p2 = ds4_gpu_get_pipeline("kernel_core_hc_expand_pre_bf16_rows_p2");
+            if (p2 && p2.maxTotalThreadsPerThreadgroup >= nth) {
+                uint32_t try_chunk = rows < 8u ? rows : 8u;
+                while (try_chunk >= 2u) {
+                    id<MTLComputePipelineState> p_hi = ds4_gpu_hc_pre_p1_pipeline(try_chunk);
+                    uint32_t rem = rows % try_chunk;
+                    id<MTLComputePipelineState> p_rem = rem ? ds4_gpu_hc_pre_p1_pipeline(rem) : p_hi;
+                    if (p_hi && p_hi.maxTotalThreadsPerThreadgroup >= nth &&
+                        p_rem && p_rem.maxTotalThreadsPerThreadgroup >= nth) {
+                        max_chunk = try_chunk;
+                        break;
+                    }
+                    try_chunk = (try_chunk > 4u) ? 4u : (try_chunk > 2u ? 2u : 0u);
+                }
+            }
+        }
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-        [enc setComputePipelineState:pipeline];
-        [enc setBytes:&args length:sizeof(args) atIndex:0];
-        [enc setBuffer:wbuf offset:(NSUInteger)w_inner atIndex:1];
-        [enc setBuffer:scbuf offset:(NSUInteger)sc_inner atIndex:2];
-        [enc setBuffer:basebuf offset:(NSUInteger)base_inner atIndex:3];
-        [enc setBuffer:nwbuf offset:(NSUInteger)nw_inner atIndex:4];
-        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:5];
-        [enc setBuffer:(block_out ? ds4_gpu_tensor_buffer(block_out) : ds4_gpu_tensor_buffer(x))
-                offset:(block_out ? ds4_gpu_tensor_offset(block_out) : ds4_gpu_tensor_offset(x)) atIndex:6];
-        [enc setBuffer:(residual_prev ? ds4_gpu_tensor_buffer(residual_prev) : ds4_gpu_tensor_buffer(x))
-                offset:(residual_prev ? ds4_gpu_tensor_offset(residual_prev) : ds4_gpu_tensor_offset(x)) atIndex:7];
-        [enc setBuffer:ds4_gpu_tensor_buffer(split_in) offset:ds4_gpu_tensor_offset(split_in) atIndex:8];
-        [enc setBuffer:ds4_gpu_tensor_buffer(split) offset:ds4_gpu_tensor_offset(split) atIndex:9];
-        [enc setBuffer:ds4_gpu_tensor_buffer(mix) offset:ds4_gpu_tensor_offset(mix) atIndex:10];
-        [enc setBuffer:ds4_gpu_tensor_buffer(collapsed) offset:ds4_gpu_tensor_offset(collapsed) atIndex:11];
-        [enc setBuffer:ds4_gpu_tensor_buffer(normed) offset:ds4_gpu_tensor_offset(normed) atIndex:12];
-        [enc setBuffer:g_core_hc_pre_partials offset:0 atIndex:13];
-        [enc setBuffer:g_core_hc_pre_completion offset:0 atIndex:14];
-        [enc setThreadgroupMemoryLength:(1024u + 32u + 32u + 32u + 24u + 4u + 4u + MAX(32u * 32u, (NSUInteger)n_embd)) * sizeof(float) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(groups, rows, 1u)
-            threadsPerThreadgroup:MTLSizeMake(nth, 1u, 1u)];
+        if (max_chunk >= 2u && p2) {
+            for (uint32_t row0 = 0; row0 < rows; ) {
+                const uint32_t rc = (rows - row0 > max_chunk) ? max_chunk : (rows - row0);
+                id<MTLComputePipelineState> p1 = ds4_gpu_hc_pre_p1_pipeline(rc);
+                core_hc_expand_pre_bf16_rows_args rargs = {
+                    .base = args,
+                    .row0 = row0,
+                    .ntgs = groups,
+                };
+                [enc setComputePipelineState:p1];
+                [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+                [enc setBuffer:wbuf offset:(NSUInteger)w_inner atIndex:1];
+                [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:(block_out ? ds4_gpu_tensor_buffer(block_out) : ds4_gpu_tensor_buffer(x))
+                        offset:(block_out ? ds4_gpu_tensor_offset(block_out) : ds4_gpu_tensor_offset(x)) atIndex:3];
+                [enc setBuffer:(residual_prev ? ds4_gpu_tensor_buffer(residual_prev) : ds4_gpu_tensor_buffer(x))
+                        offset:(residual_prev ? ds4_gpu_tensor_offset(residual_prev) : ds4_gpu_tensor_offset(x)) atIndex:4];
+                [enc setBuffer:ds4_gpu_tensor_buffer(split_in) offset:ds4_gpu_tensor_offset(split_in) atIndex:5];
+                [enc setBuffer:g_core_hc_pre_partials offset:0 atIndex:6];
+                [enc setThreadgroupMemoryLength:(NSUInteger)rc * (256u + 32u + 32u) * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(groups, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(nth, 1u, 1u)];
+                row0 += rc;
+            }
+            if (enc.dispatchType == MTLDispatchTypeConcurrent) {
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            core_hc_expand_pre_bf16_rows_args rargs = {
+                .base = args,
+                .row0 = 0u,
+                .ntgs = groups,
+            };
+            [enc setComputePipelineState:p2];
+            [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+            [enc setBuffer:scbuf offset:(NSUInteger)sc_inner atIndex:1];
+            [enc setBuffer:basebuf offset:(NSUInteger)base_inner atIndex:2];
+            [enc setBuffer:nwbuf offset:(NSUInteger)nw_inner atIndex:3];
+            [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:4];
+            [enc setBuffer:ds4_gpu_tensor_buffer(split) offset:ds4_gpu_tensor_offset(split) atIndex:5];
+            [enc setBuffer:ds4_gpu_tensor_buffer(mix) offset:ds4_gpu_tensor_offset(mix) atIndex:6];
+            [enc setBuffer:ds4_gpu_tensor_buffer(collapsed) offset:ds4_gpu_tensor_offset(collapsed) atIndex:7];
+            [enc setBuffer:ds4_gpu_tensor_buffer(normed) offset:ds4_gpu_tensor_offset(normed) atIndex:8];
+            [enc setBuffer:g_core_hc_pre_partials offset:0 atIndex:9];
+            [enc setThreadgroupMemoryLength:(32u + 32u + 4u + MAX(32u * 32u, (NSUInteger)n_embd)) * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(nth, 1u, 1u)];
+        } else {
+            [enc setComputePipelineState:pipeline];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            [enc setBuffer:wbuf offset:(NSUInteger)w_inner atIndex:1];
+            [enc setBuffer:scbuf offset:(NSUInteger)sc_inner atIndex:2];
+            [enc setBuffer:basebuf offset:(NSUInteger)base_inner atIndex:3];
+            [enc setBuffer:nwbuf offset:(NSUInteger)nw_inner atIndex:4];
+            [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:5];
+            [enc setBuffer:(block_out ? ds4_gpu_tensor_buffer(block_out) : ds4_gpu_tensor_buffer(x))
+                    offset:(block_out ? ds4_gpu_tensor_offset(block_out) : ds4_gpu_tensor_offset(x)) atIndex:6];
+            [enc setBuffer:(residual_prev ? ds4_gpu_tensor_buffer(residual_prev) : ds4_gpu_tensor_buffer(x))
+                    offset:(residual_prev ? ds4_gpu_tensor_offset(residual_prev) : ds4_gpu_tensor_offset(x)) atIndex:7];
+            [enc setBuffer:ds4_gpu_tensor_buffer(split_in) offset:ds4_gpu_tensor_offset(split_in) atIndex:8];
+            [enc setBuffer:ds4_gpu_tensor_buffer(split) offset:ds4_gpu_tensor_offset(split) atIndex:9];
+            [enc setBuffer:ds4_gpu_tensor_buffer(mix) offset:ds4_gpu_tensor_offset(mix) atIndex:10];
+            [enc setBuffer:ds4_gpu_tensor_buffer(collapsed) offset:ds4_gpu_tensor_offset(collapsed) atIndex:11];
+            [enc setBuffer:ds4_gpu_tensor_buffer(normed) offset:ds4_gpu_tensor_offset(normed) atIndex:12];
+            [enc setBuffer:g_core_hc_pre_partials offset:0 atIndex:13];
+            [enc setBuffer:g_core_hc_pre_completion offset:0 atIndex:14];
+            [enc setThreadgroupMemoryLength:(1024u + 32u + 32u + 32u + 24u + 4u + 4u + MAX(32u * 32u, (NSUInteger)n_embd)) * sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, rows, 1u)
+                threadsPerThreadgroup:MTLSizeMake(nth, 1u, 1u)];
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "GLM-5.3 HC expand+pre");
     }

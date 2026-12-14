@@ -76,6 +76,7 @@
 #include "relay.h"
 
 #include "settings.h"
+#include "share.h"
 
 #include "status.h"
 
@@ -120,7 +121,7 @@ typedef struct {
     bool launched;
     double started_at;
     int ctx_need;
-    int ctx_floor;
+    int ctx_launch;
     bool estimated;
     char stalled[200];
     double leader_heard;
@@ -153,7 +154,7 @@ typedef struct {
     size_t count, cap;
 } bench_token_scores;
 
-static void bench_data_dir(char *out, size_t cap);
+void bench_data_dir(char *out, size_t cap);
 void bench_results_dir(char *out, size_t cap);
 int bench_sets_read(bench_set *out, int max);
 static void bench_perf_with_texts(buf *out, const char *perf_raw);
@@ -238,6 +239,7 @@ static void *bench_thread(void *arg);
 static bool bench_machine_read(const char *raw, bench_machine *m);
 static bool bench_machine_held(const bench_machine *m, char *by, size_t by_cap);
 static int bench_context_needed(const char *perf);
+static void bench_intel_context_needed(const char *intel, int *score_hard_out, int *intel_want_out);
 static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, char *code, size_t code_cap);
 bool bench_id_ok(const char *id);
 void bench_record_builds(const char *record, buf *out);
@@ -245,7 +247,7 @@ void bench_record_link(const char *record, char *out, size_t cap);
 void bench_route(int fd, const char *method, const char *path, const char *query,
                         const char *body);
 
-static void bench_data_dir(char *out, size_t cap) {
+void bench_data_dir(char *out, size_t cap) {
     char parent[MAX_PATH_LEN];
     snprintf(parent, sizeof(parent), "%s", g_cfg.console_dir);
     size_t n = strlen(parent);
@@ -264,7 +266,7 @@ void bench_results_dir(char *out, size_t cap) {
     path_join(out, cap, dir, "benchmarks");
 }
 
-int bench_sets_read(bench_set *out, int max) {
+static int bench_sets_scan(bench_set *out, int max, bool need_files) {
     char dir[MAX_PATH_LEN], path[MAX_PATH_LEN];
     bench_data_dir(dir, sizeof(dir));
     path_join(path, sizeof(path), dir, "sets.tsv");
@@ -294,11 +296,15 @@ int bench_sets_read(bench_set *out, int max) {
         char file[MAX_PATH_LEN];
         struct stat st;
         path_join(file, sizeof(file), dir, s->file);
-        if (s->questions > 0 && stat(file, &st) == 0) n++;
+        if (!need_files || (s->questions > 0 && stat(file, &st) == 0)) n++;
     }
     fclose(f);
     return n;
 }
+
+int bench_sets_read(bench_set *out, int max) { return bench_sets_scan(out, max, true); }
+
+int bench_sets_known(bench_set *out, int max) { return bench_sets_scan(out, max, false); }
 
 static void bench_perf_with_texts(buf *out, const char *perf_raw) {
     const char *close = perf_raw && perf_raw[0] == '{' ? strrchr(perf_raw, '}') : NULL;
@@ -1049,6 +1055,23 @@ static void bench_stop_run(bench_run *r) {
         log_line("benchmark %s: %s was asked to stop (%d)", r->id, m->name, status);
         buf_free(&reply);
     }
+    const double deadline = now_sec() + 15.0;
+    for (;;) {
+        bool any_live = false;
+        for (int i = 0; i < r->machine_count; i++) {
+            char state[16] = "", run[48] = "";
+            if (!bench_instance(&r->machines[i], state, sizeof(state), run, sizeof(run), NULL, 0, NULL, 0))
+                continue;
+            if (strcmp(run, r->run_id) == 0 && run_state_from_name(state) != RUN_OFF) {
+                any_live = true;
+                break;
+            }
+        }
+        if (!any_live || now_sec() >= deadline) break;
+        const struct timespec pause = {0, 50000000L};
+        nanosleep(&pause, NULL);
+    }
+    if (r->machine_count > 1) peers_probe_sync(5.0);
 }
 
 static bool bench_run_gone(bench_run *r, char *why, size_t why_cap) {
@@ -2288,8 +2311,12 @@ static void *bench_thread(void *arg) {
         json_escape(&body, r->id);
         char given[24] = "";
         json_top_field(launch, "ctx", given, sizeof(given));
-        const int asked = atoi(given) > 0 ? atoi(given) : r->ctx_floor;
-        if (r->ctx_need > asked) buf_printf(&body, ",\"ctx\":\"%d\"", r->ctx_need);
+        const int given_ctx = atoi(given);
+        if (given_ctx > 0) {
+            if (r->ctx_need > given_ctx) buf_printf(&body, ",\"ctx\":\"%d\"", r->ctx_need);
+        } else if (r->ctx_launch > 0) {
+            buf_printf(&body, ",\"ctx\":\"%d\"", r->ctx_launch);
+        }
         if (length_count && crowd > 1) {
             char sessions[16] = "";
             json_top_field(launch, "batchedSessions", sessions, sizeof(sessions));
@@ -2502,6 +2529,7 @@ out:
     g_bench.step[0] = '\0';
     snprintf(g_bench.error, sizeof(g_bench.error), "%s", why);
     pthread_mutex_unlock(&g_bench.mu);
+    if (strcmp(status, "done") == 0 && !why[0]) share_auto(r->id);
     buf_free(&machines);
     buf_free(&items);
     buf_free(&tests);
@@ -2544,6 +2572,9 @@ static bool bench_machine_held(const bench_machine *m, char *by, size_t by_cap) 
     return held;
 }
 
+#define BENCH_MIN_CTX 4096
+#define BENCH_THINKING_CTX (16384 + 2048)
+
 static int bench_context_needed(const char *perf) {
     if (!perf || strcmp(perf, "null") == 0) return 0;
     char *raw = json_top_raw(perf, "promptLengths");
@@ -2555,7 +2586,44 @@ static int bench_context_needed(const char *perf) {
     if (!longest) return 0;
     char text[16] = "";
     json_field(perf, "generationTokens", text, sizeof(text));
-    return longest + (atoi(text) > 0 ? atoi(text) : BENCH_DEFAULT_GENERATION) + 1;
+    const int gen = atoi(text) > 0 ? atoi(text) : BENCH_DEFAULT_GENERATION;
+    if (longest > INT_MAX - gen - 1) return INT_MAX;
+    return longest + gen + 1;
+}
+
+static void bench_intel_context_needed(const char *intel, int *score_hard_out, int *intel_want_out) {
+    *score_hard_out = 0;
+    *intel_want_out = 0;
+    if (!intel || strcmp(intel, "null") == 0) return;
+    char *raw = json_top_raw(intel, "sets");
+    char set_ids[BENCH_SETS_MAX][32];
+    int set_asked[BENCH_SETS_MAX];
+    const int set_count = bench_key_ints(raw, set_ids, set_asked, BENCH_SETS_MAX);
+    free(raw);
+    if (set_count <= 0) return;
+    const bool thinking = json_bool(intel, "thinking") == 1;
+    bench_set sets[BENCH_SETS_MAX];
+    const int known = bench_sets_read(sets, BENCH_SETS_MAX);
+    for (int i = 0; i < set_count; i++) {
+        (void)set_asked[i];
+        const bench_set *set = NULL;
+        for (int k = 0; k < known; k++) {
+            if (strcmp(sets[k].id, set_ids[i]) == 0) { set = &sets[k]; break; }
+        }
+        if (!set) continue;
+        if (strcmp(set->kind, "score") == 0) {
+            if (set->context > 0) {
+                if (set->context > *score_hard_out) *score_hard_out = set->context;
+                const int padded = set->context > INT_MAX - 512 ? INT_MAX : set->context + 512;
+                if (padded > *intel_want_out) *intel_want_out = padded;
+            } else if (BENCH_MIN_CTX > *intel_want_out) {
+                *intel_want_out = BENCH_MIN_CTX;
+            }
+        } else {
+            const int one = thinking ? BENCH_THINKING_CTX : BENCH_MIN_CTX;
+            if (one > *intel_want_out) *intel_want_out = one;
+        }
+    }
 }
 
 static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, char *code, size_t code_cap) {
@@ -2581,7 +2649,9 @@ static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, 
     char *perf = json_top_raw(body, "performance");
     char *intel = json_top_raw(body, "intelligence");
     const bool tests = (perf && strcmp(perf, "null") != 0) || (intel && strcmp(intel, "null") != 0);
-    const int need = bench_context_needed(perf);
+    const int perf_need = bench_context_needed(perf);
+    int score_hard = 0, intel_want = 0;
+    bench_intel_context_needed(intel, &score_hard, &intel_want);
     char at_once[16] = "", fit[16] = "";
     if (perf && strcmp(perf, "null") != 0) json_field(perf, "atOnce", at_once, sizeof(at_once));
     char *launch_raw = json_top_raw(body, "launch");
@@ -2589,7 +2659,7 @@ static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, 
     free(launch_raw);
     free(perf);
     const int crowd = atoi(at_once) > BENCH_AT_ONCE_MAX ? BENCH_AT_ONCE_MAX : atoi(at_once);
-    if (need > 0 && crowd > 1 && atoi(fit) > 0 && atoi(fit) < crowd) {
+    if (perf_need > 0 && crowd > 1 && atoi(fit) > 0 && atoi(fit) < crowd) {
         snprintf(why, why_cap, "%d concurrent requests need %d batched sessions, and the plan fits %d.",
                  crowd, crowd, atoi(fit));
         free(intel);
@@ -2604,11 +2674,12 @@ static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, 
         free(r);
         return 400;
     }
-    if (need > 0 && !r->blend[0]) {
+    const int hard_need = perf_need > score_hard ? perf_need : score_hard;
+    const int want_need = hard_need > intel_want ? hard_need : intel_want;
+    if (want_need > 0 && !r->blend[0]) {
         registry reg;
         registry_load(&reg, g_cfg.registry);
         const reg_entry *e = registry_get(&reg, r->model);
-        const int entry_ctx = e && atoi(registry_value(e, "ctx")) > 0 ? atoi(registry_value(e, "ctx")) : SUP_DEFAULT_CONTEXT;
         gguf_header g = {0};
         if (e && registry_value(e, "model")[0]) {
             char file[MAX_PATH_LEN];
@@ -2617,14 +2688,22 @@ static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, 
         }
         const int trained = g.readable ? (int)g.context_length : 0;
         registry_free(&reg);
-        if (trained > 0 && need > trained) {
+        if (trained > 0 && perf_need > trained) {
             snprintf(why, why_cap, "Its longest prompt and its answer need %d tokens of context, but %s was "
-                     "trained for %d.", need, r->model, trained);
+                     "trained for %d.", perf_need, r->model, trained);
             free(r);
             return 400;
         }
-        r->ctx_need = need;
-        r->ctx_floor = entry_ctx;
+        if (trained > 0 && score_hard > trained) {
+            snprintf(why, why_cap, "Its chosen benchmark sets need %d tokens of context, but %s was "
+                     "trained for %d.", score_hard, r->model, trained);
+            free(r);
+            return 400;
+        }
+        int launch_ctx = want_need > BENCH_MIN_CTX ? want_need : BENCH_MIN_CTX;
+        if (trained > 0 && launch_ctx > trained) launch_ctx = trained;
+        r->ctx_need = hard_need;
+        r->ctx_launch = launch_ctx;
     }
     char holder[128] = "";
     json_field(body, "holder", holder, sizeof(holder));
@@ -3071,13 +3150,32 @@ static bool bench_forward_body(jb *out, const char *body, const char *target,
     return !out->failed;
 }
 
+static bool bench_result_action(const char *path, const char *tail, char *id, size_t cap) {
+    static const char head[] = "/bench/results/";
+    const size_t n = strlen(path), h = sizeof(head) - 1, t = strlen(tail);
+    if (n <= h + t || strncmp(path, head, h) != 0 || strcmp(path + n - t, tail) != 0) return false;
+    const size_t len = n - h - t;
+    if (len >= cap) {
+        id[0] = '\0';
+        return true;
+    }
+    memcpy(id, path + h, len);
+    id[len] = '\0';
+    return true;
+}
+
 void bench_route(int fd, const char *method, const char *path, const char *query,
                         const char *body) {
     char node[64] = "";
     query_value(query, "node", node, sizeof(node));
     const bool start = strcmp(method, "POST") == 0 && strcmp(path, "/bench") == 0;
-    if (node[0] && strcmp(node, g_node.node_id) != 0 && (start || strcmp(method, "GET") == 0)) {
-        if (start && !g_cfg.allow_control) {
+    char export_id[48];
+    const bool export = bench_result_action(path, "/export", export_id, sizeof(export_id));
+    const bool share = !export && bench_result_action(path, "/share", export_id, sizeof(export_id));
+    const bool post = strcmp(method, "POST") == 0;
+    const bool export_post = (export || share) && post;
+    if (node[0] && strcmp(node, g_node.node_id) != 0 && (start || export_post || strcmp(method, "GET") == 0)) {
+        if ((start || (share && post)) && !g_cfg.allow_control) {
             respond_error(fd, 403, "read_only", "This Jucee is read-only.");
             return;
         }
@@ -3094,8 +3192,8 @@ void bench_route(int fd, const char *method, const char *path, const char *query
             return;
         }
         buf reply = {0};
-        const int status = bench_http_ex(method, host, port, path, forwarded.p, &reply,
-                                         start ? 30 : 10, false, NULL, NULL);
+        const int status = bench_http_ex(method, host, port, path, export_post ? body : forwarded.p, &reply,
+                                         start ? 30 : share ? 60 : 10, false, NULL, NULL);
         jb_free(&forwarded);
         if (status == 0) respond_error(fd, 502, "no_answer", "That machine did not answer.");
         else {
@@ -3161,6 +3259,12 @@ void bench_route(int fd, const char *method, const char *path, const char *query
         buf_free(&b);
         return;
     }
+    if (export || share) {
+        if (!bench_id_ok(export_id)) respond_error(fd, 404, "not_found", "No such benchmark.");
+        else if (export) share_export(fd, method, export_id, body);
+        else share_send(fd, method, export_id, body);
+        return;
+    }
     const char *id = path + strlen("/bench/results/");
     if (strncmp(path, "/bench/results/", 15) != 0 || !bench_id_ok(id)) {
         respond_error(fd, 404, "not_found", "No such benchmark.");
@@ -3179,6 +3283,7 @@ void bench_route(int fd, const char *method, const char *path, const char *query
             respond_error(fd, 404, "not_found", "No such benchmark.");
             return;
         }
+        share_forget(id);
         log_line("benchmark %s: removed", id);
         buf b = {0};
         buf_puts(&b, "{\"removed\":");

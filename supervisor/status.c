@@ -68,6 +68,8 @@
 
 #include "launch.h"
 
+#include "update.h"
+
 #include "metrics.h"
 
 #include "pages.h"
@@ -138,6 +140,7 @@ typedef struct {
     char node[64];
     char digest[32];
     char *models;
+    char *sliced;
     bool proven;
 } here_cache;
 
@@ -1305,6 +1308,9 @@ void gguf_json(buf *b, const gguf_header *g) {
     }
     buf_puts(b, ",\"ds4Family\":");
     buf_puts(b, g->ds4_family ? "true" : "false");
+    if (g->ergo_attn_bytes && g->ergo_ffn_dense_bytes && g->ergo_ffn_shared_bytes)
+        buf_printf(b, ",\"ergoDenseBytes\":[%llu,%llu,%llu]", (unsigned long long)g->ergo_attn_bytes,
+                   (unsigned long long)g->ergo_ffn_dense_bytes, (unsigned long long)g->ergo_ffn_shared_bytes);
     if (g->expert_slot_layers) {
         buf_puts(b, ",\"expertSlotBytes\":[");
         for (uint32_t l = 0; l < g->expert_slot_layers; l++)
@@ -1354,9 +1360,15 @@ void gguf_json(buf *b, const gguf_header *g) {
         buf_printf(b, "],\"embedPayloadBytes\":%llu,\"headPayloadMin\":%llu",
                    (unsigned long long)g->embed_payload_bytes, (unsigned long long)g->head_payload_min);
     }
+    if (g->layers_measured || g->stream_measured) {
+        buf_puts(b, ",\"layerNarrowBytes\":[");
+        for (uint32_t l = 0; l < g->block_count; l++)
+            buf_printf(b, l ? ",%llu" : "%llu", (unsigned long long)g->layer_narrow_bytes[l]);
+        buf_putc_write(b, ']');
+    }
     if (g->stream_measured) {
-        const uint64_t *values[] = {g->layer_stream_bytes, g->layer_narrow_bytes, g->layer_expert_bytes};
-        const char *keys[] = {"layerStreamBytes", "layerNarrowBytes", "layerExpertSlotBytes"};
+        const uint64_t *values[] = {g->layer_stream_bytes, g->layer_expert_bytes};
+        const char *keys[] = {"layerStreamBytes", "layerExpertSlotBytes"};
         for (size_t k = 0; k < sizeof(values) / sizeof(*values); k++) {
             buf_printf(b, ",\"%s\":[", keys[k]);
             for (uint32_t l = 0; l < g->block_count; l++)
@@ -1691,6 +1703,7 @@ void payload_models(buf *b) {
     registry reg;
     registry_load(&reg, g_cfg.registry);
     gguf_header *g = calloc(1, sizeof(*g));
+    slice_manifest *sm = NULL;
     const bool keyed = here_keyed();
     buf_puts(b, "{\"models\":[");
     for (int i = 0; i < reg.count; i++) {
@@ -1754,9 +1767,22 @@ void payload_models(buf *b) {
         struct stat st;
         entry_file_path(model, where, sizeof(where));
         const bool here = model[0] && stat(where, &st) == 0;
-        const bool sliced = here && slice_present(where);
-        buf_printf(b, ",\"onDisk\":%s", here && !sliced ? "true" : "false");
-        if (sliced) buf_puts(b, ",\"sliced\":true");
+        const bool sliced_raw = here && slice_present(where);
+        const bool sliced = sliced_raw && !split_slice_incomplete(where);
+        buf_printf(b, ",\"onDisk\":%s", here && !sliced_raw ? "true" : "false");
+        if (sliced) {
+            buf_printf(b, ",\"sliced\":true,\"sliceBytes\":%lld", (long long)st.st_blocks * 512LL);
+            if (!sm) sm = calloc(1, sizeof(*sm));
+            if (sm && slice_load(where, sm)) {
+                buf sl = {0};
+                slice_layers_text(sm, &sl);
+                if (sl.ptr && sl.ptr[0]) {
+                    buf_puts(b, ",\"sliceLayers\":");
+                    json_escape(b, sl.ptr);
+                }
+                buf_free(&sl);
+            }
+        }
         registry_conflicts_json(b, e);
         if (kv(e, "name")[0]) {
             buf_puts(b, ",\"name\":");
@@ -1786,7 +1812,9 @@ void payload_models(buf *b) {
                     json_top_field(theirs, "arch", arch, sizeof(arch));
                 } else entry_gguf_json(b, model);
             }
-            buf_printf(b, ",\"streamsOffered\":%s", planner_streams_offered(arch) ? "true" : "false");
+            buf_printf(b, ",\"streamsOffered\":%s,\"pipelineStreamsOffered\":%s",
+                       planner_streams_offered(arch) ? "true" : "false",
+                       planner_pipeline_streams_offered(arch) ? "true" : "false");
             if (gguf_arch_is_hy4(arch) || strcmp(arch, "glm5-next") == 0) {
                 if (local_dfly == HY4_DFLY_READY) hy4_dfly_json(b, g, layers);
                 else if (dfly) {
@@ -1816,6 +1844,7 @@ void payload_models(buf *b) {
     buf_puts(b, ",\"canAdd\":true,\"canDownload\":");
     buf_puts(b, g_cfg.downloader[0] ? "true" : "false");
     buf_puts(b, "}");
+    free(sm);
     free(g);
     registry_free(&reg);
 }
@@ -1950,6 +1979,9 @@ void payload_catalog(buf *b) {
     json_escape(b, g_cfg.downloader);
     buf_puts(b, ",\"directory\":"); json_escape(b, g_cfg.models_dir);
     buf_puts(b, ",\"error\":null,\"items\":[");
+    registry reg;
+    registry_load(&reg, g_cfg.registry);
+    slice_manifest *sm = calloc(1, sizeof(*sm));
     int count = 0;
     const catalog_item *items = catalog_lock(&count);
     for (int i = 0; i < count; i++) {
@@ -1960,8 +1992,32 @@ void payload_catalog(buf *b) {
         const catalog_item *beside[] = { companion, support };
         char path[MAX_PATH_LEN]; path_join(path, sizeof(path), g_cfg.models_dir, it->model);
         struct stat st;
-        bool present = it->model[0] && stat(path, &st) == 0;
-        long long bytes = present ? (long long)st.st_size : 0;
+        bool present = false;
+        long long bytes = 0;
+        if (it->model[0] && stat(path, &st) == 0) {
+            if (!slice_present(path)) {
+                present = true;
+                bytes = (long long)st.st_size;
+            } else if (!split_slice_incomplete(path) && sm && slice_load(path, sm) &&
+                       slice_identity_is_content(sm->identity)) {
+                bool has_data = false, has_staging = false;
+                for (int r = 0; r < sm->count; r++) {
+                    if (strcmp(sm->r[r].label, "staging") == 0) has_staging = true;
+                    else if (strcmp(sm->r[r].label, "header") != 0) has_data = true;
+                }
+                bool reg_match = false;
+                const char *bn = base_name(path);
+                for (int ri = 0; ri < reg.count && !reg_match; ri++) {
+                    const char *mp = kv(&reg.entries[ri], "model");
+                    if (mp[0] && (strcmp(mp, path) == 0 || strcmp(base_name(mp), bn) == 0))
+                        reg_match = true;
+                }
+                if (has_data && !has_staging && reg_match) {
+                    present = true;
+                    bytes = (long long)st.st_size;
+                }
+            }
+        }
         const bool weights = present;
         char extras[8192]; snprintf(extras, sizeof(extras), "%s", it->extras);
         char *save = NULL;
@@ -1981,9 +2037,10 @@ void payload_catalog(buf *b) {
         buf_puts(b, ",\"size\":"); json_escape(b, it->size);
         buf_puts(b, ",\"repo\":"); json_escape(b, it->repo);
         buf_puts(b, ",\"path\":"); json_escape(b, path);
-        buf_printf(b, ",\"runnable\":%s,\"present\":%s,\"weightsPresent\":%s,\"bytes\":",
+        buf_printf(b, ",\"runnable\":%s,\"present\":%s,\"weightsPresent\":%s,\"canSplit\":%s,\"bytes\":",
                    it->runnable ? "true" : "false", present ? "true" : "false",
-                   weights ? "true" : "false");
+                   weights ? "true" : "false",
+                   (it->runnable && split_target_can_split(it->id, NULL)) ? "true" : "false");
         if (present) buf_printf(b, "%lld", bytes); else buf_puts(b, "null");
         if (meta) {
             buf_puts(b, ",\"packageName\":"); json_escape(b, meta->name);
@@ -2033,6 +2090,8 @@ void payload_catalog(buf *b) {
         buf_puts(b, "]}");
     }
     catalog_unlock();
+    free(sm);
+    registry_free(&reg);
     buf_puts(b, "]}");
 }
 
@@ -2715,8 +2774,79 @@ void registry_here_json(buf *b) {
         }
         buf_puts(b, "}");
     }
+    buf_puts(b, "],\"sliced\":[");
+    first = true;
+    slice_manifest *sm = NULL;
+    for (int i = 0; i < reg.count; i++) {
+        const reg_entry *e = &reg.entries[i];
+        if (!e->id || !e->id[0] || registry_get(&reg, e->id) != e) continue;
+        if (blend_entry_p(e) || !registry_value(e, "model")[0]) continue;
+        char where[MAX_PATH_LEN];
+        struct stat st;
+        entry_file_path(registry_value(e, "model"), where, sizeof(where));
+        if (stat(where, &st) != 0 || !slice_present(where) || split_slice_incomplete(where)) continue;
+        if (!first) buf_puts(b, ",");
+        first = false;
+        buf_puts(b, "{\"id\":");
+        json_escape(b, e->id);
+        buf_printf(b, ",\"bytes\":%lld", (long long)st.st_blocks * 512LL);
+        if (!sm) sm = calloc(1, sizeof(*sm));
+        if (sm && slice_load(where, sm)) {
+            buf sl = {0};
+            slice_layers_text(sm, &sl);
+            if (sl.ptr && sl.ptr[0]) {
+                buf_puts(b, ",\"layers\":");
+                json_escape(b, sl.ptr);
+            }
+            buf_free(&sl);
+        }
+        buf_puts(b, ",\"gguf\":");
+        if (g) {
+            gguf_read_cached(where, g);
+            gguf_json(b, g);
+            uint32_t layers[2];
+            if (g->readable && (gguf_arch_is_hy4(g->arch) || strcmp(g->arch, "glm5-next") == 0) &&
+                hy4_dfly_read(e, g, layers) == HY4_DFLY_READY) {
+                char rev[96];
+                rev_of(e, rev, sizeof(rev));
+                buf_puts(b, ",\"dflySource\":{\"rev\":");
+                json_escape(b, rev);
+                buf_puts(b, ",\"model\":");
+                json_escape(b, base_name(kv(e, "model")));
+                buf_puts(b, ",\"file\":");
+                json_escape(b, base_name(kv(e, "mtp_model")));
+                buf_puts(b, "}");
+                hy4_dfly_json(b, g, layers);
+            }
+        } else {
+            buf_puts(b, "null");
+        }
+        buf_puts(b, "}");
+    }
+    free(sm);
     free(g);
     buf_puts(b, "]}");
+    registry_free(&reg);
+}
+
+void sliced_here_json(buf *b) {
+    registry reg;
+    registry_load(&reg, g_cfg.registry);
+    buf_puts(b, "[");
+    bool first = true;
+    for (int i = 0; i < reg.count; i++) {
+        const reg_entry *e = &reg.entries[i];
+        if (!e->id || !e->id[0] || registry_get(&reg, e->id) != e) continue;
+        if (blend_entry_p(e) || !registry_value(e, "model")[0]) continue;
+        char where[MAX_PATH_LEN];
+        struct stat st;
+        entry_file_path(registry_value(e, "model"), where, sizeof(where));
+        if (stat(where, &st) != 0 || !slice_present(where) || split_slice_incomplete(where)) continue;
+        if (!first) buf_puts(b, ",");
+        first = false;
+        json_escape(b, e->id);
+    }
+    buf_puts(b, "]");
     registry_free(&reg);
 }
 
@@ -2767,10 +2897,12 @@ static void here_pull(peer *p) {
     }
     char actual[32];
     here_text_digest(text, strlen(text), actual, sizeof(actual));
-    const char *models = strcmp(actual, digest) == 0 ? json_top_value(text, "models", NULL) : NULL;
-    char *copy = models && *models == '[' ? strdup(models) : NULL;
+    char *copy = strcmp(actual, digest) == 0 ? json_top_raw(text, "models") : NULL;
+    if (copy && *copy != '[') { free(copy); copy = NULL; }
+    char *sliced_copy = copy ? json_top_raw(text, "sliced") : NULL;
+    if (sliced_copy && *sliced_copy != '[') { free(sliced_copy); sliced_copy = NULL; }
     free(text);
-    if (!copy) return;
+    if (!copy) { free(sliced_copy); return; }
     pthread_mutex_lock(&g_here_mu);
     here_cache *c = NULL;
     for (int i = 0; i < g_here_count && !c; i++)
@@ -2782,10 +2914,12 @@ static void here_pull(peer *p) {
     }
     if (c) {
         free(c->models);
+        free(c->sliced);
         c->models = copy;
+        c->sliced = sliced_copy;
         c->proven = t_get_proven;
         snprintf(c->digest, sizeof(c->digest), "%s", digest);
-    } else free(copy);
+    } else { free(copy); free(sliced_copy); }
     pthread_mutex_unlock(&g_here_mu);
 }
 
@@ -2831,6 +2965,52 @@ static char *here_copy_object(const char *value) {
     return end ? strndup(value, (size_t)(end - value)) : NULL;
 }
 
+static long long here_row_bytes(const char *row, const char *row_end) {
+    const char *v = json_top_value(row, "bytes", NULL);
+    if (!v || v >= row_end) return -1;
+    char *end = NULL;
+    const long long n = strtoll(v, &end, 10);
+    return end && end > v && end <= row_end && n >= 0 ? n : -1;
+}
+
+static void here_row_string(const char *row, const char *row_end, const char *name, char *out, size_t cap) {
+    out[0] = '\0';
+    const char *v = json_top_value(row, name, NULL);
+    const char *end = v && v < row_end && *v == '"' ? json_value_end(v) : NULL;
+    if (!end || end > row_end || end < v + 2) return;
+    size_t len = (size_t)(end - v - 2);
+    if (len >= cap) len = cap - 1;
+    memcpy(out, v + 1, len);
+    out[len] = '\0';
+}
+
+bool peers_hold_model_whole(const char *id) {
+    if (!id || !id[0]) return false;
+    int peerc = 0;
+    peer *peers = peers_snapshot(&peerc);
+    if (!peerc) { free(peers); return false; }
+    buf wanted = {0};
+    json_escape(&wanted, id);
+    const bool keyed = here_keyed();
+    bool found = false;
+    pthread_mutex_lock(&g_here_mu);
+    for (int j = 0; j < peerc && !found; j++) {
+        const peer *p = &peers[j];
+        if (!p->answered || p->offline || !p->member || !p->node_id[0]) continue;
+        const here_cache *c = NULL;
+        for (int i = 0; i < g_here_count && !c; i++)
+            if (strcmp(g_here[i].node, p->node_id) == 0) c = &g_here[i];
+        if (!c || (keyed && !c->proven)) continue;
+        const char *row_end = NULL;
+        const char *row = c->models && wanted.ptr ? here_row(c->models, &wanted, &row_end) : NULL;
+        if (row && here_object(row, row_end, "gguf")) found = true;
+    }
+    pthread_mutex_unlock(&g_here_mu);
+    buf_free(&wanted);
+    free(peers);
+    return found;
+}
+
 static void here_holders_json(buf *b, const char *id, char **gguf, const reg_entry *entry, char **dfly, bool keyed) {
     if (gguf) *gguf = NULL;
     if (dfly) *dfly = NULL;
@@ -2842,8 +3022,9 @@ static void here_holders_json(buf *b, const char *id, char **gguf, const reg_ent
     json_escape(&wanted, id);
     char rev[96] = "";
     if (dfly && hy4_dfly_configured(entry)) rev_of(entry, rev, sizeof(rev));
-    const char *header = NULL, *draft = NULL;
-    bool any = false;
+    const char *header = NULL, *sheader = NULL, *draft = NULL, *sdraft = NULL;
+    bool any = false, sliced_any = false;
+    buf sh = {0};
     pthread_mutex_lock(&g_here_mu);
     for (int j = 0; j < peerc; j++) {
         const peer *p = &peers[j];
@@ -2852,31 +3033,66 @@ static void here_holders_json(buf *b, const char *id, char **gguf, const reg_ent
         for (int i = 0; i < g_here_count && !c; i++)
             if (strcmp(g_here[i].node, p->node_id) == 0) c = &g_here[i];
         if (!c || (keyed && !c->proven)) continue;
-        const char *row_end;
+        const char *row_end = NULL;
         const char *row = c->models && wanted.ptr ? here_row(c->models, &wanted, &row_end) : NULL;
         const char *g = row ? here_object(row, row_end, "gguf") : NULL;
-        if (!g) continue;
-        buf_puts(b, any ? "," : ",\"holders\":[");
-        any = true;
-        buf_puts(b, "{\"nodeId\":");
-        json_escape(b, p->node_id);
-        buf_puts(b, ",\"name\":");
-        json_escape(b, p->name[0] ? p->name : p->host);
-        buf_puts(b, "}");
-        if (!header) header = g;
-        if (!draft && rev[0]) {
-            char digest[32];
-            json_top_field(p->supervisor, "here", digest, sizeof(digest));
-            if (strcmp(digest, c->digest) == 0) {
-                draft = here_dfly(row, row_end, g, entry, rev);
-                if (draft) header = g;
+        if (g) {
+            buf_puts(b, any ? "," : ",\"holders\":[");
+            any = true;
+            buf_puts(b, "{\"nodeId\":");
+            json_escape(b, p->node_id);
+            buf_puts(b, ",\"name\":");
+            json_escape(b, p->name[0] ? p->name : p->host);
+            buf_puts(b, "}");
+            if (!header) header = g;
+            if (!draft && rev[0]) {
+                char digest[32];
+                json_top_field(p->supervisor, "here", digest, sizeof(digest));
+                if (strcmp(digest, c->digest) == 0) {
+                    draft = here_dfly(row, row_end, g, entry, rev);
+                    if (draft) header = g;
+                }
+            }
+        }
+        const char *srow_end = NULL;
+        const char *srow = c->sliced && wanted.ptr ? here_row(c->sliced, &wanted, &srow_end) : NULL;
+        const char *sg = srow ? here_object(srow, srow_end, "gguf") : NULL;
+        if (sg) {
+            buf_puts(&sh, sliced_any ? "," : ",\"slicedHolders\":[");
+            sliced_any = true;
+            buf_puts(&sh, "{\"nodeId\":");
+            json_escape(&sh, p->node_id);
+            buf_puts(&sh, ",\"name\":");
+            json_escape(&sh, p->name[0] ? p->name : p->host);
+            const long long sb = here_row_bytes(srow, srow_end);
+            if (sb >= 0) buf_printf(&sh, ",\"bytes\":%lld", sb);
+            char slayers[128];
+            here_row_string(srow, srow_end, "layers", slayers, sizeof(slayers));
+            if (slayers[0]) {
+                buf_puts(&sh, ",\"layers\":");
+                json_escape(&sh, slayers);
+            }
+            buf_puts(&sh, "}");
+            if (!sheader) sheader = sg;
+            if (!sdraft && rev[0]) {
+                char digest[32];
+                json_top_field(p->supervisor, "here", digest, sizeof(digest));
+                if (strcmp(digest, c->digest) == 0) {
+                    sdraft = here_dfly(srow, srow_end, sg, entry, rev);
+                    if (sdraft) sheader = sg;
+                }
             }
         }
     }
-    if (gguf && header) *gguf = here_copy_object(header);
-    if (dfly && draft) *dfly = here_copy_object(draft);
+    if (gguf && (header || sheader)) *gguf = here_copy_object(header ? header : sheader);
+    if (dfly && (draft || sdraft)) *dfly = here_copy_object(draft ? draft : sdraft);
     pthread_mutex_unlock(&g_here_mu);
     if (any) buf_puts(b, "]");
+    if (sliced_any) {
+        buf_puts(&sh, "]");
+        buf_puts(b, sh.ptr);
+    }
+    buf_free(&sh);
     buf_free(&wanted);
     free(peers);
 }
@@ -3290,7 +3506,7 @@ int v1_rows(v1_row *rows, int cap) {
             char *theirs = NULL;
             buf held = {0};
             here_holders_json(&held, m->id, here ? NULL : &theirs, NULL, NULL, keyed);
-            const bool somewhere = here || (held.ptr && strstr(held.ptr, "\"holders\""));
+            const bool somewhere = here || (held.ptr && (strstr(held.ptr, "\"holders\"") || strstr(held.ptr, "\"slicedHolders\"")));
             buf_free(&held);
             char arch[64] = "", name[128] = "";
             if (here) {
@@ -3302,8 +3518,10 @@ int v1_rows(v1_row *rows, int cap) {
                     free(g);
                 }
             } else if (theirs) {
-                json_field(theirs, "arch", arch, sizeof(arch));
-                json_field(theirs, "name", name, sizeof(name));
+                const char *av = json_top_value(theirs, "arch", NULL);
+                if (av && *av == '"') json_top_field(theirs, "arch", arch, sizeof(arch));
+                const char *nv = json_top_value(theirs, "name", NULL);
+                if (nv && *nv == '"') json_top_field(theirs, "name", name, sizeof(name));
             }
             free(theirs);
             if (!somewhere || v1_component_arch(arch)) continue;

@@ -2138,7 +2138,6 @@ void kernel_mul_mv_q6_K_f32_tok_impl(
     float sumf[T][nr0];
     FOR_UNROLL (short t = 0; t < T; ++t)
         FOR_UNROLL (short row = 0; row < nr0; ++row) sumf[t][row] = 0.f;
-    float yl[T][16];
 
     const short tid = tiisg / 2;
     const short ix  = tiisg % 2;
@@ -2194,6 +2193,7 @@ void kernel_mul_mv_q6_K_f32_tok_impl(
             }
         }
     } else {
+        float yl[T][16];
         for (int i = ix; i < nb; i += 2) {
             device const uint8_t *q1 = x[i].ql + q_offset_l;
             device const uint8_t *q2 = q1 + 32;
@@ -8979,15 +8979,14 @@ void kernel_core_attn_out_low_q8_0_f32_tok_impl(
         float q[NR0][NQ];
         float d[NR0];
         FOR_UNROLL (short row = 0; row < NR0; row++) {
-            device const int8_t *qs = ax[row][ib].qs + il * NQ;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) q[row][i] = qs[i];
+            core_q8_0_load8(ax[row][ib].qs + il * NQ, q[row]);
             d[row] = ax[row][ib].d;
         }
         FOR_UNROLL (short t = 0; t < T; ++t) {
             device const float *yb = (device const float *)(src1 +
                 (uint64_t)t * args.nb12 + (uint64_t)group * args.nb11) + ib * QK8_0 + il * NQ;
             float yl[NQ];
-            FOR_UNROLL (short i = 0; i < NQ; ++i) yl[i] = yb[i];
+            core_f32_load8(yb, yl);
             FOR_UNROLL (short row = 0; row < NR0; row++) {
                 float sumq = 0.f;
                 FOR_UNROLL (short i = 0; i < NQ; ++i) sumq += q[row][i] * yl[i];

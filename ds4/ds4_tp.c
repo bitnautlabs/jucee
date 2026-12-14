@@ -45,8 +45,8 @@
 #define DS4_TP_MAX_CABLES 4u
 #define DS4_TP_RDMA_MAX_MSG 16384
 #define DS4_TP_BATCH_MAGIC UINT32_C(0x44533442)
-#define DS4_TP_PROTOCOL_VERSION 65u
-#define DS4_TP_HY4_PROTOCOL_VERSION 66u
+#define DS4_TP_PROTOCOL_VERSION 67u
+#define DS4_TP_HY4_PROTOCOL_VERSION 68u
 #define DS4_TP_HY4_KV_F32 (UINT64_C(1) << 63)
 
 #define DS4_TP_DEFAULT_TIMEOUT_SEC 300
@@ -221,6 +221,11 @@ typedef struct {
     struct ibv_recv_wr *win_rwr;
     struct ibv_send_wr *win_swr;
     bool block_active;
+    bool block_rolling;
+    bool block_persist;
+    bool block_idle;
+    uint32_t block_epoch;
+    uint32_t block_cables;
     uint32_t block_rows;
     uint32_t block_rows_form;
     uint32_t block_last_messages;
@@ -238,6 +243,16 @@ typedef struct {
     uint64_t block_recv_done;
     uint32_t block_range_sent;
     uint32_t block_sent;
+    uint8_t *batch_stage;
+    uint64_t batch_stage_bytes;
+    uint64_t batch_stage_stride;
+    struct ibv_mr *batch_stage_mr;
+    uint64_t block_rolling_bytes;
+    uint64_t block_rolling_msg;
+    uint32_t block_rolling_msgs;
+    uint32_t block_rolling_epoch;
+    uint32_t block_rolling_slot;
+    uint32_t block_rolling_cur_slot;
 } ds4_tp_rdma;
 #endif
 
@@ -250,7 +265,21 @@ typedef struct {
     uint32_t first_exec;
     uint32_t second_exec;
     uint32_t at;
+    bool cached_step;
 } ds4_tp_native_batch;
+
+typedef struct {
+    uint64_t session_ids[2 * DS4_TP_BATCH_MAX_ROWS];
+    uint64_t *wide_ids;
+    uint32_t wide_cap;
+    uint32_t count;
+    uint32_t first_count;
+    uint32_t first_exec;
+    uint32_t second_exec;
+    uint32_t split_epoch;
+    bool staged;
+    bool valid;
+} ds4_tp_native_cache;
 
 struct ds4_tp {
     ds4_tp_options opt;
@@ -320,6 +349,7 @@ struct ds4_tp {
     uint64_t timeout_sec;
     uint64_t gate_timeout_ms;
     atomic_bool failed;
+    atomic_bool batch_decode_active;
     uint64_t sync_checkpoint_seq;
     bool checkpoint_ahead;
     struct { uint64_t seq; uint32_t point; int32_t current, total; uint32_t cancelled; } checkpoint_peer;
@@ -327,6 +357,7 @@ struct ds4_tp {
     ds4_tp_before_pass_fn before_pass;
     void *before_pass_ud;
     ds4_tp_native_batch native_batch;
+    ds4_tp_native_cache native_cache;
     uint32_t peer_ports[8];
     uint32_t n_peer_ports;
     uint32_t cable_cap;
@@ -1160,6 +1191,13 @@ static const char *const tp_split_switches[] = {
     "DS4_ERGO_TP_BIG_GATE_BF16=0",
     "DS4_ERGO_TP_PREFILL_HALVES=0",
     "DS4_ERGO_TP_PREFILL_HALVES_SMALL",
+    "DS4_TP_RDMA_BATCH_BLOCK=0",
+    "DS4_TP_RDMA_PERSIST_BLOCK=0",
+    "DS4_TP_RDMA_BATCH_STRIPE=0",
+    "DS4_TP_NATIVE_BATCH_CACHE=0",
+    "DS4_QWEN4_TP_ATTN_SPLIT=0",
+    "DS4_QWEN4_TP_SHARED_SPLIT=0",
+    "DS4_QWEN4_TP_DELTA_SPLIT=0",
 };
 
 _Static_assert(sizeof(tp_split_switches) / sizeof(*tp_split_switches) <= 62,
@@ -1261,6 +1299,59 @@ void ds4_tp_dense_range(const uint32_t shares[DS4_TP_SHARE_SLOTS], uint32_t rank
                         uint32_t world, uint32_t units, uint32_t align,
                         uint32_t *first, uint32_t *count) {
     ds4_tp_dense_range_inline(shares, rank, world, units, align, first, count);
+}
+
+static uint32_t g_tp_active_shares[DS4_TP_SHARE_SLOTS];
+static uint32_t g_tp_active_share_world;
+
+void ds4_tp_set_active_shares(const uint32_t *shares, uint32_t world) {
+    memset(g_tp_active_shares, 0, sizeof(g_tp_active_shares));
+    g_tp_active_share_world = 0;
+    if (!shares || world == 0 || world > DS4_TP_SHARE_SLOTS) return;
+    uint64_t total = 0;
+    for (uint32_t r = 0; r < world; r++) total += shares[r];
+    if (total == 0) return;
+    for (uint32_t r = 0; r < world; r++) g_tp_active_shares[r] = shares[r];
+    g_tp_active_share_world = world;
+}
+
+bool ds4_tp_decode_unit_range(uint32_t rank, uint32_t world, uint32_t total_units,
+                              uint32_t align, uint32_t *first_out, uint32_t *count_out) {
+    if (first_out) *first_out = 0;
+    if (count_out) *count_out = 0;
+    if (!first_out || !count_out) return false;
+    if (align == 0) align = 1u;
+    if (world == 0 || world > DS4_TP_SHARE_SLOTS || rank >= world || total_units == 0) return false;
+    if (world == 1u) {
+        *first_out = 0;
+        *count_out = total_units;
+        return total_units >= align;
+    }
+    uint32_t env_shares[DS4_TP_SHARE_SLOTS] = {0};
+    const uint32_t *shares = NULL;
+    if (g_tp_active_share_world == world) {
+        shares = g_tp_active_shares;
+    } else if (ds4_tp_dense_shares(env_shares) == (int)world) {
+        shares = env_shares;
+    } else if (ds4_tp_expert_shares(env_shares) == (int)world) {
+        shares = env_shares;
+    }
+    if (total_units / align < world) {
+        if (align == 1u) {
+            *first_out = rank < total_units ? rank : total_units;
+            *count_out = rank < total_units ? 1u : 0u;
+        } else {
+            ds4_tp_dense_range_inline(shares, rank, world, total_units, align, first_out, count_out);
+        }
+        return false;
+    }
+    ds4_tp_dense_split_every_inline(shares, rank, world, total_units, align, first_out, count_out);
+    return *count_out > 0;
+}
+
+bool ds4_tp_proportional_split(uint32_t rank, uint32_t world, uint32_t total_units,
+                               uint32_t *first_out, uint32_t *count_out) {
+    return ds4_tp_decode_unit_range(rank, world, total_units, 1u, first_out, count_out);
 }
 
 static int tp_parse_shares(const char *s, uint32_t shares[DS4_TP_SHARE_SLOTS], bool zero_ok) {
@@ -2844,9 +2935,16 @@ static uint64_t tp_next_carried(const ds4_tp *link, uint64_t seq) {
     return seq;
 }
 
-static int tp_rdma_drain_cq(ds4_tp *tp) {
-    ds4_tp_rdma *r = &tp->rdma;
-    if (!r->cq) return 0;
+static ds4_tp_rdma *tp_rdma_cable_ptr(ds4_tp *tp, uint32_t idx) {
+    return idx == 0u ? &tp->rdma : &tp->cable[idx - 1u];
+}
+
+static const ds4_tp_rdma *tp_rdma_cable_cptr(const ds4_tp *tp, uint32_t idx) {
+    return idx == 0u ? &tp->rdma : &tp->cable[idx - 1u];
+}
+
+static int tp_rdma_drain_cable_cq(ds4_tp_rdma *r) {
+    if (!r || !r->cq) return 0;
     struct ibv_wc wc[16];
     int n = ibv_poll_cq(r->cq, 16, wc);
     if (n < 0) return 0;
@@ -2880,6 +2978,10 @@ static int tp_rdma_drain_cq(ds4_tp *tp) {
     return 1;
 }
 
+static int tp_rdma_drain_cq(ds4_tp *tp) {
+    return tp_rdma_drain_cable_cq(&tp->rdma);
+}
+
 static int tp_rdma_ensure_work_requests(ds4_tp_rdma *r) {
     if (r->win_sge && r->win_rwr && r->win_swr) return 1;
     free(r->win_sge); free(r->win_rwr); free(r->win_swr);
@@ -2904,6 +3006,98 @@ static uint32_t tp_rdma_frames(uint64_t bytes) {
     return (uint32_t)((bytes + 4095u) / 4096u);
 }
 
+static bool tp_rdma_persist_block_enabled(void) {
+    if (getenv("DS4_TP_DISABLE_VERIFY_WINDOW")) return false;
+    const char *env = getenv("DS4_TP_RDMA_PERSIST_BLOCK");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static bool tp_rdma_batch_stripe_enabled(void) {
+    const char *env = getenv("DS4_TP_RDMA_BATCH_STRIPE");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static uint32_t tp_rdma_batch_stripe_cables(const ds4_tp *tp) {
+    if (!tp || tp->mesh || tp->n_cables <= 1u || tp->n_cables > DS4_TP_MAX_CABLES ||
+        !tp_rdma_batch_stripe_enabled()) {
+        return 1u;
+    }
+    for (uint32_t k = 0; k < tp->n_cables; k++) {
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        if (!rk || !rk->qp || !rk->cq || !rk->mr) return 1u;
+    }
+    return tp->n_cables;
+}
+
+static void tp_rdma_stripe_slice(uint64_t bytes, uint32_t nc, uint32_t k,
+                                 uint64_t *off_out, uint64_t *len_out) {
+    if (nc <= 1u || bytes < DS4_TP_STRIPE_MIN_BYTES) {
+        *off_out = k == 0u ? 0u : bytes;
+        *len_out = k == 0u ? bytes : 0u;
+        return;
+    }
+    const uint64_t unit = bytes >= (uint64_t)nc * 4096u ? 4096u : 64u;
+    const uint64_t blocks = (bytes + unit - 1u) / unit;
+    const uint64_t per = (blocks + nc - 1u) / nc;
+    const uint64_t s = (uint64_t)k * per * unit;
+    const uint64_t e = (uint64_t)(k + 1u) * per * unit;
+    const uint64_t off = s < bytes ? s : bytes;
+    const uint64_t end = e < bytes ? e : bytes;
+    *off_out = off;
+    *len_out = end - off;
+}
+
+static uint64_t tp_rdma_chunk_frames(uint64_t bytes, uint64_t msg) {
+    uint64_t frames = 0;
+    for (uint64_t at = 0; at < bytes; ) {
+        const uint64_t len = bytes - at > msg ? msg : bytes - at;
+        frames += tp_rdma_frames(len);
+        at += len;
+    }
+    return frames;
+}
+
+static void tp_rdma_reset_block_cable(ds4_tp_rdma *r) {
+    r->block_active = false;
+    r->block_rolling = false;
+    r->block_persist = false;
+    r->block_idle = false;
+    r->block_epoch = 0;
+    r->block_cables = 0;
+    r->block_rolling_bytes = 0;
+    r->block_rolling_msg = 0;
+    r->block_rolling_msgs = 0;
+    r->block_rolling_epoch = 0;
+    r->block_rolling_slot = 0;
+    r->block_rolling_cur_slot = 0;
+    r->block_last_messages = 0;
+    r->block_posted_messages = 0;
+    r->block_recv_done = 0;
+    r->block_current_base = 0;
+    r->block_sent = 0;
+    r->block_posted = 0;
+    r->block_current = 0;
+    r->block_current_rows = 0;
+    r->block_range_sent = 0;
+}
+
+static void tp_rdma_reset_block_all(ds4_tp *tp) {
+    const uint32_t nc = tp->rdma.block_cables > 1u && tp->rdma.block_cables <= DS4_TP_MAX_CABLES
+        ? tp->rdma.block_cables : 1u;
+    for (uint32_t k = 0; k < nc; k++)
+        tp_rdma_reset_block_cable(tp_rdma_cable_ptr(tp, k));
+}
+
+static void tp_rdma_lock_cables(ds4_tp *tp, uint32_t nc) {
+    for (uint32_t k = 0; k < nc; k++)
+        pthread_mutex_lock(&tp_rdma_cable_ptr(tp, k)->post_lock);
+}
+
+static void tp_rdma_unlock_cables(ds4_tp *tp, uint32_t nc) {
+    for (uint32_t k = nc; k > 0u; k--)
+        pthread_mutex_unlock(&tp_rdma_cable_ptr(tp, k - 1u)->post_lock);
+}
+
 typedef struct {
     uint64_t row, unit, msg;
 } tp_block_wire;
@@ -2915,8 +3109,11 @@ static uint32_t tp_rdma_block_rows_at(const ds4_tp_rdma *r, uint32_t index) {
 static tp_block_wire tp_rdma_block_wire_for(const ds4_tp *tp, uint32_t slot, uint32_t slot_rows) {
     const uint64_t row = ds4_tp_gate_row_bytes(tp, slot);
     const uint64_t whole = slot_rows * row;
-    if (tp->rdma.block_rows_form == DS4_TP_BLOCK_WHOLE_ROWS && whole <= tp_gate_msg(tp))
-        return (tp_block_wire){row, whole, whole};
+    const uint64_t gm = tp_gate_msg(tp);
+    if (tp->rdma.block_rows_form == DS4_TP_BLOCK_WHOLE_ROWS) {
+        if (whole <= gm) return (tp_block_wire){row, whole, whole};
+        if (gm > DS4_TP_RDMA_MAX_MSG) return (tp_block_wire){row, whole, gm};
+    }
     return (tp_block_wire){row, row, DS4_TP_RDMA_MAX_MSG};
 }
 
@@ -2929,14 +3126,19 @@ static uint32_t tp_rdma_block_messages(tp_block_wire wire, uint32_t rows) {
 }
 
 static uint32_t tp_rdma_block_frames(tp_block_wire wire, uint32_t rows) {
-    return (uint32_t)(rows * wire.row / wire.unit) * tp_rdma_frames(wire.unit);
+    return (uint32_t)(rows * wire.row / wire.unit) * (uint32_t)tp_rdma_chunk_frames(wire.unit, wire.msg);
 }
 
-static int tp_rdma_block_is_next(ds4_tp_rdma *r, uint32_t bslot) {
+static int tp_rdma_block_is_next(ds4_tp *tp, uint32_t bslot) {
+    ds4_tp_rdma *r = &tp->rdma;
     if (r->block_posted == 0 || r->block_posted > r->block_layers ||
         r->block_slots[r->block_posted - 1u] != bslot) return 0;
     r->block_current = r->block_posted - 1u;
-    r->block_current_base = r->block_posted_messages - r->block_last_messages;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    for (uint32_t k = 0; k < nc; k++) {
+        ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+        rk->block_current_base = rk->block_posted_messages - rk->block_last_messages;
+    }
     return 1;
 }
 
@@ -2946,19 +3148,71 @@ static int tp_rdma_block_post_index(ds4_tp *tp, uint32_t index) {
     const uint32_t srows = tp_rdma_block_rows_at(r, index);
     const tp_block_wire wire = tp_rdma_block_wire_for(tp, layer, srows);
     const uint64_t bytes = srows * wire.row;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    const uintptr_t slab_base =
+        (uintptr_t)(tp->slab + ds4_tp_slab_batch_in_offset(tp, layer));
+    if (nc > 1u) {
+        const uint64_t gm = tp_gate_msg(tp);
+        uint64_t off[DS4_TP_MAX_CABLES], len[DS4_TP_MAX_CABLES];
+        uint32_t msgs[DS4_TP_MAX_CABLES];
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            tp_rdma_stripe_slice(bytes, nc, k, &off[k], &len[k]);
+            if (len[k] == 0) { msgs[k] = 0u; continue; }
+            const uint64_t n64 = (len[k] + gm - 1u) / gm;
+            const uint64_t f64 = tp_rdma_chunk_frames(len[k], gm);
+            if (n64 == 0 || n64 > rk->recv_depth / 2u || f64 > rk->recv_depth ||
+                !tp_rdma_ensure_work_requests(rk)) {
+                return 0;
+            }
+            msgs[k] = (uint32_t)n64;
+        }
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            if (len[k] == 0) {
+                rk->block_last_messages = 0u;
+                continue;
+            }
+            const uint32_t n = msgs[k];
+            struct ibv_sge *sge = rk->win_sge;
+            struct ibv_recv_wr *wr = rk->win_rwr;
+            memset(wr, 0, (size_t)n * sizeof(*wr));
+            const uintptr_t base = slab_base + off[k];
+            uint32_t wi = 0;
+            for (uint64_t at = 0; at < len[k]; wi++) {
+                const uint64_t chunk = len[k] - at > gm ? gm : len[k] - at;
+                sge[wi].addr = base + at;
+                sge[wi].length = (uint32_t)chunk;
+                sge[wi].lkey = rk->mr->lkey;
+                wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | (rk->block_posted_messages + wi + 1u);
+                wr[wi].sg_list = &sge[wi];
+                wr[wi].num_sge = 1;
+                if (wi != 0) wr[wi - 1u].next = &wr[wi];
+                at += chunk;
+            }
+            struct ibv_recv_wr *bad = NULL;
+            if (ibv_post_recv(rk->qp, wr, &bad) != 0) {
+                fprintf(stderr, "ds4-tp: rdma verify-block post_recv(slot %u cable %u): %s\n",
+                        layer, k, strerror(errno));
+                return 0;
+            }
+            rk->block_last_messages = n;
+            rk->block_posted_messages += n;
+        }
+        r->block_posted = index + 1u;
+        return 1;
+    }
     const uint32_t n = tp_rdma_block_messages(wire, srows);
-    if (n == 0 || tp_rdma_block_frames(wire, srows) > r->recv_depth ||
+    if (n == 0 || n > r->recv_depth / 2u || tp_rdma_block_frames(wire, srows) > r->recv_depth ||
         !tp_rdma_ensure_work_requests(r)) return 0;
     struct ibv_sge *sge = r->win_sge;
     struct ibv_recv_wr *wr = r->win_rwr;
     memset(wr, 0, (size_t)n * sizeof(*wr));
-    const uintptr_t base =
-        (uintptr_t)(tp->slab + ds4_tp_slab_batch_in_offset(tp, layer));
     uint32_t wi = 0;
     for (uint64_t at = 0; at < bytes; wi++) {
         const uint64_t left = wire.unit - at % wire.unit;
         const uint64_t len = left > wire.msg ? wire.msg : left;
-        sge[wi].addr = base + at;
+        sge[wi].addr = slab_base + at;
         sge[wi].length = (uint32_t)len;
         sge[wi].lkey = r->mr->lkey;
         wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | (r->block_posted_messages + wi + 1u);
@@ -3037,19 +3291,78 @@ static int tp_rdma_block_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t
         return 0;
     }
     if (first) {
-        (void)tp_rdma_block_is_next(r, layer);
+        (void)tp_rdma_block_is_next(tp, layer);
         r->block_current_rows = target_rows;
         r->block_range_sent = 0;
     }
     const uint32_t index = r->block_current;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    const bool last_prepost = first && index + 1u == r->block_layers &&
+        r->block_persist && r->block_layers > 1u && r->block_slots[0] != layer;
     const bool prof = ds4_tp_profile_enabled() != 0;
     const double tp0 = prof ? tp_now_ms() : 0.0;
-    pthread_mutex_lock(&r->post_lock);
+    tp_rdma_lock_cables(tp, nc);
     int ok = 1;
     if (first && index + 1u < r->block_layers) ok = tp_rdma_block_post_index(tp, index + 1u);
+    else if (last_prepost) ok = tp_rdma_block_post_index(tp, 0u);
     const double tp1 = prof ? tp_now_ms() : 0.0;
-    const uint32_t n = tp_rdma_block_messages(wire, rows);
-    if (ok) {
+    uint64_t want[DS4_TP_MAX_CABLES] = {0};
+    if (ok && nc > 1u) {
+        const uint64_t bytes = rows * wire.row;
+        const uint64_t gm = tp_gate_msg(tp);
+        const uintptr_t slab_base =
+            (uintptr_t)(tp->slab + ds4_tp_slab_batch_out_offset(tp, layer)) +
+            (uintptr_t)row0 * wire.row;
+        uint64_t off[DS4_TP_MAX_CABLES], len[DS4_TP_MAX_CABLES];
+        uint32_t msgs[DS4_TP_MAX_CABLES];
+        for (uint32_t k = 0; ok && k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            tp_rdma_stripe_slice(bytes, nc, k, &off[k], &len[k]);
+            if (len[k] == 0) { msgs[k] = 0u; want[k] = rk->block_current_base; continue; }
+            const uint64_t n64 = (len[k] + gm - 1u) / gm;
+            const uint64_t f64 = tp_rdma_chunk_frames(len[k], gm);
+            if (n64 == 0 || n64 > rk->recv_depth / 2u || f64 > rk->send_depth ||
+                !tp_rdma_ensure_work_requests(rk)) {
+                ok = 0;
+            } else {
+                msgs[k] = (uint32_t)n64;
+                want[k] = rk->block_current_base + n64;
+            }
+        }
+        for (uint32_t k = 0; ok && k < nc; k++) {
+            if (len[k] == 0) continue;
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            const uint32_t n = msgs[k];
+            struct ibv_sge *sge = rk->win_sge + rk->recv_depth / 2u;
+            struct ibv_send_wr *wr = rk->win_swr;
+            memset(wr, 0, (size_t)n * sizeof(*wr));
+            const uintptr_t base = slab_base + off[k];
+            uint32_t wi = 0;
+            for (uint64_t at = 0; at < len[k]; wi++) {
+                const uint64_t chunk = len[k] - at > gm ? gm : len[k] - at;
+                sge[wi].addr = base + at;
+                sge[wi].length = (uint32_t)chunk;
+                sge[wi].lkey = rk->mr->lkey;
+                wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | 1u;
+                wr[wi].sg_list = &sge[wi];
+                wr[wi].num_sge = 1;
+                wr[wi].opcode = IBV_WR_SEND;
+                wr[wi].send_flags = IBV_SEND_SIGNALED;
+                if (wi != 0) wr[wi - 1u].next = &wr[wi];
+                at += chunk;
+            }
+            struct ibv_send_wr *bad = NULL;
+            if (ibv_post_send(rk->qp, wr, &bad) != 0) {
+                fprintf(stderr, "ds4-tp: rdma verify-block post_send(layer %u cable %u): %s\n",
+                        layer, k, strerror(errno));
+                ok = 0;
+            } else {
+                rk->send_outstanding += n;
+                tp->cable_bytes[k] += 2u * len[k];
+            }
+        }
+    } else if (ok) {
+        const uint32_t n = tp_rdma_block_messages(wire, rows);
         struct ibv_sge *sge = r->win_sge + r->recv_depth / 2u;
         struct ibv_send_wr *wr = r->win_swr;
         if (n > r->recv_depth / 2u || tp_rdma_block_frames(wire, rows) > r->send_depth) ok = 0;
@@ -3083,28 +3396,44 @@ static int tp_rdma_block_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t
                 r->send_outstanding += n;
             }
         }
+        want[0] = r->block_current_base + tp_rdma_block_messages(wire, row0 + rows);
     }
     if (ok) r->block_range_sent = row0 + rows;
     if (ok && row0 + rows == r->block_current_rows) r->block_sent++;
-    pthread_mutex_unlock(&r->post_lock);
+    tp_rdma_unlock_cables(tp, nc);
     const double tp2 = prof ? tp_now_ms() : 0.0;
-    const uint64_t want = r->block_current_base + tp_rdma_block_messages(wire, row0 + rows);
+    const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
     double deadline = 0.0;
     uint32_t peer_poll = 0;
-    while (ok && (r->block_recv_done < want || r->send_outstanding > 0)) {
-        ok = tp_rdma_drain_cq(tp);
-        if (ok && (++peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+    while (ok) {
+        bool done = true;
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            if (rk->block_recv_done < want[k] || rk->send_outstanding > 0) {
+                done = false;
+                if (ds4_tp_failed(tp) || !tp_rdma_drain_cable_cq(rk)) { ok = 0; break; }
+            }
+        }
+        if (!ok || done) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
             fprintf(stderr, "ds4-tp: peer disconnected during verify-block gate\n");
             ok = 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout waiting verify-block gate layer %u rows %u..%u (%llu/%llu messages, %u sends pending, waited %llu ms)\n",
+                        layer, row0, row0 + rows, (unsigned long long)r->block_recv_done,
+                        (unsigned long long)want[0], r->send_outstanding, (unsigned long long)wait_ms);
+                ok = 0;
+            }
         }
-        const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
-        if (deadline == 0.0) deadline = tp_now_sec() + (double)wait_ms / 1000.0;
-        else if (tp_now_sec() > deadline) {
-            fprintf(stderr, "ds4-tp: timeout waiting verify-block gate layer %u rows %u..%u (%llu/%llu messages, %u sends pending, waited %llu ms)\n",
-                    layer, row0, row0 + rows, (unsigned long long)r->block_recv_done,
-                    (unsigned long long)want, r->send_outstanding, (unsigned long long)wait_ms);
-            ok = 0;
-        }
+    }
+    if (!ok) {
+        tp_rdma_lock_cables(tp, nc);
+        tp_rdma_reset_block_all(tp);
+        tp_rdma_unlock_cables(tp, nc);
     }
     if (prof && ok) {
         const double wait = tp_now_ms() - tp2;
@@ -3120,18 +3449,21 @@ static int tp_rdma_link_batch_send_rows(ds4_tp *tp, uint32_t layer, uint32_t row
     ds4_tp_rdma *r = &tp->rdma;
     const uint32_t want_rows = r->block_posted && r->block_posted <= r->block_layers
         ? tp_rdma_block_rows_at(r, r->block_posted - 1u) : r->block_rows;
-    if (!r->block_active || rows != want_rows || !tp_rdma_block_is_next(r, layer)) {
+    if (!r->block_active || r->block_idle || rows != want_rows || !tp_rdma_block_is_next(tp, layer)) {
         fprintf(stderr, "ds4-tp: verify-block gate out of order (slot %u rows %u, posted %u/%u rows %u)\n",
                 layer, rows, r->block_posted, r->block_layers, want_rows);
         return 0;
     }
     const uint32_t index = r->block_current;
     r->block_current_rows = want_rows;
+    const bool last_prepost = index + 1u == r->block_layers && r->block_persist &&
+        r->block_layers > 1u && r->block_slots[0] != layer;
     const bool prof = ds4_tp_profile_enabled() != 0;
     const double tp0 = prof ? tp_now_ms() : 0.0;
     pthread_mutex_lock(&r->post_lock);
     int ok = 1;
     if (index + 1u < r->block_layers) ok = tp_rdma_block_post_index(tp, index + 1u);
+    else if (last_prepost) ok = tp_rdma_block_post_index(tp, 0u);
     const double tp1 = prof ? tp_now_ms() : 0.0;
     const tp_block_wire wire = tp_rdma_block_wire_for(tp, layer, rows);
     const uint32_t n = tp_rdma_block_messages(wire, rows);
@@ -3170,6 +3502,7 @@ static int tp_rdma_link_batch_send_rows(ds4_tp *tp, uint32_t layer, uint32_t row
             }
         }
     }
+    if (!ok) tp_rdma_reset_block_cable(r);
     pthread_mutex_unlock(&r->post_lock);
     if (prof && ok) {
         ds4_tp_profile_note(DS4_TP_PROF_BLOCK_POST_RECV, tp1 - tp0);
@@ -3182,27 +3515,41 @@ static int tp_rdma_link_batch_wait_rows(ds4_tp *tp, uint32_t layer, uint32_t row
     ds4_tp_rdma *r = &tp->rdma;
     const uint32_t want_rows = r->block_current < r->block_layers
         ? tp_rdma_block_rows_at(r, r->block_current) : r->block_rows;
-    if (!r->block_active || rows != want_rows ||
+    if (!r->block_active || r->block_idle || rows != want_rows ||
         r->block_current >= r->block_layers || r->block_slots[r->block_current] != layer) return 0;
     const uint64_t want = r->block_current_base +
         tp_rdma_block_messages(tp_rdma_block_wire_for(tp, layer, rows), rows);
+    const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
     const double tw0 = ds4_tp_profile_enabled() ? tp_now_ms() : 0.0;
     double deadline = 0.0;
     uint32_t peer_poll = 0;
     while (r->block_recv_done < want || r->send_outstanding > 0) {
-        if (ds4_tp_failed(tp)) return 0;
-        if (!tp_rdma_drain_cq(tp)) return 0;
-        if ((++peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
-            fprintf(stderr, "ds4-tp: link peer disconnected during a verify-block gate\n");
+        if (ds4_tp_failed(tp) || !tp_rdma_drain_cq(tp)) {
+            pthread_mutex_lock(&r->post_lock);
+            tp_rdma_reset_block_cable(r);
+            pthread_mutex_unlock(&r->post_lock);
             return 0;
         }
-        const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
-        if (deadline == 0.0) deadline = tp_now_sec() + (double)wait_ms / 1000.0;
-        else if (tp_now_sec() > deadline) {
-            fprintf(stderr, "ds4-tp: timeout waiting a verify-block gate, slot %u (%llu/%llu messages, %u sends pending, waited %llu ms)\n",
-                    layer, (unsigned long long)r->block_recv_done, (unsigned long long)want,
-                    r->send_outstanding, (unsigned long long)wait_ms);
+        if (r->block_recv_done >= want && r->send_outstanding == 0) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+            fprintf(stderr, "ds4-tp: link peer disconnected during a verify-block gate\n");
+            pthread_mutex_lock(&r->post_lock);
+            tp_rdma_reset_block_cable(r);
+            pthread_mutex_unlock(&r->post_lock);
             return 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout waiting a verify-block gate, slot %u (%llu/%llu messages, %u sends pending, waited %llu ms)\n",
+                        layer, (unsigned long long)r->block_recv_done, (unsigned long long)want,
+                        r->send_outstanding, (unsigned long long)wait_ms);
+                pthread_mutex_lock(&r->post_lock);
+                tp_rdma_reset_block_cable(r);
+                pthread_mutex_unlock(&r->post_lock);
+                return 0;
+            }
         }
     }
     if (tw0 > 0.0) {
@@ -3257,6 +3604,7 @@ static uint64_t g_rdma_stat_count[2];
 static int g_rdma_stat_enabled = -1;
 
 static int tp_rdma_decode_window_barrier(ds4_tp *tp);
+static int tp_rdma_drain_batch_windows(ds4_tp *tp);
 
 static int tp_rdma_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint64_t seq) {
     ds4_tp_rdma *r = &tp->rdma;
@@ -3273,6 +3621,8 @@ static int tp_rdma_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint
                 layer, gate, (unsigned long long)seq);
         return 0;
     }
+    if (r->block_active && (r->block_rolling || r->block_idle) && !tp_rdma_drain_batch_windows(tp))
+        return 0;
     const uint64_t bytes = ds4_tp_gate_row_bytes(tp, slot);
     const uintptr_t send_base = (uintptr_t)(tp->slab + tp->out_off + tp_data_slot_offset(tp, slot));
     pthread_mutex_lock(&r->post_lock);
@@ -3318,24 +3668,26 @@ static int tp_rdma_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint
     if (g_rdma_stat_enabled) st1 = tp_now_sec();
     double rearm_us = 0.0;
 
+    const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
     double deadline = 0.0;
     uint32_t peer_poll = 0;
     while (ok && (r->recv_done < seq || r->send_outstanding > 0)) {
         if (ds4_tp_failed(tp)) { ok = 0; break; }
         ok = tp_rdma_drain_cq(tp);
-        if (ok && (++peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+        if (!ok || (r->recv_done >= seq && r->send_outstanding == 0)) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
             fprintf(stderr, "ds4-tp: peer disconnected during RDMA gate\n");
             ok = 0;
-        }
-        const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
-        if (deadline == 0.0) {
-            deadline = tp_now_sec() + (double)wait_ms / 1000.0;
-        }
-        else if (tp_now_sec() > deadline) {
-            fprintf(stderr, "ds4-tp: timeout waiting gate seq %llu (recv_done %llu, %u sends pending, waited %llu ms)\n",
-                    (unsigned long long)seq, (unsigned long long)r->recv_done, r->send_outstanding,
-                    (unsigned long long)wait_ms);
-            ok = 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout waiting gate seq %llu (recv_done %llu, %u sends pending, waited %llu ms)\n",
+                        (unsigned long long)seq, (unsigned long long)r->recv_done, r->send_outstanding,
+                        (unsigned long long)wait_ms);
+                ok = 0;
+            }
         }
     }
     const double st2 = g_rdma_stat_enabled ? tp_now_sec() : 0.0;
@@ -3367,6 +3719,8 @@ static int tp_rdma_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint
 static int tp_rdma_link_arm_window(ds4_tp *p, uint64_t seq) {
     ds4_tp_rdma *r = &p->rdma;
     if (r->recv_window_active) return 1;
+    if (r->block_active && (r->block_rolling || r->block_idle) && !tp_rdma_drain_batch_windows(p))
+        return 0;
     pthread_mutex_lock(&r->post_lock);
     int ok = 1;
     uint64_t s = seq;
@@ -3424,22 +3778,26 @@ static int tp_rdma_link_send_vec(ds4_tp *p, uint32_t layer, uint32_t gate, uint6
 
 static int tp_rdma_link_wait_gate(ds4_tp *p, uint64_t seq) {
     ds4_tp_rdma *r = &p->rdma;
+    const uint64_t wait_ms = tp_big_gate_wait_ms(p);
     double deadline = 0.0;
     uint32_t peer_poll = 0;
     while (r->recv_done < seq || r->send_outstanding > 0) {
         if (ds4_tp_failed(p)) return 0;
         if (!tp_rdma_drain_cq(p)) return 0;
-        if ((++peer_poll & 0x3fffu) == 0 && tp_peer_closed(p)) {
+        if (r->recv_done >= seq && r->send_outstanding == 0) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(p)) {
             fprintf(stderr, "ds4-tp: link disconnected during an RDMA gate\n");
             return 0;
-        }
-        const uint64_t wait_ms = tp_big_gate_wait_ms(p);
-        if (deadline == 0.0) deadline = tp_now_sec() + (double)wait_ms / 1000.0;
-        else if (tp_now_sec() > deadline) {
-            fprintf(stderr, "ds4-tp: timeout waiting gate seq %llu (recv_done %llu, %u sends pending, waited %llu ms)\n",
-                    (unsigned long long)seq, (unsigned long long)r->recv_done, r->send_outstanding,
-                    (unsigned long long)wait_ms);
-            return 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout waiting gate seq %llu (recv_done %llu, %u sends pending, waited %llu ms)\n",
+                        (unsigned long long)seq, (unsigned long long)r->recv_done, r->send_outstanding,
+                        (unsigned long long)wait_ms);
+                return 0;
+            }
         }
     }
     return 1;
@@ -3582,7 +3940,7 @@ static int tp_link_barrier(ds4_tp *tp, int fd, uint8_t tag, const void *mine, vo
     out[0] = tag;
     if (len) memcpy(out + 1, mine, len);
     const unsigned windows = __atomic_add_fetch(&g_window_count, 1u, __ATOMIC_RELAXED);
-    const unsigned bulk = tag == 0xD1u || tag == 0xB5u
+    const unsigned bulk = tag == 0xD1u || tag == 0xB5u || tag == 0xB6u
         ? __atomic_load_n(&g_bulk_count, __ATOMIC_RELAXED)
         : __atomic_add_fetch(&g_bulk_count, 1u, __ATOMIC_RELAXED);
     const double t0 = ds4_tp_profile_enabled() ? tp_now_ms() : 0.0;
@@ -3597,7 +3955,7 @@ static int tp_link_barrier(ds4_tp *tp, int fd, uint8_t tag, const void *mine, vo
     }
     if (t0 > 0.0) {
         ds4_tp_profile_note(tag == 0xD1u ? DS4_TP_PROF_BARRIER_DECODE :
-                            tag == 0xB5u ? DS4_TP_PROF_BARRIER_VERIFY :
+                            tag == 0xB5u || tag == 0xB6u ? DS4_TP_PROF_BARRIER_VERIFY :
                                            DS4_TP_PROF_BARRIER_BULK,
                             tp_now_ms() - t0);
     }
@@ -3671,8 +4029,11 @@ static int tp_rdma_verify_window_barrier(ds4_tp *tp, uint32_t rows, const uint32
                                          uint32_t n_slots) {
     const ds4_tp_rdma *r = &tp->rdma;
     const uint32_t srows0 = tp_rdma_block_rows_at(r, 0);
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
     uint32_t framing = tp_rdma_block_messages(tp_rdma_block_wire_for(tp, slots[0], srows0), srows0);
-    if (tp->ffn_bytes || r->block_has_slot_rows) {
+    if (tp->ffn_bytes || r->block_has_slot_rows || nc > 1u || r->block_persist) {
+        if (nc > 1u) framing = (framing ^ nc) * UINT32_C(16777619);
+        if (r->block_persist) framing = (framing ^ UINT32_C(0x50455253)) * UINT32_C(16777619);
         for (uint32_t i = 0; i < n_slots; i++) {
             const uint32_t sr = tp_rdma_block_rows_at(r, i);
             const tp_block_wire wire = tp_rdma_block_wire_for(tp, slots[i], sr);
@@ -3694,6 +4055,576 @@ static int tp_rdma_verify_window_barrier(ds4_tp *tp, uint32_t rows, const uint32
             mine[0], mine[1], mine[2], mine[3], mine[4],
             theirs[0], theirs[1], theirs[2], theirs[3], theirs[4]);
     return 0;
+}
+
+static bool tp_rdma_batch_block_enabled(void) {
+    if (getenv("DS4_TP_DISABLE_VERIFY_WINDOW")) return false;
+    const char *env = getenv("DS4_TP_RDMA_BATCH_BLOCK");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static void tp_rdma_reset_rolling_state(ds4_tp_rdma *r) {
+    tp_rdma_reset_block_cable(r);
+}
+
+static int tp_rdma_drain_persist_block_window(ds4_tp *tp) {
+    ds4_tp_rdma *r = &tp->rdma;
+    if (!r->block_active || r->block_rolling || !r->block_idle) return 1;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    tp_rdma_lock_cables(tp, nc);
+    int ok = r->block_layers > 0u && r->block_slots != NULL && tp->slab != NULL;
+    if (ok) {
+        const uint32_t slot0 = r->block_slots[0];
+        const uint32_t srows0 = tp_rdma_block_rows_at(r, 0u);
+        const tp_block_wire wire = tp_rdma_block_wire_for(tp, slot0, srows0);
+        const uint64_t bytes = srows0 * wire.row;
+        const uintptr_t slab_base =
+            (uintptr_t)(tp->slab + ds4_tp_slab_batch_out_offset(tp, slot0));
+        if (nc > 1u) {
+            const uint64_t gm = tp_gate_msg(tp);
+            for (uint32_t k = 0; ok && k < nc; k++) {
+                ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+                uint64_t off_k = 0, len_k = 0;
+                tp_rdma_stripe_slice(bytes, nc, k, &off_k, &len_k);
+                if (len_k == 0) continue;
+                const uint64_t n64 = (len_k + gm - 1u) / gm;
+                const uint64_t f64 = tp_rdma_chunk_frames(len_k, gm);
+                if (n64 == 0 || n64 > rk->recv_depth / 2u || f64 > rk->send_depth ||
+                    !tp_rdma_ensure_work_requests(rk)) {
+                    ok = 0;
+                    break;
+                }
+                const uint32_t n = (uint32_t)n64;
+                struct ibv_sge *sge = rk->win_sge + rk->recv_depth / 2u;
+                struct ibv_send_wr *wr = rk->win_swr;
+                memset(wr, 0, (size_t)n * sizeof(*wr));
+                uint32_t wi = 0;
+                for (uint64_t at = 0; at < len_k; wi++) {
+                    const uint64_t chunk = len_k - at > gm ? gm : len_k - at;
+                    sge[wi].addr = slab_base + off_k + at;
+                    sge[wi].length = (uint32_t)chunk;
+                    sge[wi].lkey = rk->mr->lkey;
+                    wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | 1u;
+                    wr[wi].sg_list = &sge[wi];
+                    wr[wi].num_sge = 1;
+                    wr[wi].opcode = IBV_WR_SEND;
+                    wr[wi].send_flags = IBV_SEND_SIGNALED;
+                    if (wi != 0) wr[wi - 1u].next = &wr[wi];
+                    at += chunk;
+                }
+                struct ibv_send_wr *bad = NULL;
+                if (ibv_post_send(rk->qp, wr, &bad) != 0) {
+                    fprintf(stderr, "ds4-tp: rdma persist-block drain post_send(cable %u): %s\n",
+                            k, strerror(errno));
+                    ok = 0;
+                } else {
+                    rk->send_outstanding += n;
+                }
+            }
+        } else {
+            const uint32_t n = tp_rdma_block_messages(wire, srows0);
+            if (n == 0 || n > r->recv_depth / 2u || tp_rdma_block_frames(wire, srows0) > r->send_depth ||
+                !tp_rdma_ensure_work_requests(r)) {
+                ok = 0;
+            } else {
+                struct ibv_sge *sge = r->win_sge + r->recv_depth / 2u;
+                struct ibv_send_wr *wr = r->win_swr;
+                memset(wr, 0, (size_t)n * sizeof(*wr));
+                uint32_t wi = 0;
+                for (uint64_t at = 0; at < bytes; wi++) {
+                    const uint64_t left = wire.unit - at % wire.unit;
+                    const uint64_t len = left > wire.msg ? wire.msg : left;
+                    sge[wi].addr = slab_base + at;
+                    sge[wi].length = (uint32_t)len;
+                    sge[wi].lkey = r->mr->lkey;
+                    wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | 1u;
+                    wr[wi].sg_list = &sge[wi];
+                    wr[wi].num_sge = 1;
+                    wr[wi].opcode = IBV_WR_SEND;
+                    wr[wi].send_flags = IBV_SEND_SIGNALED;
+                    if (wi != 0) wr[wi - 1u].next = &wr[wi];
+                    at += len;
+                }
+                struct ibv_send_wr *bad = NULL;
+                if (ibv_post_send(r->qp, wr, &bad) != 0) {
+                    fprintf(stderr, "ds4-tp: rdma persist-block drain post_send(slot %u): %s\n",
+                            slot0, strerror(errno));
+                    ok = 0;
+                } else {
+                    r->send_outstanding += n;
+                }
+            }
+        }
+    }
+    const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
+    double deadline = 0.0;
+    uint32_t peer_poll = 0;
+    while (ok) {
+        bool done = true;
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            if (rk->block_recv_done < rk->block_posted_messages || rk->send_outstanding > 0) {
+                done = false;
+                if (ds4_tp_failed(tp) || !tp_rdma_drain_cable_cq(rk)) { ok = 0; break; }
+            }
+        }
+        if (!ok || done) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+            fprintf(stderr, "ds4-tp: peer disconnected while draining persistent batch RDMA window\n");
+            ok = 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout draining persistent batch RDMA window (%llu/%llu messages, %u sends pending, waited %llu ms)\n",
+                        (unsigned long long)r->block_recv_done,
+                        (unsigned long long)r->block_posted_messages,
+                        r->send_outstanding, (unsigned long long)wait_ms);
+                ok = 0;
+            }
+        }
+    }
+    tp_rdma_reset_block_all(tp);
+    tp_rdma_unlock_cables(tp, nc);
+    return ok;
+}
+
+static int tp_rdma_rolling_stage_ensure_cable(ds4_tp *tp, ds4_tp_rdma *r, uint64_t need_bytes) {
+    if (need_bytes == 0) return 0;
+    const uint64_t max_row = tp->ffn_bytes > tp->vec_bytes ? tp->ffn_bytes : tp->vec_bytes;
+    uint64_t stride = (uint64_t)DS4_TP_BATCH_MAX_ROWS * max_row;
+    if (stride < need_bytes) stride = need_bytes;
+    if (stride > UINT64_MAX - 127u) return 0;
+    stride = (stride + 127u) & ~UINT64_C(127);
+    if (r->batch_stage && r->batch_stage_mr && r->batch_stage_stride >= stride &&
+        r->batch_stage_bytes >= 2u * stride) {
+        return 1;
+    }
+    if (!r->pd || !r->api.reg_mr) return 0;
+    if (r->batch_stage_mr && r->api.dereg_mr) r->api.dereg_mr(r->batch_stage_mr);
+    r->batch_stage_mr = NULL;
+    free(r->batch_stage);
+    r->batch_stage = NULL;
+    r->batch_stage_bytes = 0;
+    r->batch_stage_stride = 0;
+    const long p = sysconf(_SC_PAGESIZE);
+    const size_t page = p >= 4096 ? (size_t)p : 4096u;
+    if (stride > SIZE_MAX / 2u) return 0;
+    const size_t raw = (size_t)(2u * stride);
+    if (raw > SIZE_MAX - page) return 0;
+    const size_t alloc_bytes = (raw + page - 1u) & ~(page - 1u);
+    void *buf = NULL;
+    if (posix_memalign(&buf, page, alloc_bytes) != 0 || !buf) return 0;
+    memset(buf, 0, alloc_bytes);
+    struct ibv_mr *mr = r->api.reg_mr(r->pd, buf, alloc_bytes, IBV_ACCESS_LOCAL_WRITE);
+    if (!mr) {
+        fprintf(stderr, "ds4-tp: batch RDMA window reg_mr(%zu bytes): %s\n",
+                alloc_bytes, strerror(errno));
+        free(buf);
+        return 0;
+    }
+    r->batch_stage = buf;
+    r->batch_stage_bytes = alloc_bytes;
+    r->batch_stage_stride = stride;
+    r->batch_stage_mr = mr;
+    return 1;
+}
+
+static int tp_rdma_rolling_post_recv_cable(ds4_tp_rdma *r, uint32_t slot_idx) {
+    const uint64_t bytes = r->block_rolling_bytes;
+    const uint64_t msg = r->block_rolling_msg;
+    const uint32_t n = r->block_rolling_msgs;
+    if (bytes == 0 || n == 0) {
+        r->block_rolling_slot = slot_idx;
+        return 1;
+    }
+    if (slot_idx > 1u || !r->batch_stage || !r->batch_stage_mr ||
+        bytes > r->batch_stage_stride || !tp_rdma_ensure_work_requests(r) ||
+        n > r->recv_depth / 2u) {
+        return 0;
+    }
+    struct ibv_sge *sge = r->win_sge;
+    struct ibv_recv_wr *wr = r->win_rwr;
+    memset(wr, 0, (size_t)n * sizeof(*wr));
+    const uintptr_t base =
+        (uintptr_t)(r->batch_stage + (uint64_t)slot_idx * r->batch_stage_stride);
+    uint32_t wi = 0;
+    for (uint64_t at = 0; at < bytes && wi < n; wi++) {
+        const uint64_t len = bytes - at > msg ? msg : bytes - at;
+        sge[wi].addr = base + at;
+        sge[wi].length = (uint32_t)len;
+        sge[wi].lkey = r->batch_stage_mr->lkey;
+        wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | (r->block_posted_messages + wi + 1u);
+        wr[wi].sg_list = &sge[wi];
+        wr[wi].num_sge = 1;
+        if (wi != 0) wr[wi - 1u].next = &wr[wi];
+        at += len;
+    }
+    if (wi != n) return 0;
+    struct ibv_recv_wr *bad = NULL;
+    if (ibv_post_recv(r->qp, wr, &bad) != 0) {
+        fprintf(stderr, "ds4-tp: rdma batch-block post_recv(%llu bytes): %s\n",
+                (unsigned long long)bytes, strerror(errno));
+        return 0;
+    }
+    r->block_posted_messages += n;
+    r->block_rolling_slot = slot_idx;
+    return 1;
+}
+
+static int tp_rdma_rolling_batch_barrier(ds4_tp *tp, uint64_t bytes, uint64_t msg, uint32_t nc) {
+    const uint32_t msg_word = (uint32_t)msg | (nc > 1u ? (nc << 24) : 0u);
+    const uint32_t mine[4] = {
+        (uint32_t)bytes,
+        (uint32_t)(bytes >> 32),
+        msg_word,
+        ds4_tp_split_epoch(tp),
+    };
+    uint32_t theirs[4] = { 0 };
+    if (!tp_rdma_window_barrier_with(tp, 0xB6u, mine, theirs, sizeof(mine))) return 0;
+    if (memcmp(mine, theirs, 3u * sizeof(mine[0])) != 0) {
+        fprintf(stderr, "ds4-tp: the ranks disagree on a batch RDMA window: this rank %llu bytes "
+                        "(msg %u), the peer %llu bytes (msg %u)\n",
+                (unsigned long long)bytes, mine[2],
+                (unsigned long long)((uint64_t)theirs[0] | ((uint64_t)theirs[1] << 32)),
+                theirs[2]);
+        return 0;
+    }
+    return tp_split_epochs_agree(tp, mine[3], theirs[3], "batch");
+}
+
+static int tp_rdma_drain_rolling_batch_window(ds4_tp *tp) {
+    ds4_tp_rdma *r = &tp->rdma;
+    if (!r->block_active || !r->block_rolling) return 1;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    tp_rdma_lock_cables(tp, nc);
+    int ok = 1;
+    for (uint32_t k = 0; ok && k < nc; k++) {
+        ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+        const uint64_t bytes = rk->block_rolling_bytes;
+        const uint64_t msg = rk->block_rolling_msg;
+        const uint32_t n = rk->block_rolling_msgs;
+        if (bytes == 0 || n == 0) continue;
+        if (!rk->batch_stage || !rk->batch_stage_mr ||
+            bytes > rk->batch_stage_stride || !tp_rdma_ensure_work_requests(rk) ||
+            n > rk->recv_depth / 2u || n > rk->send_depth) {
+            ok = 0;
+            break;
+        }
+        struct ibv_sge *sge = rk->win_sge + rk->recv_depth / 2u;
+        struct ibv_send_wr *wr = rk->win_swr;
+        memset(wr, 0, (size_t)n * sizeof(*wr));
+        const uint32_t send_slot = rk->block_rolling_slot ^ 1u;
+        const uintptr_t base =
+            (uintptr_t)(rk->batch_stage + (uint64_t)send_slot * rk->batch_stage_stride);
+        uint32_t wi = 0;
+        for (uint64_t at = 0; at < bytes && wi < n; wi++) {
+            const uint64_t len = bytes - at > msg ? msg : bytes - at;
+            sge[wi].addr = base + at;
+            sge[wi].length = (uint32_t)len;
+            sge[wi].lkey = rk->batch_stage_mr->lkey;
+            wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | 1u;
+            wr[wi].sg_list = &sge[wi];
+            wr[wi].num_sge = 1;
+            wr[wi].opcode = IBV_WR_SEND;
+            wr[wi].send_flags = IBV_SEND_SIGNALED;
+            if (wi != 0) wr[wi - 1u].next = &wr[wi];
+            at += len;
+        }
+        if (wi != n) {
+            ok = 0;
+        } else {
+            struct ibv_send_wr *bad = NULL;
+            if (ibv_post_send(rk->qp, wr, &bad) != 0) {
+                fprintf(stderr, "ds4-tp: rdma batch-block drain post_send(%llu bytes): %s\n",
+                        (unsigned long long)bytes, strerror(errno));
+                ok = 0;
+            } else {
+                rk->send_outstanding += n;
+            }
+        }
+    }
+    const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
+    double deadline = 0.0;
+    uint32_t peer_poll = 0;
+    while (ok) {
+        bool done = true;
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            if (rk->block_recv_done < rk->block_posted_messages || rk->send_outstanding > 0) {
+                done = false;
+                if (ds4_tp_failed(tp) || !tp_rdma_drain_cable_cq(rk)) { ok = 0; break; }
+            }
+        }
+        if (!ok || done) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+            fprintf(stderr, "ds4-tp: peer disconnected while draining batch RDMA window\n");
+            ok = 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout draining batch RDMA window (%llu/%llu messages, %u sends pending, waited %llu ms)\n",
+                        (unsigned long long)r->block_recv_done,
+                        (unsigned long long)r->block_posted_messages,
+                        r->send_outstanding, (unsigned long long)wait_ms);
+                ok = 0;
+            }
+        }
+    }
+    tp_rdma_reset_block_all(tp);
+    tp_rdma_unlock_cables(tp, nc);
+    return ok;
+}
+
+static int tp_rdma_drain_batch_windows(ds4_tp *tp) {
+    if (!tp_rdma_drain_rolling_batch_window(tp)) return 0;
+    return tp_rdma_drain_persist_block_window(tp);
+}
+
+static bool tp_rdma_rolling_batch_wanted(const ds4_tp *tp, uint32_t rows, uint64_t bytes) {
+    if (!tp || !tp->slab || !tp->rdma_active || !tp_rdma_big_gate_capable(tp)) return false;
+    if (!tp_rdma_batch_block_enabled() || rows <= 1u || bytes == 0) return false;
+    if (!atomic_load_explicit(&tp->batch_decode_active, memory_order_acquire)) return false;
+    const ds4_tp_rdma *r = &tp->rdma;
+    if (r->block_active && !r->block_rolling && !r->block_idle) return false;
+    return r->batch_stage_mr != NULL || (r->pd != NULL && r->api.reg_mr != NULL);
+}
+
+static uint32_t tp_rdma_rolling_cables_for(const ds4_tp *tp, uint64_t bytes) {
+    if (bytes < DS4_TP_STRIPE_MIN_BYTES) return 1u;
+    const uint32_t nc = tp_rdma_batch_stripe_cables(tp);
+    if (nc <= 1u) return 1u;
+    for (uint32_t k = 0; k < nc; k++) {
+        uint64_t off_k = 0, len_k = 0;
+        tp_rdma_stripe_slice(bytes, nc, k, &off_k, &len_k);
+        if (len_k == 0) continue;
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        if (!rk->batch_stage_mr && (!rk->pd || !rk->api.reg_mr)) return 1u;
+    }
+    return nc;
+}
+
+static int tp_rdma_rolling_batch_arm(ds4_tp *tp, uint64_t bytes) {
+    ds4_tp_rdma *r = &tp->rdma;
+    if (r->block_active && !r->block_rolling && !r->block_idle) return 0;
+    const uint64_t gate_msg = tp_gate_msg(tp);
+    const uint32_t nc = tp_rdma_rolling_cables_for(tp, bytes);
+    const uint64_t msg0 = bytes <= gate_msg ? bytes : gate_msg;
+    const uint32_t epoch = ds4_tp_split_epoch(tp);
+    uint64_t off[DS4_TP_MAX_CABLES], len[DS4_TP_MAX_CABLES], msg_k[DS4_TP_MAX_CABLES];
+    uint32_t msgs_k[DS4_TP_MAX_CABLES];
+    for (uint32_t k = 0; k < nc; k++) {
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        tp_rdma_stripe_slice(bytes, nc, k, &off[k], &len[k]);
+        if (len[k] == 0) { msg_k[k] = 0; msgs_k[k] = 0; continue; }
+        msg_k[k] = len[k] <= gate_msg ? len[k] : gate_msg;
+        const uint64_t m64 = msg_k[k] ? (len[k] + msg_k[k] - 1u) / msg_k[k] : 0u;
+        const uint64_t f64 = msg_k[k] ? tp_rdma_chunk_frames(len[k], msg_k[k]) : 0u;
+        if (m64 == 0 || m64 > rk->recv_depth / 2u || m64 > rk->send_depth ||
+            f64 == 0 || f64 > rk->recv_depth / 2u || f64 > rk->send_depth) {
+            fprintf(stderr, "ds4-tp: batch RDMA window cannot arm: %llu bytes (%llu msgs, %llu frames) "
+                            "exceeds queue depth recv %u send %u\n",
+                    (unsigned long long)len[k], (unsigned long long)m64,
+                    (unsigned long long)f64, rk->recv_depth, rk->send_depth);
+            return 0;
+        }
+        msgs_k[k] = (uint32_t)m64;
+    }
+    if (r->block_active && r->block_rolling) {
+        const uint32_t armed_nc = r->block_cables > 1u ? r->block_cables : 1u;
+        if (r->block_rolling_bytes == len[0] && r->block_rolling_msg == msg_k[0] &&
+            r->block_rolling_epoch == epoch && armed_nc == nc &&
+            r->block_rows == (uint32_t)(bytes & UINT32_MAX) &&
+            r->block_rows_form == (uint32_t)(bytes >> 32)) {
+            return 1;
+        }
+        if (!tp_rdma_drain_rolling_batch_window(tp)) return 0;
+    }
+    if (!tp_rdma_drain_persist_block_window(tp)) return 0;
+    if (!tp_rdma_drain_decode_window(tp)) return 0;
+    for (uint32_t k = 0; k < nc; k++) {
+        if (len[k] == 0) continue;
+        if (!tp_rdma_rolling_stage_ensure_cable(tp, tp_rdma_cable_ptr(tp, k), len[k])) return 0;
+    }
+    tp_rdma_lock_cables(tp, nc);
+    for (uint32_t k = 0; k < nc; k++) tp_rdma_reset_block_cable(tp_rdma_cable_ptr(tp, k));
+    r->block_active = true;
+    r->block_rolling = true;
+    r->block_cables = nc;
+    r->block_rows = (uint32_t)(bytes & UINT32_MAX);
+    r->block_rows_form = (uint32_t)(bytes >> 32);
+    r->block_layers = 0;
+    int ok = 1;
+    for (uint32_t k = 0; ok && k < nc; k++) {
+        ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+        rk->block_rolling_bytes = len[k];
+        rk->block_rolling_msg = msg_k[k];
+        rk->block_rolling_msgs = msgs_k[k];
+        rk->block_rolling_epoch = epoch;
+        ok = tp_rdma_rolling_post_recv_cable(rk, 0u);
+    }
+    if (!ok) tp_rdma_reset_block_all(tp);
+    tp_rdma_unlock_cables(tp, nc);
+    if (!ok) {
+        fprintf(stderr, "ds4-tp: batch RDMA window cannot arm: initial receive post failed (%llu bytes)\n",
+                (unsigned long long)bytes);
+        return 0;
+    }
+    if (!tp_rdma_rolling_batch_barrier(tp, bytes, nc > 1u ? gate_msg : msg0, nc)) {
+        fprintf(stderr, "ds4-tp: batch RDMA window cannot arm: peer barrier failed (%llu bytes)\n",
+                (unsigned long long)bytes);
+        tp_rdma_lock_cables(tp, nc);
+        tp_rdma_reset_block_all(tp);
+        tp_rdma_unlock_cables(tp, nc);
+        return 0;
+    }
+    if (getenv("DS4_TP_BIG_GATE_DEBUG")) {
+        fprintf(stderr, "ds4-tp: batch RDMA window armed: %llu bytes (%u msg%s, %u cable%s)\n",
+                (unsigned long long)bytes, msgs_k[0], msgs_k[0] == 1u ? "" : "s",
+                nc, nc == 1u ? "" : "s");
+    }
+    {
+        static int said;
+        if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) == 0) {
+            fprintf(stderr, "ds4-tp: rank %d armed a batch RDMA window (%llu bytes, %u msg%s%s)\n",
+                    tp->rank, (unsigned long long)bytes, msgs_k[0], msgs_k[0] == 1u ? "" : "s",
+                    nc > 1u ? ", striped" : "");
+        }
+    }
+    return 1;
+}
+
+static int tp_rdma_rolling_batch_send(ds4_tp *tp, uint32_t layer, uint32_t row0,
+                                      uint32_t rows, const void *src, uint64_t bytes) {
+    if (!src || !tp_rdma_rolling_batch_arm(tp, bytes)) return 0;
+    ds4_tp_rdma *r = &tp->rdma;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    const bool prof = ds4_tp_profile_enabled() != 0;
+    const double tp0 = prof ? tp_now_ms() : 0.0;
+    tp_rdma_lock_cables(tp, nc);
+    int ok = 1;
+    uint64_t off[DS4_TP_MAX_CABLES], len[DS4_TP_MAX_CABLES];
+    for (uint32_t k = 0; ok && k < nc; k++) {
+        ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+        tp_rdma_stripe_slice(bytes, nc, k, &off[k], &len[k]);
+        const uint32_t cur_slot = rk->block_rolling_slot;
+        rk->block_rolling_cur_slot = cur_slot;
+        rk->block_current_base = rk->block_posted_messages - rk->block_rolling_msgs;
+        ok = tp_rdma_rolling_post_recv_cable(rk, cur_slot ^ 1u);
+    }
+    const double tp1 = prof ? tp_now_ms() : 0.0;
+    for (uint32_t k = 0; ok && k < nc; k++) {
+        ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+        const uint64_t kbytes = rk->block_rolling_bytes;
+        const uint64_t msg = rk->block_rolling_msg;
+        const uint32_t n = rk->block_rolling_msgs;
+        if (kbytes == 0 || n == 0) continue;
+        struct ibv_sge *sge = rk->win_sge + rk->recv_depth / 2u;
+        struct ibv_send_wr *wr = rk->win_swr;
+        memset(wr, 0, (size_t)n * sizeof(*wr));
+        const uintptr_t base = (uintptr_t)((const uint8_t *)src + off[k]);
+        uint32_t wi = 0;
+        for (uint64_t at = 0; at < kbytes && wi < n; wi++) {
+            const uint64_t chunk = kbytes - at > msg ? msg : kbytes - at;
+            sge[wi].addr = base + at;
+            sge[wi].length = (uint32_t)chunk;
+            sge[wi].lkey = rk->mr->lkey;
+            wr[wi].wr_id = DS4_TP_RDMA_BLOCK_WR_TAG | 1u;
+            wr[wi].sg_list = &sge[wi];
+            wr[wi].num_sge = 1;
+            wr[wi].opcode = IBV_WR_SEND;
+            wr[wi].send_flags = IBV_SEND_SIGNALED;
+            if (wi != 0) wr[wi - 1u].next = &wr[wi];
+            at += chunk;
+        }
+        if (wi != n) {
+            ok = 0;
+        } else {
+            struct ibv_send_wr *bad = NULL;
+            if (ibv_post_send(rk->qp, wr, &bad) != 0) {
+                fprintf(stderr, "ds4-tp: rdma batch-block post_send(slot %u rows %u..%u): %s\n",
+                        layer, row0, row0 + rows, strerror(errno));
+                ok = 0;
+            } else {
+                rk->send_outstanding += n;
+                if (nc > 1u) tp->cable_bytes[k] += 2u * kbytes;
+            }
+        }
+    }
+    if (!ok) tp_rdma_reset_block_all(tp);
+    tp_rdma_unlock_cables(tp, nc);
+    if (prof && ok) {
+        ds4_tp_profile_note(DS4_TP_PROF_BLOCK_POST_RECV, tp1 - tp0);
+        ds4_tp_profile_note(DS4_TP_PROF_BLOCK_POST_SEND, tp_now_ms() - tp1);
+    }
+    return ok;
+}
+
+static int tp_rdma_rolling_batch_wait(ds4_tp *tp, uint32_t layer, uint32_t row0,
+                                      uint32_t rows, void *dst, uint64_t bytes) {
+    ds4_tp_rdma *r = &tp->rdma;
+    const uint64_t armed_bytes = (uint64_t)r->block_rows | ((uint64_t)r->block_rows_form << 32);
+    if (!dst || !r->block_active || !r->block_rolling || bytes != armed_bytes) return 0;
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
+    uint64_t want[DS4_TP_MAX_CABLES] = {0};
+    for (uint32_t k = 0; k < nc; k++) {
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        want[k] = rk->block_current_base + rk->block_rolling_msgs;
+    }
+    const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
+    const double tw0 = ds4_tp_profile_enabled() ? tp_now_ms() : 0.0;
+    double deadline = 0.0;
+    uint32_t peer_poll = 0;
+    int ok = 1;
+    while (ok) {
+        bool done = true;
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            if (rk->block_recv_done < want[k] || rk->send_outstanding > 0) {
+                done = false;
+                if (ds4_tp_failed(tp) || !tp_rdma_drain_cable_cq(rk)) { ok = 0; break; }
+            }
+        }
+        if (!ok || done) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+            fprintf(stderr, "ds4-tp: peer disconnected during batch-block gate\n");
+            ok = 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: timeout waiting batch-block gate slot %u rows %u..%u "
+                                "(%llu/%llu messages, %u sends pending, waited %llu ms)\n",
+                        layer, row0, row0 + rows, (unsigned long long)r->block_recv_done,
+                        (unsigned long long)want[0], r->send_outstanding, (unsigned long long)wait_ms);
+                ok = 0;
+            }
+        }
+    }
+    if (!ok) {
+        tp_rdma_lock_cables(tp, nc);
+        tp_rdma_reset_block_all(tp);
+        tp_rdma_unlock_cables(tp, nc);
+        return 0;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    for (uint32_t k = 0; k < nc; k++) {
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        uint64_t off_k = 0, len_k = 0;
+        tp_rdma_stripe_slice(bytes, nc, k, &off_k, &len_k);
+        if (len_k == 0) continue;
+        memcpy((uint8_t *)dst + off_k,
+               rk->batch_stage + (uint64_t)rk->block_rolling_cur_slot * rk->batch_stage_stride,
+               (size_t)len_k);
+    }
+    if (tw0 > 0.0) {
+        ds4_tp_profile_note(DS4_TP_PROF_BLOCK_PEER_WAIT, tp_now_ms() - tw0);
+    }
+    return 1;
 }
 
 static int tp_rdma_big_gate_exchange_sizes(ds4_tp *tp, const void *out, uint64_t bytes,
@@ -4003,8 +4934,8 @@ static int tp_rdma_big_gate_exchange_sizes(ds4_tp *tp, const void *out, uint64_t
         phases = env && env[0] == '2';
     }
     const uint64_t MSG = tp->bulk_msg ? tp->bulk_msg : DS4_TP_RDMA_MAX_MSG;
-    if (!tp_rdma_big_gate_capable(tp) || r->recv_window_active) {
-        fprintf(stderr, "ds4-tp: big gate unavailable or decode window still active\n");
+    if (!tp_rdma_big_gate_capable(tp) || r->recv_window_active || r->block_active) {
+        fprintf(stderr, "ds4-tp: big gate unavailable or RDMA window still active\n");
         return 0;
     }
     if (tp->n_cables > 1u && (bytes >= DS4_TP_STRIPE_MIN_BYTES || in_bytes >= DS4_TP_STRIPE_MIN_BYTES))
@@ -4227,10 +5158,17 @@ static void tp_rdma_close_cable(ds4_tp_rdma *r) {
     r->block_slot_rows_cap = 0;
     r->block_has_slot_rows = false;
     if (r->qp) r->api.destroy_qp(r->qp);
+    if (r->batch_stage_mr && r->api.dereg_mr) r->api.dereg_mr(r->batch_stage_mr);
     if (r->mr) r->api.dereg_mr(r->mr);
     if (r->cq) r->api.destroy_cq(r->cq);
     if (r->pd) r->api.dealloc_pd(r->pd);
     if (r->ctx) r->api.close_device(r->ctx);
+    r->batch_stage_mr = NULL;
+    free(r->batch_stage);
+    r->batch_stage = NULL;
+    r->batch_stage_bytes = 0;
+    r->batch_stage_stride = 0;
+    tp_rdma_reset_rolling_state(r);
     if (r->post_lock_ready) pthread_mutex_destroy(&r->post_lock);
     r->post_lock_ready = false;
     r->qp = NULL; r->mr = NULL; r->cq = NULL; r->pd = NULL; r->ctx = NULL;
@@ -5406,31 +6344,60 @@ static int tp_mesh_links_exchange(ds4_tp *tp, tp_mesh_kind kind, uint32_t layer,
                                   uint64_t bytes, uint32_t peers, const char *what) {
     const uint32_t W = tp->world, me = (uint32_t)tp->rank;
 #ifdef DS4_TP_HAVE_VERBS
-    const uint32_t rows = kind == TP_MESH_BATCH ? (uint32_t)(bytes / ds4_tp_gate_row_bytes(tp, layer)) : 0u;
+    const uint64_t row_bytes = ds4_tp_gate_row_bytes(tp, layer);
+    const uint32_t rows = kind == TP_MESH_BATCH && row_bytes ? (uint32_t)(bytes / row_bytes) : 0u;
 #endif
     if (!peers) return 1;
     bool tcp_any = false;
     void *tcp_in[8] = { NULL };
 #ifdef DS4_TP_HAVE_VERBS
     bool by_socket[8] = { false };
+    bool rolling[8] = { false };
 #endif
     for (uint32_t p = 0; p < W; p++) {
         if (p == me || !(peers & (1u << p))) continue;
         ds4_tp *link = tp_mesh_link_to(tp, p);
         if (!link) return 0;
 #ifdef DS4_TP_HAVE_VERBS
-        if (link->rdma_active && kind == TP_MESH_BATCH && !link->rdma.block_active)
-            by_socket[p] = true;
+        if (link->rdma_active && kind == TP_MESH_BATCH &&
+            (!link->rdma.block_active || link->rdma.block_rolling || link->rdma.block_idle)) {
+            const bool out_in_slab = link->slab && out >= link->slab &&
+                out <= link->slab + link->slab_bytes &&
+                bytes <= (uint64_t)((link->slab + link->slab_bytes) - out);
+            if (out_in_slab && tp_rdma_rolling_batch_wanted(link, rows, bytes)) {
+                rolling[p] = true;
+            } else {
+                if (link->rdma.block_active && (link->rdma.block_rolling || link->rdma.block_idle) &&
+                    !tp_rdma_drain_batch_windows(link)) {
+                    fprintf(stderr, "ds4-tp: mesh %s (layer %u seq %llu): link rank %u -> rank %u "
+                                    "failed draining batch RDMA window\n",
+                            what, layer, (unsigned long long)seq, me, p);
+                    return 0;
+                }
+                by_socket[p] = true;
+            }
+        }
         if (link->rdma_active && !by_socket[p]) {
             int ok = 1;
             if (kind == TP_MESH_DECODE) {
                 ok = tp_rdma_link_gate_send(link, layer, gate, seq);
             } else if (kind == TP_MESH_BATCH) {
-                ok = tp_rdma_link_batch_send_rows(link, layer, rows);
+                ok = rolling[p]
+                    ? tp_rdma_rolling_batch_send(link, layer, 0u, rows, out, bytes)
+                    : tp_rdma_link_batch_send_rows(link, layer, rows);
             } else {
                 ok = ds4_tp_big_gate_exchange_sizes(link, layer, seq, out, bytes, in[p], bytes);
             }
             if (!ok) {
+                for (uint32_t q = 0; q < W; q++) {
+                    if (!rolling[q]) continue;
+                    ds4_tp *ql = tp_mesh_link_to(tp, q);
+                    if (ql) {
+                        pthread_mutex_lock(&ql->rdma.post_lock);
+                        tp_rdma_reset_rolling_state(&ql->rdma);
+                        pthread_mutex_unlock(&ql->rdma.post_lock);
+                    }
+                }
                 fprintf(stderr, "ds4-tp: mesh %s (layer %u seq %llu): the link from rank %u to rank %u (rdma) failed\n",
                         what, layer, (unsigned long long)seq, me, p);
                 return 0;
@@ -5477,7 +6444,11 @@ static int tp_mesh_links_exchange(ds4_tp *tp, tp_mesh_kind kind, uint32_t layer,
         if (!link->rdma_active || by_socket[p]) continue;
         int ok = 1;
         if (kind == TP_MESH_DECODE) ok = tp_rdma_link_gate_wait(link, layer, gate, seq);
-        else if (kind == TP_MESH_BATCH) ok = tp_rdma_link_batch_wait_rows(link, layer, rows);
+        else if (kind == TP_MESH_BATCH) {
+            ok = rolling[p]
+                ? tp_rdma_rolling_batch_wait(link, layer, 0u, rows, in[p], bytes)
+                : tp_rdma_link_batch_wait_rows(link, layer, rows);
+        }
         if (kind == TP_MESH_BATCH && getenv("DS4_TP_BIG_GATE_DEBUG")) {
             const ds4_tp_rdma *r = &link->rdma;
             const float *v = (const float *)(link->slab + ds4_tp_slab_batch_in_offset(link, layer));
@@ -5488,6 +6459,15 @@ static int tp_mesh_links_exchange(ds4_tp *tp, tp_mesh_kind kind, uint32_t layer,
                     (unsigned long long)ds4_tp_slab_batch_in_offset(link, layer));
         }
         if (!ok) {
+            for (uint32_t q = 0; q < W; q++) {
+                if (!rolling[q]) continue;
+                ds4_tp *ql = tp_mesh_link_to(tp, q);
+                if (ql) {
+                    pthread_mutex_lock(&ql->rdma.post_lock);
+                    tp_rdma_reset_rolling_state(&ql->rdma);
+                    pthread_mutex_unlock(&ql->rdma.post_lock);
+                }
+            }
             fprintf(stderr, "ds4-tp: mesh %s (layer %u seq %llu): the link from rank %u to rank %u "
                     "(rdma) failed waiting\n", what, layer, (unsigned long long)seq, me, p);
             return 0;
@@ -6333,6 +7313,7 @@ int ds4_tp_attach_slab(ds4_tp *tp, void *base, char *err, size_t errlen) {
 void ds4_tp_free(ds4_tp *tp) {
     if (!tp) return;
     free(tp->native_batch.wide_items);
+    free(tp->native_cache.wide_ids);
     free(tp->sched_buf);
     tp->sched_buf = NULL;
     for (uint32_t r = 0; r < 8u; r++) {
@@ -6476,8 +7457,30 @@ void ds4_tp_set_leader_carries_on(bool on) {
     atomic_store_explicit(&g_tp_leader_carries_on, on, memory_order_release);
 }
 
+static void tp_set_batch_decode_active(ds4_tp *tp, bool active) {
+    if (!tp) return;
+    atomic_store_explicit(&tp->batch_decode_active, active, memory_order_release);
+    for (uint32_t k = 0; k < tp->n_peers; k++) {
+        ds4_tp *peer = tp->peers[k];
+        if (peer) atomic_store_explicit(&peer->batch_decode_active, active, memory_order_release);
+    }
+    for (uint32_t r = 0; r < 8u; r++) {
+        ds4_tp *link = tp->mesh_link[r];
+        if (link) atomic_store_explicit(&link->batch_decode_active, active, memory_order_release);
+    }
+}
+
+static void tp_native_cache_invalidate(ds4_tp *tp) {
+    if (!tp) return;
+    tp->native_cache.staged = false;
+    tp->native_cache.valid = false;
+    tp->native_cache.count = 0;
+}
+
 void ds4_tp_mark_failed(ds4_tp *tp) {
     if (!tp) return;
+    tp_set_batch_decode_active(tp, false);
+    tp_native_cache_invalidate(tp);
     if (!atomic_exchange_explicit(&tp->failed, true, memory_order_acq_rel)) {
         const bool carries_on = tp->rank == 0 &&
             atomic_load_explicit(&g_tp_leader_carries_on, memory_order_acquire);
@@ -6557,14 +7560,6 @@ static void tp_socket_set_io_timeout(int fd, uint64_t ms) {
 }
 
 #ifdef DS4_TP_HAVE_VERBS
-static ds4_tp_rdma *tp_rdma_cable_ptr(ds4_tp *tp, uint32_t idx) {
-    return idx == 0u ? &tp->rdma : &tp->cable[idx - 1u];
-}
-
-static const ds4_tp_rdma *tp_rdma_cable_cptr(const ds4_tp *tp, uint32_t idx) {
-    return idx == 0u ? &tp->rdma : &tp->cable[idx - 1u];
-}
-
 static bool tp_rdma_port_active_const(const ds4_tp *tp, uint32_t idx) {
     if (!tp || !tp->rdma_active || idx >= tp->n_cables) return false;
     const ds4_tp_rdma *r = tp_rdma_cable_cptr(tp, idx);
@@ -6605,6 +7600,22 @@ static void tp_rdma_emit_cable_lost(const ds4_tp *tp, uint32_t orig_idx, const d
     ds4_json_text(&j, "why", "Cable disconnected.");
     if (transport_now && transport_now[0]) ds4_json_text(&j, "transport", transport_now);
     ds4_json_send(&j);
+}
+
+static bool tp_rdma_has_armed_recvs(const ds4_tp *tp) {
+    if (!tp || !tp->rdma_active) return false;
+    if (tp->rdma.block_active) return true;
+    for (uint32_t k = 0; k < tp->n_cables && k < DS4_TP_MAX_CABLES; k++) {
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        if (rk && (rk->recv_window_active || rk->block_active || rk->send_outstanding > 0))
+            return true;
+    }
+    return false;
+}
+
+static bool tp_rdma_reconf_needs_reset(uint32_t mine_flags, uint32_t theirs_flags, bool retired) {
+    const uint32_t both = mine_flags | theirs_flags;
+    return (both & 1u) != 0u || (retired && (both & 2u) != 0u);
 }
 
 static int tp_rdma_retire_cables(ds4_tp *tp, uint32_t keep_mask, bool tcp_fallback) {
@@ -6651,7 +7662,7 @@ static int tp_rdma_retire_cables(ds4_tp *tp, uint32_t keep_mask, bool tcp_fallba
             pthread_mutex_init(&d->post_lock, NULL);
             d->post_lock_ready = true;
             d->recv_window_active = false;
-            d->block_active = false;
+            tp_rdma_reset_rolling_state(d);
             d->recv_done = 0;
             d->send_outstanding = 0;
             tp->cable_peer_addr[dst] = tp->cable_peer_addr[src];
@@ -6663,6 +7674,8 @@ static int tp_rdma_retire_cables(ds4_tp *tp, uint32_t keep_mask, bool tcp_fallba
         dst++;
     }
     tp->n_cables = new_n;
+    for (uint32_t k = 0; k < new_n; k++)
+        tp_rdma_reset_block_cable(tp_rdma_cable_ptr(tp, k));
     fprintf(stderr, "ds4-tp: rdma link rank %d -> rank %d: continuing on %u surviving cable%s\n",
             tp->self_rank, tp->peer_rank, tp->n_cables, tp->n_cables == 1u ? "" : "s");
     return 1;
@@ -6686,7 +7699,7 @@ static int tp_rdma_reset_surviving_qps(ds4_tp *tp) {
         ds4_tp_rdma *r = tp_rdma_cable_ptr(tp, k);
         r->setup_attempt++;
         r->recv_window_active = false;
-        r->block_active = false;
+        tp_rdma_reset_rolling_state(r);
         if (!tp_rdma_recreate_qp(tp, r, err, sizeof(err)) ||
             !tp_rdma_register_and_exchange(tp, r, err, sizeof(err))) {
             fprintf(stderr, "ds4-tp: cable %u QP recovery failed: %s\n", k, err);
@@ -6872,11 +7885,12 @@ static int tp_link_rehome(ds4_tp *link) {
 static int tp_rdma_recover_link(ds4_tp *link, bool reset_qps) {
     if (!link || !link->rdma_active) return 0;
     if (!tp_link_can_rehome(link)) return 0;
+    const bool had_armed = tp_rdma_has_armed_recvs(link);
     ds4_tp_reconf mine = {
         .magic = DS4_TP_MAGIC,
         .live_mask = tp_rdma_live_mask(link),
         .tcp_fallback = tp_tcp_fallback_enabled() ? 1u : 0u,
-        .reset_qps = reset_qps ? 1u : 0u,
+        .reset_qps = (reset_qps ? 1u : 0u) | (had_armed ? 2u : 0u),
     };
     ds4_tp_reconf theirs = {0};
     int exchanged = 0;
@@ -6894,10 +7908,19 @@ static int tp_rdma_recover_link(ds4_tp *link, bool reset_qps) {
         if (!exchanged && attempt == 0 && !tp_link_rehome(link)) return 0;
     }
     if (!exchanged) return 0;
+    const uint32_t full_mask = link->n_cables >= 32u ? ~0u : ((1u << link->n_cables) - 1u);
     const uint32_t agreed = mine.live_mask & theirs.live_mask;
+    const bool retired = agreed != full_mask;
     const bool use_tcp = mine.tcp_fallback != 0u && theirs.tcp_fallback != 0u;
     if (!tp_rdma_retire_cables(link, agreed, use_tcp)) return 0;
-    if (link->rdma_active && (reset_qps || mine.reset_qps || theirs.reset_qps)) {
+    const bool do_reset = tp_rdma_reconf_needs_reset(mine.reset_qps, theirs.reset_qps, retired);
+    if (retired || do_reset) {
+        ds4_tp *root = link->root ? link->root : link;
+        root->native_batch.count = 0;
+        root->native_batch.cached_step = false;
+        tp_native_cache_invalidate(root);
+    }
+    if (link->rdma_active && do_reset) {
         if (!tp_rdma_reset_surviving_qps(link)) return 0;
     }
     return 1;
@@ -6936,11 +7959,12 @@ static int tp_batch_block_begin_rdma_rows(ds4_tp *tp, uint32_t rows, const uint3
                                           const uint32_t *slot_rows, uint32_t n_slots,
                                           uint32_t rows_form) {
     ds4_tp_rdma *r = &tp->rdma;
-    if (rows == 0 || rows > DS4_TP_BATCH_MAX_ROWS || n_slots == 0 || r->block_active ||
+    const bool explicit_open = r->block_active && !r->block_rolling && !r->block_idle;
+    if (rows == 0 || rows > DS4_TP_BATCH_MAX_ROWS || n_slots == 0 || explicit_open ||
         n_slots > tp->n_slots) {
         fprintf(stderr, "ds4-tp: a verify window cannot arm: %u rows, %u of %u gates, "
                         "%s%s\n", rows, n_slots, tp->n_slots,
-                        r->block_active ? "a window is already open" : "the row or gate count",
+                        explicit_open ? "a window is already open" : "the row or gate count",
                         n_slots > tp->n_slots ? " (more gates than the hello registered)" : "");
         return 0;
     }
@@ -6956,6 +7980,43 @@ static int tp_batch_block_begin_rdma_rows(ds4_tp *tp, uint32_t rows, const uint3
             return 0;
         }
     }
+    bool any_stripe = false;
+    if (rows_form == DS4_TP_BLOCK_WHOLE_ROWS) {
+        for (uint32_t i = 0; i < n_slots; i++) {
+            const uint32_t sr = slot_rows ? slot_rows[i] : rows;
+            if (sr * ds4_tp_gate_row_bytes(tp, slots[i]) >= DS4_TP_STRIPE_MIN_BYTES) {
+                any_stripe = true;
+                break;
+            }
+        }
+    }
+    const uint32_t nc = any_stripe ? tp_rdma_batch_stripe_cables(tp) : 1u;
+    const uint32_t epoch = ds4_tp_split_epoch(tp);
+    const bool want_persist = tp_rdma_persist_block_enabled() &&
+        atomic_load_explicit(&tp->batch_decode_active, memory_order_acquire) &&
+        n_slots >= 2u && slots[0] != slots[n_slots - 1u];
+    if (r->block_active && !r->block_rolling && r->block_idle) {
+        const uint32_t armed_nc = r->block_cables > 1u ? r->block_cables : 1u;
+        const bool slots_match = r->block_layers == n_slots && r->block_slots &&
+            memcmp(r->block_slots, slots, (size_t)n_slots * sizeof(*slots)) == 0;
+        const bool srows_match = r->block_has_slot_rows == (slot_rows != NULL) &&
+            (!slot_rows || (r->block_slot_rows &&
+             memcmp(r->block_slot_rows, slot_rows, (size_t)n_slots * sizeof(*slot_rows)) == 0));
+        if (r->block_rows == rows && r->block_rows_form == rows_form &&
+            r->block_epoch == epoch && armed_nc == nc && r->block_posted == 1u &&
+            slots_match && srows_match) {
+            r->block_idle = false;
+            r->block_persist = want_persist;
+            r->block_sent = 0;
+            r->block_current_rows = 0;
+            r->block_range_sent = 0;
+            return 1;
+        }
+        if (!tp_rdma_drain_persist_block_window(tp)) {
+            fprintf(stderr, "ds4-tp: a verify window cannot arm: the previous batch RDMA window did not drain\n");
+            return 0;
+        }
+    }
     if (r->block_slots_cap < n_slots) {
         uint32_t *grown = realloc(r->block_slots, (size_t)n_slots * sizeof(*grown));
         if (!grown) return 0;
@@ -6968,45 +8029,49 @@ static int tp_batch_block_begin_rdma_rows(ds4_tp *tp, uint32_t rows, const uint3
         r->block_slot_rows = grown;
         r->block_slot_rows_cap = n_slots;
     }
+    if (!tp_rdma_drain_batch_windows(tp)) {
+        fprintf(stderr, "ds4-tp: a verify window cannot arm: the batch RDMA window did not drain\n");
+        return 0;
+    }
     if (!tp_rdma_drain_decode_window(tp)) {
         fprintf(stderr, "ds4-tp: a verify window cannot arm: the decode window did not drain\n");
         return 0;
     }
-    pthread_mutex_lock(&r->post_lock);
+    tp_rdma_lock_cables(tp, nc);
+    for (uint32_t k = 0; k < nc; k++) tp_rdma_reset_block_cable(tp_rdma_cable_ptr(tp, k));
     memcpy(r->block_slots, slots, (size_t)n_slots * sizeof(*slots));
     r->block_has_slot_rows = slot_rows != NULL;
     if (slot_rows) memcpy(r->block_slot_rows, slot_rows, (size_t)n_slots * sizeof(*slot_rows));
     r->block_active = true;
+    r->block_rolling = false;
+    r->block_persist = want_persist;
+    r->block_idle = false;
+    r->block_epoch = epoch;
+    r->block_cables = nc;
     r->block_rows = rows;
     r->block_rows_form = rows_form;
-    r->block_last_messages = 0;
-    r->block_posted_messages = 0;
-    r->block_current_base = 0;
-    r->block_current_rows = 0;
-    r->block_range_sent = 0;
     r->block_layers = n_slots;
-    r->block_posted = 0;
-    r->block_sent = 0;
-    r->block_current = 0;
-    r->block_recv_done = 0;
     const int ok = tp_rdma_block_post_index(tp, 0);
-    pthread_mutex_unlock(&r->post_lock);
+    if (!ok) tp_rdma_reset_block_all(tp);
+    tp_rdma_unlock_cables(tp, nc);
     if (!ok) {
         fprintf(stderr, "ds4-tp: a verify window cannot arm: its first receive was not posted\n");
-        r->block_active = false;
         return 0;
     }
     if (!tp_rdma_verify_window_barrier(tp, rows, slots, n_slots)) {
         fprintf(stderr, "ds4-tp: a verify window cannot arm: the barrier with the peer failed\n");
-        r->block_active = false;
+        tp_rdma_lock_cables(tp, nc);
+        tp_rdma_reset_block_all(tp);
+        tp_rdma_unlock_cables(tp, nc);
         return 0;
     }
     if (getenv("DS4_TP_BIG_GATE_DEBUG")) {
         const uint32_t srows0 = tp_rdma_block_rows_at(r, 0);
         fprintf(stderr, "ds4-tp: verify window armed: %u rows x %u gates from slot %u, "
-                        "%u messages for the first gate\n",
+                        "%u messages for the first gate (%u cable%s%s)\n",
                 rows, n_slots, slots[0],
-                tp_rdma_block_messages(tp_rdma_block_wire_for(tp, slots[0], srows0), srows0));
+                tp_rdma_block_messages(tp_rdma_block_wire_for(tp, slots[0], srows0), srows0),
+                nc, nc == 1u ? "" : "s", want_persist ? ", persist" : "");
     }
     {
         static int said;
@@ -7094,31 +8159,67 @@ static int tp_batch_block_begin_links(ds4_tp *tp, uint32_t rows, const uint32_t 
 static int tp_batch_block_end_rdma(ds4_tp *tp) {
     ds4_tp_rdma *r = &tp->rdma;
     if (!r->block_active) return 1;
+    if (r->block_rolling) return tp_rdma_drain_rolling_batch_window(tp);
+    if (r->block_idle) return tp_rdma_drain_persist_block_window(tp);
+    const uint32_t nc = r->block_cables > 1u ? r->block_cables : 1u;
     if (r->block_sent != r->block_layers) {
         fprintf(stderr, "ds4-tp: a verify window was closed with %u of its %u gates sent by this rank; "
                         "its forward stopped before the last gate, or the window was closed before the command "
                         "batch carrying its gates had completed\n",
                 r->block_sent, r->block_layers);
-        r->block_active = false;
+        tp_rdma_lock_cables(tp, nc);
+        tp_rdma_reset_block_all(tp);
+        tp_rdma_unlock_cables(tp, nc);
         return 0;
     }
+    uint64_t want[DS4_TP_MAX_CABLES] = {0};
+    for (uint32_t k = 0; k < nc; k++) {
+        const ds4_tp_rdma *rk = tp_rdma_cable_cptr(tp, k);
+        want[k] = rk->block_posted_messages - (r->block_persist ? rk->block_last_messages : 0u);
+    }
     int ok = 1;
-    const uint64_t want = r->block_posted_messages;
     const uint64_t wait_ms = tp_big_gate_wait_ms(tp);
-    double deadline = tp_now_sec() + (double)wait_ms / 1000.0;
-    while (ok && (r->block_recv_done < want || r->send_outstanding > 0)) {
-        ok = tp_rdma_drain_cq(tp);
-        if (ok && tp_now_sec() > deadline) {
-            fprintf(stderr, "ds4-tp: verify-block end: %llu/%llu messages received, %u sends pending, waited %llu ms\n",
-                    (unsigned long long)r->block_recv_done, (unsigned long long)want,
-                    r->send_outstanding, (unsigned long long)wait_ms);
+    double deadline = 0.0;
+    uint32_t peer_poll = 0;
+    while (ok) {
+        bool done = true;
+        for (uint32_t k = 0; k < nc; k++) {
+            ds4_tp_rdma *rk = tp_rdma_cable_ptr(tp, k);
+            if (rk->block_recv_done < want[k] || rk->send_outstanding > 0) {
+                done = false;
+                if (ds4_tp_failed(tp) || !tp_rdma_drain_cable_cq(rk)) { ok = 0; break; }
+            }
+        }
+        if (!ok || done) break;
+        ++peer_poll;
+        if ((peer_poll & 0x3fffu) == 0 && tp_peer_closed(tp)) {
+            fprintf(stderr, "ds4-tp: verify-block end: peer disconnected\n");
             ok = 0;
+        } else if ((peer_poll & 0x3fu) == 0) {
+            const double now = tp_now_sec();
+            if (deadline == 0.0) deadline = now + (double)wait_ms / 1000.0;
+            else if (now > deadline) {
+                fprintf(stderr, "ds4-tp: verify-block end: %llu/%llu messages received, %u sends pending, waited %llu ms\n",
+                        (unsigned long long)r->block_recv_done, (unsigned long long)want[0],
+                        r->send_outstanding, (unsigned long long)wait_ms);
+                ok = 0;
+            }
         }
     }
     if (getenv("DS4_TP_BIG_GATE_DEBUG"))
-        fprintf(stderr, "ds4-tp: verify window closed: %llu/%llu messages, ok=%d\n",
-                (unsigned long long)r->block_recv_done, (unsigned long long)want, ok);
-    r->block_active = false;
+        fprintf(stderr, "ds4-tp: verify window closed: %llu/%llu messages, ok=%d%s\n",
+                (unsigned long long)r->block_recv_done, (unsigned long long)want[0], ok,
+                (ok && r->block_persist) ? " (kept idle)" : "");
+    if (ok && r->block_persist && r->block_posted == 1u) {
+        r->block_idle = true;
+        r->block_sent = 0;
+        r->block_current_rows = 0;
+        r->block_range_sent = 0;
+        return 1;
+    }
+    tp_rdma_lock_cables(tp, nc);
+    tp_rdma_reset_block_all(tp);
+    tp_rdma_unlock_cables(tp, nc);
     return ok;
 }
 #endif
@@ -7168,8 +8269,14 @@ int ds4_tp_batch_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t row0,
     const uint64_t bytes = rows * row_bytes, off = row0 * row_bytes;
     const uint16_t field = (uint16_t)(rows | (row0 << 8));
 #ifdef DS4_TP_HAVE_VERBS
-    if (tp->rdma_active && tp->rdma.block_active)
+    if (tp->rdma_active && tp->rdma.block_active && !tp->rdma.block_rolling && !tp->rdma.block_idle)
         return tp_rdma_block_gate_exchange_rows(tp, layer, row0, rows);
+    if (tp_rdma_rolling_batch_wanted(tp, rows, bytes)) {
+        const void *src = tp->slab + ds4_tp_slab_batch_out_offset(tp, layer) + off;
+        void *dst = tp->slab + ds4_tp_slab_batch_in_offset(tp, layer) + off;
+        return tp_rdma_rolling_batch_send(tp, layer, row0, rows, src, bytes) &&
+               tp_rdma_rolling_batch_wait(tp, layer, row0, rows, dst, bytes);
+    }
 #endif
     const uint64_t lseq = ++tp->link_seq;
     ds4_tp_gate_header h = { DS4_TP_BATCH_MAGIC, (uint16_t)layer, field, lseq };
@@ -7196,6 +8303,7 @@ int ds4_tp_batch_gate_exchange_rows(ds4_tp *tp, uint32_t layer, uint32_t row0,
             return 0;
         }
         if (!tp_rdma_drain_decode_window(tp)) return 0;
+        if (!tp_rdma_drain_batch_windows(tp)) return 0;
         return tp_rdma_big_gate_exchange(
                 tp,
                 tp->slab + ds4_tp_slab_batch_out_offset(tp, layer) + off,
@@ -7261,7 +8369,7 @@ int ds4_tp_big_gate_exchange_sizes(ds4_tp *tp, uint32_t layer, uint64_t seq,
     }
 #ifdef DS4_TP_HAVE_VERBS
     if (tp->rdma_active && tp_rdma_big_gate_capable(tp)) {
-        if (!tp_rdma_drain_decode_window(tp)) {
+        if (!tp_rdma_drain_decode_window(tp) || !tp_rdma_drain_batch_windows(tp)) {
             if (!(tp->n_cables > 1u || tp_tcp_fallback_enabled()) || !tp_rdma_recover_link(tp, true))
                 return 0;
         }
@@ -7397,8 +8505,13 @@ static int tp_leader_send_frame_parts(ds4_tp *tp, uint32_t type,
         ds4_tp_mark_failed(tp);
         return 0;
     }
-    if (type != DS4_TP_FRAME_CHECK_NATIVE_BATCH && type != DS4_TP_FRAME_EVAL_BATCH_ROWS)
+    if (type != DS4_TP_FRAME_CHECK_NATIVE_BATCH &&
+        type != DS4_TP_FRAME_EVAL_BATCH_ROWS &&
+        type != DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) {
         tp->native_batch.count = 0;
+        tp->native_batch.cached_step = false;
+        tp_native_cache_invalidate(tp);
+    }
     for (uint32_t k = 0; k <= tp->n_peers; k++) {
         ds4_tp *p = tp_leader_link(tp, k);
         if (!tp_send_frame2(p->control_fd, type, a, a_bytes, b, b_bytes)) {
@@ -7426,6 +8539,7 @@ static int tp_leader_before_pass(ds4_tp *tp) {
 
 void ds4_tp_set_split_epoch(ds4_tp *tp, uint32_t epoch) {
     if (!tp) return;
+    tp_native_cache_invalidate(tp);
     atomic_store_explicit(&tp->split_epoch, epoch, memory_order_release);
     for (uint32_t k = 0; k < tp->n_peers; k++) {
         ds4_tp *peer = tp->peers[k];
@@ -7544,6 +8658,7 @@ int ds4_tp_send_session_destroy(ds4_tp *tp, uint64_t session_id) {
 
 int ds4_tp_send_sync(ds4_tp *tp, uint64_t session_id,
                      const int *tokens, uint32_t n_tokens) {
+    tp_set_batch_decode_active(tp, false);
     return tp_send_token_command(tp, DS4_TP_FRAME_SYNC, session_id,
                                  tokens, n_tokens);
 }
@@ -7552,6 +8667,7 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
                                 const int *tokens, uint32_t n_tokens,
                                 const ds4_vision_span *images,
                                 uint32_t image_count) {
+    tp_set_batch_decode_active(tp, false);
     uint64_t bytes64 = sizeof(ds4_tp_multimodal_command_header) +
                        (uint64_t)n_tokens * sizeof(int32_t);
     if (!tp || (!tokens && n_tokens) || (!images && image_count) ||
@@ -7596,6 +8712,7 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
 
 int ds4_tp_send_eval(ds4_tp *tp, uint64_t session_id,
                      uint64_t seq, int token, int whole) {
+    tp_set_batch_decode_active(tp, false);
     if (!tp_leader_before_pass(tp)) return 0;
     if (ds4_tp_profile_enabled()) {
         const double since = ds4_engine_tp_since_release_ms();
@@ -7607,6 +8724,7 @@ int ds4_tp_send_eval(ds4_tp *tp, uint64_t session_id,
 
 int ds4_tp_send_glm_mtp(ds4_tp *tp, uint64_t session_id,
                        uint64_t seq, int token, int limit, uint32_t flags) {
+    tp_set_batch_decode_active(tp, false);
     if (limit < 1 || limit > DS4_TP_GLM_SPEC_LIMIT_MAX || (flags & ~DS4_TP_SPEC_FLAGS) != 0 ||
         !tp_leader_before_pass(tp)) return 0;
     if (ds4_tp_profile_enabled()) {
@@ -7642,6 +8760,7 @@ int ds4_tp_send_eval_batch(ds4_tp *tp, const ds4_tp_batch_item *items,
     const int ok = tp_leader_send_frame(tp, DS4_TP_FRAME_EVAL_BATCH,
                                         payload, bytes);
     free(payload);
+    tp_set_batch_decode_active(tp, ok != 0);
     return ok;
 }
 
@@ -7685,7 +8804,60 @@ static bool tp_native_batch_matches(const ds4_tp_native_batch *batch,
 
 static void tp_native_batch_advance(ds4_tp_native_batch *batch, uint32_t count) {
     batch->at += count;
-    if (batch->at == batch->count) batch->count = batch->at = 0;
+    if (batch->at == batch->count) {
+        batch->count = batch->at = 0;
+        batch->cached_step = false;
+    }
+}
+
+static bool tp_native_batch_cache_enabled(void) {
+    const char *env = getenv("DS4_TP_NATIVE_BATCH_CACHE");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static void tp_native_cache_stage(ds4_tp *tp, const ds4_tp_batch_item *items,
+                                  const ds4_tp_native_batch_check_header *h,
+                                  uint32_t split_epoch) {
+    ds4_tp_native_cache *c = &tp->native_cache;
+    const uint32_t count = h->shape.count;
+    uint64_t *dst = c->session_ids;
+    if (count > 2u * DS4_TP_BATCH_MAX_ROWS) {
+        if (count > c->wide_cap) {
+            uint64_t *v = realloc(c->wide_ids, (size_t)count * sizeof(*v));
+            if (!v) {
+                tp_native_cache_invalidate(tp);
+                return;
+            }
+            c->wide_ids = v;
+            c->wide_cap = count;
+        }
+        dst = c->wide_ids;
+    }
+    for (uint32_t i = 0; i < count; i++) dst[i] = items[i].session_id;
+    c->count = count;
+    c->first_count = h->shape.first_count;
+    c->first_exec = h->first_exec;
+    c->second_exec = h->second_exec;
+    c->split_epoch = split_epoch;
+    c->staged = true;
+    c->valid = false;
+}
+
+static bool tp_native_cache_matches(const ds4_tp *tp, const ds4_tp_batch_item *items,
+                                    const ds4_tp_native_batch_check_header *h,
+                                    uint32_t split_epoch) {
+    const ds4_tp_native_cache *c = &tp->native_cache;
+    if (!c->valid || c->count != h->shape.count || c->first_count != h->shape.first_count ||
+        c->first_exec != h->first_exec || c->second_exec != h->second_exec ||
+        c->split_epoch != split_epoch) {
+        return false;
+    }
+    const uint64_t *saved = c->count > 2u * DS4_TP_BATCH_MAX_ROWS ? c->wide_ids : c->session_ids;
+    if (!saved) return false;
+    for (uint32_t i = 0; i < c->count; i++) {
+        if (items[i].reserved || saved[i] != items[i].session_id) return false;
+    }
+    return true;
 }
 
 bool ds4_tp_native_batch_groups_enabled(void) {
@@ -7708,6 +8880,10 @@ static bool tp_native_batch_shape_ok(uint32_t type, const ds4_tp_native_batch_ch
     const uint32_t first_count = h->shape.first_count;
     if (count < 2 || count > DS4_TP_NATIVE_BATCH_MAX_ITEMS) return false;
     if (type == DS4_TP_FRAME_EVAL_BATCH_ROWS) return first_count == 0;
+    if (type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) {
+        return first_count == count && h->second_exec == 0 &&
+               tp_native_batch_exec_ok(count, h->first_exec);
+    }
     if (!tp_native_batch_exec_ok(first_count, h->first_exec)) return false;
     if (first_count == count) return h->second_exec == 0;
     return count >= 4 && first_count == (count + 1u) / 2u &&
@@ -7719,7 +8895,8 @@ static int tp_send_native_batch_frame(ds4_tp *tp, uint32_t type,
                                       const ds4_tp_batch_item *items,
                                       const ds4_tp_native_batch_check_header *h) {
     const uint32_t item_bytes = h->shape.count * (uint32_t)sizeof(*items);
-    const uint32_t header_bytes = type == DS4_TP_FRAME_CHECK_NATIVE_BATCH ? sizeof(*h) : sizeof(h->shape);
+    const uint32_t header_bytes = (type == DS4_TP_FRAME_CHECK_NATIVE_BATCH ||
+        type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) ? sizeof(*h) : sizeof(h->shape);
     return tp_leader_send_frame_parts(tp, type, h, header_bytes, items, item_bytes);
 }
 
@@ -7727,19 +8904,46 @@ int ds4_tp_send_eval_batch_rows(ds4_tp *tp, const ds4_tp_batch_item *items,
                                 uint32_t count) {
     if (!tp || tp->rank != 0) return 0;
     ds4_tp_native_batch *batch = &tp->native_batch;
-    const ds4_tp_native_batch_check_header h = { .shape.count = count };
+    const uint32_t ftype = batch->cached_step ?
+        DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT : DS4_TP_FRAME_EVAL_BATCH_ROWS;
+    const uint32_t exec = batch->at ? batch->second_exec : batch->first_exec;
+    const ds4_tp_native_batch_check_header h = batch->cached_step ?
+        (ds4_tp_native_batch_check_header){ { count, count }, exec, 0 } :
+        (ds4_tp_native_batch_check_header){ .shape.count = count };
     if (!tp_native_batch_matches(batch, items, count) ||
-        !tp_send_native_batch_frame(tp, DS4_TP_FRAME_EVAL_BATCH_ROWS, items, &h)) {
+        !tp_send_native_batch_frame(tp, ftype, items, &h)) {
         batch->count = 0;
+        batch->cached_step = false;
+        tp_native_cache_invalidate(tp);
+        tp_set_batch_decode_active(tp, false);
         return 0;
     }
     tp_native_batch_advance(batch, count);
+    tp_set_batch_decode_active(tp, true);
     return 1;
 }
 
 int ds4_tp_finish_native_batch(ds4_tp *tp) {
-    return tp && tp->rank == 0 && !tp->native_batch.count &&
-           !ds4_tp_failed(tp) && tp_leader_before_pass(tp);
+    tp_set_batch_decode_active(tp, false);
+    if (!tp || tp->rank != 0 || tp->native_batch.count || ds4_tp_failed(tp)) {
+        tp_native_cache_invalidate(tp);
+        return 0;
+    }
+    const bool keep_cache = tp->native_cache.valid || tp->native_cache.staged;
+    const uint32_t expected_epoch = tp->native_cache.split_epoch;
+    if (!tp_leader_before_pass(tp)) {
+        tp_native_cache_invalidate(tp);
+        return 0;
+    }
+    if (keep_cache && (tp->native_cache.valid || tp->native_cache.staged) &&
+        tp->native_cache.split_epoch == ds4_tp_split_epoch(tp) &&
+        expected_epoch == ds4_tp_split_epoch(tp)) {
+        tp->native_cache.valid = true;
+        tp->native_cache.staged = false;
+    } else {
+        tp_native_cache_invalidate(tp);
+    }
+    return 1;
 }
 
 int ds4_tp_send_mixed_batch(ds4_tp *tp, uint64_t prefill_session_id,
@@ -7767,6 +8971,7 @@ int ds4_tp_send_mixed_batch(ds4_tp *tp, uint64_t prefill_session_id,
     const int ok = tp_leader_send_frame(tp, DS4_TP_FRAME_MIXED_BATCH,
                                         payload, bytes);
     free(payload);
+    tp_set_batch_decode_active(tp, ok != 0);
     return ok;
 }
 
@@ -7872,10 +9077,25 @@ int ds4_tp_check_native_batch(ds4_tp *tp, const ds4_tp_batch_item *items,
     const ds4_tp_native_batch_check_header h = { { count, first_count }, first_exec, second_exec };
     if (!tp || tp->rank != 0 || !items ||
         !tp_native_batch_shape_ok(DS4_TP_FRAME_CHECK_NATIVE_BATCH, &h)) {
+        tp_native_cache_invalidate(tp);
         tp_set_err(err, errlen, "tp: invalid native batch admission");
         return 1;
     }
+    const uint32_t split_epoch = ds4_tp_split_epoch(tp);
+    if (tp_native_batch_cache_enabled() &&
+        tp_native_cache_matches(tp, items, &h, split_epoch)) {
+        tp->native_batch.count = 0;
+        if (!tp_native_batch_prepare(&tp->native_batch, items, &h)) {
+            tp_native_cache_invalidate(tp);
+            tp_set_err(err, errlen, "tp: cannot reserve native batch admission");
+            return 1;
+        }
+        tp->native_batch.cached_step = true;
+        return 0;
+    }
+    tp_native_cache_invalidate(tp);
     tp->native_batch.count = 0;
+    tp->native_batch.cached_step = false;
     if (!tp_native_batch_prepare(&tp->native_batch, items, &h)) {
         tp_set_err(err, errlen, "tp: cannot reserve native batch admission");
         return 1;
@@ -7891,13 +9111,18 @@ int ds4_tp_check_native_batch(ds4_tp *tp, const ds4_tp_batch_item *items,
         ds4_tp_abort_native_batch(tp);
         return 1;
     }
-    if (status == 0) tp->native_batch.count = count;
+    if (status == 0) {
+        tp->native_batch.count = count;
+        tp->native_batch.cached_step = false;
+        tp_native_cache_stage(tp, items, &h, split_epoch);
+    }
     return status;
 }
 
 int ds4_tp_leader_wait_command_ack(ds4_tp *tp, uint64_t session_id,
                                    const char *operation, char *err,
                                    size_t errlen) {
+    tp_set_batch_decode_active(tp, false);
     int status = 0;
     if (!ds4_tp_leader_wait_command_status(tp, session_id, &status,
                                            operation, err, errlen)) return 0;
@@ -8039,6 +9264,7 @@ int ds4_tp_sync_checkpoint(ds4_tp *tp, ds4_session *session, uint32_t point, int
 }
 
 int ds4_tp_send_stop(ds4_tp *tp) {
+    tp_set_batch_decode_active(tp, false);
     return tp_leader_send_frame(tp, DS4_TP_FRAME_STOP, NULL, 0);
 }
 
@@ -8168,9 +9394,12 @@ static int tp_recv_command(ds4_tp *tp, ds4_tp_command *command, uint32_t max_nat
         if (since >= 0.0) ds4_tp_profile_note(kind, since);
         ds4_tp_profile_note(DS4_TP_PROF_WORKER_COMMAND_WAIT, tp_now_ms() - t0);
     }
-    if (ftype == DS4_TP_FRAME_CHECK_NATIVE_BATCH || ftype == DS4_TP_FRAME_EVAL_BATCH_ROWS) {
+    if (ftype == DS4_TP_FRAME_CHECK_NATIVE_BATCH ||
+        ftype == DS4_TP_FRAME_EVAL_BATCH_ROWS ||
+        ftype == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) {
         ds4_tp_native_batch_check_header h = {0};
-        const size_t header_bytes = ftype == DS4_TP_FRAME_CHECK_NATIVE_BATCH ? sizeof(h) : sizeof(h.shape);
+        const size_t header_bytes = (ftype == DS4_TP_FRAME_CHECK_NATIVE_BATCH ||
+            ftype == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) ? sizeof(h) : sizeof(h.shape);
         command->type = (ds4_tp_frame_type)ftype;
         if (bytes < header_bytes ||
             !tp_read_full(tp->control_fd, &h, header_bytes) ||
@@ -8461,8 +9690,52 @@ int ds4_tp_leader_recv_vocab_tops(ds4_tp *tp, ds4_tp_vocab_top *tops) {
     return 1;
 }
 
+int ds4_tp_send_vocab_tops_batch(ds4_tp *tp, const ds4_tp_vocab_top *tops, uint32_t count) {
+    if (!tp || !tops || count == 0 || count > DS4_TP_NATIVE_BATCH_MAX_ITEMS) return 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (tops[i].count > DS4_TP_VOCAB_TOP_K) return 0;
+    }
+    const uint64_t payload_bytes = (uint64_t)count * sizeof(*tops);
+    if (payload_bytes > UINT32_MAX - sizeof(count)) return 0;
+    return tp_send_frame2(tp->control_fd, DS4_TP_FRAME_VOCAB_TOPS_BATCH,
+                          &count, sizeof(count), tops, (uint32_t)payload_bytes);
+}
+
+int ds4_tp_leader_recv_vocab_tops_batch(ds4_tp *tp, ds4_tp_vocab_top *tops, uint32_t count) {
+    if (!tp || tp->rank != 0 || !tops || count == 0 || count > DS4_TP_NATIVE_BATCH_MAX_ITEMS) return 0;
+    const uint64_t payload_bytes = (uint64_t)count * sizeof(*tops);
+    if (payload_bytes > UINT32_MAX - sizeof(count)) return 0;
+    const uint32_t want_bytes = (uint32_t)(sizeof(count) + payload_bytes);
+    for (uint32_t k = 0; k <= tp->n_peers; k++) {
+        ds4_tp *p = tp_leader_link(tp, k);
+        const uint32_t r = k == 0 ? 1u : p->rank;
+        uint32_t type = 0, bytes = 0, got_count = 0;
+        ds4_tp_vocab_top *dst = r > 0 && r < ds4_tp_world(tp) ?
+            tops + (size_t)(r - 1u) * count : NULL;
+        bool ok = dst != NULL &&
+            tp_read_frame_header(p->control_fd, &type, &bytes) &&
+            type == DS4_TP_FRAME_VOCAB_TOPS_BATCH && bytes == want_bytes &&
+            tp_read_full(p->control_fd, &got_count, sizeof(got_count)) &&
+            got_count == count &&
+            tp_read_full(p->control_fd, dst, (size_t)payload_bytes);
+        for (uint32_t i = 0; ok && i < count; i++) {
+            if (dst[i].count > DS4_TP_VOCAB_TOP_K) ok = false;
+        }
+        if (!ok) {
+            fprintf(stderr, "ds4-tp: bad vocabulary batch frame from link %u (type %u bytes %u count %u)\n",
+                    k, type, bytes, got_count);
+            tp_mark_failed_link(tp, k, p);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int ds4_tp_send_state_push(ds4_tp *tp, uint64_t session_id, const void *payload, uint64_t bytes) {
     if (!tp || tp->rank != 0 || ds4_tp_failed(tp) || (!payload && bytes)) return 0;
+    tp->native_batch.count = 0;
+    tp->native_batch.cached_step = false;
+    tp_native_cache_invalidate(tp);
     for (uint32_t k = 0; k <= tp->n_peers; k++) {
         ds4_tp *p = tp_leader_link(tp, k);
         if (!tp_send_frame2(p->control_fd, DS4_TP_FRAME_STATE_PUSH, &session_id, sizeof(session_id),
@@ -8575,6 +9848,7 @@ int ds4_tp_leader_recv_logits_slices(ds4_tp *tp, float *buf, uint32_t slice,
 
 int ds4_tp_send_verify(ds4_tp *tp, uint64_t session_id,
                        const int *drafts, uint32_t n) {
+    tp_set_batch_decode_active(tp, false);
     return tp_leader_before_pass(tp) &&
         tp_send_token_command(tp, DS4_TP_FRAME_VERIFY, session_id, drafts, n);
 }
@@ -8703,17 +9977,22 @@ int ds4_tp_leader_health_check(ds4_tp *tp) {
     for (uint32_t k = 0; k <= tp->n_peers; k++) {
         ds4_tp *p = tp_leader_link(tp, k);
         uint32_t my_mask = 0u;
+        bool had_armed = false;
 #ifdef DS4_TP_HAVE_VERBS
-        if (p->rdma_active) my_mask = tp_rdma_live_mask(p);
+        if (p->rdma_active) {
+            my_mask = tp_rdma_live_mask(p);
+            had_armed = tp_rdma_has_armed_recvs(p);
+        }
 #endif
         ds4_tp_reconf mine = {
             .magic = DS4_TP_MAGIC,
             .live_mask = my_mask,
             .tcp_fallback = tp_tcp_fallback_enabled() ? 1u : 0u,
-            .reset_qps = 0u,
+            .reset_qps = had_armed ? 2u : 0u,
         };
         ds4_tp_reconf theirs = {0};
         int exchanged = 0;
+        bool rehomed = false;
         for (int attempt = 0; attempt < 2 && !exchanged; attempt++) {
             tp_socket_set_io_timeout(p->control_fd, 2000);
             uint32_t type = 0, bytes = 0;
@@ -8727,6 +10006,7 @@ int ds4_tp_leader_health_check(ds4_tp *tp) {
             tp_socket_set_io_timeout(p->control_fd, 0);
             if (!exchanged && attempt == 0) {
                 if (tp_stop_requested(tp) || !tp_link_can_rehome(p) || !tp_link_rehome_leader(tp, p)) break;
+                rehomed = true;
             }
         }
         if (!exchanged) {
@@ -8735,19 +10015,34 @@ int ds4_tp_leader_health_check(ds4_tp *tp) {
             ds4_tp_mark_failed(tp);
             return 0;
         }
+        bool link_changed = rehomed;
 #ifdef DS4_TP_HAVE_VERBS
         if (p->rdma_active) {
             const uint32_t full_mask = p->n_cables >= 32u ? ~0u : ((1u << p->n_cables) - 1u);
             const uint32_t agreed = mine.live_mask & theirs.live_mask;
-            if (agreed != full_mask) {
+            const bool retired = agreed != full_mask;
+            if (retired) {
+                link_changed = true;
                 const bool use_tcp = mine.tcp_fallback != 0u && theirs.tcp_fallback != 0u;
                 if (!tp_rdma_retire_cables(p, agreed, use_tcp)) {
                     ds4_tp_mark_failed(tp);
                     return 0;
                 }
             }
+            if (p->rdma_active && tp_rdma_reconf_needs_reset(mine.reset_qps, theirs.reset_qps, retired)) {
+                link_changed = true;
+                if (!tp_rdma_reset_surviving_qps(p)) {
+                    ds4_tp_mark_failed(tp);
+                    return 0;
+                }
+            }
         }
 #endif
+        if (link_changed) {
+            tp->native_batch.count = 0;
+            tp->native_batch.cached_step = false;
+            tp_native_cache_invalidate(tp);
+        }
     }
     return 1;
 }
@@ -8758,14 +10053,18 @@ int ds4_tp_worker_handle_link_reconf(ds4_tp *tp, const void *blob, uint64_t byte
     memcpy(&theirs, blob, sizeof(theirs));
     if (theirs.magic != DS4_TP_MAGIC) return 0;
     uint32_t my_mask = 0u;
+    bool had_armed = false;
 #ifdef DS4_TP_HAVE_VERBS
-    if (tp->rdma_active) my_mask = tp_rdma_live_mask(tp);
+    if (tp->rdma_active) {
+        my_mask = tp_rdma_live_mask(tp);
+        had_armed = tp_rdma_has_armed_recvs(tp);
+    }
 #endif
     ds4_tp_reconf mine = {
         .magic = DS4_TP_MAGIC,
         .live_mask = my_mask,
         .tcp_fallback = tp_tcp_fallback_enabled() ? 1u : 0u,
-        .reset_qps = 0u,
+        .reset_qps = had_armed ? 2u : 0u,
     };
     if (!tp_send_frame(tp->control_fd, DS4_TP_FRAME_LINK_RECONF, &mine, sizeof(mine))) {
         ds4_log(stderr, DS4_LOG_ERROR, "tp worker: link reconfiguration reply failed\n");
@@ -8775,16 +10074,19 @@ int ds4_tp_worker_handle_link_reconf(ds4_tp *tp, const void *blob, uint64_t byte
     if (tp->rdma_active) {
         const uint32_t full_mask = tp->n_cables >= 32u ? ~0u : ((1u << tp->n_cables) - 1u);
         const uint32_t agreed = mine.live_mask & theirs.live_mask;
-        if (agreed != full_mask) {
+        const bool retired = agreed != full_mask;
+        if (retired) {
             const bool use_tcp = mine.tcp_fallback != 0u && theirs.tcp_fallback != 0u;
             if (!tp_rdma_retire_cables(tp, agreed, use_tcp)) {
                 ds4_tp_mark_failed(tp);
                 return 0;
             }
         }
-        if (tp->rdma_active && theirs.reset_qps && !tp_rdma_reset_surviving_qps(tp)) {
-            ds4_tp_mark_failed(tp);
-            return 0;
+        if (tp->rdma_active && tp_rdma_reconf_needs_reset(mine.reset_qps, theirs.reset_qps, retired)) {
+            if (!tp_rdma_reset_surviving_qps(tp)) {
+                ds4_tp_mark_failed(tp);
+                return 0;
+            }
         }
     }
 #endif
@@ -9012,11 +10314,13 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
         if (!tp_recv_command(tp, &command, sessions.len, &wide_items, &wide_cap, true, err, sizeof(err))) {
             ds4_log(stderr, DS4_LOG_ERROR, "tp worker: %s\n", err);
             if (checked_execution || batch->count || command.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH ||
-                command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS) ds4_tp_abort_native_batch(tp);
+                command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS ||
+                command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) ds4_tp_abort_native_batch(tp);
             rc = 1;
             break;
         }
-        checked_execution = command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS;
+        checked_execution = command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS ||
+                            command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT;
         if (command.type == DS4_TP_FRAME_STOP) {
             ds4_log(stderr, DS4_LOG_DEFAULT, "tp worker: leader finished\n");
             ds4_status_move(DS4_STATUS_LEADER_FINISHED);
@@ -9043,6 +10347,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             continue;
         }
 
+        tp_set_batch_decode_active(tp, false);
         if (command.type != DS4_TP_FRAME_EVAL_BATCH_ROWS) {
             batch->count = 0;
             batch->at = 0;
@@ -9153,7 +10458,8 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             tp_worker_session_find(&sessions, command.session_id);
         if (command.type != DS4_TP_FRAME_EVAL_BATCH &&
             command.type != DS4_TP_FRAME_MIXED_BATCH &&
-            command.type != DS4_TP_FRAME_EVAL_BATCH_ROWS && !session) {
+            command.type != DS4_TP_FRAME_EVAL_BATCH_ROWS &&
+            command.type != DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT && !session) {
             ds4_log(stderr, DS4_LOG_ERROR,
                     "tp worker: unknown session %llu for frame %d\n",
                     (unsigned long long)command.session_id,
@@ -9278,13 +10584,17 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 ds4_sessions_eval_batch_native_descriptor(items, (int)count, engine) != exec) {
                 tp_set_err(err, sizeof(err), "native batch rows no longer match their admission");
                 rc = 1;
-            } else if (ds4_sessions_eval_batch_native_rows(items, (int)count, engine,
-                                                           NULL, NULL, exec, err, sizeof(err)) != 0 ||
-                       !tp_worker_ack(tp, 0, 0, "native batch rows")) {
-                rc = 1;
-            } else if (ds4_engine_tp_vocab_split(engine)) {
-                for (uint32_t i = 0; rc == 0 && i < count; i++) {
-                    if (!tp_worker_send_logits(tp, items[i].session, logits, vocab)) rc = 1;
+            } else {
+                tp_set_batch_decode_active(tp, true);
+                const int rows_rc = ds4_sessions_eval_batch_native_rows(items, (int)count, engine,
+                                                                        NULL, NULL, exec, err, sizeof(err));
+                tp_set_batch_decode_active(tp, false);
+                if (rows_rc != 0 || !tp_worker_ack(tp, 0, 0, "native batch rows")) {
+                    rc = 1;
+                } else if (ds4_engine_tp_vocab_split(engine)) {
+                    for (uint32_t i = 0; rc == 0 && i < count; i++) {
+                        if (!tp_worker_send_logits(tp, items[i].session, logits, vocab)) rc = 1;
+                    }
                 }
             }
             if (rc != 0) {
@@ -9292,6 +10602,46 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 ds4_tp_abort_native_batch(tp);
             } else {
                 tp_native_batch_advance(batch, count);
+                step_decode_tokens = (uint64_t)count;
+            }
+        } else if (command.type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT) {
+            const uint32_t count = command.n_items;
+            const uint32_t exec = command.first_exec;
+            prepared_items = inline_prepared;
+            if (count > 2u * DS4_TP_BATCH_MAX_ROWS) {
+                if (count > wide_prepared_cap && (uint64_t)count * sizeof(*wide_prepared) <= SIZE_MAX) {
+                    ds4_decode_item *v = realloc(wide_prepared, (size_t)count * sizeof(*v));
+                    if (v) {
+                        wide_prepared = v;
+                        wide_prepared_cap = count;
+                    }
+                }
+                prepared_items = count <= wide_prepared_cap ? wide_prepared : NULL;
+            }
+            err[0] = '\0';
+            if (!prepared_items ||
+                !tp_worker_map_native_items(&sessions, &command, prepared_items, vocab) ||
+                !tp_worker_native_items_ready(prepared_items, count) ||
+                ds4_sessions_eval_batch_native_descriptor(prepared_items, (int)count, engine) != exec) {
+                tp_set_err(err, sizeof(err), "direct native batch rows do not match worker admission");
+                rc = 1;
+            } else {
+                tp_set_batch_decode_active(tp, true);
+                const int rows_rc = ds4_sessions_eval_batch_native_rows(prepared_items, (int)count, engine,
+                                                                        NULL, NULL, exec, err, sizeof(err));
+                tp_set_batch_decode_active(tp, false);
+                if (rows_rc != 0 || !tp_worker_ack(tp, 0, 0, "native batch rows")) {
+                    rc = 1;
+                } else if (ds4_engine_tp_vocab_split(engine)) {
+                    for (uint32_t i = 0; rc == 0 && i < count; i++) {
+                        if (!tp_worker_send_logits(tp, prepared_items[i].session, logits, vocab)) rc = 1;
+                    }
+                }
+            }
+            if (rc != 0) {
+                ds4_log(stderr, DS4_LOG_ERROR, "tp worker: %s\n", err[0] ? err : "native batch rows failed");
+                ds4_tp_abort_native_batch(tp);
+            } else {
                 step_decode_tokens = (uint64_t)count;
             }
         } else if (command.type == DS4_TP_FRAME_EVAL_BATCH ||
@@ -9319,12 +10669,16 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             }
             int batch_rc = 1;
             if (mapped && command.type == DS4_TP_FRAME_EVAL_BATCH) {
+                tp_set_batch_decode_active(tp, true);
                 batch_rc = ds4_sessions_eval_batch(
                     items, (int)command.n_items, err, sizeof(err));
+                tp_set_batch_decode_active(tp, false);
             } else if (mapped) {
+                tp_set_batch_decode_active(tp, true);
                 batch_rc = ds4_sessions_eval_batch_with_prefill(
                     items, (int)command.n_items, prefill, &prompt,
                     err, sizeof(err));
+                tp_set_batch_decode_active(tp, false);
             }
             if (!tp_worker_ack(tp, command.session_id, batch_rc, "batch")) {
                 rc = 1;
@@ -9338,7 +10692,18 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                     if (after > prefill_common) step_prefill_rows = (uint64_t)(after - prefill_common);
                 }
                 step_decode_tokens = (uint64_t)command.n_items;
-                if (ds4_engine_tp_vocab_split(engine)) {
+                bool worker_spec_spans = command.type == DS4_TP_FRAME_EVAL_BATCH && command.n_items >= 2u;
+                if (worker_spec_spans) {
+                    bool any_repeat = false;
+                    for (uint32_t i = 1; i < command.n_items; i++) {
+                        if (command.items[i].session_id == command.items[i - 1u].session_id) {
+                            any_repeat = true;
+                            break;
+                        }
+                    }
+                    worker_spec_spans = any_repeat;
+                }
+                if (!worker_spec_spans && ds4_engine_tp_vocab_split(engine)) {
                     if (prefill &&
                         !tp_worker_send_logits(tp, prefill, logits, vocab)) {
                         rc = 1;

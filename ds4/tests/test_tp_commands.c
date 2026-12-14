@@ -254,19 +254,21 @@ static void check_star_command_plane(void) {
     char err[256];
     pthread_t t1, t2;
 
-    ds4_tp_batch_item items[17];
-    for (unsigned i = 0; i < 17; i++)
+    const unsigned max_rows = DS4_TP_BATCH_MAX_ROWS;
+    const unsigned wide_rows = 2u * max_rows;
+    ds4_tp_batch_item items[2 * DS4_TP_BATCH_MAX_ROWS + 1];
+    for (unsigned i = 0; i < wide_rows + 1u; i++)
         items[i] = (ds4_tp_batch_item){.session_id = 100u + i, .token = 17 + (int)i};
     ds4_tp *workers[] = {&worker1, &worker2};
-    assert(ds4_tp_check_native_batch(&leader, items, 16, 16, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0,
-                                     err, sizeof(err)) == 1);
-    assert(ds4_tp_check_native_batch(&leader, items, 16, 16,
+    assert(ds4_tp_check_native_batch(&leader, items, max_rows + 1u, max_rows + 1u,
+                                     DS4_TP_BATCH_EXEC_FLAG_ROWS, 0, err, sizeof(err)) == 1);
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, wide_rows,
                                      DS4_TP_BATCH_EXEC_MEMBERS | DS4_TP_BATCH_EXEC_GLM_SHARED_PREFILL,
                                      0, err, sizeof(err)) == 1);
     for (unsigned round = 0; round < 7; round++) {
-        const unsigned count = round >= 5 ? 2u : round == 4 ? 17u : 16u;
-        const unsigned first = count == 16 && (round & 1u) ? 8u : count;
-        const uint32_t first_exec = count == 17 ? DS4_TP_BATCH_EXEC_MEMBERS :
+        const unsigned count = round >= 5 ? 2u : round == 4 ? wide_rows + 1u : wide_rows;
+        const unsigned first = count == wide_rows && (round & 1u) ? max_rows : count;
+        const uint32_t first_exec = count == wide_rows + 1u ? DS4_TP_BATCH_EXEC_MEMBERS :
                                     first <= DS4_TP_BATCH_MAX_ROWS ? DS4_TP_BATCH_EXEC_FLAG_ROWS :
                                                                    DS4_TP_BATCH_EXEC_BIG_ROWS;
         const uint32_t second_exec = first == count ? 0u :
@@ -292,6 +294,8 @@ static void check_star_command_plane(void) {
         }
         for (unsigned at = 0; at < count; at += first) {
             assert(ds4_tp_send_eval_batch_rows(&leader, items + at, first));
+            assert(atomic_load_explicit(&leader.batch_decode_active, memory_order_acquire));
+            assert(atomic_load_explicit(&peer.batch_decode_active, memory_order_acquire));
             for (unsigned rank = 0; rank < 2; rank++) {
                 ds4_tp_command cmd;
                 assert(ds4_tp_recv_command(workers[rank], &cmd, err, sizeof(err)));
@@ -301,10 +305,42 @@ static void check_star_command_plane(void) {
             }
         }
         assert(ds4_tp_finish_native_batch(&leader));
+        assert(!atomic_load_explicit(&leader.batch_decode_active, memory_order_acquire));
+        assert(!atomic_load_explicit(&peer.batch_decode_active, memory_order_acquire));
+    }
+    assert(ds4_tp_send_eval_batch(&leader, items, 4));
+    assert(atomic_load_explicit(&leader.batch_decode_active, memory_order_acquire));
+    assert(atomic_load_explicit(&peer.batch_decode_active, memory_order_acquire));
+    for (unsigned rank = 0; rank < 2; rank++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[rank], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH && cmd.n_items == 4);
+        ds4_tp_command_free(&cmd);
+        assert(ds4_tp_send_command_ack(workers[rank], 0, 0));
+    }
+    assert(ds4_tp_leader_wait_command_ack(&leader, 0, "eval batch", err, sizeof(err)));
+    assert(!atomic_load_explicit(&leader.batch_decode_active, memory_order_acquire));
+    assert(!atomic_load_explicit(&peer.batch_decode_active, memory_order_acquire));
+    assert(ds4_tp_send_eval_batch(&leader, items, 2));
+    assert(atomic_load_explicit(&leader.batch_decode_active, memory_order_acquire));
+    assert(ds4_tp_send_eval(&leader, 100, 1, 7, 1));
+    assert(!atomic_load_explicit(&leader.batch_decode_active, memory_order_acquire));
+    assert(!atomic_load_explicit(&peer.batch_decode_active, memory_order_acquire));
+    for (unsigned rank = 0; rank < 2; rank++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[rank], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH && cmd.n_items == 2);
+        ds4_tp_command_free(&cmd);
+        assert(ds4_tp_recv_command(workers[rank], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL && cmd.session_id == 100 && cmd.value == 7);
+        ds4_tp_command_free(&cmd);
     }
     free(leader.native_batch.wide_items);
     leader.native_batch.wide_items = NULL;
     leader.native_batch.wide_cap = 0;
+    free(leader.native_cache.wide_ids);
+    leader.native_cache.wide_ids = NULL;
+    leader.native_cache.wide_cap = 0;
 
     star_ack_peer aw1 = {worker1, 7, 7, 0, 0}, aw2 = {worker2, 7, 7, 0, 0};
     assert(pthread_create(&t1, NULL, star_ack_run, &aw1) == 0);
@@ -597,6 +633,60 @@ static void check_dense_range(void) {
             }
         }
     }
+
+    ds4_tp_set_active_shares(NULL, 0);
+    unsetenv("DS4_TP_DENSE_SHARES");
+    unsetenv("DS4_TP_EXPERT_SHARES");
+    assert(!ds4_tp_proportional_split(0, 0, 8, &first, &count));
+    assert(!ds4_tp_proportional_split(2, 2, 8, &first, &count));
+    assert(!ds4_tp_proportional_split(0, 2, 0, &first, &count));
+    assert(!ds4_tp_proportional_split(0, 2, 1, &first, &count));
+    assert(first == 0 && count == 1);
+    assert(!ds4_tp_proportional_split(1, 2, 1, &first, &count));
+    assert(first == 1 && count == 0);
+    assert(ds4_tp_proportional_split(0, 1, 8, &first, &count) && first == 0 && count == 8);
+    assert(ds4_tp_proportional_split(0, 2, 65, &first, &count) && first == 0 && count == 32);
+    assert(ds4_tp_proportional_split(1, 2, 65, &first, &count) && first == 32 && count == 33);
+
+    const uint32_t s_384_128[2] = {384, 128};
+    ds4_tp_set_active_shares(s_384_128, 2);
+    assert(ds4_tp_proportional_split(0, 2, 8, &first, &count) && first == 0 && count == 6);
+    assert(ds4_tp_proportional_split(1, 2, 8, &first, &count) && first == 6 && count == 2);
+    assert(ds4_tp_proportional_split(0, 2, 16, &first, &count) && first == 0 && count == 12);
+    assert(ds4_tp_proportional_split(1, 2, 16, &first, &count) && first == 12 && count == 4);
+    assert(ds4_tp_decode_unit_range(0, 2, 248320, 256, &first, &count) &&
+           first == 0 && count == 186112);
+    uint32_t f1 = 0, c1 = 0;
+    assert(ds4_tp_decode_unit_range(1, 2, 248320, 256, &f1, &c1) &&
+           f1 == count && count + c1 == 248320);
+
+    const uint32_t s_2_1[2] = {2, 1};
+    ds4_tp_set_active_shares(s_2_1, 2);
+    assert(ds4_tp_proportional_split(0, 2, 8, &first, &count) && first == 0 && count == 5);
+    assert(ds4_tp_proportional_split(1, 2, 8, &first, &count) && first == 5 && count == 3);
+    assert(ds4_tp_proportional_split(0, 2, 16, &first, &count) && first == 0 && count == 11);
+    assert(ds4_tp_proportional_split(1, 2, 16, &first, &count) && first == 11 && count == 5);
+    assert(ds4_tp_proportional_split(0, 2, 2, &first, &count) && first == 0 && count == 1);
+    assert(ds4_tp_proportional_split(1, 2, 2, &first, &count) && first == 1 && count == 1);
+
+    const uint32_t s_skew_hi[2] = {999, 1};
+    const uint32_t s_skew_lo[2] = {1, 999};
+    ds4_tp_set_active_shares(s_skew_hi, 2);
+    assert(ds4_tp_proportional_split(0, 2, 2, &first, &count) && first == 0 && count == 1);
+    assert(ds4_tp_proportional_split(1, 2, 2, &first, &count) && first == 1 && count == 1);
+    ds4_tp_set_active_shares(s_skew_lo, 2);
+    assert(ds4_tp_proportional_split(0, 2, 2, &first, &count) && first == 0 && count == 1);
+    assert(ds4_tp_proportional_split(1, 2, 2, &first, &count) && first == 1 && count == 1);
+
+    ds4_tp_set_active_shares(NULL, 0);
+    setenv("DS4_TP_EXPERT_SHARES", "2,1", 1);
+    assert(ds4_tp_proportional_split(0, 2, 48, &first, &count) && first == 0 && count == 32);
+    assert(ds4_tp_proportional_split(1, 2, 48, &first, &count) && first == 32 && count == 16);
+    setenv("DS4_TP_DENSE_SHARES", "3,1", 1);
+    assert(ds4_tp_proportional_split(0, 2, 48, &first, &count) && first == 0 && count == 36);
+    assert(ds4_tp_proportional_split(1, 2, 48, &first, &count) && first == 36 && count == 12);
+    unsetenv("DS4_TP_DENSE_SHARES");
+    unsetenv("DS4_TP_EXPERT_SHARES");
 }
 
 static void check_tp_schedules(void) {
@@ -744,6 +834,10 @@ enum { HELLO_HY4_MODEL_ID = 8 };
 typedef enum {
     HELLO_MATCH,
     HELLO_ATTN_SPLIT,
+    HELLO_RDMA_BATCH_BLOCK,
+    HELLO_RDMA_PERSIST_BLOCK,
+    HELLO_RDMA_BATCH_STRIPE,
+    HELLO_NATIVE_BATCH_CACHE,
     HELLO_RETIRED_LEADER,
     HELLO_RETIRED_WORKER,
 } hello_difference;
@@ -768,11 +862,27 @@ static void check_hello_schedule(uint32_t model_id, uint32_t world, hello_differ
     if (difference == HELLO_ATTN_SPLIT) {
         assert(setenv("DS4_HY4_TP_ATTN_SPLIT", "1", 1) == 0);
         assert(setenv("DS4_HY4_MOE_TILES", "0", 1) == 0);
+    } else if (difference == HELLO_RDMA_BATCH_BLOCK) {
+        assert(setenv("DS4_TP_RDMA_BATCH_BLOCK", "0", 1) == 0);
+    } else if (difference == HELLO_RDMA_PERSIST_BLOCK) {
+        assert(setenv("DS4_TP_RDMA_PERSIST_BLOCK", "0", 1) == 0);
+    } else if (difference == HELLO_RDMA_BATCH_STRIPE) {
+        assert(setenv("DS4_TP_RDMA_BATCH_STRIPE", "0", 1) == 0);
+    } else if (difference == HELLO_NATIVE_BATCH_CACHE) {
+        assert(setenv("DS4_TP_NATIVE_BATCH_CACHE", "0", 1) == 0);
     }
     hello_side peer = {.tp = &worker, .id = &id, .schedule = tp_hello_schedule_for_model(model_id)};
     if (difference == HELLO_ATTN_SPLIT) {
         assert(unsetenv("DS4_HY4_TP_ATTN_SPLIT") == 0);
         assert(unsetenv("DS4_HY4_MOE_TILES") == 0);
+    } else if (difference == HELLO_RDMA_BATCH_BLOCK) {
+        assert(unsetenv("DS4_TP_RDMA_BATCH_BLOCK") == 0);
+    } else if (difference == HELLO_RDMA_PERSIST_BLOCK) {
+        assert(unsetenv("DS4_TP_RDMA_PERSIST_BLOCK") == 0);
+    } else if (difference == HELLO_RDMA_BATCH_STRIPE) {
+        assert(unsetenv("DS4_TP_RDMA_BATCH_STRIPE") == 0);
+    } else if (difference == HELLO_NATIVE_BATCH_CACHE) {
+        assert(unsetenv("DS4_TP_NATIVE_BATCH_CACHE") == 0);
     }
     if (worker_chunk) peer.schedule.prefill_chunk = worker_chunk;
     if (worker_kv) peer.schedule.kv_bits = worker_kv;
@@ -815,9 +925,17 @@ static void check_split_flags_wide(void) {
     assert(tp_split_flags(true) == split);
     assert(unsetenv("DS4_HY4_MOE_TILES") == 0);
     assert(unsetenv("DS4_HY4_MOE_NAX") == 0);
-    assert(tp_protocol_version(7u) == 65u && tp_protocol_version(HELLO_HY4_MODEL_ID) == 66u);
+    assert(tp_protocol_version(7u) == 67u && tp_protocol_version(HELLO_HY4_MODEL_ID) == 68u);
 
     check_hello_schedule(7, 3, HELLO_ATTN_SPLIT, 0, 0, 0, NULL);
+    check_hello_schedule(7, 2, HELLO_RDMA_BATCH_BLOCK, 0, 0, 0, "DS4_TP_RDMA_BATCH_BLOCK=0");
+    check_hello_schedule(HELLO_HY4_MODEL_ID, 2, HELLO_RDMA_BATCH_BLOCK, 0, 0, 0, "DS4_TP_RDMA_BATCH_BLOCK=0");
+    check_hello_schedule(7, 2, HELLO_RDMA_PERSIST_BLOCK, 0, 0, 0, "DS4_TP_RDMA_PERSIST_BLOCK=0");
+    check_hello_schedule(HELLO_HY4_MODEL_ID, 2, HELLO_RDMA_PERSIST_BLOCK, 0, 0, 0, "DS4_TP_RDMA_PERSIST_BLOCK=0");
+    check_hello_schedule(7, 2, HELLO_RDMA_BATCH_STRIPE, 0, 0, 0, "DS4_TP_RDMA_BATCH_STRIPE=0");
+    check_hello_schedule(HELLO_HY4_MODEL_ID, 2, HELLO_RDMA_BATCH_STRIPE, 0, 0, 0, "DS4_TP_RDMA_BATCH_STRIPE=0");
+    check_hello_schedule(7, 2, HELLO_NATIVE_BATCH_CACHE, 0, 0, 0, "DS4_TP_NATIVE_BATCH_CACHE=0");
+    check_hello_schedule(HELLO_HY4_MODEL_ID, 2, HELLO_NATIVE_BATCH_CACHE, 0, 0, 0, "DS4_TP_NATIVE_BATCH_CACHE=0");
     const uint32_t worlds[] = {2u, 3u, DS4_TP_SHARE_SLOTS};
     for (size_t i = 0; i < sizeof(worlds) / sizeof(*worlds); i++) {
         const uint32_t world = worlds[i];
@@ -852,7 +970,7 @@ static void check_legacy_hello(void) {
         assert(tp_read_full(cf[1], reply, sizeof(reply)));
         assert(reply[0] == DS4_TP_MAGIC && reply[1] != 63);
         close(cf[0]); close(cf[1]);
-        const uint32_t versions[] = {64u, 65u, 67u};
+        const uint32_t versions[] = {64u, 65u, 66u, 67u, 69u};
         for (size_t i = 0; i < sizeof(versions) / sizeof(*versions); i++) {
             assert(socketpair(AF_UNIX, SOCK_STREAM, 0, cf) == 0);
             assert(tp_socket_set_gate_timeout(cf[0], 1000));
@@ -863,12 +981,12 @@ static void check_legacy_hello(void) {
             assert(tp_write_full(cf[1], &old, sizeof(old)));
             assert(!tp_hello_exchange(&local, &id, schedule, 0, err, sizeof(err)));
             char expected[64];
-            snprintf(expected, sizeof(expected), "tp hello: protocol version %u != 66", versions[i]);
+            snprintf(expected, sizeof(expected), "tp hello: protocol version %u != 68", versions[i]);
             assert(strstr(err, expected));
             close(cf[0]); close(cf[1]);
         }
     }
-    puts("TP HELLO: HY4 v63-v65 and future versions are refused on both sides: ok");
+    puts("TP HELLO: HY4 v63-v67 and future versions are refused on both sides: ok");
 }
 
 static void check_big_gate_select(uint32_t world, ds4_tp_sched_kind kind) {
@@ -1037,6 +1155,369 @@ static int bind_loopback_listener(void) {
     return lfd;
 }
 
+static int bump_epoch_before_pass(void *ud) {
+    ds4_tp *tp = ud;
+    ds4_tp_set_split_epoch(tp, ds4_tp_split_epoch(tp) + 1u);
+    return 1;
+}
+
+typedef struct {
+    ds4_tp *worker;
+    const ds4_tp_vocab_top *tops;
+    uint32_t count;
+    int ok;
+} vocab_batch_peer;
+
+static void *vocab_batch_send_run(void *ud) {
+    vocab_batch_peer *p = ud;
+    p->ok = ds4_tp_send_vocab_tops_batch(p->worker, p->tops, p->count);
+    return NULL;
+}
+
+static void check_native_batch_cache_and_vocab_tops_batch(void) {
+    assert(unsetenv("DS4_TP_NATIVE_BATCH_CACHE") == 0);
+    int c1[2], c2[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, c1) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, c2) == 0);
+    ds4_tp leader = {.control_fd = c1[0], .data_fd = -1, .rank = 0, .world = 3, .gate_timeout_ms = 3000};
+    ds4_tp peer = {.control_fd = c2[0], .data_fd = -1, .rank = 2, .world = 3, .gate_timeout_ms = 3000};
+    ds4_tp worker1 = {.control_fd = c1[1], .data_fd = -1, .rank = 1, .world = 3, .gate_timeout_ms = 3000};
+    ds4_tp worker2 = {.control_fd = c2[1], .data_fd = -1, .rank = 2, .world = 3, .gate_timeout_ms = 3000};
+    ds4_tp *peer_ptrs[1] = {&peer};
+    leader.n_peers = 1;
+    leader.peers = peer_ptrs;
+    ds4_tp *workers[2] = {&worker1, &worker2};
+    char err[256] = "";
+
+    const uint32_t max_rows = DS4_TP_BATCH_MAX_ROWS;
+    const uint32_t wide_rows = 2u * max_rows;
+    ds4_tp_batch_item items[2 * DS4_TP_BATCH_MAX_ROWS + 1];
+    for (unsigned i = 0; i < wide_rows + 1u; i++)
+        items[i] = (ds4_tp_batch_item){.session_id = 500u + i, .token = 10 + (int)i};
+
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, 4u, 4u, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0u, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH && cmd.n_items == 4u && cmd.first_count == 4u);
+        ds4_tp_command_free(&cmd);
+    }
+    assert(ds4_tp_send_eval_batch_rows(&leader, items, 4u));
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS && cmd.n_items == 4u);
+        ds4_tp_command_free(&cmd);
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    for (unsigned step = 0; step < 2; step++) {
+        for (unsigned i = 0; i < 4; i++) items[i].token = 100 + (int)(step * 10u + i);
+        assert(ds4_tp_check_native_batch(&leader, items, 4u, 4u, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0u, err, sizeof(err)) == 0);
+        for (unsigned r = 0; r < 2; r++) {
+            char b;
+            assert(recv(workers[r]->control_fd, &b, 1, MSG_DONTWAIT) == -1 &&
+                   (errno == EAGAIN || errno == EWOULDBLOCK));
+        }
+        assert(ds4_tp_send_eval_batch_rows(&leader, items, 4u));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT && cmd.n_items == 4u &&
+                   cmd.first_count == 4u && cmd.first_exec == DS4_TP_BATCH_EXEC_FLAG_ROWS &&
+                   cmd.second_exec == 0u);
+            assert(memcmp(cmd.native_rows, items, 4u * sizeof(*items)) == 0);
+            ds4_tp_command_free(&cmd);
+        }
+        assert(ds4_tp_finish_native_batch(&leader));
+    }
+
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, max_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0u, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH && cmd.n_items == max_rows && cmd.first_count == max_rows);
+        ds4_tp_command_free(&cmd);
+    }
+    assert(ds4_tp_send_eval_batch_rows(&leader, items, max_rows));
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS && cmd.n_items == max_rows);
+        ds4_tp_command_free(&cmd);
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    for (unsigned i = 0; i < max_rows; i++) items[i].token = 250 + (int)i;
+    assert(ds4_tp_check_native_batch(&leader, items, max_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0u, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        char b;
+        assert(recv(workers[r]->control_fd, &b, 1, MSG_DONTWAIT) == -1 &&
+               (errno == EAGAIN || errno == EWOULDBLOCK));
+    }
+    assert(ds4_tp_send_eval_batch_rows(&leader, items, max_rows));
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT && cmd.n_items == max_rows &&
+               cmd.first_count == max_rows && cmd.first_exec == DS4_TP_BATCH_EXEC_FLAG_ROWS &&
+               cmd.second_exec == 0u);
+        assert(memcmp(cmd.native_rows, items, (size_t)max_rows * sizeof(*items)) == 0);
+        ds4_tp_command_free(&cmd);
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    const uint32_t second_exec = DS4_TP_BATCH_EXEC_BIG_ROWS | DS4_TP_BATCH_EXEC_GLM_SHARED_PREFILL;
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH && cmd.n_items == wide_rows && cmd.first_count == max_rows);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned at = 0; at < wide_rows; at += max_rows) {
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS && cmd.n_items == max_rows);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    for (unsigned i = 0; i < wide_rows; i++) items[i].token = 400 + (int)i;
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        char b;
+        assert(recv(workers[r]->control_fd, &b, 1, MSG_DONTWAIT) == -1 &&
+               (errno == EAGAIN || errno == EWOULDBLOCK));
+    }
+    for (unsigned g = 0; g < 2u; g++) {
+        const uint32_t at = g * max_rows;
+        const uint32_t want_exec = g == 0u ? DS4_TP_BATCH_EXEC_FLAG_ROWS : second_exec;
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT && cmd.n_items == max_rows &&
+                   cmd.first_count == max_rows && cmd.first_exec == want_exec && cmd.second_exec == 0u);
+            assert(memcmp(cmd.native_rows, items + at, (size_t)max_rows * sizeof(*items)) == 0);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    const uint64_t tmp_id = items[0].session_id;
+    items[0].session_id = items[1].session_id;
+    items[1].session_id = tmp_id;
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned at = 0; at < wide_rows; at += max_rows) {
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    ds4_tp_set_before_pass(&leader, bump_epoch_before_pass, &leader);
+    assert(ds4_tp_finish_native_batch(&leader));
+    ds4_tp_set_before_pass(&leader, NULL, NULL);
+
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned at = 0; at < wide_rows; at += max_rows) {
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    assert(ds4_tp_send_eval(&leader, 500u, 1u, 9, 0));
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_EVAL);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned at = 0; at < wide_rows; at += max_rows) {
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    const uint8_t push_ckpt[4] = { 1u, 2u, 3u, 4u };
+    assert(leader.native_cache.valid);
+    assert(ds4_tp_send_state_push(&leader, 500u, push_ckpt, sizeof(push_ckpt)));
+    assert(!leader.native_cache.valid);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_STATE_PUSH && cmd.session_id == 500u &&
+               cmd.blob_bytes == sizeof(push_ckpt) &&
+               memcmp(cmd.blob, push_ckpt, sizeof(push_ckpt)) == 0);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned at = 0; at < wide_rows; at += max_rows) {
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+
+    assert(setenv("DS4_TP_NATIVE_BATCH_CACHE", "0", 1) == 0);
+    for (unsigned r = 0; r < 2; r++) assert(ds4_tp_send_command_ack(workers[r], 0, 0));
+    assert(ds4_tp_check_native_batch(&leader, items, wide_rows, max_rows, DS4_TP_BATCH_EXEC_FLAG_ROWS, second_exec, err, sizeof(err)) == 0);
+    for (unsigned r = 0; r < 2; r++) {
+        ds4_tp_command cmd;
+        assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+        assert(cmd.type == DS4_TP_FRAME_CHECK_NATIVE_BATCH);
+        ds4_tp_command_free(&cmd);
+    }
+    for (unsigned at = 0; at < wide_rows; at += max_rows) {
+        assert(ds4_tp_send_eval_batch_rows(&leader, items + at, max_rows));
+        for (unsigned r = 0; r < 2; r++) {
+            ds4_tp_command cmd;
+            assert(ds4_tp_recv_command(workers[r], &cmd, err, sizeof(err)));
+            assert(cmd.type == DS4_TP_FRAME_EVAL_BATCH_ROWS);
+            ds4_tp_command_free(&cmd);
+        }
+    }
+    assert(ds4_tp_finish_native_batch(&leader));
+    assert(unsetenv("DS4_TP_NATIVE_BATCH_CACHE") == 0);
+
+    close(c1[0]); close(c1[1]); close(c2[0]); close(c2[1]);
+
+    const ds4_tp_native_batch_check_header bad_direct[] = {
+        { { 4u, 2u }, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0u },
+        { { 4u, 4u }, DS4_TP_BATCH_EXEC_FLAG_ROWS, DS4_TP_BATCH_EXEC_FLAG_ROWS },
+        { { max_rows + 1u, max_rows + 1u }, DS4_TP_BATCH_EXEC_FLAG_ROWS, 0u },
+    };
+    for (unsigned b = 0; b < sizeof(bad_direct) / sizeof(*bad_direct); b++) {
+        int bf[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, bf) == 0);
+        ds4_tp bw = {.control_fd = bf[1], .rank = 1, .world = 2};
+        assert(tp_send_frame2(bf[0], DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT,
+                              &bad_direct[b], sizeof(bad_direct[b]),
+                              items, bad_direct[b].shape.count * (uint32_t)sizeof(*items)));
+        ds4_tp_command cmd;
+        assert(!ds4_tp_recv_command(&bw, &cmd, err, sizeof(err)));
+        ds4_tp_command_free(&cmd);
+        close(bf[0]); close(bf[1]);
+    }
+
+    const uint32_t counts[3] = { 1u, 4u, 16u };
+    for (unsigned ci = 0; ci < 3; ci++) {
+        const uint32_t n = counts[ci];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, c1) == 0);
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, c2) == 0);
+        ds4_tp vl = {.control_fd = c1[0], .rank = 0, .world = 3};
+        ds4_tp vp = {.control_fd = c2[0], .rank = 2, .world = 3};
+        ds4_tp vw1 = {.control_fd = c1[1], .rank = 1, .world = 3};
+        ds4_tp vw2 = {.control_fd = c2[1], .rank = 2, .world = 3};
+        ds4_tp *vpeers[1] = {&vp};
+        vl.n_peers = 1;
+        vl.peers = vpeers;
+        ds4_tp_vocab_top s1[16], s2[16], got[32];
+        memset(s1, 0, sizeof(s1));
+        memset(s2, 0, sizeof(s2));
+        memset(got, 0, sizeof(got));
+        for (uint32_t i = 0; i < n; i++) {
+            s1[i].count = (i % 5u) + 1u;
+            s1[i].argmax_id = (int32_t)(1000u + i);
+            s1[i].argmax_logit = 3.5f + (float)i;
+            for (uint32_t j = 0; j < s1[i].count; j++) {
+                s1[i].cand[j] = (ds4_tp_vocab_cand){ .id = (int32_t)(i * 10u + j), .logit = (float)(j + 1u) };
+            }
+            s2[i].count = ((i + 2u) % 5u) + 1u;
+            s2[i].argmax_id = (int32_t)(2000u + i);
+            s2[i].argmax_logit = -1.25f - (float)i;
+            for (uint32_t j = 0; j < s2[i].count; j++) {
+                s2[i].cand[j] = (ds4_tp_vocab_cand){ .id = (int32_t)(500u + i * 10u + j), .logit = -(float)(j + 1u) };
+            }
+        }
+        vocab_batch_peer p1 = { &vw1, s1, n, 0 }, p2 = { &vw2, s2, n, 0 };
+        pthread_t vt1, vt2;
+        assert(pthread_create(&vt1, NULL, vocab_batch_send_run, &p1) == 0);
+        assert(pthread_create(&vt2, NULL, vocab_batch_send_run, &p2) == 0);
+        assert(ds4_tp_leader_recv_vocab_tops_batch(&vl, got, n));
+        assert(pthread_join(vt1, NULL) == 0 && pthread_join(vt2, NULL) == 0);
+        assert(p1.ok && p2.ok);
+        assert(memcmp(got, s1, (size_t)n * sizeof(*got)) == 0);
+        assert(memcmp(got + n, s2, (size_t)n * sizeof(*got)) == 0);
+        assert(!ds4_tp_send_vocab_tops_batch(&vw1, s1, 0u));
+        assert(!ds4_tp_send_vocab_tops_batch(&vw1, s1, DS4_TP_NATIVE_BATCH_MAX_ITEMS + 1u));
+        s1[0].count = DS4_TP_VOCAB_TOP_K + 1u;
+        assert(!ds4_tp_send_vocab_tops_batch(&vw1, s1, n));
+        close(c1[0]); close(c1[1]); close(c2[0]); close(c2[1]);
+    }
+
+    for (unsigned mode = 0; mode < 3; mode++) {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, c1) == 0);
+        ds4_tp vl = {.control_fd = c1[0], .rank = 0, .world = 2};
+        ds4_tp_vocab_top bad[2];
+        memset(bad, 0, sizeof(bad));
+        bad[0].count = mode == 2 ? DS4_TP_VOCAB_TOP_K + 1u : 1u;
+        bad[1].count = 1u;
+        const uint32_t hdr_count = mode == 1 ? 1u : 2u;
+        const uint32_t ftype = mode == 0 ? DS4_TP_FRAME_VOCAB_TOP : DS4_TP_FRAME_VOCAB_TOPS_BATCH;
+        assert(tp_send_frame2(c1[1], ftype, &hdr_count, sizeof(hdr_count), bad, sizeof(bad)));
+        ds4_tp_vocab_top got[2];
+        assert(!ds4_tp_leader_recv_vocab_tops_batch(&vl, got, 2u));
+        assert(ds4_tp_failed(&vl));
+        close(c1[0]); close(c1[1]);
+    }
+    free(leader.native_batch.wide_items);
+    free(leader.native_cache.wide_ids);
+    puts("TP native batch admission cache + DIRECT execute + batched VOCAB_TOPS_BATCH: ok");
+}
+
 static void check_stop_aborts_rehome(void) {
     int ctrl[2], data[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ctrl) == 0);
@@ -1181,6 +1662,7 @@ int main(void) {
     close(fd[0]);
     close(fd[1]);
     check_state_push_stream();
+    check_native_batch_cache_and_vocab_tops_batch();
     check_stop_aborts_rehome();
     puts("TP command tests: ok");
     return 0;

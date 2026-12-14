@@ -391,7 +391,6 @@ static bool stream_page_profile(gguf_header *g, tensor_payload_entry *items, siz
         previous_end = t->off + t->stream;
         if (group >= 0) {
             seen[group] = true;
-            g->layer_narrow_bytes[group] += t->narrow;
         } else if (group == TENSOR_EMBED) token = true;
         else if (group == TENSOR_HEAD) head = true;
         const uint64_t last = (start + previous_end - 1) / page;
@@ -708,6 +707,15 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                 memcpy(out->qwen_output_dims, dim, sizeof(out->qwen_output_dims));
             }
             if (offsets) offsets[i] = offset;
+            if (ergo && dims == 2 && !strncmp(name, "blk.", 4)) {
+                const char *suffix = strchr(name + 4, '.');
+                if (suffix && (!strcmp(suffix, ".attn_qkv.weight") || !strcmp(suffix, ".attn_output.weight")))
+                    out->ergo_attn_bytes += stored_bytes;
+                else if (suffix && (!strcmp(suffix, ".ffn_up.weight") || !strcmp(suffix, ".ffn_down.weight")))
+                    out->ergo_ffn_dense_bytes += stored_bytes;
+                else if (suffix && (!strcmp(suffix, ".ffn_up_shexp.weight") || !strcmp(suffix, ".ffn_down_shexp.weight")))
+                    out->ergo_ffn_shared_bytes += stored_bytes;
+            }
             uint32_t layer = 0;
             const int role = routed_expert_role(name, &layer);
             const bool routed = role != 0;
@@ -787,7 +795,12 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
             for (uint32_t l = dense; l < out->expert_resident_layers; l++)
                 out->expert_resident[l] = out->expert_slot_bytes[l] != 0 && glm_resident_expert_types(expert_types[l]);
         }
-        if (truncated) out->qwen_output_dims[0] = 0;
+        if (truncated) {
+            out->qwen_output_dims[0] = 0;
+            out->ergo_attn_bytes = 0;
+            out->ergo_ffn_dense_bytes = 0;
+            out->ergo_ffn_shared_bytes = 0;
+        }
         if (out->qwen_output_dims[0] && out->token_count) {
             const uint64_t rows = out->qwen_output_dims[1];
             uint64_t base = rows < 65536u ? rows : 65536u;
@@ -894,6 +907,8 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                         } else {
                             out->layer_bytes[groups[t]] += estimate;
                             out->layer_payload_min[groups[t]] += minimum;
+                            if (payload && payload[t].narrow)
+                                out->layer_narrow_bytes[groups[t]] += payload[t].narrow;
                         }
                     }
                     if (payload && stream_arch)

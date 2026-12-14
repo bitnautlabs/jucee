@@ -62,9 +62,20 @@ static const shape shapes[] = {
     {"Qwen3.8 nextn eh", 5120, 2560},
     {"Qwen3.8 PLE value", 2560, 2560},
     {"Qwen3.8 head", 2560, 248320},
+    {"HY4 q_a", 3072, 1024},
+    {"HY4 swa q_b", 1024, 16384},
+    {"HY4 sparse q_b", 1024, 8192},
+    {"HY4 swa gate", 3072, 16384},
+    {"HY4 sparse gate", 3072, 8192},
+    {"HY4 swa attention output", 16384, 3072},
+    {"HY4 shared gate/up", 3072, 1536},
+    {"HY4 shared down", 1536, 3072},
+    {"HY4 attention output", 8192, 3072},
+    {"HY4 head", 3072, 120832},
     {"Muse Spark attention gate", 8192, 8192},
     {"Muse Spark k/v", 8192, 1024},
     {"Muse Spark latent down", 8192, 4096},
+    {"Muse Spark head", 8192, 202048},
     {"edge: 4,097 outputs, one live output in the last threadgroup", 2048, 4097},
 };
 
@@ -122,6 +133,7 @@ static void require(int ok, const char *what) {
 }
 
 static void set_arm(const arm *a) {
+    setenv("DS4_CORE_NAX_MIN_ROWS", "32", 1);
     if (a && (a->old_tok || a->grid)) setenv("DS4_METAL_DISABLE_Q8_ROWS_REGS", "1", 1);
     else unsetenv("DS4_METAL_DISABLE_Q8_ROWS_REGS");
     if (a && a->grid) setenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_TABLE", "1", 1);
@@ -575,6 +587,83 @@ static int run_pair_rows(const void *model, uint64_t bytes) {
     return 0;
 }
 
+static uint32_t check_q8_rows_heads_and_b16(const void *model, uint64_t bytes, uint64_t in_max, uint64_t out_max) {
+    static const shape check_shapes[] = {
+        {"Qwen3.8 head", 2560, 248320},
+        {"HY4 head", 3072, 120832},
+        {"GLM-5.3 head", 4096, 154880},
+        {"V4.1 head", 5120, 129280},
+        {"Muse head", 8192, 202048},
+        {"HY4 swa out", 16384, 3072},
+        {"edge odd out", 2048, 4097},
+    };
+    const uint32_t check_rows[] = {4u, 8u, 9u, 12u, 16u};
+    const char *const arm_names[] = {"default", "no_cohort", "no_packed"};
+    ds4_gpu_tensor *x16 = ds4_gpu_tensor_alloc_managed(16ull * in_max * sizeof(float));
+    ds4_gpu_tensor *y16 = ds4_gpu_tensor_alloc_managed((16ull * out_max + GUARD) * sizeof(float));
+    ds4_gpu_tensor *r16 = ds4_gpu_tensor_alloc_managed((16ull * out_max + GUARD) * sizeof(float));
+    require(x16 && y16 && r16, "b16 check tensor allocation");
+    float *xh = ds4_gpu_tensor_contents(x16);
+    for (uint64_t i = 0; i < 16ull * in_max; i++) xh[i] = random_unit() * 2.5f;
+
+    uint32_t fails = 0;
+    for (size_t si = 0; si < sizeof(check_shapes) / sizeof(check_shapes[0]); si++) {
+        const shape *s = &check_shapes[si];
+        for (size_t ri = 0; ri < sizeof(check_rows) / sizeof(check_rows[0]); ri++) {
+            const uint32_t rows = check_rows[ri];
+            const size_t floats = (size_t)rows * s->out;
+            for (int rounded = 0; rounded < 2; rounded++) {
+                if (s->out > 65536u && rounded && rows != 8u && rows != 16u) continue;
+                set_arm(NULL);
+                poison(r16, floats + GUARD);
+                require(ds4_gpu_begin_commands(), "b16 ref begin");
+                for (uint32_t r = 0; r < rows; r++)
+                    require(one_row(r16, x16, model, bytes, 0, s, r, rounded), "b16 one_row");
+                require(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "b16 ref end");
+                for (int ai = 0; ai < 3; ai++) {
+                    outcome o = {0};
+                    unsetenv("DS4_METAL_DISABLE_Q8_ROWS_REGS");
+                    unsetenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_TABLE");
+                    unsetenv("DS4_VERIFY_ROWS_R8");
+                    ds4_gpu_set_rows_r8(false);
+                    ds4_gpu_test_set_flags(DS4_GPU_TEST_Q8_ROWS_EVERY_SHAPE);
+                    if (ai == 1) setenv("DS4_METAL_DISABLE_Q8_ROWS_COHORT", "1", 1);
+                    else unsetenv("DS4_METAL_DISABLE_Q8_ROWS_COHORT");
+                    if (ai == 2) setenv("DS4_METAL_DISABLE_Q8_ROWS_PACKED", "1", 1);
+                    else unsetenv("DS4_METAL_DISABLE_Q8_ROWS_PACKED");
+                    poison(y16, floats + GUARD);
+                    if (!ds4_gpu_begin_commands()) { o.call_failed = true; }
+                    else {
+                        if (rounded) ds4_gpu_core_store_bf16_begin();
+                        const int ok = ds4_gpu_matmul_q8_0_tensor(y16, model, bytes, 0, s->in, s->out, x16, rows);
+                        const int taken = rounded ? ds4_gpu_core_store_bf16_end() : 1;
+                        if (!ds4_gpu_end_commands() || !ok || !ds4_gpu_synchronize()) o.call_failed = true;
+                        else {
+                            if (!taken) o.store_refused = true;
+                            compare(&o, y16, r16, floats);
+                        }
+                    }
+                    if (!exact(&o)) {
+                        printf("FAIL q8 rows b16 %s (%u->%u) rows=%u %s%s:", s->name, s->in, s->out, rows,
+                               arm_names[ai], rounded ? "-bf16" : "");
+                        report(&o, arm_names[ai], rounded ? "-bf16" : "", s->out);
+                        printf("\n");
+                        fflush(stdout);
+                        fails++;
+                    }
+                }
+            }
+        }
+    }
+    unsetenv("DS4_METAL_DISABLE_Q8_ROWS_COHORT");
+    unsetenv("DS4_METAL_DISABLE_Q8_ROWS_PACKED");
+    set_arm(NULL);
+    ds4_gpu_tensor_free(r16);
+    ds4_gpu_tensor_free(y16);
+    ds4_gpu_tensor_free(x16);
+    return fails;
+}
+
 int main(void) {
     uint64_t weight_bytes = 0, in_max = 0, out_max = 0;
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
@@ -617,11 +706,77 @@ int main(void) {
     for (uint64_t i = 0; i < (uint64_t)RMAX * in_max; i++) xh[i] = random_unit() * 2.5f;
 
     uint32_t failed = 0;
+    failed += check_q8_rows_heads_and_b16(model, bytes, in_max, out_max);
     for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++)
         failed += !run_shape(&shapes[i], x, y, ref, model, bytes);
     for (size_t i = 0; i < sizeof(kslices) / sizeof(kslices[0]); i++)
         failed += !run_kslice(&kslices[i], x, y, ref, model, bytes);
+    {
+        const shape hy4_rb = {"HY4 q_a", 3072, 1024};
+        setenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_DEFAULT_TOK", "1", 1);
+        for (uint32_t rows = 2u; rows <= 7u; rows += 5u) {
+            set_arm(NULL);
+            poison(ref, (size_t)rows * hy4_rb.out + GUARD);
+            require(ds4_gpu_begin_commands(), "rollback ref batch");
+            for (uint32_t r = 0; r < rows; r++)
+                require(one_row(ref, x, model, bytes, 0, &hy4_rb, r, false), "rollback one-row");
+            require(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "rollback ref end");
+            const outcome o = check_shape_arm(&arms[4], y, ref, x, model, bytes, &hy4_rb, rows, false);
+            if (!exact(&o)) {
+                printf("FAIL q8 rows rollback default_tok rows=%u\n", rows);
+                failed++;
+            }
+        }
+        unsetenv("DS4_METAL_DISABLE_Q8_EXACT_ROWS_DEFAULT_TOK");
+    }
+    {
+        const shape nax8 = {"DFlash q and output", 4096, 4096};
+        const uint32_t rows = 8u;
+        const size_t floats = (size_t)rows * nax8.out;
+        set_arm(NULL);
+        poison(ref, floats + GUARD);
+        require(ds4_gpu_begin_commands(), "nax8 ref begin");
+        for (uint32_t r = 0; r < rows; r++)
+            require(one_row(ref, x, model, bytes, 0, &nax8, r, false), "nax8 one-row");
+        require(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "nax8 ref end");
+        unsetenv("DS4_CORE_NAX_MIN_ROWS");
+        poison(y, floats + GUARD);
+        require(ds4_gpu_begin_commands() &&
+                ds4_gpu_matmul_q8_0_tensor(y, model, bytes, 0, nax8.in, nax8.out, x, rows) &&
+                ds4_gpu_end_commands() && ds4_gpu_synchronize(), "nax8 default call");
+        const float *yf = ds4_gpu_tensor_contents(y);
+        const float *rf = ds4_gpu_tensor_contents(ref);
+        const uint32_t *yu = ds4_gpu_tensor_contents(y);
+        bool def_guard = true;
+        for (size_t i = floats; i < floats + GUARD; i++) if (yu[i] != poison_bits) def_guard = false;
+        if (!def_guard || memcmp(yf, rf, floats * sizeof(float)) != 0) {
+            printf("FAIL q8 rows default tok8 exact: guard=%d\n", def_guard);
+            failed++;
+        }
+        setenv("DS4_CORE_NAX_MIN_ROWS", "8", 1);
+        poison(y, floats + GUARD);
+        require(ds4_gpu_begin_commands() &&
+                ds4_gpu_matmul_q8_0_tensor(y, model, bytes, 0, nax8.in, nax8.out, x, rows) &&
+                ds4_gpu_end_commands() && ds4_gpu_synchronize(), "nax8 forced call");
+        unsetenv("DS4_CORE_NAX_MIN_ROWS");
+        bool guard_ok = true, close_ok = true, differs = false;
+        for (size_t i = floats; i < floats + GUARD; i++) if (yu[i] != poison_bits) guard_ok = false;
+        for (uint32_t r = 0; r < rows && close_ok; r++) {
+            double mag = 0.0;
+            for (uint32_t o = 0; o < nax8.out; o++) mag = fmax(mag, fabs((double)rf[(size_t)r * nax8.out + o]));
+            for (uint32_t o = 0; o < nax8.out; o++) {
+                const float gv = yf[(size_t)r * nax8.out + o], rv = rf[(size_t)r * nax8.out + o];
+                if (!isfinite(gv) || fabs((double)gv - rv) > mag / 1024.0 + 1.0e-6) { close_ok = false; break; }
+                if (gv != rv) differs = true;
+            }
+        }
+        if (!guard_ok || !close_ok || (ds4_gpu_device_is_m5_apple_silicon() && !differs)) {
+            printf("FAIL q8 rows forced nax8: guard=%d close=%d differs=%d\n", guard_ok, close_ok, differs);
+            failed++;
+        }
+    }
     set_arm(NULL);
+    unsetenv("DS4_CORE_NAX_MIN_ROWS");
 
     ds4_gpu_tensor_free(ref);
     ds4_gpu_tensor_free(y);

@@ -1478,6 +1478,8 @@ static int check_live_mtp(const char *model) {
         tolerance = strtof(value, &end);
         CHECK(end != value && *end == '\0' && isfinite(tolerance) && tolerance >= 0.0f);
     }
+    const bool pin_untiled = tolerance == 0.0f && getenv("DS4_GLM53_MOE_TILED") == NULL;
+    if (pin_untiled) CHECK(setenv("DS4_GLM53_MOE_TILED", "0", 1) == 0);
     const ds4_engine_options opt = {
         .model_path = model, .backend = DS4_BACKEND_METAL,
         .context_size = 4096, .placement_ctx_hint = 4096, .placement_session_count_hint = RMAX,
@@ -1573,9 +1575,11 @@ static int check_live_mtp(const char *model) {
     CHECK(setenv("DS4_GLM_MTP_PROBE", "1", 1) == 0);
     mtp_oracle_refused(items, NULL, RMAX, err, sizeof(err));
     CHECK(unsetenv("DS4_GLM_MTP_PROBE") == 0);
-    CHECK(!e->tp.bound);
+    CHECK(!e->tp.bound && !e->tp.active);
     e->tp.bound = true;
+    e->tp.active = true;
     mtp_oracle_refused(items, NULL, RMAX, err, sizeof(err));
+    e->tp.active = false;
     e->tp.bound = false;
     for (int i = 0; i < RMAX; i++) {
         ds4_session *s = items[i].session;
@@ -1649,10 +1653,2228 @@ static int check_live_mtp(const char *model) {
     }
     free(actual);
     ds4_engine_close(e);
+    if (pin_untiled) CHECK(unsetenv("DS4_GLM53_MOE_TILED") == 0);
     printf("GLM-5.3 MTP wavefront: 16 and 9 sessions, mixed keeps, refusal, EOS, caller cap and serial "
            "continuation, logits max_abs=%g, legacy MTP drafts equal, committed KV max_abs=%g "
            "(tolerance %g): PASS\n", max_abs, max_kv_delta, tolerance);
     return 0;
+}
+
+static void check_tp_batch_parity(
+        const ds4_model *m,
+        const ds4_layer_weights *lk,
+        const ds4_layer_weights *li,
+        ds4_tensor *qn,
+        ds4_tensor *kvn,
+        const ds4_tensor *kda_out_w,
+        const ds4_tensor *dsa_out_w,
+        const ds4_tensor *q4k_kslice_w) {
+    const bool saved_kda_split = g_glm53_tp_split_kda;
+    const bool saved_dense_split = g_glm53_tp_split_dense;
+    g_glm53_tp_split_kda = true;
+    g_glm53_tp_split_dense = false;
+
+    ds4_gpu_tensor *dummy = alloc_bytes(64);
+    ds4_session *s0 = tape_session();
+    ds4_session *s1 = tape_session();
+    ds4_session *ss[2] = {s0, s1};
+    for (int i = 0; i < 2; i++) {
+        ds4_glm_gpu_graph *g = &ss[i]->glm_graph;
+        g->glm53 = true;
+        g->has_token_embd = true;
+        g->has_output_head = true;
+        g->compact_cache_cap = ICAP;
+        g->ctx_cap = 16;
+        g->layer_start = 0;
+        g->layer_end = 7;
+        g->tp_world = 2;
+        g->tp_rank = 1;
+        g->kda_h0 = 32;
+        g->kda_nh = 32;
+        g->batch_qk_low = dummy;
+        g->batch_attn_lora = dummy;
+        g->indexer_q = g->indexer_weights = g->indexer_scores = g->indexer_pool_selected = g->indexer_selected = dummy;
+    }
+    s0->checkpoint.len = 12;
+    s1->checkpoint.len = 65539;
+    ds4_decode_item pair[2] = {{.session = s0, .token = 1}, {.session = s1, .token = 2}};
+    CHECK(glm53_graph_batch_position_ok(&s0->glm_graph, &s1->glm_graph, 65539));
+    CHECK(glm53_graph_native_session_batch_supported(pair, 2));
+
+    CHECK(setenv("DS4_GLM53_TP_BATCH_KDA_SPLIT", "0", 1) == 0);
+    CHECK(!glm53_graph_native_session_batch_supported(pair, 2));
+    CHECK(unsetenv("DS4_GLM53_TP_BATCH_KDA_SPLIT") == 0);
+    CHECK(glm53_graph_native_session_batch_supported(pair, 2));
+
+    s1->glm_graph.kda_h0 = 0;
+    CHECK(!glm53_graph_native_session_batch_supported(pair, 2));
+    s1->glm_graph.kda_h0 = 32;
+    s0->glm_graph.kda_h0 = 40;
+    s1->glm_graph.kda_h0 = 40;
+    CHECK(!glm53_graph_native_session_batch_supported(pair, 2));
+    s0->glm_graph.kda_h0 = 32;
+    s1->glm_graph.kda_h0 = 32;
+
+    ds4_tensor exp_iq2 = {.ndim = 3, .dim = {DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EXPERT}, .type = DS4_TENSOR_IQ2_XXS};
+    ds4_tensor exp_q2k = {.ndim = 3, .dim = {DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT}, .type = DS4_TENSOR_Q2_K};
+    ds4_tensor sh_q8 = {.ndim = 2, .dim = {DS4_N_EMBD, DS4_N_FF_EXP}, .type = DS4_TENSOR_Q8_0,
+                        .abs_offset = kda_out_w->abs_offset, .bytes = kda_out_w->bytes};
+    ds4_model m_conc = *m;
+    m_conc.tensors = &sh_q8;
+    m_conc.n_tensors = 1;
+    ds4_layer_weights l_conc = {
+        .ffn_gate_exps = &exp_iq2,
+        .ffn_up_exps = &exp_iq2,
+        .ffn_down_exps = &exp_q2k,
+        .ffn_gate_shexp = &sh_q8,
+        .ffn_up_shexp = &sh_q8,
+        .ffn_down_shexp = &sh_q8,
+    };
+    const bool conc_tp2 = glm53_shared_mid_concurrent(&s0->glm_graph, &m_conc, &l_conc);
+    s0->glm_graph.tp_world = 1;
+    const bool conc_tp1 = glm53_shared_mid_concurrent(&s0->glm_graph, &m_conc, &l_conc);
+    s0->glm_graph.tp_world = 2;
+    CHECK(conc_tp2 == conc_tp1);
+    if (getenv("DS4_METAL_DISABLE_GLM_PARALLEL_FFN") == NULL && getenv("DS4_METAL_Q8_MV_NSG") == NULL) {
+        CHECK(conc_tp2);
+    }
+
+    uint32_t slots[DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER];
+    static const uint32_t expect_counts[4] = {7u, 13u, 10u, 16u};
+    s0->glm_graph.tp_out = &dummy;
+    s0->glm_graph.tp_in = &dummy;
+    for (int mask = 0; mask < 4; mask++) {
+        g_glm53_tp_split_kda = (mask & 1) != 0;
+        g_glm53_tp_split_dense = (mask & 2) != 0;
+        s0->glm_graph.kda_nh = (mask & 1) ? 32u : (uint32_t)DS4_N_KDA_HEAD;
+        s0->glm_graph.kda_h0 = (mask & 1) ? 32u : 0u;
+        const uint32_t n = glm53_tp_session_batch_window_slots(&s0->glm_graph, slots);
+        CHECK(n == expect_counts[mask]);
+        bool saw_3_attn = false, saw_3_ffn = false;
+        for (uint32_t k = 0; k < n; k++) {
+            if (slots[k] == ds4_tp_batch_slot(3u, DS4_TP_GATE_ATTN)) saw_3_attn = true;
+            if (slots[k] == ds4_tp_batch_slot(3u, DS4_TP_GATE_FFN)) saw_3_ffn = true;
+        }
+        CHECK(saw_3_attn && saw_3_ffn);
+    }
+    s0->glm_graph.tp_out = NULL;
+    s0->glm_graph.tp_in = NULL;
+    s0->glm_graph.kda_h0 = 32u;
+    s0->glm_graph.kda_nh = 32u;
+    CHECK(setenv("DS4_GLM53_TP_BATCH_WINDOW", "0", 1) == 0);
+    CHECK(!glm53_tp_batch_window_enabled());
+    CHECK(!glm53_tp_session_batch_window_begin(&s0->glm_graph, 4u));
+    CHECK(unsetenv("DS4_GLM53_TP_BATCH_WINDOW") == 0);
+    CHECK(glm53_tp_batch_window_enabled());
+
+    {
+        ds4_gpu_tensor *batch_out[DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER];
+        ds4_gpu_tensor *batch_in[DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER];
+        for (uint32_t k = 0; k < DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER; k++) {
+            batch_out[k] = dummy;
+            batch_in[k] = dummy;
+        }
+        s0->glm_graph.tp_out = &dummy;
+        s0->glm_graph.tp_in = &dummy;
+        s0->glm_graph.tp_batch_out = batch_out;
+        s0->glm_graph.tp_batch_in = batch_in;
+        static const uint32_t expect_full[4] = {5u, 11u, 8u, 14u};
+        for (int mask = 0; mask < 4; mask++) {
+            g_glm53_tp_split_kda = (mask & 1) != 0;
+            g_glm53_tp_split_dense = (mask & 2) != 0;
+            s0->glm_graph.kda_nh = (mask & 1) ? 32u : (uint32_t)DS4_N_KDA_HEAD;
+            s0->glm_graph.kda_h0 = (mask & 1) ? 32u : 0u;
+            const uint32_t n_idx = glm_tp_prefill_window_slots(
+                &s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS, true, false, true, true, slots);
+            CHECK(n_idx == expect_counts[mask]);
+            CHECK(slots[0] == ((mask & 1) ? ds4_tp_batch_slot(0u, DS4_TP_GATE_ATTN)
+                             : (mask & 2) ? ds4_tp_batch_slot(0u, DS4_TP_GATE_FFN)
+                                          : ds4_tp_batch_slot(3u, DS4_TP_GATE_ATTN)));
+            const uint32_t n_full = glm_tp_prefill_window_slots(
+                &s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS, false, false, true, true, slots);
+            CHECK(n_full == expect_full[mask]);
+        }
+        g_glm53_tp_split_kda = true;
+        g_glm53_tp_split_dense = true;
+        s0->glm_graph.kda_nh = 32u;
+        s0->glm_graph.kda_h0 = 32u;
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 4u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, true, true, slots) == 8u);
+        CHECK(slots[0] == ds4_tp_batch_slot(4u, DS4_TP_GATE_ATTN));
+        g_glm53_tp_split_kda = false;
+        g_glm53_tp_split_dense = false;
+        s0->glm_graph.kda_nh = (uint32_t)DS4_N_KDA_HEAD;
+        s0->glm_graph.kda_h0 = 0u;
+        s0->glm_graph.ssd_streaming = true;
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, true, true, slots) == 5u);
+        s0->glm_graph.ssd_streaming = false;
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, false, false, slots) == 2u);
+        s0->glm_graph.glm53 = false;
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, true, true, slots) == 10u);
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, true, true, true, slots) == 13u);
+        s0->glm_graph.glm53 = true;
+        batch_out[ds4_tp_batch_slot(3u, DS4_TP_GATE_ATTN)] = NULL;
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, true, true, slots) == 6u);
+        batch_out[ds4_tp_batch_slot(3u, DS4_TP_GATE_ATTN)] = dummy;
+        CHECK(glm_tp_prefill_window_slots(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS + 1u,
+                                          true, false, true, true, slots) == 0u);
+        CHECK(glm_tp_prefill_window_begin(&s0->glm_graph, 0u, 7u, 1u, true, false, true, true) == 0);
+        CHECK(glm_tp_prefill_window_begin(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS + 1u,
+                                          true, false, true, true) == 0);
+        CHECK(glm_tp_prefill_window_begin(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, true, true) == 0);
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+        ds4_tp *const saved_ctx = g_tp_block_ctx;
+        g_tp_block_ctx = (ds4_tp *)dummy;
+        g_glm_tp_verify_window_armed = true;
+        CHECK(glm_tp_prefill_window_begin(&s0->glm_graph, 0u, 7u, DS4_TP_BATCH_MAX_ROWS,
+                                          true, false, true, true) == 0);
+        CHECK(!glm_tp_verify_window_begin(&s0->glm_graph, 2u));
+        CHECK(!glm53_tp_session_batch_window_begin(&s0->glm_graph, 2u));
+        CHECK(glm_tp_verify_window_end(false));
+        CHECK(g_glm_tp_verify_window_armed);
+        g_tp_block_ctx = NULL;
+        CHECK(!glm_tp_verify_window_end(true));
+        CHECK(!g_glm_tp_verify_window_armed);
+        g_tp_block_ctx = saved_ctx;
+#endif
+        s0->glm_graph.tp_batch_out = NULL;
+        s0->glm_graph.tp_batch_in = NULL;
+        s0->glm_graph.tp_out = NULL;
+        s0->glm_graph.tp_in = NULL;
+        s0->glm_graph.kda_h0 = 32u;
+        s0->glm_graph.kda_nh = 32u;
+        g_glm53_tp_split_kda = true;
+        g_glm53_tp_split_dense = true;
+    }
+
+    static const uint32_t kda_counts[] = {2, 4, 8, 16};
+    const uint32_t half_nh = (uint32_t)DS4_N_KDA_HEAD / 2u;
+    const uint64_t half_proj = (uint64_t)half_nh * DS4_N_KDA_HEAD_DIM;
+    const uint64_t conv_words = 3u * (DS4_N_KDA_CONV - 1u) * half_proj;
+    const uint64_t rec_words = half_proj * DS4_N_KDA_HEAD_DIM;
+    ds4_session *ksess[2][RMAX];
+    ds4_gpu_tensor *kconv0[RMAX], *krec0[RMAX];
+    for (uint32_t i = 0; i < RMAX; i++) {
+        kconv0[i] = alloc_bytes(conv_words * sizeof(float));
+        krec0[i] = alloc_bytes(rec_words * sizeof(float));
+        write_random(kconv0[i], conv_words, 0.5f, false);
+        write_random(krec0[i], rec_words, 0.05f, false);
+        for (int a = 0; a < 2; a++) {
+            ksess[a][i] = tape_session();
+            ds4_glm_gpu_graph *g = &ksess[a][i]->glm_graph;
+            g->tp_world = 2;
+            g->layer_kda_conv_state[IL] = alloc_bytes(conv_words * sizeof(float));
+            g->layer_kda_recurrent_state[IL] = alloc_bytes(rec_words * sizeof(float));
+        }
+    }
+    ds4_session *kbatch_s = tape_session();
+    ds4_glm_gpu_graph *kbatch = &kbatch_s->glm_graph;
+    kbatch->tp_world = 2;
+    ds4_gpu_tensor **kin[6] = {&kbatch->batch_kda_q, &kbatch->batch_kda_k, &kbatch->batch_kda_v,
+                               &kbatch->batch_kda_raw_gate, &kbatch->batch_kda_raw_beta,
+                               &kbatch->batch_kda_output_gate};
+    const uint64_t kwidth[6] = {half_proj, half_proj, half_proj, half_proj, half_nh, half_proj};
+    for (int k = 0; k < 6; k++) *kin[k] = alloc_bytes((uint64_t)RMAX * kwidth[k] * sizeof(float));
+    kbatch->batch_kda_out = alloc_bytes((uint64_t)RMAX * half_proj * sizeof(float));
+    ds4_gpu_tensor *kalone = alloc_bytes((uint64_t)RMAX * half_proj * sizeof(float));
+    uint32_t kda_cases = 0;
+    for (uint32_t rank = 0; rank < 2u; rank++) {
+        const uint32_t h0 = rank * half_nh;
+        kbatch->tp_rank = rank;
+        kbatch->kda_h0 = h0;
+        kbatch->kda_nh = half_nh;
+        for (uint32_t i = 0; i < RMAX; i++) {
+            for (int a = 0; a < 2; a++) {
+                ksess[a][i]->glm_graph.tp_rank = rank;
+                ksess[a][i]->glm_graph.kda_h0 = h0;
+                ksess[a][i]->glm_graph.kda_nh = half_nh;
+            }
+        }
+        for (size_t ci = 0; ci < sizeof(kda_counts) / sizeof(kda_counts[0]); ci++) {
+            const uint32_t rows = kda_counts[ci];
+            uint32_t visible[RMAX];
+            ds4_decode_item items[RMAX];
+            for (int k = 0; k < 6; k++) write_random(*kin[k], (uint64_t)RMAX * kwidth[k], 1.0f, false);
+            poison(kalone, (uint64_t)RMAX * half_proj);
+            poison(kbatch->batch_kda_out, (uint64_t)RMAX * half_proj);
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t i = 0; i < rows; i++) {
+                for (int a = 0; a < 2; a++) {
+                    ds4_glm_gpu_graph *g = &ksess[a][i]->glm_graph;
+                    CHECK(ds4_gpu_tensor_copy(g->layer_kda_conv_state[IL], 0, kconv0[i], 0, conv_words * 4u));
+                    CHECK(ds4_gpu_tensor_copy(g->layer_kda_recurrent_state[IL], 0, krec0[i], 0, rec_words * 4u));
+                }
+            }
+            CHECK(ds4_gpu_end_commands());
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t i = 0; i < rows; i++) {
+                ds4_glm_gpu_graph *g = &ksess[0][i]->glm_graph;
+                const glm53_kda_kernel_weights kw = glm53_kda_weights(g, lk);
+                ds4_gpu_tensor *v[6], *out = row_view(kalone, i, half_proj);
+                for (int k = 0; k < 6; k++) v[k] = row_view(*kin[k], i, kwidth[k]);
+                CHECK(ds4_gpu_glm53_kda_decode(out, g->layer_kda_conv_state[IL], g->layer_kda_recurrent_state[IL],
+                                               v[0], v[1], v[2], v[3], v[4], v[5], m->map, m->size, kw.q_conv,
+                                               kw.k_conv, kw.v_conv, kw.a_log, kw.dt_bias, lk->kda_o_norm->abs_offset,
+                                               kw.heads, 1, DS4_KDA_GATE_LOWER_BOUND, DS4_RMS_EPS));
+                for (int k = 0; k < 6; k++) ds4_gpu_tensor_free(v[k]);
+                ds4_gpu_tensor_free(out);
+                visible[i] = 1u;
+                items[i] = (ds4_decode_item){.session = ksess[1][i]};
+            }
+            const int ran = glm53_kda_recurrence_session_rows(items, kbatch, m, lk, IL, rows);
+            CHECK(ran == (glm53_graph_rows_kda_enabled() ? 1 : 0));
+            if (ran == 0) {
+                glm53_kda_rows ctx = {items, kbatch, m, lk, IL, half_proj};
+                for (uint32_t i = 0; i < rows; i++) CHECK(glm53_kda_recurrence_row(&ctx, i));
+            }
+            CHECK(ds4_gpu_end_commands());
+            same_words("TP split KDA recurrence out", rank ? "rank 1 (h0=32)" : "rank 0 (h0=0)",
+                       rows, visible, kbatch->batch_kda_out, kalone, (uint32_t)half_proj);
+            for (uint32_t i = 0; i < rows; i++) {
+                ds4_glm_gpu_graph *b = &ksess[1][i]->glm_graph, *a = &ksess[0][i]->glm_graph;
+                same_buffer("TP split KDA conv state", i, rank, b->layer_kda_conv_state[IL],
+                            a->layer_kda_conv_state[IL], conv_words * 4u);
+                same_buffer("TP split KDA recurrent state", i, rank, b->layer_kda_recurrent_state[IL],
+                            a->layer_kda_recurrent_state[IL], rec_words * 4u);
+            }
+            kda_cases++;
+        }
+    }
+    for (uint32_t i = 0; i < RMAX; i++) {
+        ds4_gpu_tensor_free(kconv0[i]);
+        ds4_gpu_tensor_free(krec0[i]);
+        for (int a = 0; a < 2; a++) {
+            ds4_gpu_tensor_free(ksess[a][i]->glm_graph.layer_kda_conv_state[IL]);
+            ds4_gpu_tensor_free(ksess[a][i]->glm_graph.layer_kda_recurrent_state[IL]);
+            free(ksess[a][i]);
+        }
+    }
+    for (int k = 0; k < 6; k++) ds4_gpu_tensor_free(*kin[k]);
+    ds4_gpu_tensor_free(kbatch->batch_kda_out);
+    ds4_gpu_tensor_free(kalone);
+    free(kbatch_s);
+
+    static const uint32_t ks_counts[] = {2, 3, 4, 5, 8, 9, 12, 16};
+    const uint64_t out_dim = DS4_N_EMBD;
+    ds4_gpu_tensor *x_full = alloc_bytes((uint64_t)RMAX * 16384u * sizeof(float));
+    ds4_gpu_tensor *x_compact = alloc_bytes((uint64_t)RMAX * 4096u * sizeof(float));
+    ds4_gpu_tensor *out_bat = alloc_bytes((uint64_t)RMAX * out_dim * sizeof(float));
+    ds4_gpu_tensor *out_ref = alloc_bytes((uint64_t)RMAX * out_dim * sizeof(float));
+    ds4_gpu_tensor *out_r0 = alloc_bytes((uint64_t)RMAX * out_dim * sizeof(float));
+    ds4_gpu_tensor *out_r1 = alloc_bytes((uint64_t)RMAX * out_dim * sizeof(float));
+    ds4_gpu_tensor *out_sum = alloc_bytes((uint64_t)RMAX * out_dim * sizeof(float));
+    uint32_t kslice_cases = 0;
+
+    poison(out_bat, (uint64_t)RMAX * out_dim);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(glm53_tp_kslice_rows(out_bat, m, dsa_out_w, 16384u, 0u, 0u, out_dim, x_full, 0u, 16384u, 4u));
+    CHECK(ds4_gpu_end_commands());
+    {
+        uint32_t *got = words(out_bat, (uint64_t)RMAX * out_dim);
+        for (uint64_t i = 0; i < 4u * out_dim; i++) CHECK(got[i] == 0u);
+        for (uint64_t i = 4u * out_dim; i < (uint64_t)RMAX * out_dim; i++) CHECK((got[i] & 0x7fc00000u) == 0x7fc00000u);
+        free(got);
+    }
+
+    for (size_t ci = 0; ci < sizeof(ks_counts) / sizeof(ks_counts[0]); ci++) {
+        const uint32_t rows = ks_counts[ci];
+        uint32_t visible[RMAX];
+        for (uint32_t i = 0; i < RMAX; i++) visible[i] = 1u;
+        write_random(x_full, (uint64_t)RMAX * 16384u, 0.5f, false);
+
+        for (uint32_t rank = 0; rank < 2u; rank++) {
+            const uint64_t k_off = (uint64_t)rank * 8192u;
+            poison(out_bat, (uint64_t)RMAX * out_dim);
+            poison(out_ref, (uint64_t)RMAX * out_dim);
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(glm53_tp_kslice_rows(out_bat, m, dsa_out_w, 16384u, k_off, 8192u, out_dim,
+                                       x_full, k_off, 16384u, rows));
+            CHECK(setenv("DS4_GLM53_TP_BATCH_KSLICE", "0", 1) == 0);
+            CHECK(glm53_tp_kslice_rows(out_ref, m, dsa_out_w, 16384u, k_off, 8192u, out_dim,
+                                       x_full, k_off, 16384u, rows));
+            CHECK(unsetenv("DS4_GLM53_TP_BATCH_KSLICE") == 0);
+            if (rank == 0) CHECK(ds4_gpu_tensor_copy(out_r0, 0, out_bat, 0, (uint64_t)rows * out_dim * sizeof(float)));
+            else CHECK(ds4_gpu_tensor_copy(out_r1, 0, out_bat, 0, (uint64_t)rows * out_dim * sizeof(float)));
+            CHECK(ds4_gpu_end_commands());
+            same_words("TP DSA Q8_0 kslice", rank ? "rank 1" : "rank 0", rows, visible, out_bat, out_ref, (uint32_t)out_dim);
+            kslice_cases++;
+        }
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(ds4_gpu_add_tensor(out_sum, out_r0, out_r1, (uint64_t)rows * out_dim));
+        CHECK(ds4_gpu_matmul_q8_0_batch_rows_tensor(out_ref, m->map, m->size, dsa_out_w->abs_offset,
+                                                    16384u, out_dim, x_full, rows));
+        CHECK(ds4_gpu_end_commands());
+        {
+            const uint64_t n = (uint64_t)rows * out_dim;
+            float *s_got = malloc(n * sizeof(float)), *s_want = malloc(n * sizeof(float));
+            CHECK(s_got && s_want &&
+                  ds4_gpu_tensor_read(out_sum, 0, s_got, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(out_ref, 0, s_want, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                CHECK(isfinite(s_got[i]) && isfinite(s_want[i]));
+                const float tol = 1e-4f + 1e-4f * fabsf(s_want[i]);
+                CHECK(fabsf(s_got[i] - s_want[i]) <= tol);
+            }
+            free(s_got);
+            free(s_want);
+        }
+
+        write_random(x_compact, (uint64_t)RMAX * 4096u, 0.5f, false);
+        for (uint32_t rank = 0; rank < 2u; rank++) {
+            const uint64_t k_off = (uint64_t)rank * 4096u;
+            poison(out_bat, (uint64_t)RMAX * out_dim);
+            poison(out_ref, (uint64_t)RMAX * out_dim);
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(glm53_tp_kslice_rows(out_bat, m, kda_out_w, 8192u, k_off, 4096u, out_dim,
+                                       x_compact, 0u, 4096u, rows));
+            CHECK(setenv("DS4_GLM53_TP_BATCH_KSLICE", "0", 1) == 0);
+            CHECK(glm53_tp_kslice_rows(out_ref, m, kda_out_w, 8192u, k_off, 4096u, out_dim,
+                                       x_compact, 0u, 4096u, rows));
+            CHECK(unsetenv("DS4_GLM53_TP_BATCH_KSLICE") == 0);
+            CHECK(ds4_gpu_end_commands());
+            same_words("TP KDA Q8_0 kslice", rank ? "rank 1" : "rank 0", rows, visible, out_bat, out_ref, (uint32_t)out_dim);
+            kslice_cases++;
+        }
+
+        poison(out_bat, (uint64_t)RMAX * out_dim);
+        poison(out_ref, (uint64_t)RMAX * out_dim);
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(glm53_tp_kslice_rows(out_bat, m, q4k_kslice_w, 1024u, 512u, 512u, out_dim,
+                                   x_compact, 0u, 512u, rows));
+        CHECK(setenv("DS4_GLM53_TP_BATCH_KSLICE", "0", 1) == 0);
+        CHECK(glm53_tp_kslice_rows(out_ref, m, q4k_kslice_w, 1024u, 512u, 512u, out_dim,
+                                   x_compact, 0u, 512u, rows));
+        CHECK(unsetenv("DS4_GLM53_TP_BATCH_KSLICE") == 0);
+        CHECK(ds4_gpu_end_commands());
+        {
+            const uint64_t n = (uint64_t)RMAX * out_dim;
+            uint32_t *gb = words(out_bat, n);
+            float *fg = malloc(n * sizeof(float)), *fw = malloc(n * sizeof(float));
+            CHECK(fg && fw &&
+                  ds4_gpu_tensor_read(out_bat, 0, fg, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(out_ref, 0, fw, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                if (i / out_dim >= rows) {
+                    CHECK((gb[i] & 0x7fc00000u) == 0x7fc00000u);
+                    continue;
+                }
+                CHECK(isfinite(fg[i]) && isfinite(fw[i]));
+                const float tol = 1e-4f + 1e-4f * fabsf(fw[i]);
+                if (fabsf(fg[i] - fw[i]) > tol) {
+                    printf("FAIL Q4_K kslice row=%llu col=%llu got=%g want=%g tol=%g\n",
+                           (unsigned long long)(i / out_dim),
+                           (unsigned long long)(i % out_dim), fg[i], fw[i], tol);
+                    exit(1);
+                }
+            }
+            free(gb);
+            free(fg);
+            free(fw);
+        }
+        kslice_cases++;
+    }
+    ds4_gpu_tensor_free(x_full);
+    ds4_gpu_tensor_free(x_compact);
+    ds4_gpu_tensor_free(out_bat);
+    ds4_gpu_tensor_free(out_ref);
+    ds4_gpu_tensor_free(out_r0);
+    ds4_gpu_tensor_free(out_r1);
+    ds4_gpu_tensor_free(out_sum);
+
+    {
+        const uint32_t rows = 4u, cap = 64u, q_n = DS4_N_LORA_Q, raw = DS4_N_KV_LORA + DS4_N_ROT;
+        const uint32_t idim = DS4_N_INDEXER_HEAD_DIM;
+        const uint64_t cache_bytes = (uint64_t)cap * DS4_N_KV_LORA * glm_graph_compact_cache_elem_bytes();
+        const uint64_t rope_bytes = ROPE_BYTES + (uint64_t)cap * DS4_N_ROT * sizeof(float);
+        const uint64_t pool_cap = (cap + DS4_GLM53_INDEX_POOL_SIZE - 1u) / DS4_GLM53_INDEX_POOL_SIZE;
+        const uint64_t pool_bytes = pool_cap * idim * glm_graph_compact_cache_elem_bytes();
+        const uint64_t tail_bytes = (uint64_t)DS4_GLM53_INDEX_POOL_SIZE * idim * sizeof(float);
+        ds4_session *ts[4];
+        ds4_decode_item titems[4];
+        for (uint32_t i = 0; i < rows; i++) {
+            ts[i] = tape_session();
+            ds4_glm_gpu_graph *g = &ts[i]->glm_graph;
+            g->tp_world = 2;
+            g->tp_rank = 1;
+            g->compact_cache_cap = cap;
+            g->layer_kv_lora_cache[IL] = alloc_bytes(cache_bytes);
+            g->layer_k_rope_cache[IL] = alloc_bytes(rope_bytes);
+            g->layer_indexer_key_cache[IL] = alloc_bytes(pool_bytes);
+            g->layer_indexer_tail_k[IL] = alloc_bytes(tail_bytes);
+            g->layer_indexer_tail_gate[IL] = alloc_bytes(tail_bytes);
+            write_random(g->layer_indexer_tail_k[IL], tail_bytes / 4u, 0.25f, false);
+            write_random(g->layer_indexer_tail_gate[IL], tail_bytes / 4u, 0.25f, false);
+            g->indexer_selected = alloc_bytes(cap * sizeof(uint32_t));
+            g->attn_partial_lora = dummy;
+            g->attn_partial_ms = dummy;
+            ts[i]->checkpoint.len = (int)(3u + i * 7u);
+            titems[i] = (ds4_decode_item){.session = ts[i]};
+        }
+        ds4_session *tbatch_s = tape_session();
+        ds4_glm_gpu_graph *tb = &tbatch_s->glm_graph;
+        tb->tp_world = 2;
+        tb->tp_rank = 1;
+        tb->compact_cache_cap = cap;
+        tb->kv_raw_dim = raw;
+        tb->batch_q_rank = alloc_bytes((uint64_t)rows * q_n * sizeof(float));
+        tb->batch_q_rank_norm = alloc_bytes((uint64_t)rows * q_n * sizeof(float));
+        tb->batch_kv_raw = alloc_bytes((uint64_t)rows * raw * sizeof(float));
+        tb->batch_indexer_k = alloc_bytes((uint64_t)rows * idim * sizeof(float));
+        tb->batch_indexer_gate = alloc_bytes((uint64_t)rows * idim * sizeof(float));
+        write_random(tb->batch_q_rank, (uint64_t)rows * q_n, 1.0f, false);
+        write_random(tb->batch_kv_raw, (uint64_t)rows * raw, 1.0f, false);
+        write_random(tb->batch_indexer_k, (uint64_t)rows * idim, 1.0f, false);
+        write_random(tb->batch_indexer_gate, (uint64_t)rows * idim, 1.0f, false);
+        const ds4_layer_weights ln = {.attn_q_a_norm = qn, .attn_kv_a_norm = kvn};
+        glm53_attention_row arows[4];
+        bool done[4] = {0};
+        CHECK(ds4_gpu_begin_commands());
+        const int store_r = glm53_dsa_norm_store_session_rows(titems, tb, m, &ln, IL, raw, rows);
+        const int pool_r = glm53_dsa_pool_fill_session_rows(titems, tb, m, li, IL, true, arows, done, rows);
+        CHECK(ds4_gpu_end_commands());
+        CHECK(store_r == (glm53_graph_rows_store_enabled() ? 1 : 0));
+        CHECK(pool_r == (glm53_graph_rows_pool_enabled() ? 1 : 0));
+        if (pool_r > 0) {
+            for (uint32_t i = 0; i < rows; i++) CHECK(done[i] && arows[i].n_selected == (uint32_t)ts[i]->checkpoint.len + 1u);
+        }
+        ds4_gpu_tensor_free(tb->batch_q_rank);
+        ds4_gpu_tensor_free(tb->batch_q_rank_norm);
+        ds4_gpu_tensor_free(tb->batch_kv_raw);
+        ds4_gpu_tensor_free(tb->batch_indexer_k);
+        ds4_gpu_tensor_free(tb->batch_indexer_gate);
+        free(tbatch_s);
+        for (uint32_t i = 0; i < rows; i++) {
+            ds4_gpu_tensor_free(ts[i]->glm_graph.layer_kv_lora_cache[IL]);
+            ds4_gpu_tensor_free(ts[i]->glm_graph.layer_k_rope_cache[IL]);
+            ds4_gpu_tensor_free(ts[i]->glm_graph.layer_indexer_key_cache[IL]);
+            ds4_gpu_tensor_free(ts[i]->glm_graph.layer_indexer_tail_k[IL]);
+            ds4_gpu_tensor_free(ts[i]->glm_graph.layer_indexer_tail_gate[IL]);
+            ds4_gpu_tensor_free(ts[i]->glm_graph.indexer_selected);
+            free(ts[i]);
+        }
+    }
+
+    ds4_gpu_tensor_free(dummy);
+    free(s0);
+    free(s1);
+    g_glm53_tp_split_kda = saved_kda_split;
+    g_glm53_tp_split_dense = saved_dense_split;
+    printf("GLM-5.3 TP session batch parity: kda_split admission + 4 RDMA window schedules + split KDA recurrence "
+           "(%u cases) + Q8_0/Q4_K batched kslice (%u cases) + DSA norm/store/pool at tp_world=2: PASS\n",
+           kda_cases, kslice_cases);
+}
+
+static void check_spec_batch_and_sampled_parity(
+        const ds4_model *m,
+        const ds4_layer_weights *lk_full,
+        const ds4_layer_weights *ld_full) {
+    CHECK(glm_dflash_sampled());
+    CHECK(setenv("DS4_GLM_DFLASH_SAMPLED", "0", 1) == 0);
+    CHECK(!glm_dflash_sampled());
+    CHECK(unsetenv("DS4_GLM_DFLASH_SAMPLED") == 0);
+    CHECK(glm_dflash_sampled());
+
+    CHECK(glm53_batch_mtp_enabled());
+    CHECK(setenv("DS4_GLM53_BATCH_MTP", "0", 1) == 0);
+    CHECK(!glm53_batch_mtp_enabled());
+    CHECK(unsetenv("DS4_GLM53_BATCH_MTP") == 0);
+    CHECK(glm53_batch_mtp_enabled());
+
+    CHECK(glm53_batch_spec_wide_enabled());
+    CHECK(setenv("DS4_GLM53_BATCH_SPEC_WIDE", "0", 1) == 0);
+    CHECK(!glm53_batch_spec_wide_enabled());
+    CHECK(unsetenv("DS4_GLM53_BATCH_SPEC_WIDE") == 0);
+    CHECK(glm53_batch_spec_wide_enabled());
+
+    CHECK(glm53_batch_spec_sampled_enabled());
+    CHECK(setenv("DS4_BATCH_SPEC_SAMPLED", "0", 1) == 0);
+    CHECK(!glm53_batch_spec_sampled_enabled());
+    CHECK(unsetenv("DS4_BATCH_SPEC_SAMPLED") == 0);
+    CHECK(glm53_batch_spec_sampled_enabled());
+
+    ds4_engine *eng = calloc(1, sizeof(*eng));
+    CHECK(eng != NULL);
+    eng->dspark_exact_sampling = true;
+    eng->vocab.n_vocab = (int)DS4_N_VOCAB;
+    eng->vocab.eos_id = 2;
+    ds4_session *s_judge = tape_session();
+    s_judge->engine = eng;
+    uint64_t rng_valid = 0x123456789abcdef0ULL;
+    ds4_spec_sampling sp_ok = {.temperature = 0.8f, .top_k = 40, .top_p = 0.95f, .min_p = 0.05f, .rng = &rng_valid};
+    CHECK(glm53_spec_sampling_valid(s_judge, eng));
+    s_judge->spec_sampling = &sp_ok;
+    CHECK(glm53_spec_sampling_valid(s_judge, eng));
+    eng->dspark_exact_sampling = false;
+    CHECK(!glm53_spec_sampling_valid(s_judge, eng));
+    eng->dspark_exact_sampling = true;
+    CHECK(setenv("DS4_BATCH_SPEC_SAMPLED", "0", 1) == 0);
+    CHECK(!glm53_spec_sampling_valid(s_judge, eng));
+    CHECK(unsetenv("DS4_BATCH_SPEC_SAMPLED") == 0);
+    ds4_spec_sampling sp_bad_temp = sp_ok;
+    sp_bad_temp.temperature = 0.0f;
+    s_judge->spec_sampling = &sp_bad_temp;
+    CHECK(!glm53_spec_sampling_valid(s_judge, eng));
+    ds4_spec_sampling sp_bad_rng = sp_ok;
+    sp_bad_rng.rng = NULL;
+    s_judge->spec_sampling = &sp_bad_rng;
+    CHECK(!glm53_spec_sampling_valid(s_judge, eng));
+    s_judge->spec_sampling = NULL;
+
+    struct glm_dfly_state df_keep = {0};
+    df_keep.drafts = true;
+    df_keep.snap.hid_pos0 = 42u;
+    df_keep.snap.hid_rows = 1u;
+    df_keep.win_pos_valid = true;
+    df_keep.held_eligible = true;
+    s_judge->glm_graph_ready = true;
+    s_judge->glm_graph.dfly = &df_keep;
+    ds4_batch_paths p_glm53 = {.glm53 = true};
+    glm_family_batch_committed(s_judge, 42u, false, &p_glm53);
+    CHECK(df_keep.snap.hid_rows == 1u && df_keep.snap.hid_pos0 == 42u);
+    CHECK(!df_keep.win_pos_valid && !df_keep.held_eligible);
+    ds4_batch_paths p_other = {.glm53 = false};
+    glm_family_batch_committed(s_judge, 42u, false, &p_other);
+    CHECK(df_keep.snap.hid_rows == 0u);
+    s_judge->glm_graph.dfly = NULL;
+
+    {
+        ds4_session *m0 = tape_session(), *m1 = tape_session();
+        m0->engine = eng;
+        m1->engine = eng;
+        ds4_decode_item two[2] = {{.session = m0, .token = 5}, {.session = m1, .token = 6}};
+        int acc[8] = {0}, nacc[2] = {0};
+        char err[128] = {0};
+        eng->glm_mtp = true;
+        eng->tp.bound = true;
+        eng->tp.active = false;
+        CHECK(glm53_family_batch_mtp(two, NULL, 1, eng, acc, 4, nacc, err, sizeof(err)) == DS4_BATCH_ROWS_REFUSED);
+        CHECK(setenv("DS4_GLM53_BATCH_MTP", "0", 1) == 0);
+        CHECK(glm53_family_batch_mtp(two, NULL, 2, eng, acc, 4, nacc, err, sizeof(err)) == DS4_BATCH_ROWS_REFUSED);
+        CHECK(unsetenv("DS4_GLM53_BATCH_MTP") == 0);
+        CHECK(setenv("DS4_GLM53_BATCH_SPEC_WIDE", "0", 1) == 0);
+        CHECK(glm53_family_batch_dfly_dflash_wide(two, NULL, 2, eng, acc, 4, nacc, err, sizeof(err)) == DS4_BATCH_ROWS_REFUSED);
+        CHECK(unsetenv("DS4_GLM53_BATCH_SPEC_WIDE") == 0);
+        CHECK(glm53_family_batch_spec_wide(two, NULL, 2, eng, acc, 4, nacc, err, sizeof(err)) == DS4_BATCH_ROWS_REFUSED);
+        eng->tp.bound = false;
+        free(m0);
+        free(m1);
+    }
+
+    {
+        const uint32_t V = DS4_N_VOCAB;
+        const uint32_t max_rows = 5u;
+        float *logits_rows = calloc((size_t)max_rows * V, sizeof(float));
+        float *ref_probs = malloc((size_t)V * sizeof(float));
+        CHECK(logits_rows && ref_probs);
+        static const struct { float temp; int top_k; float top_p; float min_p; } cfgs[8] = {
+            {0.6f, 0, 1.0f, 0.0f},
+            {1.0f, 0, 1.0f, 0.0f},
+            {0.8f, 16, 1.0f, 0.0f},
+            {0.9f, 32, 0.9f, 0.0f},
+            {0.7f, 0, 0.95f, 0.05f},
+            {1.2f, 20, 0.85f, 0.02f},
+            {0.5f, 8, 0.9f, 0.1f},
+            {1.0f, 40, 0.98f, 0.01f},
+        };
+        const uint32_t active_vocab = 64u;
+        for (uint32_t trial = 0; trial < 512u; trial++) {
+            const uint32_t ci = trial % 8u;
+            const uint32_t n = 2u + (trial % 5u);
+            for (uint32_t r = 0; r < n - 1u; r++) {
+                float *row = logits_rows + (size_t)r * V;
+                for (uint32_t v = 0; v < active_vocab; v++) row[v] = 2.0f * random_value();
+                for (uint32_t v = active_vocab; v < 256u; v++) row[v] = -30.0f;
+                for (uint32_t v = 256u; v < V; v++) row[v] = -100.0f;
+            }
+            int toks[6];
+            toks[0] = 10;
+            for (uint32_t j = 1; j < n; j++) {
+                toks[j] = (trial % 17u == 0u && j == n - 1u) ? eng->vocab.eos_id : (int)(3u + (next_u32() % 60u));
+            }
+            uint64_t rng_a = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)trial * 0xbf58476d1ce4e5b9ULL);
+            uint64_t rng_b = rng_a;
+            uint64_t rng_c = rng_a;
+            ds4_spec_sampling sp_a = {cfgs[ci].temp, cfgs[ci].top_k, cfgs[ci].top_p, cfgs[ci].min_p, &rng_a};
+            ds4_spec_sampling sp_b = {cfgs[ci].temp, cfgs[ci].top_k, cfgs[ci].top_p, cfgs[ci].min_p, &rng_b};
+            ds4_spec_sampling sp_c = {cfgs[ci].temp, cfgs[ci].top_k, cfgs[ci].top_p, cfgs[ci].min_p, &rng_c};
+            uint32_t kept_a = 0, kept_b = 0, kept_c = n;
+            int repl_a = -2, repl_b = -2, repl_c = -1;
+            char err[128] = {0};
+
+            s_judge->spec_sampling = &sp_a;
+            CHECK(glm53_spec_judge_sampled_member(s_judge, NULL, logits_rows, V, toks, n,
+                                                  &kept_a, &repl_a, err, sizeof(err)) == 0);
+            s_judge->spec_sampling = &sp_b;
+            CHECK(ds4_spec_judge_rows(s_judge, logits_rows, V, toks, n,
+                                      &kept_b, &repl_b, err, sizeof(err)) == 0);
+            CHECK(kept_a == kept_b && repl_a == repl_b && rng_a == rng_b);
+
+            ds4_spec_draws draws;
+            ds4_spec_draws_fill(&draws, &sp_c, n - 1u);
+            for (uint32_t j = 1; j < n; j++) {
+                if (toks[j] == eng->vocab.eos_id) {
+                    kept_c = j;
+                    break;
+                }
+                CHECK(sample_build_probabilities(logits_rows + (size_t)(j - 1u) * V, V,
+                                                 cfgs[ci].temp, cfgs[ci].top_k, cfgs[ci].top_p, cfgs[ci].min_p,
+                                                 ref_probs));
+                const float p = ref_probs[toks[j]];
+                if (p > 0.0f && draws.u[j - 1u] < p) continue;
+                ref_probs[toks[j]] = 0.0f;
+                double sum = 0.0;
+                for (uint32_t v = 0; v < V; v++) sum += ref_probs[v];
+                CHECK(sum > 0.0);
+                double rem = (double)draws.u[draws.n] * sum;
+                int picked = -1;
+                for (uint32_t v = 0; v < V; v++) {
+                    if (ref_probs[v] <= 0.0f) continue;
+                    picked = (int)v;
+                    rem -= ref_probs[v];
+                    if (rem <= 0.0) break;
+                }
+                kept_c = j;
+                repl_c = picked;
+                break;
+            }
+            CHECK(kept_a == kept_c && repl_a == repl_c && rng_a == rng_c);
+        }
+
+        {
+            uint64_t rng_m = 0xdeadbeefcafebabeULL;
+            ds4_spec_sampling sp_m = {0.8f, 0, 1.0f, 0.0f, &rng_m};
+            s_judge->spec_sampling = &sp_m;
+            float *row0 = logits_rows;
+            for (uint32_t v = 0; v < active_vocab; v++) row0[v] = -10.0f;
+            for (uint32_t v = active_vocab; v < V; v++) row0[v] = -100.0f;
+            row0[11] = 1.5f;
+            row0[12] = 0.5f;
+            row0[13] = 0.0f;
+            int toks_m[3] = {10, 11, 12};
+            ds4_decode_mask mask = {.exclude_stop = true, .eos_token = 11, .think_mode = DS4_THINK_NONE};
+            uint32_t km = 0;
+            int rm = -2;
+            char err[128] = {0};
+            CHECK(glm53_spec_judge_sampled_member(s_judge, &mask, logits_rows, V, toks_m, 3u,
+                                                  &km, &rm, err, sizeof(err)) == 0);
+            CHECK(km == 1u && rm == -1);
+        }
+
+        {
+            float *row0 = logits_rows;
+            for (uint32_t v = 0; v < active_vocab; v++) row0[v] = -1.5f + 0.05f * (float)(v % 16u);
+            for (uint32_t v = active_vocab; v < V; v++) row0[v] = -100.0f;
+            row0[7] = 1.2f;
+            row0[9] = 0.8f;
+            row0[15] = 0.3f;
+            CHECK(sample_build_probabilities(row0, V, 0.8f, 0, 1.0f, 0.0f, ref_probs));
+            uint32_t hist[64] = {0};
+            const uint32_t draws_n = 4000u;
+            uint64_t rng_d = 0x55aa33cc77ee1122ULL;
+            ds4_spec_sampling sp_d = {0.8f, 0, 1.0f, 0.0f, &rng_d};
+            s_judge->spec_sampling = &sp_d;
+            int toks_d[2] = {10, 7};
+            char err[128] = {0};
+            for (uint32_t t = 0; t < draws_n; t++) {
+                uint32_t kd = 0;
+                int rd = -1;
+                CHECK(glm53_spec_judge_sampled_member(s_judge, NULL, row0, V, toks_d, 2u,
+                                                      &kd, &rd, err, sizeof(err)) == 0);
+                const int out_tok = kd == 2u ? toks_d[1] : rd;
+                CHECK(out_tok >= 0 && (uint32_t)out_tok < active_vocab);
+                hist[out_tok]++;
+            }
+            float max_diff = 0.0f;
+            for (uint32_t v = 0; v < active_vocab; v++) {
+                const float emp = (float)hist[v] / (float)draws_n;
+                const float diff = fabsf(emp - ref_probs[v]);
+                if (diff > max_diff) max_diff = diff;
+            }
+            CHECK(max_diff < 0.025f);
+        }
+        s_judge->spec_sampling = NULL;
+        free(s_judge->sample_probs);
+        s_judge->sample_probs = NULL;
+        free(ref_probs);
+        free(logits_rows);
+    }
+
+    {
+        const uint32_t kda_il = 0u;
+        const uint64_t proj = (uint64_t)DS4_N_KDA_HEAD * DS4_N_KDA_HEAD_DIM;
+        const uint64_t conv_words = 3u * (DS4_N_KDA_CONV - 1u) * proj;
+        const uint64_t rec_words = proj * DS4_N_KDA_HEAD_DIM;
+        const uint32_t spans_n[3] = {1u, 3u, 5u};
+        const uint32_t keeps_n[3] = {1u, 2u, 3u};
+        const uint32_t total_r = 9u;
+        ds4_session *p_sess[3], *r_sess[3];
+        ds4_gpu_tensor *conv0[3], *rec0[3];
+        for (uint32_t s = 0; s < 3u; s++) {
+            conv0[s] = alloc_bytes(conv_words * sizeof(float));
+            rec0[s] = alloc_bytes(rec_words * sizeof(float));
+            write_random(conv0[s], conv_words, 0.4f, false);
+            write_random(rec0[s], rec_words, 0.04f, false);
+            p_sess[s] = tape_session();
+            r_sess[s] = tape_session();
+            for (int w = 0; w < 2; w++) {
+                ds4_glm_gpu_graph *g = &(w == 0 ? p_sess[s] : r_sess[s])->glm_graph;
+                g->layer_start = kda_il;
+                g->layer_end = kda_il;
+                g->kda_h0 = 0;
+                g->kda_nh = (uint32_t)DS4_N_KDA_HEAD;
+                g->layer_kda_conv_state[kda_il] = alloc_bytes(conv_words * sizeof(float));
+                g->layer_kda_recurrent_state[kda_il] = alloc_bytes(rec_words * sizeof(float));
+                if (w == 0) {
+                    g->dflash_kda_spare_conv[kda_il] = alloc_bytes(conv_words * sizeof(float));
+                    g->dflash_kda_spare_state[kda_il] = alloc_bytes(rec_words * sizeof(float));
+                    g->dflash_stash[kda_il] = alloc_bytes(glm_dflash_stash_bytes(kda_il, spans_n[s]));
+                    g->dflash_state_backup = alloc_bytes(glm53_graph_spec_state_bytes(g));
+                }
+            }
+        }
+        ds4_session *pb_s = tape_session();
+        ds4_glm_gpu_graph *pb = &pb_s->glm_graph;
+        pb->kda_h0 = 0;
+        pb->kda_nh = (uint32_t)DS4_N_KDA_HEAD;
+        pb->batch_attn_norm = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+        pb->batch_kda_q = alloc_bytes((uint64_t)RMAX * proj * sizeof(float));
+        pb->batch_kda_k = alloc_bytes((uint64_t)RMAX * proj * sizeof(float));
+        pb->batch_kda_v = alloc_bytes((uint64_t)RMAX * proj * sizeof(float));
+        pb->batch_kda_lowrank = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD_DIM * sizeof(float));
+        pb->batch_kda_lowrank2 = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD_DIM * sizeof(float));
+        pb->kda_lowrank2 = pb->batch_kda_lowrank2;
+        pb->batch_kda_raw_gate = alloc_bytes((uint64_t)RMAX * proj * sizeof(float));
+        pb->batch_kda_raw_beta = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD * sizeof(float));
+        pb->batch_kda_output_gate = alloc_bytes((uint64_t)RMAX * proj * sizeof(float));
+        pb->batch_kda_out = alloc_bytes((uint64_t)RMAX * proj * sizeof(float));
+        pb->batch_attn_out = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *ref_attn_out = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+        for (uint32_t s = 0; s < 3u; s++) {
+            ds4_glm_gpu_graph *g = &p_sess[s]->glm_graph;
+            g->batch_kda_q = pb->batch_kda_q;
+            g->batch_kda_k = pb->batch_kda_k;
+            g->batch_kda_v = pb->batch_kda_v;
+            g->batch_kda_raw_gate = pb->batch_kda_raw_gate;
+            g->batch_kda_raw_beta = pb->batch_kda_raw_beta;
+            g->batch_kda_output_gate = pb->batch_kda_output_gate;
+            g->batch_kda_out = pb->batch_kda_out;
+        }
+        ds4_weights w_kda = {0};
+        w_kda.layer[kda_il] = *lk_full;
+
+        for (int swap_mode = 0; swap_mode < 2; swap_mode++) {
+            write_random(pb->batch_attn_norm, (uint64_t)RMAX * DS4_N_EMBD, 0.5f, false);
+            poison(pb->batch_attn_out, (uint64_t)RMAX * DS4_N_EMBD);
+            poison(ref_attn_out, (uint64_t)RMAX * DS4_N_EMBD);
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t s = 0; s < 3u; s++) {
+                for (int w = 0; w < 2; w++) {
+                    ds4_glm_gpu_graph *g = &(w == 0 ? p_sess[s] : r_sess[s])->glm_graph;
+                    CHECK(ds4_gpu_tensor_copy(g->layer_kda_conv_state[kda_il], 0, conv0[s], 0, conv_words * 4u));
+                    CHECK(ds4_gpu_tensor_copy(g->layer_kda_recurrent_state[kda_il], 0, rec0[s], 0, rec_words * 4u));
+                }
+            }
+            CHECK(ds4_gpu_end_commands());
+
+            glm53_packed_span sp[3];
+            uint32_t r0 = 0;
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t s = 0; s < 3u; s++) {
+                ds4_glm_gpu_graph *g = &p_sess[s]->glm_graph;
+                g->dflash_swap = swap_mode ? GLM_DFLASH_SWAP_ARMED : GLM_DFLASH_SWAP_DECLINED;
+                const bool use_swap = spans_n[s] > 1u && swap_mode != 0;
+                if (spans_n[s] > 1u) {
+                    CHECK(glm53_graph_copy_spec_state_layers(g, g->dflash_state_backup, true, false, !use_swap));
+                    g->dflash_verify = 1;
+                    g->dflash_swapped = use_swap;
+                    g->dflash_stash_rows = spans_n[s];
+                } else {
+                    g->dflash_verify = 0;
+                    g->dflash_swapped = false;
+                    g->dflash_stash_rows = 0;
+                }
+                sp[s] = (glm53_packed_span){
+                    .g = g, .pos0 = 10u + s * 20u, .span = spans_n[s], .row0 = r0,
+                    .swapped = use_swap, .saved = spans_n[s] > 1u,
+                };
+                r0 += spans_n[s];
+            }
+            CHECK(glm53_graph_encode_kda_packed_spans(pb, sp, 3u, total_r, m, lk_full, kda_il));
+            CHECK(ds4_gpu_end_commands());
+            for (uint32_t s = 0; s < 3u; s++) p_sess[s]->glm_graph.dflash_verify = 0;
+
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t s = 0; s < 3u; s++) {
+                ds4_glm_gpu_graph *gr = &r_sess[s]->glm_graph;
+                ds4_gpu_tensor *an_s = glm53_rows_view(pb->batch_attn_norm, sp[s].row0, spans_n[s], DS4_N_EMBD);
+                ds4_gpu_tensor *out_s = glm53_rows_view(ref_attn_out, sp[s].row0, spans_n[s], DS4_N_EMBD);
+                ds4_gpu_tensor *saved_an = pb->batch_attn_norm;
+                pb->batch_attn_norm = an_s;
+                CHECK(glm53_graph_encode_kda_projections(pb, m, lk_full, spans_n[s], false));
+                pb->batch_attn_norm = saved_an;
+                const glm53_kda_kernel_weights kw = glm53_kda_weights(gr, lk_full);
+                CHECK(ds4_gpu_glm53_kda_prefill(
+                        pb->batch_kda_out, NULL, gr->layer_kda_conv_state[kda_il],
+                        gr->layer_kda_recurrent_state[kda_il],
+                        pb->batch_kda_q, pb->batch_kda_k, pb->batch_kda_v,
+                        pb->batch_kda_raw_gate, pb->batch_kda_raw_beta, pb->batch_kda_output_gate,
+                        m->map, m->size, kw.q_conv, kw.k_conv, kw.v_conv, kw.a_log, kw.dt_bias,
+                        lk_full->kda_o_norm->abs_offset, kw.heads, spans_n[s],
+                        DS4_KDA_GATE_LOWER_BOUND, DS4_RMS_EPS));
+                CHECK(glm53_graph_matmul_decode_rows_at(out_s, m, lk_full->kda_output, (uint32_t)proj, 0u,
+                                                        DS4_N_EMBD, pb->batch_kda_out, spans_n[s]));
+                ds4_gpu_tensor_free(out_s);
+                ds4_gpu_tensor_free(an_s);
+            }
+            CHECK(ds4_gpu_end_commands());
+            {
+                const uint64_t n = (uint64_t)RMAX * DS4_N_EMBD;
+                uint32_t *gb = words(pb->batch_attn_out, n);
+                float *fg = malloc(n * sizeof(float)), *fw = malloc(n * sizeof(float));
+                CHECK(fg && fw &&
+                      ds4_gpu_tensor_read(pb->batch_attn_out, 0, fg, n * sizeof(float)) &&
+                      ds4_gpu_tensor_read(ref_attn_out, 0, fw, n * sizeof(float)));
+                for (uint64_t i = 0; i < n; i++) {
+                    if (i / DS4_N_EMBD >= total_r) {
+                        CHECK((gb[i] & 0x7fc00000u) == 0x7fc00000u);
+                        continue;
+                    }
+                    CHECK(isfinite(fg[i]) && isfinite(fw[i]));
+                    const float tol = 1e-4f + 1e-4f * fabsf(fw[i]);
+                    if (fabsf(fg[i] - fw[i]) > tol) {
+                        printf("FAIL packed KDA swap=%d row=%llu col=%llu got=%g want=%g tol=%g\n",
+                               swap_mode, (unsigned long long)(i / DS4_N_EMBD),
+                               (unsigned long long)(i % DS4_N_EMBD), fg[i], fw[i], tol);
+                        exit(1);
+                    }
+                }
+                free(gb);
+                free(fg);
+                free(fw);
+            }
+
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t s = 0; s < 3u; s++) {
+                if (spans_n[s] > 1u) CHECK(glm_dflash_keep(&p_sess[s]->glm_graph, m, &w_kda, sp[s].pos0, keeps_n[s]));
+            }
+            for (uint32_t s = 0; s < 3u; s++) {
+                ds4_glm_gpu_graph *gr = &r_sess[s]->glm_graph;
+                CHECK(ds4_gpu_tensor_copy(gr->layer_kda_conv_state[kda_il], 0, conv0[s], 0, conv_words * 4u));
+                CHECK(ds4_gpu_tensor_copy(gr->layer_kda_recurrent_state[kda_il], 0, rec0[s], 0, rec_words * 4u));
+                ds4_gpu_tensor *an_s = glm53_rows_view(pb->batch_attn_norm, sp[s].row0, keeps_n[s], DS4_N_EMBD);
+                ds4_gpu_tensor *saved_an = pb->batch_attn_norm;
+                pb->batch_attn_norm = an_s;
+                CHECK(glm53_graph_encode_kda_projections(pb, m, lk_full, keeps_n[s], false));
+                pb->batch_attn_norm = saved_an;
+                const glm53_kda_kernel_weights kw = glm53_kda_weights(gr, lk_full);
+                CHECK(ds4_gpu_glm53_kda_prefill(
+                        pb->batch_kda_out, NULL, gr->layer_kda_conv_state[kda_il],
+                        gr->layer_kda_recurrent_state[kda_il],
+                        pb->batch_kda_q, pb->batch_kda_k, pb->batch_kda_v,
+                        pb->batch_kda_raw_gate, pb->batch_kda_raw_beta, pb->batch_kda_output_gate,
+                        m->map, m->size, kw.q_conv, kw.k_conv, kw.v_conv, kw.a_log, kw.dt_bias,
+                        lk_full->kda_o_norm->abs_offset, kw.heads, keeps_n[s],
+                        DS4_KDA_GATE_LOWER_BOUND, DS4_RMS_EPS));
+                ds4_gpu_tensor_free(an_s);
+            }
+            CHECK(ds4_gpu_end_commands());
+            for (uint32_t s = 0; s < 3u; s++) {
+                ds4_glm_gpu_graph *gp = &p_sess[s]->glm_graph, *gr = &r_sess[s]->glm_graph;
+                float *cp = malloc(conv_words * sizeof(float)), *cr = malloc(conv_words * sizeof(float));
+                float *rp = malloc(rec_words * sizeof(float)), *rr = malloc(rec_words * sizeof(float));
+                CHECK(cp && cr && rp && rr &&
+                      ds4_gpu_tensor_read(gp->layer_kda_conv_state[kda_il], 0, cp, conv_words * 4u) &&
+                      ds4_gpu_tensor_read(gr->layer_kda_conv_state[kda_il], 0, cr, conv_words * 4u) &&
+                      ds4_gpu_tensor_read(gp->layer_kda_recurrent_state[kda_il], 0, rp, rec_words * 4u) &&
+                      ds4_gpu_tensor_read(gr->layer_kda_recurrent_state[kda_il], 0, rr, rec_words * 4u));
+                for (uint64_t i = 0; i < conv_words; i++) CHECK(fabsf(cp[i] - cr[i]) <= 1e-4f + 1e-4f * fabsf(cr[i]));
+                for (uint64_t i = 0; i < rec_words; i++) CHECK(fabsf(rp[i] - rr[i]) <= 1e-4f + 1e-4f * fabsf(rr[i]));
+                free(cp); free(cr); free(rp); free(rr);
+            }
+        }
+        for (uint32_t s = 0; s < 3u; s++) {
+            ds4_gpu_tensor_free(conv0[s]);
+            ds4_gpu_tensor_free(rec0[s]);
+            ds4_gpu_tensor_free(p_sess[s]->glm_graph.layer_kda_conv_state[kda_il]);
+            ds4_gpu_tensor_free(p_sess[s]->glm_graph.layer_kda_recurrent_state[kda_il]);
+            ds4_gpu_tensor_free(p_sess[s]->glm_graph.dflash_kda_spare_conv[kda_il]);
+            ds4_gpu_tensor_free(p_sess[s]->glm_graph.dflash_kda_spare_state[kda_il]);
+            ds4_gpu_tensor_free(p_sess[s]->glm_graph.dflash_stash[kda_il]);
+            ds4_gpu_tensor_free(p_sess[s]->glm_graph.dflash_state_backup);
+            ds4_gpu_tensor_free(r_sess[s]->glm_graph.layer_kda_conv_state[kda_il]);
+            ds4_gpu_tensor_free(r_sess[s]->glm_graph.layer_kda_recurrent_state[kda_il]);
+            free(p_sess[s]);
+            free(r_sess[s]);
+        }
+        ds4_gpu_tensor_free(pb->batch_attn_norm);
+        ds4_gpu_tensor_free(pb->batch_kda_q);
+        ds4_gpu_tensor_free(pb->batch_kda_k);
+        ds4_gpu_tensor_free(pb->batch_kda_v);
+        ds4_gpu_tensor_free(pb->batch_kda_lowrank);
+        ds4_gpu_tensor_free(pb->batch_kda_lowrank2);
+        ds4_gpu_tensor_free(pb->batch_kda_raw_gate);
+        ds4_gpu_tensor_free(pb->batch_kda_raw_beta);
+        ds4_gpu_tensor_free(pb->batch_kda_output_gate);
+        ds4_gpu_tensor_free(pb->batch_kda_out);
+        ds4_gpu_tensor_free(pb->batch_attn_out);
+        ds4_gpu_tensor_free(ref_attn_out);
+        free(pb_s);
+    }
+
+    {
+        const uint32_t dsa_il = IL;
+        const uint32_t cap = 2304u;
+        const uint32_t spans_n[3] = {2u, 4u, 3u};
+        const uint32_t pos0_n[3] = {15u, 2049u, 2100u};
+        const uint32_t keeps_n[3] = {2u, 2u, 1u};
+        const uint32_t total_r = 9u;
+        const uint32_t idim = DS4_N_INDEXER_HEAD_DIM;
+        const uint64_t kv_bytes = (uint64_t)cap * DS4_N_KV_LORA * glm_graph_compact_cache_elem_bytes();
+        const uint64_t rope_bytes = ROPE_BYTES + (uint64_t)cap * DS4_N_ROT * sizeof(float);
+        const uint64_t pool_cap = (cap + DS4_GLM53_INDEX_POOL_SIZE - 1u) / DS4_GLM53_INDEX_POOL_SIZE;
+        const uint64_t pool_bytes = pool_cap * idim * glm_graph_compact_cache_elem_bytes();
+        const uint64_t tail_bytes = (uint64_t)DS4_GLM53_INDEX_POOL_SIZE * idim * sizeof(float);
+        const uint32_t sel_w = glm53_graph_indexer_selected_limit();
+        const uint32_t sblocks = glm_graph_indexed_decode_split_blocks();
+
+        const glm_dfly_weights saved_dfly = g_glm_dfly;
+        g_glm_dfly.ready = true;
+        g_glm_dfly.index_layer[0] = dsa_il;
+        g_glm_dfly.index_layer[1] = 99u;
+        g_glm_dfly.index_layer[2] = 100u;
+
+        ds4_session *p_sess[3], *r_sess[3];
+        struct glm_dfly_state df_p[3] = {0};
+        ds4_gpu_tensor *kv0[3], *pool0[3], *tk0[3], *tg0[3];
+        const bool cache_f16 = glm_graph_compact_cache_is_f16() != 0;
+        const uint64_t kv_elems = (uint64_t)cap * DS4_N_KV_LORA;
+        const uint64_t pool_elems = pool_cap * idim;
+        _Float16 *kv_h = cache_f16 ? malloc(kv_elems * sizeof(_Float16)) : NULL;
+        _Float16 *pool_h = cache_f16 ? malloc(pool_elems * sizeof(_Float16)) : NULL;
+        CHECK(!cache_f16 || (kv_h && pool_h));
+        for (uint32_t s = 0; s < 3u; s++) {
+            kv0[s] = alloc_bytes(kv_bytes);
+            pool0[s] = alloc_bytes(pool_bytes);
+            tk0[s] = alloc_bytes(tail_bytes);
+            tg0[s] = alloc_bytes(tail_bytes);
+            if (cache_f16) {
+                for (uint64_t j = 0; j < kv_elems; j++) kv_h[j] = (_Float16)(0.25f * random_value());
+                for (uint64_t j = 0; j < pool_elems; j++) pool_h[j] = (_Float16)(0.25f * random_value());
+                CHECK(ds4_gpu_tensor_write(kv0[s], 0, kv_h, kv_bytes));
+                CHECK(ds4_gpu_tensor_write(pool0[s], 0, pool_h, pool_bytes));
+            } else {
+                write_random(kv0[s], kv_elems, 0.25f, false);
+                write_random(pool0[s], pool_elems, 0.25f, false);
+            }
+            write_random(tk0[s], tail_bytes / 4u, 0.25f, false);
+            write_random(tg0[s], tail_bytes / 4u, 0.25f, false);
+            p_sess[s] = tape_session();
+            r_sess[s] = tape_session();
+            for (int w = 0; w < 2; w++) {
+                ds4_glm_gpu_graph *g = &(w == 0 ? p_sess[s] : r_sess[s])->glm_graph;
+                g->layer_start = dsa_il;
+                g->layer_end = dsa_il;
+                g->compact_cache_cap = cap;
+                g->q_dim = q_row;
+                g->heads_dim = heads_row;
+                g->q_nope = DS4_N_KEY_MLA - DS4_N_ROT;
+                g->kv_raw_dim = DS4_N_KV_LORA + DS4_N_ROT;
+                g->layer_kv_lora_cache[dsa_il] = alloc_bytes(kv_bytes);
+                g->layer_k_rope_cache[dsa_il] = alloc_bytes(rope_bytes);
+                g->layer_indexer_key_cache[dsa_il] = alloc_bytes(pool_bytes);
+                g->layer_indexer_tail_k[dsa_il] = alloc_bytes(2u * tail_bytes);
+                g->layer_indexer_tail_gate[dsa_il] = ds4_gpu_tensor_view(
+                        g->layer_indexer_tail_k[dsa_il], tail_bytes, tail_bytes);
+                CHECK(g->layer_indexer_tail_gate[dsa_il] != NULL);
+                g->indexer_q = alloc_bytes((uint64_t)DS4_N_INDEXER_HEAD * idim * sizeof(float));
+                g->indexer_weights = alloc_bytes((uint64_t)DS4_N_INDEXER_HEAD * sizeof(float));
+                g->indexer_scores = alloc_bytes((uint64_t)cap * sizeof(float));
+                g->indexer_pool_selected = alloc_bytes((uint64_t)cap * sizeof(uint32_t));
+                g->indexer_selected = alloc_bytes((uint64_t)cap * sizeof(uint32_t));
+                g->attn_partial_lora = alloc_bytes((uint64_t)sblocks * lora_row * sizeof(float));
+                g->attn_partial_ms = alloc_bytes((uint64_t)sblocks * DS4_N_HEAD * 2u * sizeof(float));
+                if (w == 0) {
+                    g->dflash_stash[dsa_il] = alloc_bytes(glm_dflash_stash_bytes(dsa_il, spans_n[s]));
+                    g->dflash_state_backup = alloc_bytes(glm53_graph_spec_state_bytes(g));
+                    df_p[s].drafts = true;
+                    df_p[s].block = GLM_DFLY_BLOCK;
+                    df_p[s].sel_width = sel_w;
+                    df_p[s].sel[0] = alloc_bytes((uint64_t)GLM_DFLY_BLOCK * sel_w * sizeof(uint32_t));
+                    g->dfly = &df_p[s];
+                }
+            }
+        }
+        ds4_session *pb_s = tape_session();
+        ds4_glm_gpu_graph *pb = &pb_s->glm_graph;
+        pb->compact_cache_cap = cap;
+        pb->q_dim = q_row;
+        pb->heads_dim = heads_row;
+        pb->q_nope = DS4_N_KEY_MLA - DS4_N_ROT;
+        pb->kv_raw_dim = DS4_N_KV_LORA + DS4_N_ROT;
+        pb->batch_attn_norm = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+        pb->batch_q_rank = alloc_bytes((uint64_t)RMAX * DS4_N_LORA_Q * sizeof(float));
+        pb->batch_q_rank_norm = alloc_bytes((uint64_t)RMAX * DS4_N_LORA_Q * sizeof(float));
+        pb->batch_kv_raw = alloc_bytes((uint64_t)RMAX * pb->kv_raw_dim * sizeof(float));
+        pb->batch_q = alloc_bytes((uint64_t)RMAX * q_row * sizeof(float));
+        pb->batch_qk_low = alloc_bytes((uint64_t)RMAX * lora_row * sizeof(float));
+        pb->batch_attn_lora = alloc_bytes((uint64_t)RMAX * lora_row * sizeof(float));
+        pb->batch_heads = alloc_bytes((uint64_t)RMAX * heads_row * sizeof(float));
+        pb->batch_attn_out = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+        pb->batch_indexer_k = alloc_bytes((uint64_t)RMAX * idim * sizeof(float));
+        pb->batch_indexer_gate = alloc_bytes((uint64_t)RMAX * idim * sizeof(float));
+        pb->batch_indexer_q = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD * idim * sizeof(float));
+        pb->batch_indexer_weights = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD * sizeof(float));
+        ds4_gpu_tensor *ref_out = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *ref_sel_b1 = alloc_bytes((uint64_t)sel_w * sizeof(uint32_t));
+        for (uint32_t s = 0; s < 3u; s++) {
+            p_sess[s]->glm_graph.batch_indexer_k = pb->batch_indexer_k;
+            p_sess[s]->glm_graph.batch_indexer_gate = pb->batch_indexer_gate;
+        }
+        write_random(pb->batch_attn_norm, (uint64_t)RMAX * DS4_N_EMBD, 0.4f, false);
+        poison(pb->batch_attn_out, (uint64_t)RMAX * DS4_N_EMBD);
+        poison(ref_out, (uint64_t)RMAX * DS4_N_EMBD);
+
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t s = 0; s < 3u; s++) {
+            for (int w = 0; w < 2; w++) {
+                ds4_glm_gpu_graph *g = &(w == 0 ? p_sess[s] : r_sess[s])->glm_graph;
+                CHECK(ds4_gpu_tensor_copy(g->layer_kv_lora_cache[dsa_il], 0, kv0[s], 0, kv_bytes));
+                CHECK(ds4_gpu_tensor_copy(g->layer_indexer_key_cache[dsa_il], 0, pool0[s], 0, pool_bytes));
+                CHECK(ds4_gpu_tensor_copy(g->layer_indexer_tail_k[dsa_il], 0, tk0[s], 0, tail_bytes));
+                CHECK(ds4_gpu_tensor_copy(g->layer_indexer_tail_gate[dsa_il], 0, tg0[s], 0, tail_bytes));
+            }
+        }
+        CHECK(ds4_gpu_end_commands());
+
+        glm53_packed_span sp[3];
+        uint32_t r0 = 0;
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t s = 0; s < 3u; s++) {
+            ds4_glm_gpu_graph *g = &p_sess[s]->glm_graph;
+            CHECK(glm53_graph_copy_spec_state_layers(g, g->dflash_state_backup, true, false, false));
+            g->dflash_verify = 1;
+            g->dflash_swapped = false;
+            g->dflash_stash_rows = spans_n[s];
+            sp[s] = (glm53_packed_span){
+                .g = g, .pos0 = pos0_n[s], .span = spans_n[s], .row0 = r0, .saved = true,
+            };
+            r0 += spans_n[s];
+        }
+        CHECK(glm53_graph_encode_dsa_packed_spans(pb, sp, 3u, total_r, m, ld_full, dsa_il));
+        CHECK(ds4_gpu_end_commands());
+        for (uint32_t s = 0; s < 3u; s++) p_sess[s]->glm_graph.dflash_verify = 0;
+
+        CHECK(df_p[0].snap.sel_pos0[0] == 15u && df_p[0].snap.sel_rows[0] == 2u && df_p[0].snap.sel_dense[0]);
+        CHECK(df_p[1].snap.sel_pos0[0] == 2049u && df_p[1].snap.sel_rows[0] == 4u && !df_p[1].snap.sel_dense[0]);
+        CHECK(df_p[2].snap.sel_pos0[0] == 2100u && df_p[2].snap.sel_rows[0] == 3u && !df_p[2].snap.sel_dense[0]);
+
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t s = 0; s < 3u; s++) {
+            glm53_packed_span one = {
+                .g = &r_sess[s]->glm_graph, .pos0 = pos0_n[s], .span = spans_n[s], .row0 = 0u,
+            };
+            ds4_gpu_tensor *an_s = glm53_rows_view(pb->batch_attn_norm, sp[s].row0, spans_n[s], DS4_N_EMBD);
+            ds4_gpu_tensor *out_s = glm53_rows_view(ref_out, sp[s].row0, spans_n[s], DS4_N_EMBD);
+            ds4_gpu_tensor *saved_an = pb->batch_attn_norm, *saved_out = pb->batch_attn_out;
+            pb->batch_attn_norm = an_s;
+            pb->batch_attn_out = out_s;
+            CHECK(glm53_graph_encode_dsa_packed_spans(pb, &one, 1u, spans_n[s], m, ld_full, dsa_il));
+            if (s == 1u) {
+                CHECK(ds4_gpu_tensor_copy(ref_sel_b1, 0, r_sess[1]->glm_graph.indexer_selected, 0,
+                                          (uint64_t)sel_w * sizeof(uint32_t)));
+            }
+            pb->batch_attn_norm = saved_an;
+            pb->batch_attn_out = saved_out;
+            ds4_gpu_tensor_free(out_s);
+            ds4_gpu_tensor_free(an_s);
+        }
+        CHECK(ds4_gpu_end_commands());
+
+        {
+            const uint64_t n = (uint64_t)RMAX * DS4_N_EMBD;
+            uint32_t *gb = words(pb->batch_attn_out, n);
+            float *fg = malloc(n * sizeof(float)), *fw = malloc(n * sizeof(float));
+            CHECK(fg && fw &&
+                  ds4_gpu_tensor_read(pb->batch_attn_out, 0, fg, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(ref_out, 0, fw, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                if (i / DS4_N_EMBD >= total_r) {
+                    CHECK((gb[i] & 0x7fc00000u) == 0x7fc00000u);
+                    continue;
+                }
+                CHECK(isfinite(fg[i]) && isfinite(fw[i]));
+                const float tol = 1e-4f + 1e-4f * fabsf(fw[i]);
+                if (fabsf(fg[i] - fw[i]) > tol) {
+                    printf("FAIL packed DSA row=%llu col=%llu got=%g want=%g tol=%g\n",
+                           (unsigned long long)(i / DS4_N_EMBD),
+                           (unsigned long long)(i % DS4_N_EMBD), fg[i], fw[i], tol);
+                    exit(1);
+                }
+            }
+            free(gb);
+            free(fg);
+            free(fw);
+        }
+        {
+            uint32_t *got_sel = malloc((size_t)sel_w * sizeof(uint32_t));
+            uint32_t *want_sel = malloc((size_t)sel_w * sizeof(uint32_t));
+            CHECK(got_sel && want_sel &&
+                  ds4_gpu_tensor_read(df_p[1].sel[0], (uint64_t)3u * sel_w * sizeof(uint32_t),
+                                      got_sel, (uint64_t)sel_w * sizeof(uint32_t)) &&
+                  ds4_gpu_tensor_read(ref_sel_b1, 0, want_sel, (uint64_t)sel_w * sizeof(uint32_t)));
+            CHECK(memcmp(got_sel, want_sel, (size_t)sel_w * sizeof(uint32_t)) == 0);
+            free(got_sel);
+            free(want_sel);
+        }
+
+        ds4_weights w_dsa = {0};
+        w_dsa.layer[dsa_il] = *ld_full;
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(glm_dflash_keep(&p_sess[1]->glm_graph, m, &w_dsa, pos0_n[1], keeps_n[1]));
+        {
+            ds4_glm_gpu_graph *gr = &r_sess[1]->glm_graph;
+            CHECK(ds4_gpu_tensor_copy(gr->layer_indexer_key_cache[dsa_il], 0, pool0[1], 0, pool_bytes));
+            CHECK(ds4_gpu_tensor_copy(gr->layer_indexer_tail_k[dsa_il], 0, tk0[1], 0, tail_bytes));
+            CHECK(ds4_gpu_tensor_copy(gr->layer_indexer_tail_gate[dsa_il], 0, tg0[1], 0, tail_bytes));
+            ds4_gpu_tensor *an_k = glm53_rows_view(pb->batch_attn_norm, sp[1].row0, keeps_n[1], DS4_N_EMBD);
+            CHECK(glm53_indexer_kg_session_rows(pb->batch_indexer_k, pb->batch_indexer_gate, m, ld_full,
+                                                an_k, keeps_n[1]));
+            CHECK(ds4_gpu_glm53_indexer_pool_update_tensor(
+                    gr->layer_indexer_key_cache[dsa_il], gr->layer_indexer_tail_k[dsa_il],
+                    gr->layer_indexer_tail_gate[dsa_il], pb->batch_indexer_k, pb->batch_indexer_gate,
+                    m->map, m->size, ld_full->indexer_k_norm->abs_offset,
+                    ld_full->indexer_k_norm_b->abs_offset, ld_full->indexer_compressor_ape->abs_offset,
+                    pos0_n[1], keeps_n[1], cap, idim, DS4_GLM53_INDEX_POOL_SIZE, 1.0e-6f,
+                    glm_graph_compact_cache_is_f16()));
+            ds4_gpu_tensor_free(an_k);
+        }
+        CHECK(ds4_gpu_end_commands());
+        const uint64_t committed_pools = (uint64_t)(pos0_n[1] + keeps_n[1]) / DS4_GLM53_INDEX_POOL_SIZE;
+        const uint64_t committed_pool_bytes = committed_pools * idim * glm_graph_compact_cache_elem_bytes();
+        same_buffer("packed DSA rollback indexer pool", 1, pos0_n[1],
+                    p_sess[1]->glm_graph.layer_indexer_key_cache[dsa_il],
+                    r_sess[1]->glm_graph.layer_indexer_key_cache[dsa_il], committed_pool_bytes);
+        same_buffer("packed DSA rollback indexer tail_k", 1, pos0_n[1],
+                    p_sess[1]->glm_graph.layer_indexer_tail_k[dsa_il],
+                    r_sess[1]->glm_graph.layer_indexer_tail_k[dsa_il], tail_bytes);
+        same_buffer("packed DSA rollback indexer tail_gate", 1, pos0_n[1],
+                    p_sess[1]->glm_graph.layer_indexer_tail_gate[dsa_il],
+                    r_sess[1]->glm_graph.layer_indexer_tail_gate[dsa_il], tail_bytes);
+
+        g_glm_dfly = saved_dfly;
+        free(kv_h);
+        free(pool_h);
+        for (uint32_t s = 0; s < 3u; s++) {
+            ds4_gpu_tensor_free(kv0[s]);
+            ds4_gpu_tensor_free(pool0[s]);
+            ds4_gpu_tensor_free(tk0[s]);
+            ds4_gpu_tensor_free(tg0[s]);
+            ds4_gpu_tensor_free(df_p[s].sel[0]);
+            for (int w = 0; w < 2; w++) {
+                ds4_glm_gpu_graph *g = &(w == 0 ? p_sess[s] : r_sess[s])->glm_graph;
+                ds4_gpu_tensor_free(g->layer_kv_lora_cache[dsa_il]);
+                ds4_gpu_tensor_free(g->layer_k_rope_cache[dsa_il]);
+                ds4_gpu_tensor_free(g->layer_indexer_key_cache[dsa_il]);
+                ds4_gpu_tensor_free(g->layer_indexer_tail_k[dsa_il]);
+                ds4_gpu_tensor_free(g->layer_indexer_tail_gate[dsa_il]);
+                ds4_gpu_tensor_free(g->indexer_q);
+                ds4_gpu_tensor_free(g->indexer_weights);
+                ds4_gpu_tensor_free(g->indexer_scores);
+                ds4_gpu_tensor_free(g->indexer_pool_selected);
+                ds4_gpu_tensor_free(g->indexer_selected);
+                ds4_gpu_tensor_free(g->attn_partial_lora);
+                ds4_gpu_tensor_free(g->attn_partial_ms);
+                if (w == 0) {
+                    ds4_gpu_tensor_free(g->dflash_stash[dsa_il]);
+                    ds4_gpu_tensor_free(g->dflash_state_backup);
+                }
+                free(w == 0 ? p_sess[s] : r_sess[s]);
+            }
+        }
+        ds4_gpu_tensor_free(pb->batch_attn_norm);
+        ds4_gpu_tensor_free(pb->batch_q_rank);
+        ds4_gpu_tensor_free(pb->batch_q_rank_norm);
+        ds4_gpu_tensor_free(pb->batch_kv_raw);
+        ds4_gpu_tensor_free(pb->batch_q);
+        ds4_gpu_tensor_free(pb->batch_qk_low);
+        ds4_gpu_tensor_free(pb->batch_attn_lora);
+        ds4_gpu_tensor_free(pb->batch_heads);
+        ds4_gpu_tensor_free(pb->batch_attn_out);
+        ds4_gpu_tensor_free(pb->batch_indexer_k);
+        ds4_gpu_tensor_free(pb->batch_indexer_gate);
+        ds4_gpu_tensor_free(pb->batch_indexer_q);
+        ds4_gpu_tensor_free(pb->batch_indexer_weights);
+        ds4_gpu_tensor_free(ref_out);
+        ds4_gpu_tensor_free(ref_sel_b1);
+        free(pb_s);
+    }
+
+    free(s_judge);
+    free(eng);
+    printf("GLM-5.3 batched spec + sampled DFlash2 + packed DFly2/DFlash2 parity: 512 exact rejection-sampling "
+           "trials + 4,000-draw marginal + all rollback switches + ragged KDA (swap/stash/rollback) + ragged DSA "
+           "(dense/boundary/indexed + DFly2 sel snap + indexer rollback): PASS\n");
+}
+
+static void check_phase2_bw_switches_and_rollbacks(
+        rows_state *s,
+        const ds4_model *m,
+        const ds4_layer_weights *q8,
+        const ds4_layer_weights *q4,
+        const ds4_layer_weights *lk,
+        const ds4_layer_weights *ld,
+        const ds4_tensor *bhead) {
+    CHECK(glm53_graph_batch_flush_every() == 0u);
+    CHECK(setenv("DS4_METAL_GLM_ROWS_FLUSH", "4", 1) == 0);
+    CHECK(glm53_graph_batch_flush_every() == 4u);
+    CHECK(unsetenv("DS4_METAL_GLM_ROWS_FLUSH") == 0);
+    CHECK(glm53_graph_batch_flush_every() == 0u);
+
+    CHECK(glm53_graph_rows_indexer_q_enabled());
+    CHECK(setenv("DS4_METAL_GLM_ROWS_INDEXER_Q", "0", 1) == 0);
+    CHECK(!glm53_graph_rows_indexer_q_enabled());
+    CHECK(unsetenv("DS4_METAL_GLM_ROWS_INDEXER_Q") == 0);
+    CHECK(glm53_graph_rows_indexer_q_enabled());
+
+    CHECK(glm53_proj_weight_once_enabled());
+    CHECK(setenv("DS4_GLM53_PROJ_WEIGHT_ONCE", "0", 1) == 0);
+    CHECK(!glm53_proj_weight_once_enabled());
+    CHECK(unsetenv("DS4_GLM53_PROJ_WEIGHT_ONCE") == 0);
+    CHECK(glm53_proj_weight_once_enabled());
+
+    static const uint32_t mix_vis[RMAX] = {
+        300, 1500, 400, 2048, 250, 1025, 512, 1600, 128, 1200, 500, 2050, 200, 900, 350, 1800
+    };
+    for (uint32_t i = 0; i < RMAX; i++) s->rows_valid[i] = (i % 2u) == 0u;
+    const ds4_layer_weights *attn_l[2] = {q8, q4};
+    const char *attn_tag[2] = {"Q8_0 attn rollback", "Q4_K attn rollback"};
+    CHECK(setenv("DS4_GLM53_ATTN_WEIGHT_ONCE", "0", 1) == 0);
+    static const uint32_t attn_rb_counts[] = {4u, 16u};
+    for (size_t ci = 0; ci < sizeof(attn_rb_counts) / sizeof(attn_rb_counts[0]); ci++) {
+        const uint32_t rows = attn_rb_counts[ci];
+        for (int t = 0; t < 2; t++) {
+            fill_row_inputs(s, mix_vis, rows);
+            poison_outputs(s);
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t i = 0; i < rows; i++) alone_step(s, m, attn_l[t], i, mix_vis[i]);
+            batch_step(s, m, attn_l[t], mix_vis, rows);
+            CHECK(ds4_gpu_end_commands());
+            same_words("qk_low", attn_tag[t], rows, mix_vis, s->qk_batch, s->qk_alone, lora_row);
+            same_words("heads", attn_tag[t], rows, mix_vis, s->heads_batch, s->heads_alone, heads_row);
+        }
+    }
+    CHECK(unsetenv("DS4_GLM53_ATTN_WEIGHT_ONCE") == 0);
+    static const uint32_t attn_wo_counts[] = {9u, 12u, 16u};
+    for (size_t ci = 0; ci < sizeof(attn_wo_counts) / sizeof(attn_wo_counts[0]); ci++) {
+        const uint32_t rows = attn_wo_counts[ci];
+        for (int t = 0; t < 2; t++) {
+            fill_row_inputs(s, mix_vis, rows);
+            poison_outputs(s);
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t i = 0; i < rows; i++) alone_step(s, m, attn_l[t], i, mix_vis[i]);
+            batch_step(s, m, attn_l[t], mix_vis, rows);
+            CHECK(ds4_gpu_end_commands());
+            same_words("qk_low", "mixed 9/12/16-row weight-once", rows, mix_vis, s->qk_batch, s->qk_alone, lora_row);
+            same_words("heads", "mixed 9/12/16-row weight-once", rows, mix_vis, s->heads_batch, s->heads_alone, heads_row);
+        }
+    }
+    static const uint32_t qk_batch_counts[] = {2u, 3u, 8u, 9u, 16u};
+    for (int rb = 0; rb < 2; rb++) {
+        if (rb) CHECK(setenv("DS4_GLM53_ATTN_WEIGHT_ONCE", "0", 1) == 0);
+        else CHECK(unsetenv("DS4_GLM53_ATTN_WEIGHT_ONCE") == 0);
+        const char *tag = rb ? "verify qk_low typed_batch rollback" : "verify qk_low typed_batch";
+        for (size_t ci = 0; ci < sizeof(qk_batch_counts) / sizeof(qk_batch_counts[0]); ci++) {
+            const uint32_t rows = qk_batch_counts[ci];
+            fill_row_inputs(s, mix_vis, rows);
+            poison_outputs(s);
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t i = 0; i < rows; i++) {
+                ds4_gpu_tensor *qi = row_view(s->q, i, q_row);
+                ds4_gpu_tensor *oi = row_view(s->qk_alone, i, lora_row);
+                CHECK(ds4_gpu_glm_qk_lowrank_typed_tensor(oi, qi, m->map, m->size, q8->attn_k_b->abs_offset,
+                                                          q8->attn_k_b->type, DS4_N_HEAD, DS4_N_KV_LORA,
+                                                          (uint32_t)(DS4_N_KEY_MLA - DS4_N_ROT), DS4_N_KEY_MLA) != 0);
+                ds4_gpu_tensor_free(oi);
+                ds4_gpu_tensor_free(qi);
+            }
+            CHECK(ds4_gpu_glm_qk_lowrank_typed_batch_tensor(s->qk_batch, s->q, m->map, m->size,
+                                                            q8->attn_k_b->abs_offset, q8->attn_k_b->type, rows,
+                                                            DS4_N_HEAD, DS4_N_KV_LORA,
+                                                            (uint32_t)(DS4_N_KEY_MLA - DS4_N_ROT), DS4_N_KEY_MLA) != 0);
+            CHECK(ds4_gpu_end_commands());
+            same_words("qk_low", tag, rows, mix_vis, s->qk_batch, s->qk_alone, lora_row);
+        }
+    }
+    CHECK(unsetenv("DS4_GLM53_ATTN_WEIGHT_ONCE") == 0);
+
+    const uint64_t kda_proj = (uint64_t)DS4_N_KDA_HEAD * DS4_N_KDA_HEAD_DIM;
+    const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
+    const uint32_t kv_raw_dim = (uint32_t)ld->attn_kv_a_mqa->dim[1];
+    ds4_glm_gpu_graph *bg = calloc(1, sizeof(*bg));
+    CHECK(bg != NULL);
+    bg->glm53 = true;
+    bg->kda_lowrank2 = alloc_bytes(DS4_N_KDA_HEAD_DIM * sizeof(float));
+    bg->batch_attn_norm = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+    bg->batch_q_rank = alloc_bytes((uint64_t)RMAX * DS4_N_LORA_Q * sizeof(float));
+    bg->batch_kv_raw = alloc_bytes((uint64_t)RMAX * kv_raw_dim * sizeof(float));
+    bg->batch_q_rank_norm = alloc_bytes((uint64_t)RMAX * DS4_N_LORA_Q * sizeof(float));
+    bg->batch_kda_q = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    bg->batch_kda_k = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    bg->batch_kda_v = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    bg->batch_kda_lowrank = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD_DIM * sizeof(float));
+    bg->batch_kda_lowrank2 = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD_DIM * sizeof(float));
+    bg->batch_kda_raw_beta = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD * sizeof(float));
+    bg->batch_kda_raw_gate = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    bg->batch_kda_output_gate = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    bg->batch_indexer_k = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    bg->batch_indexer_gate = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    bg->batch_indexer_q = alloc_bytes((uint64_t)RMAX * iq_dim * sizeof(float));
+    bg->batch_indexer_weights = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD * sizeof(float));
+
+    ds4_gpu_tensor *ref_qa = alloc_bytes((uint64_t)RMAX * DS4_N_LORA_Q * sizeof(float));
+    ds4_gpu_tensor *ref_kva = alloc_bytes((uint64_t)RMAX * kv_raw_dim * sizeof(float));
+    ds4_gpu_tensor *ref_beta = alloc_bytes((uint64_t)RMAX * DS4_N_KDA_HEAD * sizeof(float));
+    ds4_gpu_tensor *ref_gate = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    ds4_gpu_tensor *ref_ogate = alloc_bytes((uint64_t)RMAX * kda_proj * sizeof(float));
+    ds4_gpu_tensor *ref_ik = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    ds4_gpu_tensor *ref_ig = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+    ds4_gpu_tensor *ref_iq = alloc_bytes((uint64_t)RMAX * iq_dim * sizeof(float));
+    ds4_gpu_tensor *ref_iw = alloc_bytes((uint64_t)RMAX * DS4_N_INDEXER_HEAD * sizeof(float));
+
+    static const uint32_t proj_counts[] = {2, 8, 9, 16};
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode == 1) CHECK(setenv("DS4_GLM53_PROJ_WEIGHT_ONCE", "0", 1) == 0);
+        else CHECK(unsetenv("DS4_GLM53_PROJ_WEIGHT_ONCE") == 0);
+        for (size_t ci = 0; ci < sizeof(proj_counts) / sizeof(proj_counts[0]); ci++) {
+            const uint32_t rows = proj_counts[ci];
+            write_random(bg->batch_attn_norm, (uint64_t)RMAX * DS4_N_EMBD, 1.0f, false);
+            write_random(bg->batch_q_rank_norm, (uint64_t)RMAX * DS4_N_LORA_Q, 1.0f, false);
+            poison(bg->batch_q_rank, (uint64_t)RMAX * DS4_N_LORA_Q);
+            poison(bg->batch_kv_raw, (uint64_t)RMAX * kv_raw_dim);
+            poison(bg->batch_kda_raw_beta, (uint64_t)RMAX * DS4_N_KDA_HEAD);
+            poison(bg->batch_kda_raw_gate, (uint64_t)RMAX * kda_proj);
+            poison(bg->batch_kda_output_gate, (uint64_t)RMAX * kda_proj);
+            poison(bg->batch_indexer_k, (uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM);
+            poison(bg->batch_indexer_gate, (uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM);
+            poison(bg->batch_indexer_q, (uint64_t)RMAX * iq_dim);
+            poison(bg->batch_indexer_weights, (uint64_t)RMAX * DS4_N_INDEXER_HEAD);
+            poison(ref_qa, (uint64_t)RMAX * DS4_N_LORA_Q);
+            poison(ref_kva, (uint64_t)RMAX * kv_raw_dim);
+            poison(ref_beta, (uint64_t)RMAX * DS4_N_KDA_HEAD);
+            poison(ref_gate, (uint64_t)RMAX * kda_proj);
+            poison(ref_ogate, (uint64_t)RMAX * kda_proj);
+            poison(ref_ik, (uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM);
+            poison(ref_ig, (uint64_t)RMAX * DS4_N_INDEXER_HEAD_DIM);
+            poison(ref_iq, (uint64_t)RMAX * iq_dim);
+            poison(ref_iw, (uint64_t)RMAX * DS4_N_INDEXER_HEAD);
+
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t r = 0; r < rows; r++) {
+                ds4_glm_gpu_graph one = *bg;
+                one.batch_attn_norm = row_view(bg->batch_attn_norm, r, DS4_N_EMBD);
+                one.batch_q_rank = row_view(ref_qa, r, DS4_N_LORA_Q);
+                one.batch_kv_raw = row_view(ref_kva, r, kv_raw_dim);
+                one.batch_q_rank_norm = row_view(bg->batch_q_rank_norm, r, DS4_N_LORA_Q);
+                one.batch_kda_q = row_view(bg->batch_kda_q, r, kda_proj);
+                one.batch_kda_k = row_view(bg->batch_kda_k, r, kda_proj);
+                one.batch_kda_v = row_view(bg->batch_kda_v, r, kda_proj);
+                one.batch_kda_lowrank = row_view(bg->batch_kda_lowrank, r, DS4_N_KDA_HEAD_DIM);
+                one.batch_kda_lowrank2 = row_view(bg->batch_kda_lowrank2, r, DS4_N_KDA_HEAD_DIM);
+                one.batch_kda_raw_beta = row_view(ref_beta, r, DS4_N_KDA_HEAD);
+                one.batch_kda_raw_gate = row_view(ref_gate, r, kda_proj);
+                one.batch_kda_output_gate = row_view(ref_ogate, r, kda_proj);
+                one.batch_indexer_k = row_view(ref_ik, r, DS4_N_INDEXER_HEAD_DIM);
+                one.batch_indexer_gate = row_view(ref_ig, r, DS4_N_INDEXER_HEAD_DIM);
+                one.batch_indexer_q = row_view(ref_iq, r, iq_dim);
+                one.batch_indexer_weights = row_view(ref_iw, r, DS4_N_INDEXER_HEAD);
+                CHECK(glm53_dsa_q_kv_a_session_rows(&one, m, ld, kv_raw_dim, 1u, true));
+                CHECK(glm53_graph_encode_kda_projections(&one, m, lk, 1u, true));
+                CHECK(glm53_indexer_kg_session_rows(one.batch_indexer_k, one.batch_indexer_gate,
+                                                    m, ld, one.batch_attn_norm, 1u));
+                CHECK(glm53_indexer_q_session_rows(&one, m, ld, 1u));
+                ds4_gpu_tensor_free(one.batch_attn_norm);
+                ds4_gpu_tensor_free(one.batch_q_rank);
+                ds4_gpu_tensor_free(one.batch_kv_raw);
+                ds4_gpu_tensor_free(one.batch_q_rank_norm);
+                ds4_gpu_tensor_free(one.batch_kda_q);
+                ds4_gpu_tensor_free(one.batch_kda_k);
+                ds4_gpu_tensor_free(one.batch_kda_v);
+                ds4_gpu_tensor_free(one.batch_kda_lowrank);
+                ds4_gpu_tensor_free(one.batch_kda_lowrank2);
+                ds4_gpu_tensor_free(one.batch_kda_raw_beta);
+                ds4_gpu_tensor_free(one.batch_kda_raw_gate);
+                ds4_gpu_tensor_free(one.batch_kda_output_gate);
+                ds4_gpu_tensor_free(one.batch_indexer_k);
+                ds4_gpu_tensor_free(one.batch_indexer_gate);
+                ds4_gpu_tensor_free(one.batch_indexer_q);
+                ds4_gpu_tensor_free(one.batch_indexer_weights);
+            }
+            CHECK(glm53_dsa_q_kv_a_session_rows(bg, m, ld, kv_raw_dim, rows, true));
+            CHECK(glm53_graph_encode_kda_projections(bg, m, lk, rows, true));
+            CHECK(glm53_indexer_kg_session_rows(bg->batch_indexer_k, bg->batch_indexer_gate,
+                                                m, ld, bg->batch_attn_norm, rows));
+            CHECK(glm53_indexer_q_session_rows(bg, m, ld, rows));
+            CHECK(ds4_gpu_end_commands());
+
+            const char *tag = mode == 0 ? "proj weight-once" : "proj rollback";
+            same_words("DSA q_a", tag, rows, mix_vis, bg->batch_q_rank, ref_qa, DS4_N_LORA_Q);
+            same_words("DSA kv_a", tag, rows, mix_vis, bg->batch_kv_raw, ref_kva, kv_raw_dim);
+            same_words("KDA beta", tag, rows, mix_vis, bg->batch_kda_raw_beta, ref_beta, DS4_N_KDA_HEAD);
+            same_words("KDA raw_gate", tag, rows, mix_vis, bg->batch_kda_raw_gate, ref_gate, (uint32_t)kda_proj);
+            same_words("KDA output_gate", tag, rows, mix_vis, bg->batch_kda_output_gate, ref_ogate, (uint32_t)kda_proj);
+            same_words("indexer_k", tag, rows, mix_vis, bg->batch_indexer_k, ref_ik, DS4_N_INDEXER_HEAD_DIM);
+            same_words("indexer_gate", tag, rows, mix_vis, bg->batch_indexer_gate, ref_ig, DS4_N_INDEXER_HEAD_DIM);
+            same_words("indexer_q", tag, rows, mix_vis, bg->batch_indexer_q, ref_iq, (uint32_t)iq_dim);
+            same_words("indexer_weights", tag, rows, mix_vis, bg->batch_indexer_weights, ref_iw, DS4_N_INDEXER_HEAD);
+        }
+    }
+    CHECK(unsetenv("DS4_GLM53_PROJ_WEIGHT_ONCE") == 0);
+
+    ds4_gpu_tensor *ks_got = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+    ds4_gpu_tensor *ks_ref = alloc_bytes((uint64_t)RMAX * DS4_N_EMBD * sizeof(float));
+    const uint64_t kda_half = kda_proj / 2u;
+    static const uint32_t ks_counts[] = {9u, 16u};
+    for (size_t ci = 0; ci < sizeof(ks_counts) / sizeof(ks_counts[0]); ci++) {
+        const uint32_t rows = ks_counts[ci];
+        write_random(bg->batch_kda_q, (uint64_t)RMAX * kda_half, 1.0f, false);
+        poison(ks_got, (uint64_t)RMAX * DS4_N_EMBD);
+        poison(ks_ref, (uint64_t)RMAX * DS4_N_EMBD);
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t r = 0; r < rows; r++) {
+            ds4_gpu_tensor *ro = row_view(ks_ref, r, DS4_N_EMBD);
+            CHECK(metal_graph_matmul_dense_quant_kslice(
+                      ro, m, lk->kda_output, kda_proj, kda_half, kda_half, DS4_N_EMBD,
+                      bg->batch_kda_q, (uint64_t)r * kda_half));
+            ds4_gpu_tensor_free(ro);
+        }
+        CHECK(glm53_tp_kslice_rows(ks_got, m, lk->kda_output, kda_proj, kda_half, kda_half,
+                                   DS4_N_EMBD, bg->batch_kda_q, 0u, kda_half, rows));
+        CHECK(ds4_gpu_end_commands());
+        same_words("TP kslice Q8_0", "9/16-row balanced split", rows, mix_vis, ks_got, ks_ref, DS4_N_EMBD);
+    }
+    ds4_gpu_tensor_free(ks_ref);
+    ds4_gpu_tensor_free(ks_got);
+
+    ds4_session *tp_s[RMAX];
+    ds4_decode_item tp_items[RMAX];
+    ds4_gpu_tensor *dummy_slice = alloc_bytes(64);
+    for (int i = 0; i < RMAX; i++) {
+        tp_s[i] = calloc(1, sizeof(ds4_session));
+        CHECK(tp_s[i] != NULL);
+        tp_items[i] = (ds4_decode_item){.session = tp_s[i]};
+        ds4_glm_gpu_graph *gi = &tp_s[i]->glm_graph;
+        gi->glm53 = true;
+        gi->has_token_embd = true;
+        gi->has_output_head = true;
+        gi->full_kv_cache = false;
+        gi->compact_cache_cap = 64u;
+        gi->ctx_cap = 64u;
+        gi->batch_cap = 16u;
+        gi->batch_qk_low = dummy_slice;
+        tp_s[i]->checkpoint.len = 4;
+    }
+    CHECK(glm53_graph_native_session_batch_supported(tp_items, 16));
+    tp_s[0]->glm_graph.batch_cap = 8u;
+    CHECK(!glm53_graph_native_session_batch_supported(tp_items, 16));
+    tp_s[0]->glm_graph.batch_cap = 16u;
+
+    uint32_t v0 = 0, nv = 0;
+    CHECK(!glm53_graph_native_batch_tp_vocab_slice(tp_items, 16, &v0, &nv));
+    for (int i = 0; i < RMAX; i++) {
+        tp_s[i]->glm_graph.tp_vocab_slice = true;
+        tp_s[i]->glm_graph.tp_logits_slice = dummy_slice;
+        tp_s[i]->glm_graph.tp_vocab_v0 = 512u;
+        tp_s[i]->glm_graph.tp_vocab_nv = 1024u;
+    }
+    CHECK(glm53_graph_native_batch_tp_vocab_slice(tp_items, 16, &v0, &nv) && v0 == 512u && nv == 1024u);
+    tp_s[15]->glm_graph.tp_vocab_nv = 512u;
+    CHECK(!glm53_graph_native_batch_tp_vocab_slice(tp_items, 16, &v0, &nv));
+    tp_s[15]->glm_graph.tp_vocab_nv = 1024u;
+    for (int i = 0; i < RMAX; i++) tp_s[i]->glm_graph.tp_vocab_v0 = (uint32_t)DS4_N_VOCAB - 512u;
+    CHECK(!glm53_graph_native_batch_tp_vocab_slice(tp_items, 16, &v0, &nv));
+    ds4_gpu_tensor_free(dummy_slice);
+    for (int i = 0; i < RMAX; i++) free(tp_s[i]);
+
+    const uint32_t slice_rows = 16u, slice_v0 = 512u, slice_nv = 1024u;
+    ds4_gpu_tensor *full_logits = alloc_bytes((uint64_t)slice_rows * DS4_N_VOCAB * sizeof(float));
+    ds4_gpu_tensor *slice_logits = alloc_bytes((uint64_t)slice_rows * slice_nv * sizeof(float));
+    ds4_gpu_tensor *argmax_ids = alloc_bytes((uint64_t)slice_rows * sizeof(int32_t));
+    write_random(bg->batch_attn_norm, (uint64_t)slice_rows * DS4_N_EMBD, 1.0f, false);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(glm53_graph_matmul_decode_rows(full_logits, m, bhead, DS4_N_EMBD, DS4_N_VOCAB,
+                                         bg->batch_attn_norm, slice_rows));
+    CHECK(glm53_graph_matmul_decode_rows_at(slice_logits, m, bhead, DS4_N_EMBD, slice_v0, slice_nv,
+                                            bg->batch_attn_norm, slice_rows));
+    CHECK(ds4_gpu_core_argmax_rows_tensor(argmax_ids, full_logits, DS4_N_VOCAB, slice_rows) != 0);
+    CHECK(ds4_gpu_end_commands());
+    uint32_t *fw = words(full_logits, (uint64_t)slice_rows * DS4_N_VOCAB);
+    uint32_t *sw = words(slice_logits, (uint64_t)slice_rows * slice_nv);
+    int32_t gpu_ids[16] = {0};
+    CHECK(ds4_gpu_tensor_read(argmax_ids, 0, gpu_ids, sizeof(gpu_ids)) != 0);
+    for (uint32_t r = 0; r < slice_rows; r++) {
+        for (uint32_t j = 0; j < slice_nv; j++) {
+            const uint32_t got = sw[(uint64_t)r * slice_nv + j];
+            const uint32_t want = fw[(uint64_t)r * DS4_N_VOCAB + slice_v0 + j];
+            if (got != want) {
+                printf("FAIL TP vocab slice row %u col %u: slice 0x%08x full 0x%08x\n", r, j, got, want);
+                exit(1);
+            }
+        }
+        int32_t best_j = 0;
+        float best_v = -INFINITY;
+        for (uint32_t j = 0; j < DS4_N_VOCAB; j++) {
+            float v = 0.0f;
+            memcpy(&v, &fw[(uint64_t)r * DS4_N_VOCAB + j], sizeof(v));
+            if (v > best_v) {
+                best_v = v;
+                best_j = (int32_t)j;
+            }
+        }
+        if (gpu_ids[r] != best_j) {
+            printf("FAIL GPU argmax B=16 row %u: gpu=%d host=%d\n", r, gpu_ids[r], best_j);
+            exit(1);
+        }
+    }
+    free(sw);
+    free(fw);
+    ds4_gpu_tensor_free(argmax_ids);
+    ds4_gpu_tensor_free(slice_logits);
+    ds4_gpu_tensor_free(full_logits);
+    ds4_gpu_tensor_free(ref_iw);
+    ds4_gpu_tensor_free(ref_iq);
+    ds4_gpu_tensor_free(ref_ig);
+    ds4_gpu_tensor_free(ref_ik);
+    ds4_gpu_tensor_free(ref_ogate);
+    ds4_gpu_tensor_free(ref_gate);
+    ds4_gpu_tensor_free(ref_beta);
+    ds4_gpu_tensor_free(ref_kva);
+    ds4_gpu_tensor_free(ref_qa);
+    ds4_gpu_tensor_free(bg->batch_indexer_weights);
+    ds4_gpu_tensor_free(bg->batch_indexer_q);
+    ds4_gpu_tensor_free(bg->batch_indexer_gate);
+    ds4_gpu_tensor_free(bg->batch_indexer_k);
+    ds4_gpu_tensor_free(bg->batch_kda_output_gate);
+    ds4_gpu_tensor_free(bg->batch_kda_raw_gate);
+    ds4_gpu_tensor_free(bg->batch_kda_raw_beta);
+    ds4_gpu_tensor_free(bg->batch_kda_lowrank2);
+    ds4_gpu_tensor_free(bg->batch_kda_lowrank);
+    ds4_gpu_tensor_free(bg->batch_kda_v);
+    ds4_gpu_tensor_free(bg->batch_kda_k);
+    ds4_gpu_tensor_free(bg->batch_kda_q);
+    ds4_gpu_tensor_free(bg->batch_q_rank_norm);
+    ds4_gpu_tensor_free(bg->batch_kv_raw);
+    ds4_gpu_tensor_free(bg->batch_q_rank);
+    ds4_gpu_tensor_free(bg->batch_attn_norm);
+    ds4_gpu_tensor_free(bg->kda_lowrank2);
+    free(bg);
+    printf("GLM-5.3 B=2..16 BW switches + rollbacks (flush=0/4, indexer_q on/off, attn/proj/DSA/kslice weight-once + "
+           "rollbacks, 9/12/16-row mixed split/unsplit, batch_cap bound, B=16 TP vocab slice + GPU argmax): PASS\n");
+}
+
+static void check_packed_48_and_tp_worker_spec_wide(
+        const ds4_model *m,
+        const ds4_layer_weights *lk_full,
+        const ds4_layer_weights *ld_full,
+        const ds4_tensor *bhead) {
+    CHECK(GLM53_PACKED_MAX_ROWS == 48);
+
+    {
+        ds4_glm_gpu_graph owner = {.glm53 = true, .owns_prefill_workspace = true};
+        ds4_glm_gpu_graph borrower = {.glm53 = true, .owns_prefill_workspace = false, .prefill_workspace_holder = &owner};
+        CHECK(glm53_graph_prefill_workspace_ensure(&borrower, 48u));
+        CHECK(owner.glm53_prefill_cap == 48u && borrower.glm53_prefill_cap == 48u);
+        CHECK(borrower.batch_hc_cur == owner.batch_hc_cur && borrower.batch_kda_q == owner.batch_kda_q);
+        CHECK(glm53_graph_session_batch_logits_ensure(&borrower, 48u));
+        CHECK(owner.session_batch_logits != NULL && owner.session_batch_logits_cap == 48u);
+        CHECK(borrower.session_batch_logits == NULL && borrower.session_batch_logits_cap == 0u);
+        CHECK(glm53_graph_session_batch_logits_tensor(&borrower, 48u) == owner.session_batch_logits);
+        glm_graph_free_prefill_workspace(&borrower);
+        CHECK(owner.session_batch_logits != NULL && owner.batch_hc_cur != NULL);
+        glm_graph_free_prefill_workspace(&owner);
+        CHECK(owner.session_batch_logits == NULL && owner.batch_hc_cur == NULL);
+    }
+
+    {
+        const uint32_t hc_dim = DS4_N_HC * DS4_N_EMBD;
+        const uint32_t hc_mix = DS4_N_HC * (DS4_N_HC + 2u);
+        uint64_t at = 0;
+        ds4_tensor t_fn = plan(&at, DS4_TENSOR_BF16, hc_dim, hc_mix);
+        ds4_tensor t_sc = plan(&at, DS4_TENSOR_F32, 3u, 1u);
+        ds4_tensor t_bs = plan(&at, DS4_TENSOR_F32, hc_mix, 1u);
+        ds4_tensor t_nm = plan(&at, DS4_TENSOR_F32, DS4_N_EMBD, 1u);
+        uint8_t *hc_map = NULL;
+        CHECK(posix_memalign((void **)&hc_map, 16384, at) == 0);
+        fill_float(hc_map, &t_fn, 0.0f, 0.02f);
+        fill_float(hc_map, &t_sc, 0.1f, 0.02f);
+        fill_float(hc_map, &t_bs, 0.0f, 0.05f);
+        fill_float(hc_map, &t_nm, 1.0f, 0.1f);
+        CHECK(ds4_gpu_set_model_map(hc_map, at));
+        const ds4_model hm = {.map = hc_map, .size = at};
+
+        ds4_glm_gpu_graph hg = {.glm53 = true, .owns_prefill_workspace = true};
+        CHECK(glm53_graph_prefill_workspace_ensure(&hg, 48u));
+        ds4_gpu_tensor *blk = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *prev = alloc_bytes(48ull * hc_dim * sizeof(float));
+        ds4_gpu_tensor *sp_in = alloc_bytes(48ull * hc_mix * sizeof(float));
+        ds4_gpu_tensor *ro_f = alloc_bytes(48ull * hc_dim * sizeof(float));
+        ds4_gpu_tensor *ro_u = alloc_bytes(48ull * hc_dim * sizeof(float));
+        ds4_gpu_tensor *co_f = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *co_u = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *no_f = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *no_u = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *sp_f = alloc_bytes(48ull * hc_mix * sizeof(float));
+        ds4_gpu_tensor *sp_u = alloc_bytes(48ull * hc_mix * sizeof(float));
+        write_random(blk, 48ull * DS4_N_EMBD, 0.4f, false);
+        write_random(prev, 48ull * hc_dim, 0.4f, false);
+        write_random(sp_in, 48ull * hc_mix, 0.2f, false);
+
+        static const uint32_t hc_rows[] = {17u, 32u, 48u};
+        for (size_t ci = 0; ci < sizeof(hc_rows) / sizeof(hc_rows[0]); ci++) {
+            const uint32_t r = hc_rows[ci];
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(glm53_graph_hc_expand_pre_rows(&hg, &hm, &t_fn, &t_sc, &t_bs, &t_nm,
+                                                 blk, prev, ro_f, co_f, no_f, sp_f, sp_in, r));
+            CHECK(setenv("DS4_GLM53_HC_FUSED", "0", 1) == 0);
+            CHECK(glm53_graph_hc_expand_pre_rows(&hg, &hm, &t_fn, &t_sc, &t_bs, &t_nm,
+                                                 blk, prev, ro_u, co_u, no_u, sp_u, sp_in, r));
+            CHECK(unsetenv("DS4_GLM53_HC_FUSED") == 0);
+            CHECK(ds4_gpu_end_commands());
+            const uint64_t n = (uint64_t)r * DS4_N_EMBD;
+            float *gf = malloc(n * sizeof(float)), *gu = malloc(n * sizeof(float));
+            CHECK(gf && gu &&
+                  ds4_gpu_tensor_read(no_f, 0, gf, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(no_u, 0, gu, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                CHECK(isfinite(gf[i]) && isfinite(gu[i]));
+                CHECK(fabsf(gf[i] - gu[i]) <= 2e-3f + 2e-3f * fabsf(gu[i]));
+            }
+            free(gf);
+            free(gu);
+        }
+        ds4_gpu_tensor *hall[] = {blk, prev, sp_in, ro_f, ro_u, co_f, co_u, no_f, no_u, sp_f, sp_u};
+        for (size_t i = 0; i < sizeof(hall) / sizeof(hall[0]); i++) ds4_gpu_tensor_free(hall[i]);
+        glm_graph_free_prefill_workspace(&hg);
+        free(hc_map);
+        CHECK(ds4_gpu_set_model_map(m->map, m->size));
+    }
+
+    {
+        const uint32_t kda_il = 0u;
+        const uint32_t n_members = 12u, span_each = 4u, total_r = 48u;
+        const uint64_t full_proj = (uint64_t)DS4_N_KDA_HEAD * DS4_N_KDA_HEAD_DIM;
+        const uint64_t conv_words = 3u * (DS4_N_KDA_CONV - 1u) * full_proj;
+        const uint64_t rec_words = full_proj * DS4_N_KDA_HEAD_DIM;
+        ds4_session *ps[12], *rs[12];
+        ds4_gpu_tensor *c0[12], *r0_st[12];
+        for (uint32_t s = 0; s < n_members; s++) {
+            c0[s] = alloc_bytes(conv_words * sizeof(float));
+            r0_st[s] = alloc_bytes(rec_words * sizeof(float));
+            write_random(c0[s], conv_words, 0.3f, false);
+            write_random(r0_st[s], rec_words, 0.04f, false);
+            ps[s] = tape_session();
+            rs[s] = tape_session();
+            for (int w = 0; w < 2; w++) {
+                ds4_glm_gpu_graph *g = &(w == 0 ? ps[s] : rs[s])->glm_graph;
+                g->layer_start = kda_il;
+                g->layer_end = kda_il;
+                g->kda_nh = DS4_N_KDA_HEAD;
+                g->layer_kda_conv_state[kda_il] = alloc_bytes(conv_words * sizeof(float));
+                g->layer_kda_recurrent_state[kda_il] = alloc_bytes(rec_words * sizeof(float));
+                if (w == 0) {
+                    g->dflash_kda_spare_conv[kda_il] = alloc_bytes(conv_words * sizeof(float));
+                    g->dflash_kda_spare_state[kda_il] = alloc_bytes(rec_words * sizeof(float));
+                    g->dflash_stash[kda_il] = alloc_bytes(glm_dflash_stash_bytes(kda_il, span_each));
+                    g->dflash_state_backup = alloc_bytes(glm53_graph_spec_state_bytes(g));
+                }
+            }
+        }
+        ds4_glm_gpu_graph pb = {.glm53 = true, .owns_prefill_workspace = true, .kda_nh = DS4_N_KDA_HEAD};
+        CHECK(glm53_graph_prefill_workspace_ensure(&pb, total_r));
+        pb.batch_attn_norm = alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float));
+        pb.batch_attn_out = alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *ref_out = alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float));
+        write_random(pb.batch_attn_norm, (uint64_t)total_r * DS4_N_EMBD, 0.4f, false);
+
+        glm53_packed_span sp[12];
+        CHECK(ds4_gpu_begin_commands());
+        for (uint32_t s = 0; s < n_members; s++) {
+            CHECK(ds4_gpu_tensor_copy(ps[s]->glm_graph.layer_kda_conv_state[kda_il], 0, c0[s], 0, conv_words * 4u));
+            CHECK(ds4_gpu_tensor_copy(ps[s]->glm_graph.layer_kda_recurrent_state[kda_il], 0, r0_st[s], 0, rec_words * 4u));
+            CHECK(ds4_gpu_tensor_copy(rs[s]->glm_graph.layer_kda_conv_state[kda_il], 0, c0[s], 0, conv_words * 4u));
+            CHECK(ds4_gpu_tensor_copy(rs[s]->glm_graph.layer_kda_recurrent_state[kda_il], 0, r0_st[s], 0, rec_words * 4u));
+            ds4_glm_gpu_graph *g = &ps[s]->glm_graph;
+            g->dflash_swap = GLM_DFLASH_SWAP_ARMED;
+            g->dflash_verify = 1;
+            g->dflash_swapped = true;
+            g->dflash_stash_rows = span_each;
+            sp[s] = (glm53_packed_span){
+                .g = g, .pos0 = 10u + s * 8u, .span = span_each, .row0 = s * span_each,
+                .swapped = true, .saved = true,
+            };
+        }
+        CHECK(glm53_graph_encode_kda_packed_spans(&pb, sp, n_members, total_r, m, lk_full, kda_il));
+        for (uint32_t s = 0; s < n_members; s++) {
+            ps[s]->glm_graph.dflash_verify = 0;
+            ds4_glm_gpu_graph *gr = &rs[s]->glm_graph;
+            ds4_gpu_tensor *an_s = glm53_rows_view(pb.batch_attn_norm, s * span_each, span_each, DS4_N_EMBD);
+            ds4_gpu_tensor *out_s = glm53_rows_view(ref_out, s * span_each, span_each, DS4_N_EMBD);
+            ds4_gpu_tensor *saved_an = pb.batch_attn_norm;
+            pb.batch_attn_norm = an_s;
+            CHECK(glm53_graph_encode_kda_projections(&pb, m, lk_full, span_each, false));
+            pb.batch_attn_norm = saved_an;
+            const glm53_kda_kernel_weights kw = glm53_kda_weights(gr, lk_full);
+            CHECK(ds4_gpu_glm53_kda_prefill(
+                pb.batch_kda_out, NULL, gr->layer_kda_conv_state[kda_il], gr->layer_kda_recurrent_state[kda_il],
+                pb.batch_kda_q, pb.batch_kda_k, pb.batch_kda_v,
+                pb.batch_kda_raw_gate, pb.batch_kda_raw_beta, pb.batch_kda_output_gate,
+                m->map, m->size, kw.q_conv, kw.k_conv, kw.v_conv, kw.a_log, kw.dt_bias,
+                lk_full->kda_o_norm->abs_offset, kw.heads, span_each, DS4_KDA_GATE_LOWER_BOUND, DS4_RMS_EPS));
+            CHECK(glm53_graph_matmul_decode_rows_at(out_s, m, lk_full->kda_output, (uint32_t)full_proj, 0u,
+                                                    DS4_N_EMBD, pb.batch_kda_out, span_each));
+            ds4_gpu_tensor_free(out_s);
+            ds4_gpu_tensor_free(an_s);
+        }
+        CHECK(ds4_gpu_end_commands());
+        {
+            const uint64_t n = (uint64_t)total_r * DS4_N_EMBD;
+            float *fg = malloc(n * sizeof(float)), *fw = malloc(n * sizeof(float));
+            CHECK(fg && fw &&
+                  ds4_gpu_tensor_read(pb.batch_attn_out, 0, fg, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(ref_out, 0, fw, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                CHECK(isfinite(fg[i]) && isfinite(fw[i]));
+                CHECK(fabsf(fg[i] - fw[i]) <= 1e-4f + 1e-4f * fabsf(fw[i]));
+            }
+            free(fg);
+            free(fw);
+        }
+
+        const uint32_t r_h0[2] = {0u, 40u}, r_nh[2] = {40u, 24u};
+        ds4_gpu_tensor *tp_part[2] = {
+            alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float)),
+            alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float)),
+        };
+        CHECK(setenv("DS4_GLM_ABLATE_COMBINE", "1", 1) == 0);
+        for (int rank = 0; rank < 2; rank++) {
+            pb.tp_world = 2u;
+            pb.tp_rank = (uint32_t)rank;
+            pb.kda_h0 = r_h0[rank];
+            pb.kda_nh = r_nh[rank];
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t s = 0; s < n_members; s++) {
+                ds4_glm_gpu_graph *g = &ps[s]->glm_graph;
+                glm_dflash_settle(g);
+                g->tp_world = 2u;
+                g->tp_rank = (uint32_t)rank;
+                g->kda_h0 = r_h0[rank];
+                g->kda_nh = r_nh[rank];
+                CHECK(glm_tp_rows_kda_copy(
+                    g->layer_kda_conv_state[kda_il], g->layer_kda_recurrent_state[kda_il],
+                    r_h0[rank], r_nh[rank], c0[s], r0_st[s], r_h0[rank], r_nh[rank], false));
+                g->dflash_swap = GLM_DFLASH_SWAP_ARMED;
+                g->dflash_verify = 1;
+                g->dflash_swapped = true;
+                g->dflash_stash_rows = span_each;
+                sp[s].swapped = true;
+                sp[s].saved = true;
+            }
+            CHECK(glm53_graph_encode_kda_packed_spans(&pb, sp, n_members, total_r, m, lk_full, kda_il));
+            CHECK(ds4_gpu_tensor_copy(tp_part[rank], 0, pb.tp_bounce_out, 0,
+                                      (uint64_t)total_r * DS4_N_EMBD * sizeof(float)));
+            CHECK(ds4_gpu_end_commands());
+            for (uint32_t s = 0; s < n_members; s++) ps[s]->glm_graph.dflash_verify = 0;
+        }
+        CHECK(unsetenv("DS4_GLM_ABLATE_COMBINE") == 0);
+        {
+            const uint64_t n = (uint64_t)total_r * DS4_N_EMBD;
+            float *p0 = malloc(n * sizeof(float)), *p1 = malloc(n * sizeof(float)), *fw = malloc(n * sizeof(float));
+            CHECK(p0 && p1 && fw &&
+                  ds4_gpu_tensor_read(tp_part[0], 0, p0, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(tp_part[1], 0, p1, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(ref_out, 0, fw, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                const float sum = p0[i] + p1[i];
+                CHECK(isfinite(sum) && isfinite(fw[i]));
+                CHECK(fabsf(sum - fw[i]) <= 2e-4f + 2e-4f * fabsf(fw[i]));
+            }
+            free(p0); free(p1); free(fw);
+        }
+        ds4_gpu_tensor_free(tp_part[0]);
+        ds4_gpu_tensor_free(tp_part[1]);
+        ds4_gpu_tensor_free(pb.tp_bounce_out);
+        ds4_gpu_tensor_free(pb.tp_bounce_in);
+        ds4_gpu_tensor_free(ref_out);
+        glm_graph_free_prefill_workspace(&pb);
+        for (uint32_t s = 0; s < n_members; s++) {
+            ds4_gpu_tensor_free(c0[s]);
+            ds4_gpu_tensor_free(r0_st[s]);
+            ds4_gpu_tensor_free(ps[s]->glm_graph.layer_kda_conv_state[kda_il]);
+            ds4_gpu_tensor_free(ps[s]->glm_graph.layer_kda_recurrent_state[kda_il]);
+            ds4_gpu_tensor_free(ps[s]->glm_graph.dflash_kda_spare_conv[kda_il]);
+            ds4_gpu_tensor_free(ps[s]->glm_graph.dflash_kda_spare_state[kda_il]);
+            ds4_gpu_tensor_free(ps[s]->glm_graph.dflash_stash[kda_il]);
+            ds4_gpu_tensor_free(ps[s]->glm_graph.dflash_state_backup);
+            ds4_gpu_tensor_free(rs[s]->glm_graph.layer_kda_conv_state[kda_il]);
+            ds4_gpu_tensor_free(rs[s]->glm_graph.layer_kda_recurrent_state[kda_il]);
+            free(ps[s]);
+            free(rs[s]);
+        }
+    }
+
+    {
+        const uint32_t dsa_il = IL;
+        const uint32_t cap = 64u, total_r = 48u;
+        const uint32_t idim = DS4_N_INDEXER_HEAD_DIM;
+        const uint64_t kv_bytes = (uint64_t)cap * DS4_N_KV_LORA * glm_graph_compact_cache_elem_bytes();
+        const uint64_t rope_bytes = ROPE_BYTES + (uint64_t)cap * DS4_N_ROT * sizeof(float);
+        const uint64_t pool_cap = (cap + DS4_GLM53_INDEX_POOL_SIZE - 1u) / DS4_GLM53_INDEX_POOL_SIZE;
+        const uint64_t pool_bytes = pool_cap * idim * glm_graph_compact_cache_elem_bytes();
+        const uint64_t tail_bytes = (uint64_t)DS4_GLM53_INDEX_POOL_SIZE * idim * sizeof(float);
+        const uint32_t sblocks = glm_graph_indexed_decode_split_blocks();
+        ds4_session *ds[16];
+        glm53_packed_span dsp[16];
+        for (uint32_t s = 0; s < 16u; s++) {
+            ds[s] = tape_session();
+            ds4_glm_gpu_graph *g = &ds[s]->glm_graph;
+            g->layer_start = dsa_il;
+            g->layer_end = dsa_il;
+            g->compact_cache_cap = cap;
+            g->q_dim = q_row;
+            g->heads_dim = heads_row;
+            g->q_nope = DS4_N_KEY_MLA - DS4_N_ROT;
+            g->kv_raw_dim = DS4_N_KV_LORA + DS4_N_ROT;
+            g->layer_kv_lora_cache[dsa_il] = alloc_bytes(kv_bytes);
+            g->layer_k_rope_cache[dsa_il] = alloc_bytes(rope_bytes);
+            g->layer_indexer_key_cache[dsa_il] = alloc_bytes(pool_bytes);
+            g->layer_indexer_tail_k[dsa_il] = alloc_bytes(2u * tail_bytes);
+            g->layer_indexer_tail_gate[dsa_il] = ds4_gpu_tensor_view(g->layer_indexer_tail_k[dsa_il], tail_bytes, tail_bytes);
+            g->indexer_selected = alloc_bytes((uint64_t)cap * sizeof(uint32_t));
+            g->attn_partial_lora = alloc_bytes((uint64_t)sblocks * lora_row * sizeof(float));
+            g->attn_partial_ms = alloc_bytes((uint64_t)sblocks * DS4_N_HEAD * 2u * sizeof(float));
+            CHECK(ds4_gpu_tensor_fill_f32(g->layer_kv_lora_cache[dsa_il], 0.0f, kv_bytes / 4u));
+            CHECK(ds4_gpu_tensor_fill_f32(g->layer_indexer_key_cache[dsa_il], 0.0f, pool_bytes / 4u));
+            CHECK(ds4_gpu_tensor_fill_f32(g->layer_indexer_tail_k[dsa_il], 0.0f, 2u * tail_bytes / 4u));
+            dsp[s] = (glm53_packed_span){.g = g, .pos0 = 4u, .span = 3u, .row0 = s * 3u};
+        }
+        ds4_glm_gpu_graph dpb = {
+            .compact_cache_cap = cap, .q_dim = q_row, .heads_dim = heads_row,
+            .q_nope = DS4_N_KEY_MLA - DS4_N_ROT, .kv_raw_dim = DS4_N_KV_LORA + DS4_N_ROT,
+        };
+        dpb.batch_attn_norm = alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float));
+        dpb.batch_q_rank = alloc_bytes((uint64_t)total_r * DS4_N_LORA_Q * sizeof(float));
+        dpb.batch_q_rank_norm = alloc_bytes((uint64_t)total_r * DS4_N_LORA_Q * sizeof(float));
+        dpb.batch_kv_raw = alloc_bytes((uint64_t)total_r * dpb.kv_raw_dim * sizeof(float));
+        dpb.batch_q = alloc_bytes((uint64_t)total_r * q_row * sizeof(float));
+        dpb.batch_qk_low = alloc_bytes((uint64_t)total_r * lora_row * sizeof(float));
+        dpb.batch_attn_lora = alloc_bytes((uint64_t)total_r * lora_row * sizeof(float));
+        dpb.batch_heads = alloc_bytes((uint64_t)total_r * heads_row * sizeof(float));
+        dpb.batch_attn_out = alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float));
+        dpb.batch_indexer_k = alloc_bytes((uint64_t)total_r * idim * sizeof(float));
+        dpb.batch_indexer_gate = alloc_bytes((uint64_t)total_r * idim * sizeof(float));
+        ds4_gpu_tensor *dsa_solo = alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float));
+        ds4_gpu_tensor *dsa_tp[2] = {
+            alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float)),
+            alloc_bytes((uint64_t)total_r * DS4_N_EMBD * sizeof(float)),
+        };
+        write_random(dpb.batch_attn_norm, (uint64_t)total_r * DS4_N_EMBD, 0.3f, false);
+        CHECK(ds4_gpu_begin_commands());
+        CHECK(glm53_graph_encode_dsa_packed_spans(&dpb, dsp, 16u, total_r, m, ld_full, dsa_il));
+        CHECK(ds4_gpu_tensor_copy(dsa_solo, 0, dpb.batch_attn_out, 0, (uint64_t)total_r * DS4_N_EMBD * sizeof(float)));
+        CHECK(ds4_gpu_end_commands());
+
+        const uint32_t saved_sw = g_tp_dense_share_world;
+        uint32_t saved_sh[DS4_TP_SHARE_SLOTS];
+        memcpy(saved_sh, g_tp_dense_shares, sizeof(saved_sh));
+        g_tp_dense_share_world = 2u;
+        g_tp_dense_shares[0] = 5u;
+        g_tp_dense_shares[1] = 3u;
+        CHECK(setenv("DS4_GLM_ABLATE_COMBINE", "1", 1) == 0);
+        for (int rank = 0; rank < 2; rank++) {
+            dpb.tp_world = 2u;
+            dpb.tp_rank = (uint32_t)rank;
+            uint32_t h0 = 0, nh = 0;
+            glm_tp_attn_out_heads(&dpb, &h0, &nh);
+            CHECK(rank == 0 ? (h0 == 0u && nh == 40u) : (h0 == 40u && nh == 24u));
+            CHECK(ds4_gpu_begin_commands());
+            for (uint32_t s = 0; s < 16u; s++) {
+                CHECK(ds4_gpu_tensor_fill_f32(ds[s]->glm_graph.layer_kv_lora_cache[dsa_il], 0.0f, kv_bytes / 4u));
+                CHECK(ds4_gpu_tensor_fill_f32(ds[s]->glm_graph.layer_indexer_key_cache[dsa_il], 0.0f, pool_bytes / 4u));
+                CHECK(ds4_gpu_tensor_fill_f32(ds[s]->glm_graph.layer_indexer_tail_k[dsa_il], 0.0f, 2u * tail_bytes / 4u));
+            }
+            CHECK(glm53_graph_encode_dsa_packed_spans(&dpb, dsp, 16u, total_r, m, ld_full, dsa_il));
+            CHECK(ds4_gpu_tensor_copy(dsa_tp[rank], 0, dpb.tp_bounce_out, 0, (uint64_t)total_r * DS4_N_EMBD * sizeof(float)));
+            CHECK(ds4_gpu_end_commands());
+        }
+        CHECK(unsetenv("DS4_GLM_ABLATE_COMBINE") == 0);
+        g_tp_dense_share_world = saved_sw;
+        memcpy(g_tp_dense_shares, saved_sh, sizeof(saved_sh));
+        {
+            const uint64_t n = (uint64_t)total_r * DS4_N_EMBD;
+            float *p0 = malloc(n * sizeof(float)), *p1 = malloc(n * sizeof(float)), *fw = malloc(n * sizeof(float));
+            CHECK(p0 && p1 && fw &&
+                  ds4_gpu_tensor_read(dsa_tp[0], 0, p0, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(dsa_tp[1], 0, p1, n * sizeof(float)) &&
+                  ds4_gpu_tensor_read(dsa_solo, 0, fw, n * sizeof(float)));
+            for (uint64_t i = 0; i < n; i++) {
+                const float sum = p0[i] + p1[i];
+                CHECK(isfinite(sum) && isfinite(fw[i]));
+                CHECK(fabsf(sum - fw[i]) <= 2e-4f + 2e-4f * fabsf(fw[i]));
+            }
+            free(p0); free(p1); free(fw);
+        }
+        for (uint32_t s = 0; s < 16u; s++) {
+            ds4_glm_gpu_graph *g = &ds[s]->glm_graph;
+            ds4_gpu_tensor_free(g->layer_kv_lora_cache[dsa_il]);
+            ds4_gpu_tensor_free(g->layer_k_rope_cache[dsa_il]);
+            ds4_gpu_tensor_free(g->layer_indexer_key_cache[dsa_il]);
+            ds4_gpu_tensor_free(g->layer_indexer_tail_gate[dsa_il]);
+            ds4_gpu_tensor_free(g->layer_indexer_tail_k[dsa_il]);
+            ds4_gpu_tensor_free(g->indexer_selected);
+            ds4_gpu_tensor_free(g->attn_partial_lora);
+            ds4_gpu_tensor_free(g->attn_partial_ms);
+            free(ds[s]);
+        }
+        ds4_gpu_tensor *dall[] = {
+            dpb.batch_attn_norm, dpb.batch_q_rank, dpb.batch_q_rank_norm, dpb.batch_kv_raw,
+            dpb.batch_q, dpb.batch_qk_low, dpb.batch_attn_lora, dpb.batch_heads, dpb.batch_attn_out,
+            dpb.batch_indexer_k, dpb.batch_indexer_gate, dpb.tp_bounce_out, dpb.tp_bounce_in,
+            dsa_solo, dsa_tp[0], dsa_tp[1],
+        };
+        for (size_t i = 0; i < sizeof(dall) / sizeof(dall[0]); i++) ds4_gpu_tensor_free(dall[i]);
+    }
+
+    {
+        const uint32_t kda_il = 0u;
+        const uint32_t worker_nh = 24u, worker_h0 = 40u;
+        const uint64_t w_proj = (uint64_t)worker_nh * DS4_N_KDA_HEAD_DIM;
+        const uint64_t conv_b = 3ull * (DS4_N_KDA_CONV - 1u) * w_proj * sizeof(float);
+        const uint64_t rec_b = w_proj * DS4_N_KDA_HEAD_DIM * sizeof(float);
+        const uint32_t hc_dim = DS4_N_HC * DS4_N_EMBD;
+        const uint32_t hc_mix = DS4_N_HC * (DS4_N_HC + 2u);
+
+        uint64_t at = 0;
+        ds4_tensor t_hfn = plan(&at, DS4_TENSOR_BF16, hc_dim, hc_mix);
+        ds4_tensor t_hsc = plan(&at, DS4_TENSOR_F32, 3u, 1u);
+        ds4_tensor t_hbs = plan(&at, DS4_TENSOR_F32, hc_mix, 1u);
+        ds4_tensor t_anm = plan(&at, DS4_TENSOR_F32, DS4_N_EMBD, 1u);
+        ds4_tensor t_fnm = plan(&at, DS4_TENSOR_F32, DS4_N_EMBD, 1u);
+        ds4_tensor t_fg = plan(&at, DS4_TENSOR_Q8_0, DS4_N_EMBD, 64u);
+        ds4_tensor t_fu = plan(&at, DS4_TENSOR_Q8_0, DS4_N_EMBD, 64u);
+        ds4_tensor t_fd = plan(&at, DS4_TENSOR_Q8_0, 64u, DS4_N_EMBD);
+        uint8_t *w_map = NULL;
+        CHECK(posix_memalign((void **)&w_map, 16384, m->size + at) == 0);
+        memcpy(w_map, m->map, m->size);
+        t_hfn.abs_offset += m->size;
+        t_hsc.abs_offset += m->size;
+        t_hbs.abs_offset += m->size;
+        t_anm.abs_offset += m->size;
+        t_fnm.abs_offset += m->size;
+        t_fg.abs_offset += m->size;
+        t_fu.abs_offset += m->size;
+        t_fd.abs_offset += m->size;
+        fill_float(w_map, &t_hfn, 0.0f, 0.02f);
+        fill_float(w_map, &t_hsc, 0.1f, 0.02f);
+        fill_float(w_map, &t_hbs, 0.0f, 0.05f);
+        fill_float(w_map, &t_anm, 1.0f, 0.1f);
+        fill_float(w_map, &t_fnm, 1.0f, 0.1f);
+        fill_quant(w_map, &t_fg);
+        fill_quant(w_map, &t_fu);
+        fill_quant(w_map, &t_fd);
+        CHECK(ds4_gpu_set_model_map(w_map, m->size + at));
+
+        ds4_engine *eng = calloc(1, sizeof(*eng));
+        CHECK(eng != NULL);
+        eng->backend = DS4_BACKEND_METAL;
+        eng->tp.active = true;
+        eng->tp.rank = 1;
+        eng->model = (ds4_model){.map = w_map, .size = m->size + at};
+        eng->weights.token_embd = (ds4_tensor *)bhead;
+        eng->weights.layer[kda_il] = *lk_full;
+        eng->weights.layer[kda_il].hc_attn_fn = &t_hfn;
+        eng->weights.layer[kda_il].hc_attn_scale = &t_hsc;
+        eng->weights.layer[kda_il].hc_attn_base = &t_hbs;
+        eng->weights.layer[kda_il].attn_norm = &t_anm;
+        eng->weights.layer[kda_il].hc_ffn_fn = &t_hfn;
+        eng->weights.layer[kda_il].hc_ffn_scale = &t_hsc;
+        eng->weights.layer[kda_il].hc_ffn_base = &t_hbs;
+        eng->weights.layer[kda_il].ffn_norm = &t_fnm;
+        eng->weights.layer[kda_il].ffn_gate = &t_fg;
+        eng->weights.layer[kda_il].ffn_up = &t_fu;
+        eng->weights.layer[kda_il].ffn_down = &t_fd;
+
+        ds4_glm_gpu_graph ws = {.glm53 = true, .owns_prefill_workspace = true, .batch_cap = 48u};
+        CHECK(glm53_graph_prefill_workspace_ensure(&ws, 48u));
+        ws.prefill_tokens = alloc_bytes(48ull * sizeof(int32_t));
+        ws.batch_cur = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_next = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_after_attn = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_attn_norm = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_attn_out = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_ffn_norm = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_ffn_gate = alloc_bytes(48ull * 64ull * sizeof(float));
+        ws.batch_ffn_up = alloc_bytes(48ull * 64ull * sizeof(float));
+        ws.batch_ffn_mid = alloc_bytes(48ull * 64ull * sizeof(float));
+        ws.batch_ffn_out = alloc_bytes(48ull * DS4_N_EMBD * sizeof(float));
+        ws.batch_qk_low = alloc_bytes(16ull);
+        ws.batch_attn_lora = alloc_bytes(16ull);
+
+        ds4_session *ws_sess[2], *ref_sess[2];
+        ds4_gpu_tensor *c_init[2], *r_init[2];
+        for (int s = 0; s < 2; s++) {
+            c_init[s] = alloc_bytes(conv_b);
+            r_init[s] = alloc_bytes(rec_b);
+            write_random(c_init[s], conv_b / 4u, 0.3f, false);
+            write_random(r_init[s], rec_b / 4u, 0.04f, false);
+            ws_sess[s] = tape_session();
+            ref_sess[s] = tape_session();
+            for (int w = 0; w < 2; w++) {
+                ds4_session *ss = w == 0 ? ws_sess[s] : ref_sess[s];
+                ss->engine = eng;
+                ss->glm_graph_ready = true;
+                ss->checkpoint_valid = true;
+                ss->ctx_size = 2048;
+                ds4_glm_gpu_graph *g = &ss->glm_graph;
+                glm_graph_borrow_prefill_workspace(g, &ws);
+                g->prefill_tokens = ws.prefill_tokens;
+                g->glm53 = true;
+                g->has_token_embd = true;
+                g->has_output_head = true;
+                g->ctx_size = 2048u;
+                g->ctx_cap = 2048u;
+                g->compact_cache_cap = 2048u;
+                g->batch_cap = 48u;
+                g->layer_start = kda_il;
+                g->layer_end = kda_il;
+                g->tp_world = 2u;
+                g->tp_rank = 1u;
+                g->kda_h0 = worker_h0;
+                g->kda_nh = worker_nh;
+                g->dense_hidden_max = 64u;
+                g->layer_kda_conv_state[kda_il] = alloc_bytes(conv_b);
+                g->layer_kda_recurrent_state[kda_il] = alloc_bytes(rec_b);
+                g->dflash_kda_spare_conv[kda_il] = alloc_bytes(conv_b);
+                g->dflash_kda_spare_state[kda_il] = alloc_bytes(rec_b);
+                g->dflash_stash[kda_il] = alloc_bytes(glm_dflash_stash_bytes(kda_il, 4u));
+                g->dflash_state_backup = alloc_bytes(glm53_graph_spec_state_bytes(g));
+            }
+        }
+
+        ws_sess[0]->checkpoint.len = 10;
+        ws_sess[1]->checkpoint.len = 20;
+        ds4_decode_item bad_noncontig[3] = {
+            {.session = ws_sess[0], .token = 1},
+            {.session = ws_sess[1], .token = 2},
+            {.session = ws_sess[0], .token = 3},
+        };
+        CHECK(!glm53_tp_worker_packed_spans_parse(bad_noncontig, 3, eng, NULL, NULL, NULL));
+
+        ds4_decode_item contig[7] = {
+            {.session = ws_sess[0], .token = 2},
+            {.session = ws_sess[0], .token = 3},
+            {.session = ws_sess[0], .token = 4},
+            {.session = ws_sess[0], .token = 5},
+            {.session = ws_sess[1], .token = 7},
+            {.session = ws_sess[1], .token = 8},
+            {.session = ws_sess[1], .token = 9},
+        };
+        CHECK(glm53_family_batch_supported(contig, 7, eng));
+        eng->tp.rank = 0;
+        CHECK(!glm53_tp_worker_packed_spans_parse(contig, 7, eng, NULL, NULL, NULL));
+        eng->tp.rank = 1;
+
+        const bool saved_dense = g_glm53_tp_split_dense;
+        g_glm53_tp_split_dense = false;
+        CHECK(setenv("DS4_GLM_ABLATE_COMBINE", "1", 1) == 0);
+        for (int swap_mode = 0; swap_mode < 2; swap_mode++) {
+            ws_sess[0]->glm_graph.dflash_swap = swap_mode ? GLM_DFLASH_SWAP_UNDECIDED : GLM_DFLASH_SWAP_DECLINED;
+            ws_sess[1]->glm_graph.dflash_swap = swap_mode ? GLM_DFLASH_SWAP_UNDECIDED : GLM_DFLASH_SWAP_DECLINED;
+            ref_sess[0]->glm_graph.dflash_swap = GLM_DFLASH_SWAP_DECLINED;
+            ref_sess[1]->glm_graph.dflash_swap = GLM_DFLASH_SWAP_DECLINED;
+
+            ws_sess[0]->checkpoint.len = 10;
+            ws_sess[1]->checkpoint.len = 20;
+            ref_sess[0]->checkpoint.len = 10;
+            ref_sess[1]->checkpoint.len = 20;
+            CHECK(ds4_gpu_begin_commands());
+            for (int s = 0; s < 2; s++) {
+                CHECK(ds4_gpu_tensor_copy(ws_sess[s]->glm_graph.layer_kda_conv_state[kda_il], 0, c_init[s], 0, conv_b));
+                CHECK(ds4_gpu_tensor_copy(ws_sess[s]->glm_graph.layer_kda_recurrent_state[kda_il], 0, r_init[s], 0, rec_b));
+                CHECK(ds4_gpu_tensor_copy(ref_sess[s]->glm_graph.layer_kda_conv_state[kda_il], 0, c_init[s], 0, conv_b));
+                CHECK(ds4_gpu_tensor_copy(ref_sess[s]->glm_graph.layer_kda_recurrent_state[kda_il], 0, r_init[s], 0, rec_b));
+            }
+            ds4_batch_paths paths = {0};
+            CHECK(glm_family_batch_encode(contig, 7, eng, NULL, NULL, 0, &paths));
+            CHECK(ds4_gpu_end_commands());
+            CHECK(ws_sess[0]->glm_graph.dflash_swap == (swap_mode ? GLM_DFLASH_SWAP_ARMED : GLM_DFLASH_SWAP_DECLINED));
+            CHECK(ws_sess[1]->glm_graph.dflash_swap == (swap_mode ? GLM_DFLASH_SWAP_ARMED : GLM_DFLASH_SWAP_DECLINED));
+            CHECK(paths.glm53 && paths.decode_logits == DS4_BATCH_LOGITS_MISSING);
+            CHECK(glm_family_batch_read_logits(contig, 7, eng, NULL, &paths));
+
+            ws_sess[0]->checkpoint.len = 14;
+            ws_sess[1]->checkpoint.len = 23;
+            CHECK(glm_family_rewind_state(ws_sess[0], 12));
+            ws_sess[0]->checkpoint.len = 12;
+
+            ds4_decode_item ref_items[5] = {
+                {.session = ref_sess[0], .token = 2},
+                {.session = ref_sess[0], .token = 3},
+                {.session = ref_sess[1], .token = 7},
+                {.session = ref_sess[1], .token = 8},
+                {.session = ref_sess[1], .token = 9},
+            };
+            ds4_batch_paths ref_paths = {0};
+            CHECK(ds4_gpu_begin_commands());
+            CHECK(glm_family_batch_encode(ref_items, 5, eng, NULL, NULL, 0, &ref_paths));
+            CHECK(ds4_gpu_end_commands());
+
+            for (int s = 0; s < 2; s++) {
+                float *cg = malloc(conv_b), *cw = malloc(conv_b);
+                float *rg = malloc(rec_b), *rw = malloc(rec_b);
+                CHECK(cg && cw && rg && rw &&
+                      ds4_gpu_tensor_read(ws_sess[s]->glm_graph.layer_kda_conv_state[kda_il], 0, cg, conv_b) &&
+                      ds4_gpu_tensor_read(ref_sess[s]->glm_graph.layer_kda_conv_state[kda_il], 0, cw, conv_b) &&
+                      ds4_gpu_tensor_read(ws_sess[s]->glm_graph.layer_kda_recurrent_state[kda_il], 0, rg, rec_b) &&
+                      ds4_gpu_tensor_read(ref_sess[s]->glm_graph.layer_kda_recurrent_state[kda_il], 0, rw, rec_b));
+                for (uint64_t i = 0; i < conv_b / 4u; i++) CHECK(fabsf(cg[i] - cw[i]) <= 1e-4f + 1e-4f * fabsf(cw[i]));
+                for (uint64_t i = 0; i < rec_b / 4u; i++) CHECK(fabsf(rg[i] - rw[i]) <= 1e-4f + 1e-4f * fabsf(rw[i]));
+                free(cg); free(cw); free(rg); free(rw);
+            }
+        }
+        CHECK(unsetenv("DS4_GLM_ABLATE_COMBINE") == 0);
+        g_glm53_tp_split_dense = saved_dense;
+
+        for (int s = 0; s < 2; s++) {
+            ds4_gpu_tensor_free(c_init[s]);
+            ds4_gpu_tensor_free(r_init[s]);
+            for (int w = 0; w < 2; w++) {
+                ds4_glm_gpu_graph *g = &(w == 0 ? ws_sess[s] : ref_sess[s])->glm_graph;
+                glm53_tp_wide_clear(g);
+                ds4_gpu_tensor_free(g->tp_bounce_out);
+                ds4_gpu_tensor_free(g->tp_bounce_in);
+                ds4_gpu_tensor_free(g->layer_kda_conv_state[kda_il]);
+                ds4_gpu_tensor_free(g->layer_kda_recurrent_state[kda_il]);
+                ds4_gpu_tensor_free(g->dflash_kda_spare_conv[kda_il]);
+                ds4_gpu_tensor_free(g->dflash_kda_spare_state[kda_il]);
+                ds4_gpu_tensor_free(g->dflash_stash[kda_il]);
+                ds4_gpu_tensor_free(g->dflash_state_backup);
+            }
+            free(ws_sess[s]);
+            free(ref_sess[s]);
+        }
+        ds4_gpu_tensor_free(ws.prefill_tokens);
+        glm_graph_free_prefill_workspace(&ws);
+        free(eng);
+        free(w_map);
+        CHECK(ds4_gpu_set_model_map(m->map, m->size));
+    }
+    printf("GLM-5.3 48-row packed spec_wide, fused mHC 17..48 chunking, shared workspace owner routing, and 2-Mac TP "
+           "proportional KDA + worker contiguous-span rewind parity: PASS\n");
 }
 
 int main(int argc, char **argv) {
@@ -1704,6 +3926,10 @@ int main(int argc, char **argv) {
     ds4_tensor alog = plan(&at, DS4_TENSOR_F32, DS4_N_KDA_HEAD, 1);
     ds4_tensor dtb = plan(&at, DS4_TENSOR_F32, kda_dim, 1);
     ds4_tensor onorm = plan(&at, DS4_TENSOR_F32, kda_hd, 1);
+    ds4_tensor kda_out_w = plan(&at, DS4_TENSOR_Q8_0, kda_dim, DS4_N_EMBD);
+    ds4_tensor dsa_out_w = plan(&at, DS4_TENSOR_Q8_0, heads_row, DS4_N_EMBD);
+    ds4_tensor q4k_kslice_w = plan(&at, DS4_TENSOR_Q4_K, 1024u, DS4_N_EMBD);
+    ds4_tensor q_b = plan(&at, DS4_TENSOR_Q8_0, DS4_N_LORA_Q, q_row);
     uint8_t *map = NULL;
     CHECK(posix_memalign((void **)&map, 16384, at) == 0);
     fill_quant(map, &kb8);
@@ -1733,6 +3959,10 @@ int main(int argc, char **argv) {
     fill_float(map, &alog, 0.0f, 0.5f);
     fill_float(map, &dtb, 0.0f, 0.5f);
     fill_float(map, &onorm, 1.0f, 0.1f);
+    fill_quant(map, &kda_out_w);
+    fill_quant(map, &dsa_out_w);
+    fill_quant(map, &q4k_kslice_w);
+    fill_quant(map, &q_b);
     CHECK(ds4_gpu_set_model_map(map, at));
     const ds4_model m = {.map = map, .size = at};
 
@@ -1814,6 +4044,23 @@ int main(int argc, char **argv) {
     pos_setup(&ps);
     check_positions(&ps, &m, &li);
     time_positions(&ps, &m, &li);
+    check_tp_batch_parity(&m, &lk, &li, &qnorm, &kvnorm, &kda_out_w, &dsa_out_w, &q4k_kslice_w);
+    const ds4_layer_weights lk_full = {
+        .kda_q = &kda_q, .kda_k = &kda_k, .kda_v = &kda_v, .kda_f_a = &bfa, .kda_g_a = &bga,
+        .kda_beta = &bbeta, .kda_f_b = &bfb, .kda_g_b = &bgb, .kda_output = &kda_out_w,
+        .kda_q_conv = &qconv, .kda_k_conv = &kconv, .kda_v_conv = &vconv,
+        .kda_a_log = &alog, .kda_dt_bias = &dtb, .kda_o_norm = &onorm,
+    };
+    const ds4_layer_weights ld_full = {
+        .attn_q_a = &q_a, .attn_kv_a_mqa = &kv_a, .attn_q_a_norm = &qnorm, .attn_kv_a_norm = &kvnorm,
+        .attn_q_b = &q_b, .attn_k_b = &kb8, .attn_v_b = &vb8, .attn_output = &dsa_out_w,
+        .indexer_attn_q_b = &iq, .indexer_proj = &iw, .indexer_attn_k = &ik,
+        .indexer_compressor_gate = &ig, .indexer_k_norm = &inw, .indexer_k_norm_b = &inb,
+        .indexer_compressor_ape = &ape,
+    };
+    check_spec_batch_and_sampled_parity(&m, &lk_full, &ld_full);
+    check_phase2_bw_switches_and_rollbacks(&s, &m, &q8, &q4, &lk_full, &ld_full, &bhead);
+    check_packed_48_and_tp_worker_spec_wide(&m, &lk_full, &ld_full, &bhead);
     printf("ok: GLM-5.3's session batch keeps each session's one-row bits at 1 to 16 sessions in its attention "
            "(qk_low, core, heads), q/kv norm store, pooled keys and selection at any position, and KDA recurrence, "
            "each stage as rows or on its tape as its switch says; KDA q/k/v and DSA q_a/kv_a in one rows dispatch "

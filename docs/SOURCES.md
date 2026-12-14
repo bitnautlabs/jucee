@@ -939,3 +939,11 @@ CKContainer -- https://developer.apple.com/documentation/cloudkit/ckcontainer
 ## ck-private-database-per-user
 CKRecord.ID -- https://developer.apple.com/documentation/cloudkit/ckrecord/id
 - "the private database is different for each unique user" -- read 2026-11-30, text de1edcd379dcb310
+
+## darwin-posix-madv-dontneed
+madvise(2) -- man:madvise(2)
+- "Indicates that the application is not expecting to access this address range soon." -- read 2026-12-12, text c4fb604c35e5ecd2
+
+## darwin-mlock-eagain
+mlock(2) -- man:mlock(2)
+- "Locking the indicated range would exceed either the system or per-process limit for locked memory." -- read 2026-12-12, text 15e653d7882ee7ed

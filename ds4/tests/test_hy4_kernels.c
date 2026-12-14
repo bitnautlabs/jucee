@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 static double now_sec(void) {
     struct timeval tv;
@@ -3505,7 +3506,7 @@ static void rowdot_gate_case(uint32_t NH) {
     const uint32_t n_in = 512, stride = 512, n_out = 256;
     const uint64_t mark = g_arena.used;
     const uint64_t w = hy4_arena_rows(HY4_Q8_0, (uint64_t)NH * n_out, n_in, 0.02f);
-    const uint32_t row_counts[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12 };
+    const uint32_t row_counts[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17 };
     const char *saved = getenv("DS4_CORE_HEAD_ROWDOT_ROWS");
     char saved_buf[32];
     const bool had_saved = saved != NULL;
@@ -3536,7 +3537,7 @@ static void rowdot_gate_case(uint32_t NH) {
         require_ok(memcmp(ha0, ha1, n * sizeof(float)) == 0, "multi-row head row dot is one-row's bits");
         float *ha = download_f32(a, n), *hb = download_f32(b, n);
         require_ok(memcmp(ha, hb, n * sizeof(float)) == 0, "the gated row dot is the row dot and the gate kernel's bits");
-        if (NH == 64 && rows == 5) {
+        if (NH == 64 && (rows == 5 || rows == 16)) {
             const int reps = 40;
             double t_off = 0.0, t_on = 0.0;
             setenv("DS4_CORE_HEAD_ROWDOT_ROWS", "0", 1);
@@ -3555,7 +3556,8 @@ static void rowdot_gate_case(uint32_t NH) {
                 require_ok(ds4_gpu_hy4_rowdot_gate_tensor(b, x, gate, g_arena.base, g_arena.size, w, NH, n_in, stride, n_out, rows), "bench on");
             require_ok(ds4_gpu_end_commands(), "end on");
             t_on = (now_sec() - t0) * 1e6 / reps;
-            printf("  v_b rowdot_gate 64h x 5 rows: off %.1f us -> on %.1f us (%.2fx)\n", t_off, t_on, t_off / t_on);
+            printf("  v_b rowdot_gate 64h x %u rows: off %.1f us -> on %.1f us (%.2fx)\n",
+                   rows, t_off, t_on, t_off / (t_on > 0.0 ? t_on : 1.0));
         }
         free(ha0); free(ha1); free(ha); free(hb);
         ds4_gpu_tensor_free(a0); ds4_gpu_tensor_free(a1);
@@ -3565,7 +3567,7 @@ static void rowdot_gate_case(uint32_t NH) {
     }
     if (had_saved) setenv("DS4_CORE_HEAD_ROWDOT_ROWS", saved_buf, 1);
     else unsetenv("DS4_CORE_HEAD_ROWDOT_ROWS");
-    printf("  v_b row dot with the attention gate (%u heads, 512 -> 256): bit-exact for 1..8 and 12 rows\n", NH);
+    printf("  v_b row dot with the attention gate (%u heads, 512 -> 256): bit-exact for 1..9, 12 and 15..17 rows\n", NH);
     g_arena.used = mark;
 }
 
@@ -3705,7 +3707,7 @@ static void test_seam_fold(void) {
     const uint64_t base_off = muse_arena_f32(&g_arena, 2u * HC, &d, -1.0f, 1.0f);
     free(d);
     require_ok(ds4_gpu_hy4_norm_hc_post_mix_available(E), "the folded post and mix take the post's thread count");
-    const uint32_t counts[] = { 1, 4, 64, 1024 };
+    const uint32_t counts[] = { 1, 4, 8, 9, 16, 64, 1024 };
     for (size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
         const uint32_t T = counts[c];
         const uint64_t ne = (uint64_t)T * E, nhc = (uint64_t)T * n, ns = (uint64_t)T * 2u * HC;
@@ -3745,11 +3747,13 @@ static void test_seam_fold(void) {
                 ds4_gpu_tensor *rnorm = poisoned(ne * sizeof(float)), *rpart = poisoned(np * sizeof(float));
                 ds4_gpu_tensor *rpre = poisoned(ne * sizeof(float));
                 bool rode = false;
+                if (T >= 2u && T <= 16u && rep == 1u) setenv("DS4_HY4_SEAM_ROWS", "0", 1);
                 require_ok(ds4_gpu_hy4_norm_hc_post_mix_read_tensor(rhc, rnorm, rpart, gvalue, second, rsplit, rpre,
                                                                     map, size, e_w, fn_off, scale_off, base_off, r_w,
                                                                     E, HC, T, eps, eps, &rode) &&
                                rode,
                            "the post with the read riding in its last threadgroup");
+                if (T >= 2u && T <= 16u && rep == 1u) unsetenv("DS4_HY4_SEAM_ROWS");
                 require_same(rhc, ahc, nhc, "the riding post's streams are the folded post's bits");
                 require_same(rpart, apart, np, "the riding post's mix partials are the folded post's bits");
                 require_same(rsplit, asplit, ns, "the riding read's gates are the separate read's bits");
@@ -3757,6 +3761,36 @@ static void test_seam_fold(void) {
                 require_same(rnorm, anorm, ne, "the riding read's norm is the separate read's bits");
                 ds4_gpu_tensor_free(rhc); ds4_gpu_tensor_free(rsplit); ds4_gpu_tensor_free(rnorm);
                 ds4_gpu_tensor_free(rpart); ds4_gpu_tensor_free(rpre);
+            }
+            if ((T == 8u || T == 16u) && add == 0u) {
+                ds4_gpu_tensor *bhc2 = upload_f32(x, nhc), *bsplit2 = upload_f32(split, ns);
+                ds4_gpu_tensor *bnorm2 = poisoned(ne * sizeof(float)), *bpart2 = poisoned(np * sizeof(float));
+                ds4_gpu_tensor *bpre2 = poisoned(ne * sizeof(float));
+                double us[2] = { 0.0, 0.0 };
+                for (int mode = 0; mode < 2; mode++) {
+                    if (mode == 0) setenv("DS4_HY4_SEAM_ROWS", "0", 1);
+                    else unsetenv("DS4_HY4_SEAM_ROWS");
+                    bool rode = false;
+                    for (int w = 0; w < 8; w++)
+                        require_ok(ds4_gpu_hy4_norm_hc_post_mix_read_tensor(bhc2, bnorm2, bpart2, gvalue, NULL, bsplit2,
+                                                                            bpre2, map, size, e_w, fn_off, scale_off,
+                                                                            base_off, r_w, E, HC, T, eps, eps, &rode),
+                                   "warm seam bench");
+                    const double t0 = now_sec();
+                    require_ok(ds4_gpu_begin_commands(), "begin seam bench");
+                    for (int r = 0; r < 160; r++)
+                        require_ok(ds4_gpu_hy4_norm_hc_post_mix_read_tensor(bhc2, bnorm2, bpart2, gvalue, NULL, bsplit2,
+                                                                            bpre2, map, size, e_w, fn_off, scale_off,
+                                                                            base_off, r_w, E, HC, T, eps, eps, &rode),
+                                   "run seam bench");
+                    require_ok(ds4_gpu_end_commands(), "end seam bench");
+                    us[mode] = (now_sec() - t0) * 1e6 / 160.0;
+                }
+                unsetenv("DS4_HY4_SEAM_ROWS");
+                printf("  seam rows bench (T=%u, 79 seams/step eq): off %.2f us -> on %.2f us (%.2fx, %.2f ms/step saved)\n",
+                       T, us[0], us[1], us[0] / (us[1] > 0.0 ? us[1] : 1.0), (us[0] - us[1]) * 79.0 / 1000.0);
+                ds4_gpu_tensor_free(bhc2); ds4_gpu_tensor_free(bsplit2); ds4_gpu_tensor_free(bnorm2);
+                ds4_gpu_tensor_free(bpart2); ds4_gpu_tensor_free(bpre2);
             }
             ds4_gpu_tensor_free(ahc); ds4_gpu_tensor_free(bhc); ds4_gpu_tensor_free(apost);
             ds4_gpu_tensor_free(bpost); ds4_gpu_tensor_free(apart); ds4_gpu_tensor_free(bpart);
@@ -3877,6 +3911,232 @@ static void test_engram_delta(void) {
     g_arena.used = mark;
 }
 
+static float engram_e4m3fn_ref(uint8_t code) {
+    const uint32_t e = (code >> 3) & 15u, m = code & 7u;
+    const float v = e ? ldexpf(1.0f + (float)m / 8.0f, (int)e - 7) : ldexpf((float)m / 8.0f, -6);
+    return code & 128u ? -v : v;
+}
+
+static void engram_fill_finite_table(uint8_t *dst, uint64_t table_rows, uint32_t head_dim) {
+    uint32_t code = 0u;
+    for (uint64_t r = 0; r < table_rows; r++) {
+        for (uint32_t d = 0; d < head_dim; d++) {
+            uint8_t b;
+            if (code < 256u) {
+                while (code < 256u && (code & 0x7fu) == 0x7fu) code++;
+                b = code < 256u ? (uint8_t)code++ : 0u;
+            } else {
+                b = (uint8_t)(muse_rand_u32() & 0xffu);
+                if ((b & 0x7fu) == 0x7fu) b ^= 1u;
+            }
+            dst[r * head_dim + d] = b;
+        }
+    }
+}
+
+static void engram_ref_gather(const uint8_t *table, const uint32_t *ids, uint32_t rows, uint32_t cols,
+                              uint32_t head_dim, float *out) {
+    for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t c = 0; c < cols; c++) {
+            const uint32_t id = ids[(size_t)r * cols + c];
+            const uint8_t *src = table + (uint64_t)id * head_dim;
+            float *dst = out + ((size_t)r * cols + c) * head_dim;
+            for (uint32_t d = 0; d < head_dim; d++) dst[d] = engram_e4m3fn_ref(src[d]);
+        }
+    }
+}
+
+static void test_engram_gather(void) {
+    enum { TABLE_ROWS = 512, COLS = 16, HEAD_DIM = 96, MAX_ROWS = 32 };
+    const uint64_t table_bytes = (uint64_t)TABLE_ROWS * HEAD_DIM;
+    const uint64_t max_slots = (uint64_t)MAX_ROWS * COLS;
+    const uint64_t out_cap_elems = (uint64_t)(MAX_ROWS + 1u) * COLS * HEAD_DIM;
+    const uint64_t out_cap_bytes = out_cap_elems * sizeof(float);
+    const uint64_t mark = g_arena.used;
+
+    uint32_t *ids_h = malloc(max_slots * sizeof(uint32_t));
+    float *want = malloc(out_cap_bytes);
+    uint8_t *poison_buf = malloc(out_cap_bytes);
+    require_ok(ids_h && want && poison_buf, "engram gather host buffers");
+    memset(poison_buf, 0xff, out_cap_bytes);
+
+    ds4_gpu_tensor *gids = ds4_gpu_tensor_alloc(max_slots * sizeof(uint32_t));
+    ds4_gpu_tensor *gout = poisoned(out_cap_bytes);
+    ds4_gpu_tensor *gbad = ds4_gpu_tensor_alloc(sizeof(uint32_t) * 2u);
+    require_ok(gids && gout && gbad, "engram gather gpu buffers");
+
+    const uint64_t base_off = muse_arena_alloc(&g_arena, table_bytes + 32768u);
+    const uint64_t deltas[] = { 0u, 17u, 32u, 96u, 4096u, 4097u, 16383u, 16416u };
+    const uint32_t batch_sizes[] = { 1u, 2u, 4u, 8u, 15u, 16u, 17u, 32u };
+    uint32_t cases = 0u;
+
+    for (size_t di = 0; di < sizeof(deltas) / sizeof(deltas[0]); di++) {
+        const uint64_t off = base_off + deltas[di];
+        uint8_t *table = g_arena.base + off;
+        engram_fill_finite_table(table, TABLE_ROWS, HEAD_DIM);
+        const size_t n_sizes = di == 0u ? sizeof(batch_sizes) / sizeof(batch_sizes[0]) : 2u;
+        for (size_t bi = 0; bi < n_sizes; bi++) {
+            const uint32_t rows = di == 0u ? batch_sizes[bi] : (bi == 0u ? 1u : 8u);
+            const uint64_t slots = (uint64_t)rows * COLS;
+            for (uint64_t s = 0; s < slots; s++) ids_h[s] = muse_rand_u32() % TABLE_ROWS;
+            ids_h[0] = 0u;
+            if (slots > 1u) ids_h[1] = 1u;
+            if (slots > 2u) ids_h[2] = 2u;
+            ids_h[slots - 1u] = TABLE_ROWS - 1u;
+
+            engram_ref_gather(table, ids_h, rows, COLS, HEAD_DIM, want);
+            const uint32_t dirty_bad = 0xdeadbeefu;
+            require_ok(ds4_gpu_tensor_write(gids, 0, ids_h, slots * sizeof(uint32_t)) &&
+                       ds4_gpu_tensor_write(gout, 0, poison_buf, out_cap_bytes) &&
+                       ds4_gpu_tensor_write(gbad, 0, &dirty_bad, sizeof(dirty_bad)),
+                       "engram gather upload");
+            require_ok(ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, g_arena.base, g_arena.size,
+                                                        off, TABLE_ROWS, COLS, HEAD_DIM, rows, true),
+                       "engram gather dispatch");
+            float *got = download_f32(gout, out_cap_elems);
+            uint32_t bad_val = 2u;
+            require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)), "engram gather bad read");
+            require_ok(bad_val == 0u, "engram gather cleared bad flag for finite rows");
+            const size_t active_bytes = (size_t)slots * HEAD_DIM * sizeof(float);
+            require_ok(memcmp(got, want, active_bytes) == 0,
+                       "engram gather matches CPU E4M3FN bit for bit including -0.0f");
+            require_ok(memcmp((const uint8_t *)got + active_bytes, poison_buf, out_cap_bytes - active_bytes) == 0,
+                       "engram gather did not overwrite past active rows");
+            free(got);
+            cases++;
+        }
+    }
+
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t sep_delta = 4192u;
+    const uint64_t sep_bytes = ((table_bytes + sep_delta + page - 1u) / page) * page;
+    uint8_t *sep_map = mmap(NULL, (size_t)sep_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    require_ok(sep_map != MAP_FAILED, "engram separate mmap");
+    memset(sep_map, 0x7f, (size_t)sep_bytes);
+    uint8_t *sep_table = sep_map + sep_delta;
+    engram_fill_finite_table(sep_table, TABLE_ROWS, HEAD_DIM);
+    uint64_t res = 0u, lim = 0u;
+    const int kept = ds4_gpu_keep_weight_map_resident(sep_map, sep_bytes, 0u, &res, &lim);
+    if (kept != DS4_GPU_KEEP_RESIDENT) {
+        require_ok(kept == DS4_GPU_KEEP_NO_SET && ds4_gpu_add_weight_map(sep_map, sep_bytes),
+                   "engram separate map registration");
+    }
+
+    const uint32_t check_rows = 8u;
+    const uint64_t check_slots = (uint64_t)check_rows * COLS;
+    for (uint64_t s = 0; s < check_slots; s++) ids_h[s] = (uint32_t)((s * 37u) % TABLE_ROWS);
+    ids_h[0] = 0u; ids_h[1] = 1u; ids_h[2] = 2u; ids_h[check_slots - 1u] = TABLE_ROWS - 1u;
+    engram_ref_gather(sep_table, ids_h, check_rows, COLS, HEAD_DIM, want);
+    require_ok(ds4_gpu_tensor_write(gids, 0, ids_h, check_slots * sizeof(uint32_t)) &&
+               ds4_gpu_tensor_write(gout, 0, poison_buf, out_cap_bytes), "engram sep upload");
+    require_ok(ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes,
+                                                sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, true),
+               "engram sep gather");
+    float *sep_got = download_f32(gout, check_slots * HEAD_DIM);
+    uint32_t bad_val = 2u;
+    require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)) && bad_val == 0u,
+               "engram sep gather bad==0");
+    require_ok(memcmp(sep_got, want, (size_t)check_slots * HEAD_DIM * sizeof(float)) == 0,
+               "engram sep gather bit-exact");
+    free(sep_got);
+
+    const uint32_t oob_ids[] = { TABLE_ROWS, TABLE_ROWS + 1u, UINT32_MAX };
+    const uint32_t saved_id = ids_h[5u * COLS + 11u];
+    for (size_t k = 0; k < sizeof(oob_ids) / sizeof(oob_ids[0]); k++) {
+        ids_h[5u * COLS + 11u] = oob_ids[k];
+        require_ok(ds4_gpu_tensor_write(gids, 0, ids_h, check_slots * sizeof(uint32_t)), "engram oob write");
+        require_ok(ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, true),
+                   "engram oob dispatch");
+        bad_val = 0u;
+        require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)) && bad_val == 1u,
+                   "engram oob row flagged");
+    }
+    ids_h[5u * COLS + 11u] = saved_id;
+
+    const uint32_t victim_row = 123u, victim_col = 77u;
+    ids_h[2u * COLS + 7u] = victim_row;
+    const uint8_t saved_byte = sep_table[(uint64_t)victim_row * HEAD_DIM + victim_col];
+    const uint8_t nan_codes[2] = { 0x7fu, 0xffu };
+    require_ok(ds4_gpu_tensor_write(gids, 0, ids_h, check_slots * sizeof(uint32_t)), "engram nan ids");
+    for (size_t k = 0; k < 2u; k++) {
+        sep_table[(uint64_t)victim_row * HEAD_DIM + victim_col] = nan_codes[k];
+        require_ok(ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, true),
+                   "engram nan dispatch");
+        bad_val = 0u;
+        require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)) && bad_val == 1u,
+                   "engram E4M3 NaN flagged");
+    }
+
+    {
+        ds4_gpu_tensor *gids_clean = ds4_gpu_tensor_alloc(check_slots * sizeof(uint32_t));
+        uint32_t clean_ids[8u * COLS];
+        for (uint64_t s = 0; s < check_slots; s++) clean_ids[s] = (uint32_t)(s % 16u);
+        require_ok(gids_clean && ds4_gpu_tensor_write(gids_clean, 0, clean_ids, sizeof(clean_ids)),
+                   "engram multi clean ids");
+        const uint32_t dirty = 0xfeedfaceu;
+        require_ok(ds4_gpu_tensor_write(gbad, 0, &dirty, sizeof(dirty)), "engram multi dirty bad");
+        require_ok(ds4_gpu_begin_commands() &&
+                   ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, true) &&
+                   ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids_clean, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, false) &&
+                   ds4_gpu_end_commands(),
+                   "engram multi module cb 1");
+        bad_val = 0u;
+        require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)) && bad_val == 1u,
+                   "engram multi module preserved bad from call 0");
+        require_ok(ds4_gpu_begin_commands() &&
+                   ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids_clean, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, true) &&
+                   ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, false) &&
+                   ds4_gpu_end_commands(),
+                   "engram multi module cb 2");
+        bad_val = 0u;
+        require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)) && bad_val == 1u,
+                   "engram multi module flagged bad from call 1");
+        sep_table[(uint64_t)victim_row * HEAD_DIM + victim_col] = saved_byte;
+        require_ok(ds4_gpu_begin_commands() &&
+                   ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids_clean, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, true) &&
+                   ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes,
+                                                    sep_delta, TABLE_ROWS, COLS, HEAD_DIM, check_rows, false) &&
+                   ds4_gpu_end_commands(),
+                   "engram multi module cb clean");
+        bad_val = 2u;
+        require_ok(ds4_gpu_tensor_read(gbad, 0, &bad_val, sizeof(bad_val)) && bad_val == 0u,
+                   "engram multi module clean after restore");
+        ds4_gpu_tensor_free(gids_clean);
+    }
+
+    {
+        ds4_gpu_tensor *tiny = ds4_gpu_tensor_alloc(4u);
+        ds4_gpu_tensor *misaligned = ds4_gpu_tensor_view(gbad, 1u, 4u);
+        require_ok(tiny && misaligned, "engram bad arg views");
+        require_ok(!ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes, sep_delta, TABLE_ROWS, COLS, HEAD_DIM, 0u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes, sep_delta, TABLE_ROWS, 0u, HEAD_DIM, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes, sep_delta, TABLE_ROWS, COLS, 0u, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes, sep_delta, 0u, COLS, HEAD_DIM, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes, sep_bytes, TABLE_ROWS, COLS, HEAD_DIM, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, gbad, gids, sep_map, sep_bytes, sep_bytes - table_bytes + 1u, TABLE_ROWS, COLS, HEAD_DIM, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(tiny, gbad, gids, sep_map, sep_bytes, sep_delta, TABLE_ROWS, COLS, HEAD_DIM, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, gbad, tiny, sep_map, sep_bytes, sep_delta, TABLE_ROWS, COLS, HEAD_DIM, 1u, true) &&
+                   !ds4_gpu_hy4_engram_gather_tensor(gout, misaligned, gids, sep_map, sep_bytes, sep_delta, TABLE_ROWS, COLS, HEAD_DIM, 1u, true),
+                   "engram gather rejects invalid dimensions, offsets, sizes and alignment");
+        ds4_gpu_tensor_free(misaligned);
+        ds4_gpu_tensor_free(tiny);
+    }
+
+    printf("  engram gather: %u cases across rows 1..%u and %zu offsets (0..16416 + separate resident map delta=%llu) "
+           "match E4M3FN bit for bit (all 254 finite codes incl. -0.0f), OOB/0x7f/0xff/multi-module/bounds OK\n",
+           cases, (unsigned)MAX_ROWS, sizeof(deltas) / sizeof(deltas[0]), (unsigned long long)sep_delta);
+    free(ids_h); free(want); free(poison_buf);
+    ds4_gpu_tensor_free(gids); ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gbad);
+    g_arena.used = mark;
+}
+
 static void test_mrope(void) {
     const uint32_t T = 4, NH = 3, D = 256, R = 64, NOPE = D - R;
     const float base = 1.0e7f;
@@ -3951,6 +4211,635 @@ static void test_head_rows(void) {
     free(x_h); free(one);
     ds4_gpu_tensor_free(x);
     g_arena.used = mark;
+}
+
+static void test_rope_tail_batch(void) {
+    const struct { uint32_t rows, heads, dim, rot; float base; } cases[] = {
+        { 1u, 64u, 256u, 64u, 1.0e4f },
+        { 2u, 64u, 256u, 64u, 1.0e4f },
+        { 4u, 32u, 256u, 64u, 1.0e7f },
+        { 8u, 64u, 256u, 64u, 1.0e4f },
+        { 16u, 16u, 128u, 64u, 1.0e7f },
+        { 7u, 5u, 128u, 32u, 1.0e6f },
+        { 5u, 3u, 256u, 128u, 1.0e5f },
+        { 3u, 1u, 64u, 64u, 1.0e4f },
+    };
+    const uint32_t pos_table[16] = {
+        0u, 1u, 7u, 63u, 511u, 512u, 2047u, 4096u, 8193u, 32769u, 17u, 1024u, 99u, 4095u, 131071u, 2u,
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint32_t R = cases[ci].rows, H = cases[ci].heads, D = cases[ci].dim, ROT = cases[ci].rot;
+        const float base = cases[ci].base;
+        const uint64_t row_elems = (uint64_t)H * D;
+        const uint64_t total_elems = (uint64_t)R * row_elems;
+        float *src = random_f32(total_elems, -2.5f, 2.5f);
+        ds4_gpu_tensor *bat = upload_f32(src, total_elems);
+        ds4_gpu_tensor *ref = upload_f32(src, total_elems);
+        require_ok(ds4_gpu_hy4_rope_tail_batch_tensor(bat, pos_table, R, H, D, ROT, 4096u, base),
+                   "batch tail RoPE dispatch");
+        for (uint32_t r = 0; r < R; r++) {
+            ds4_gpu_tensor *rv = ds4_gpu_tensor_view(ref, (uint64_t)r * row_elems * sizeof(float),
+                                                     row_elems * sizeof(float));
+            require_ok(rv && ds4_gpu_rope_tail_tensor(rv, 1u, H, D, ROT, pos_table[r], 4096u, false,
+                                                      base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
+                       "reference single-row tail RoPE");
+            ds4_gpu_tensor_free(rv);
+        }
+        float *got_h = download_f32(bat, total_elems);
+        float *want_h = download_f32(ref, total_elems);
+        require_ok(memcmp(got_h, want_h, total_elems * sizeof(float)) == 0,
+                   "batch tail RoPE matches per-row tail RoPE bit for bit");
+        for (uint32_t r = 0; r < R; r++) {
+            for (uint32_t h = 0; h < H; h++) {
+                const uint64_t off = ((uint64_t)r * H + h) * D;
+                if (D > ROT)
+                    require_ok(memcmp(got_h + off, src + off, (size_t)(D - ROT) * sizeof(float)) == 0,
+                               "batch tail RoPE preserves nope prefix bit for bit");
+            }
+        }
+        free(src); free(got_h); free(want_h);
+        ds4_gpu_tensor_free(bat); ds4_gpu_tensor_free(ref);
+    }
+    ds4_gpu_tensor *tiny = ds4_gpu_tensor_alloc(64u * sizeof(float));
+    require_ok(tiny != NULL, "tiny RoPE tensor");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(NULL, pos_table, 2u, 1u, 64u, 64u, 4096u, 1.0e4f),
+               "batch tail RoPE rejects NULL tensor");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(tiny, NULL, 1u, 1u, 64u, 64u, 4096u, 1.0e4f),
+               "batch tail RoPE rejects NULL positions");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(tiny, pos_table, 0u, 1u, 64u, 64u, 4096u, 1.0e4f),
+               "batch tail RoPE rejects zero rows");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(tiny, pos_table, 1025u, 1u, 64u, 64u, 4096u, 1.0e4f),
+               "batch tail RoPE rejects >1024 rows");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(tiny, pos_table, 1u, 1u, 64u, 63u, 4096u, 1.0e4f),
+               "batch tail RoPE rejects odd n_rot");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(tiny, pos_table, 2u, 1u, 64u, 64u, 4096u, 1.0e4f),
+               "batch tail RoPE rejects undersized tensor");
+    require_ok(!ds4_gpu_hy4_rope_tail_batch_tensor(tiny, pos_table, 1u, 1u, 64u, 64u, 4096u, 0.0f),
+               "batch tail RoPE rejects non-positive base");
+    ds4_gpu_tensor_free(tiny);
+    printf("  batch tail RoPE: %zu shapes (1..16 rows, heterogeneous positions, SWA/sparse/indexer/odd heads) match "
+           "per-row tail RoPE bit for bit and reject invalid arguments\n",
+           sizeof(cases) / sizeof(cases[0]));
+}
+
+static void test_attn_batch_kernels(void) {
+    const uint64_t mark = g_arena.used;
+    const uint32_t KV = 512u, ROT = 64u, IDXW = 128u, RATIO = 4u, IH = 16u, KEY = 256u, WIN = 512u, SEL_STRIDE = 2052u;
+    const uint32_t counts[] = { 1u, 2u, 4u, 8u, 16u, 65u };
+    double *wd = NULL;
+    const uint64_t kv_norm = muse_arena_f32(&g_arena, KV, &wd, 0.5f, 1.5f); free(wd);
+    const uint64_t ape_off = muse_arena_f32(&g_arena, RATIO * IDXW, &wd, -0.5f, 0.5f); free(wd);
+    const uint64_t pool_norm = muse_arena_f32(&g_arena, IDXW, &wd, 0.5f, 1.5f); free(wd);
+    const uint64_t sinks64 = muse_arena_f32(&g_arena, 64u, &wd, -1.0f, 3.0f); free(wd);
+
+    for (size_t ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        const uint32_t R = counts[ci];
+        for (int half = 0; half < 2; half++) {
+            const uint64_t elem = half ? sizeof(uint16_t) : sizeof(float);
+            float *kv_h = random_f32((uint64_t)R * (KV + ROT), -1.5f, 1.5f);
+            ds4_gpu_tensor *gkv = upload_f32(kv_h, (uint64_t)R * (KV + ROT));
+            ds4_gpu_tensor *blat = poisoned((uint64_t)R * KV * sizeof(float));
+            ds4_gpu_tensor *brot = poisoned((uint64_t)R * ROT * sizeof(float));
+            ds4_gpu_tensor *rlat = poisoned((uint64_t)R * KV * sizeof(float));
+            ds4_gpu_tensor *rrot = poisoned((uint64_t)R * ROT * sizeof(float));
+            ds4_gpu_hy4_kv_fold_row *bdesc = calloc(R, sizeof(*bdesc));
+            ds4_gpu_tensor **ref_rl = calloc(R, sizeof(*ref_rl));
+            ds4_gpu_tensor **ref_rr = calloc(R, sizeof(*ref_rr));
+            require_ok(bdesc && ref_rl && ref_rr, "kv_fold_batch alloc");
+            for (uint32_t r = 0; r < R; r++) {
+                const uint32_t ring = (r % 3u) == 0u ? 128u : (r % 3u) == 1u ? 512u : 640u;
+                const uint32_t pos = (r * 97u + 3u) % 4000u;
+                const uint32_t rpos = pos + (r & 1u ? 13u : 0u);
+                bdesc[r].ring = ring;
+                bdesc[r].pos0 = pos;
+                bdesc[r].rope_pos0 = rpos;
+                bdesc[r].ring_latent = poisoned((uint64_t)ring * KV * elem);
+                bdesc[r].ring_rot = poisoned((uint64_t)ring * ROT * elem);
+                ref_rl[r] = poisoned((uint64_t)ring * KV * elem);
+                ref_rr[r] = poisoned((uint64_t)ring * ROT * elem);
+            }
+            require_ok(ds4_gpu_hy4_kv_fold_batch_tensor(bdesc, blat, brot, gkv, g_arena.base, g_arena.size, kv_norm,
+                                                        KV, ROT, 65536u, 1.0e4f, R, 1e-6f, half != 0),
+                       "kv_fold_batch dispatch");
+            for (uint32_t r = 0; r < R; r++) {
+                ds4_gpu_tensor *kvv = ds4_gpu_tensor_view(gkv, (uint64_t)r * (KV + ROT) * sizeof(float),
+                                                          (uint64_t)(KV + ROT) * sizeof(float));
+                ds4_gpu_tensor *lv = ds4_gpu_tensor_view(rlat, (uint64_t)r * KV * sizeof(float),
+                                                         (uint64_t)KV * sizeof(float));
+                ds4_gpu_tensor *rv = ds4_gpu_tensor_view(rrot, (uint64_t)r * ROT * sizeof(float),
+                                                         (uint64_t)ROT * sizeof(float));
+                require_ok(kvv && lv && rv &&
+                           ds4_gpu_hy4_kv_fold_tensor(ref_rl[r], ref_rr[r], lv, rv, kvv, g_arena.base, g_arena.size,
+                                                      kv_norm, KV, ROT, bdesc[r].ring, bdesc[r].pos0,
+                                                      bdesc[r].rope_pos0, 65536u, 1.0e4f, 1u, 1e-6f, half != 0),
+                           "kv_fold ref");
+                ds4_gpu_tensor_free(kvv); ds4_gpu_tensor_free(lv); ds4_gpu_tensor_free(rv);
+            }
+            float *gl = download_f32(blat, (uint64_t)R * KV), *wl = download_f32(rlat, (uint64_t)R * KV);
+            float *gr = download_f32(brot, (uint64_t)R * ROT), *wr = download_f32(rrot, (uint64_t)R * ROT);
+            require_ok(memcmp(gl, wl, (uint64_t)R * KV * sizeof(float)) == 0 &&
+                       memcmp(gr, wr, (uint64_t)R * ROT * sizeof(float)) == 0,
+                       "kv_fold_batch latent/rot bit-exact");
+            free(gl); free(wl); free(gr); free(wr);
+            for (uint32_t r = 0; r < R; r++) {
+                const uint64_t lb = (uint64_t)bdesc[r].ring * KV * elem;
+                const uint64_t rb = (uint64_t)bdesc[r].ring * ROT * elem;
+                uint8_t *a = malloc(lb), *b = malloc(lb);
+                require_ok(a && b && ds4_gpu_tensor_read(bdesc[r].ring_latent, 0, a, lb) &&
+                           ds4_gpu_tensor_read(ref_rl[r], 0, b, lb) && memcmp(a, b, lb) == 0,
+                           "kv_fold_batch ring_latent bit-exact");
+                free(a); free(b);
+                a = malloc(rb); b = malloc(rb);
+                require_ok(a && b && ds4_gpu_tensor_read(bdesc[r].ring_rot, 0, a, rb) &&
+                           ds4_gpu_tensor_read(ref_rr[r], 0, b, rb) && memcmp(a, b, rb) == 0,
+                           "kv_fold_batch ring_rot bit-exact");
+                free(a); free(b);
+                ds4_gpu_tensor_free(bdesc[r].ring_latent); ds4_gpu_tensor_free(bdesc[r].ring_rot);
+                ds4_gpu_tensor_free(ref_rl[r]); ds4_gpu_tensor_free(ref_rr[r]);
+            }
+            free(bdesc); free(ref_rl); free(ref_rr); free(kv_h);
+            ds4_gpu_tensor_free(gkv); ds4_gpu_tensor_free(blat); ds4_gpu_tensor_free(brot);
+            ds4_gpu_tensor_free(rlat); ds4_gpu_tensor_free(rrot);
+        }
+
+        {
+            float *vh = random_f32((uint64_t)R * IDXW, -1.0f, 1.0f);
+            float *gh = random_f32((uint64_t)R * IDXW, -1.0f, 1.0f);
+            uint32_t *p3h = calloc((size_t)R * 3u, sizeof(uint32_t));
+            require_ok(p3h != NULL, "pool_step pos3 alloc");
+            for (uint32_t r = 0; r < R; r++) {
+                p3h[3u * r] = 10u + r * 3u;
+                p3h[3u * r + 1u] = 2u + (r % 5u);
+                p3h[3u * r + 2u] = 4u + (r % 7u);
+            }
+            ds4_gpu_tensor *gv = upload_f32(vh, (uint64_t)R * IDXW);
+            ds4_gpu_tensor *gg = upload_f32(gh, (uint64_t)R * IDXW);
+            ds4_gpu_tensor *gp3 = ds4_gpu_tensor_alloc((uint64_t)R * 3u * sizeof(uint32_t));
+            require_ok(gp3 && ds4_gpu_tensor_write(gp3, 0, p3h, (uint64_t)R * 3u * sizeof(uint32_t)), "pos3 upload");
+            ds4_gpu_hy4_pool_step_row *pdesc = calloc(R, sizeof(*pdesc));
+            ds4_gpu_tensor **rpool = calloc(R, sizeof(*rpool));
+            ds4_gpu_tensor **rcarry = calloc(R, sizeof(*rcarry));
+            require_ok(pdesc && rpool && rcarry, "pool_step desc alloc");
+            const uint32_t pools_cap = 32u;
+            const uint64_t pool_bytes = (uint64_t)pools_cap * IDXW * sizeof(float);
+            const uint64_t carry_bytes = (uint64_t)RATIO * 2u * IDXW * sizeof(float);
+            for (uint32_t r = 0; r < R; r++) {
+                const uint32_t pos = ((r * 5u) % 28u) * RATIO + (r % RATIO);
+                const uint32_t fp = pos / RATIO;
+                const uint32_t nn = (pos + 1u) / RATIO - fp;
+                float *init_p = random_f32((uint64_t)pools_cap * IDXW, -0.5f, 0.5f);
+                float *init_c = random_f32((uint64_t)RATIO * 2u * IDXW, -0.5f, 0.5f);
+                pdesc[r].pool = upload_f32(init_p, (uint64_t)pools_cap * IDXW);
+                pdesc[r].carry = upload_f32(init_c, (uint64_t)RATIO * 2u * IDXW);
+                rpool[r] = upload_f32(init_p, (uint64_t)pools_cap * IDXW);
+                rcarry[r] = upload_f32(init_c, (uint64_t)RATIO * 2u * IDXW);
+                pdesc[r].pos0 = pos;
+                pdesc[r].first_pool = fp;
+                pdesc[r].n_new = nn;
+                pdesc[r].positioned = (r & 1u) != 0u;
+                free(init_p); free(init_c);
+            }
+            require_ok(ds4_gpu_hy4_pool_step_batch_tensor(pdesc, gv, gg, g_arena.base, g_arena.size, ape_off,
+                                                          pool_norm, 1e-5f, 1.0e7f, IDXW, ROT, RATIO, gp3, 10u, 11u, R),
+                       "pool_step_batch dispatch");
+            for (uint32_t r = 0; r < R; r++) {
+                ds4_gpu_tensor *vv = ds4_gpu_tensor_view(gv, (uint64_t)r * IDXW * sizeof(float),
+                                                         (uint64_t)IDXW * sizeof(float));
+                ds4_gpu_tensor *gv_r = ds4_gpu_tensor_view(gg, (uint64_t)r * IDXW * sizeof(float),
+                                                           (uint64_t)IDXW * sizeof(float));
+                ds4_gpu_tensor *pv = ds4_gpu_tensor_view(gp3, (uint64_t)r * 3u * sizeof(uint32_t),
+                                                         3u * sizeof(uint32_t));
+                require_ok(vv && gv_r && pv &&
+                           ds4_gpu_hy4_pool_write_tensor(rpool[r], vv, gv_r, rcarry[r], g_arena.base, g_arena.size,
+                                                         ape_off, IDXW, pdesc[r].pos0, 1u, RATIO,
+                                                         pdesc[r].first_pool, pdesc[r].n_new) &&
+                           ds4_gpu_hy4_pool_carry_tensor(rcarry[r], vv, gv_r, IDXW, pdesc[r].pos0, 1u, RATIO) &&
+                           (!pdesc[r].n_new ||
+                            ds4_gpu_hy4_pool_norm_rope_tensor(rpool[r], g_arena.base, g_arena.size, pool_norm, 1e-5f,
+                                                              1.0e7f, IDXW, ROT, pdesc[r].first_pool, pdesc[r].n_new,
+                                                              RATIO, pdesc[r].positioned ? pv : NULL, 10u, 11u)),
+                           "pool_step ref");
+                ds4_gpu_tensor_free(vv); ds4_gpu_tensor_free(gv_r); ds4_gpu_tensor_free(pv);
+                uint8_t *a = malloc(pool_bytes), *b = malloc(pool_bytes);
+                require_ok(a && b && ds4_gpu_tensor_read(pdesc[r].pool, 0, a, pool_bytes) &&
+                           ds4_gpu_tensor_read(rpool[r], 0, b, pool_bytes) && memcmp(a, b, pool_bytes) == 0,
+                           "pool_step_batch pool bit-exact");
+                free(a); free(b);
+                a = malloc(carry_bytes); b = malloc(carry_bytes);
+                require_ok(a && b && ds4_gpu_tensor_read(pdesc[r].carry, 0, a, carry_bytes) &&
+                           ds4_gpu_tensor_read(rcarry[r], 0, b, carry_bytes) && memcmp(a, b, carry_bytes) == 0,
+                           "pool_step_batch carry bit-exact");
+                free(a); free(b);
+                ds4_gpu_tensor_free(pdesc[r].pool); ds4_gpu_tensor_free(pdesc[r].carry);
+                ds4_gpu_tensor_free(rpool[r]); ds4_gpu_tensor_free(rcarry[r]);
+            }
+            free(pdesc); free(rpool); free(rcarry); free(vh); free(gh); free(p3h);
+            ds4_gpu_tensor_free(gv); ds4_gpu_tensor_free(gg); ds4_gpu_tensor_free(gp3);
+        }
+
+        if (ds4_gpu_hy4_select_score_nax_available() && ds4_gpu_hy4_attention_nax_batch_available()) {
+            const uint32_t stride = 600u;
+            float *iq_h = random_f32((uint64_t)R * IH * IDXW, -1.0f, 1.0f);
+            float *iw_h = random_f32((uint64_t)R * IH, -0.5f, 0.5f);
+            ds4_gpu_tensor *giq = upload_f32(iq_h, (uint64_t)R * IH * IDXW);
+            ds4_gpu_tensor *giw = upload_f32(iw_h, (uint64_t)R * IH);
+            ds4_gpu_tensor *bsc = poisoned((uint64_t)R * stride * sizeof(float));
+            ds4_gpu_tensor *bsel = poisoned((uint64_t)R * SEL_STRIDE * sizeof(uint32_t));
+            ds4_gpu_hy4_select_row *sdesc = calloc(R, sizeof(*sdesc));
+            ds4_gpu_hy4_topk_row *tdesc = calloc(R, sizeof(*tdesc));
+            ds4_gpu_tensor **pools = calloc(R, sizeof(*pools));
+            require_ok(sdesc && tdesc && pools, "select/topk batch alloc");
+            for (uint32_t r = 0; r < R; r++) {
+                const uint32_t n_comp = (r & 1u) ? 550u : 128u;
+                const uint32_t n_top = (r & 1u) ? 512u : 32u;
+                const uint32_t pos = (r & 1u) ? (1200u + (r * 19u) % 900u) : (20u + (r * 13u) % 450u);
+                float *ph = random_f32((uint64_t)n_comp * IDXW, -1.0f, 1.0f);
+                pools[r] = upload_f32(ph, (uint64_t)n_comp * IDXW);
+                free(ph);
+                sdesc[r] = (ds4_gpu_hy4_select_row){ pools[r], n_comp, pos };
+                tdesc[r] = (ds4_gpu_hy4_topk_row){ n_comp, n_top, pos };
+            }
+            require_ok(ds4_gpu_hy4_select_score_batch_tensor(bsc, stride, giq, sdesc, giw, IH, IDXW, RATIO, R),
+                       "select_score_batch dispatch");
+            require_ok(ds4_gpu_hy4_topk_expand_batch_tensor(bsel, SEL_STRIDE, bsc, stride, tdesc, RATIO, R),
+                       "topk_expand_batch dispatch");
+            for (uint32_t r = 0; r < R; r++) {
+                const uint32_t nc = sdesc[r].n_pool, nt = tdesc[r].n_top, pos = tdesc[r].pos0;
+                const uint32_t sw = nt * RATIO + RATIO;
+                ds4_gpu_tensor *qv = ds4_gpu_tensor_view(giq, (uint64_t)r * IH * IDXW * sizeof(float),
+                                                         (uint64_t)IH * IDXW * sizeof(float));
+                ds4_gpu_tensor *wv = ds4_gpu_tensor_view(giw, (uint64_t)r * IH * sizeof(float),
+                                                         (uint64_t)IH * sizeof(float));
+                ds4_gpu_tensor *rsc = poisoned((uint64_t)nc * sizeof(float));
+                ds4_gpu_tensor *rsel = poisoned((uint64_t)sw * sizeof(uint32_t));
+                require_ok(qv && wv &&
+                           ds4_gpu_hy4_select_score_tensor(rsc, qv, pools[r], wv, IH, IDXW, nc, pos, 1u, RATIO, true) &&
+                           ds4_gpu_hy4_topk_expand_tensor(rsel, rsc, nt, nc, pos, 1u, RATIO),
+                           "select/topk ref");
+                float *gs = malloc(nc * sizeof(float)), *ws = malloc(nc * sizeof(float));
+                uint32_t *gk = malloc(sw * sizeof(uint32_t)), *wk = malloc(sw * sizeof(uint32_t));
+                require_ok(gs && ws && gk && wk &&
+                           ds4_gpu_tensor_read(bsc, (uint64_t)r * stride * sizeof(float), gs, nc * sizeof(float)) &&
+                           ds4_gpu_tensor_read(rsc, 0, ws, nc * sizeof(float)) &&
+                           memcmp(gs, ws, nc * sizeof(float)) == 0 &&
+                           ds4_gpu_tensor_read(bsel, (uint64_t)r * SEL_STRIDE * sizeof(uint32_t), gk, sw * sizeof(uint32_t)) &&
+                           ds4_gpu_tensor_read(rsel, 0, wk, sw * sizeof(uint32_t)) &&
+                           memcmp(gk, wk, sw * sizeof(uint32_t)) == 0,
+                           "select_score_batch + topk_expand_batch bit-exact");
+                free(gs); free(ws); free(gk); free(wk);
+                ds4_gpu_tensor_free(qv); ds4_gpu_tensor_free(wv); ds4_gpu_tensor_free(rsc); ds4_gpu_tensor_free(rsel);
+                ds4_gpu_tensor_free(pools[r]);
+            }
+            free(sdesc); free(tdesc); free(pools); free(iq_h); free(iw_h);
+            ds4_gpu_tensor_free(giq); ds4_gpu_tensor_free(giw); ds4_gpu_tensor_free(bsc); ds4_gpu_tensor_free(bsel);
+
+            for (int sparse = 0; sparse < 2; sparse++) {
+                const uint32_t NH = sparse ? 32u : 64u;
+                const uint32_t head_cases[][2] = { { 0u, NH }, { NH / 3u, NH / 3u } };
+                const size_t n_hc = R <= 16u ? 2u : 1u;
+                float *qa_h = random_f32((uint64_t)R * NH * KV, -1.5f, 1.5f);
+                float *qr_h = random_f32((uint64_t)R * NH * ROT, -1.5f, 1.5f);
+                ds4_gpu_tensor *gqa = upload_f32(qa_h, (uint64_t)R * NH * KV);
+                ds4_gpu_tensor *gq = upload_q_rot(qr_h, (uint64_t)R * NH, KEY, ROT);
+                uint32_t *sel_h = calloc((size_t)R * SEL_STRIDE, sizeof(uint32_t));
+                ds4_gpu_hy4_attn_row *adesc = calloc(R, sizeof(*adesc));
+                ds4_gpu_tensor **rls = calloc(R, sizeof(*rls));
+                ds4_gpu_tensor **rrs = calloc(R, sizeof(*rrs));
+                require_ok(sel_h && adesc && rls && rrs, "attn_batch alloc");
+                for (uint32_t r = 0; r < R; r++) {
+                    const uint32_t ring = (r & 1u) ? 512u : 256u;
+                    const uint32_t pos = (r % 5u == 0u) ? (r * 7u) : (200u + (r * 53u) % 2400u);
+                    const uint32_t tk = sparse ? ((r & 1u) ? 2052u : 132u) : 0u;
+                    float *lh = random_f32((uint64_t)ring * KV, -1.0f, 1.0f);
+                    float *rh = random_f32((uint64_t)ring * ROT, -1.0f, 1.0f);
+                    rls[r] = upload_ring(lh, (uint64_t)ring * KV, true);
+                    rrs[r] = upload_ring(rh, (uint64_t)ring * ROT, true);
+                    free(lh); free(rh);
+                    adesc[r] = (ds4_gpu_hy4_attn_row){ rls[r], rrs[r], ring, pos, tk };
+                    for (uint32_t i = 0; i < tk; i++)
+                        sel_h[(size_t)r * SEL_STRIDE + i] = (i % 9u == 0u) ? (pos + 5u) : ((i * 31u + r * 7u) % (pos + 1u));
+                }
+                ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)R * SEL_STRIDE * sizeof(uint32_t));
+                require_ok(gsel && ds4_gpu_tensor_write(gsel, 0, sel_h, (uint64_t)R * SEL_STRIDE * sizeof(uint32_t)),
+                           "attn_batch sel upload");
+                for (size_t hi = 0; hi < n_hc; hi++) {
+                    const uint32_t h0 = head_cases[hi][0], hrun = head_cases[hi][1];
+                    ds4_gpu_tensor *bout = poisoned((uint64_t)R * NH * KV * sizeof(float));
+                    ds4_gpu_tensor *rout = poisoned((uint64_t)R * NH * KV * sizeof(float));
+                    for (uint32_t r = 0; r < R; r++) {
+                        ds4_gpu_tensor *qav = ds4_gpu_tensor_view(gqa, (uint64_t)r * NH * KV * sizeof(float),
+                                                                  (uint64_t)NH * KV * sizeof(float));
+                        ds4_gpu_tensor *qv = ds4_gpu_tensor_view(gq, (uint64_t)r * NH * KEY * sizeof(float),
+                                                                 (uint64_t)NH * KEY * sizeof(float));
+                        ds4_gpu_tensor *ov = ds4_gpu_tensor_view(rout, (uint64_t)r * NH * KV * sizeof(float),
+                                                                 (uint64_t)NH * KV * sizeof(float));
+                        ds4_gpu_tensor *sv = sparse ? ds4_gpu_tensor_view(gsel, (uint64_t)r * SEL_STRIDE * sizeof(uint32_t),
+                                                                          (uint64_t)adesc[r].top_k * sizeof(uint32_t)) : NULL;
+                        require_ok(qav && qv && ov && (!sparse || sv) &&
+                                   ds4_gpu_hy4_attention_nax_tensor(ov, qav, qv, rls[r], rrs[r], g_arena.base,
+                                                                    g_arena.size, sinks64, sv, NH, hrun, h0, KV, ROT,
+                                                                    KEY, adesc[r].ring, adesc[r].pos0, 1u, WIN,
+                                                                    adesc[r].top_k, sparse != 0),
+                                   "attn_batch ref");
+                        ds4_gpu_tensor_free(qav); ds4_gpu_tensor_free(qv); ds4_gpu_tensor_free(ov);
+                        if (sv) ds4_gpu_tensor_free(sv);
+                    }
+                    const char *nsgs[3] = { "1", "2", "4" };
+                    const size_t n_nsg = (R == 8u && hi == 0u) ? 3u : 1u;
+                    for (size_t ni = 0; ni < n_nsg; ni++) {
+                        if (n_nsg > 1u) setenv("DS4_HY4_ATTN_MERGE_NSG", nsgs[ni], 1);
+                        else unsetenv("DS4_HY4_ATTN_MERGE_NSG");
+                        require_ok(ds4_gpu_hy4_attention_nax_batch_tensor(bout, gqa, gq, adesc, g_arena.base,
+                                                                          g_arena.size, sinks64, sparse ? gsel : NULL,
+                                                                          SEL_STRIDE, NH, hrun, h0, KV, ROT, KEY, R,
+                                                                          WIN, sparse != 0),
+                                   "attn_batch dispatch");
+                        float *gb = download_f32(bout, (uint64_t)R * NH * KV);
+                        float *wr = download_f32(rout, (uint64_t)R * NH * KV);
+                        for (uint32_t r = 0; r < R; r++) {
+                            const uint64_t off = ((uint64_t)r * NH + h0) * KV;
+                            require_ok(memcmp(gb + off, wr + off, (uint64_t)hrun * KV * sizeof(float)) == 0,
+                                       "attn_batch matches per-row NAX attention bit for bit");
+                        }
+                        free(gb); free(wr);
+                    }
+                    unsetenv("DS4_HY4_ATTN_MERGE_NSG");
+                    ds4_gpu_tensor_free(bout); ds4_gpu_tensor_free(rout);
+                }
+                for (uint32_t r = 0; r < R; r++) { ds4_gpu_tensor_free(rls[r]); ds4_gpu_tensor_free(rrs[r]); }
+                free(qa_h); free(qr_h); free(sel_h); free(adesc); free(rls); free(rrs);
+                ds4_gpu_tensor_free(gqa); ds4_gpu_tensor_free(gq); ds4_gpu_tensor_free(gsel);
+            }
+        }
+    }
+
+    if (ds4_gpu_hy4_attention_nax_batch_available() && ds4_gpu_hy4_select_score_nax_available()) {
+        enum { BM = 16u, RING = 2048u, NPOOL = 512u, WARM = 6, ITERS = 30 };
+        const uint32_t bs_list[2] = { 8u, 16u };
+        float *qa_h = random_f32((uint64_t)BM * 64u * KV, -1.5f, 1.5f);
+        float *qr_h = random_f32((uint64_t)BM * 64u * ROT, -1.5f, 1.5f);
+        float *kv_h = random_f32((uint64_t)BM * (KV + ROT), -1.5f, 1.5f);
+        float *iv_h = random_f32((uint64_t)BM * IDXW, -1.0f, 1.0f);
+        float *ig_h = random_f32((uint64_t)BM * IDXW, -1.0f, 1.0f);
+        float *iq_h = random_f32((uint64_t)BM * IH * IDXW, -1.0f, 1.0f);
+        float *iw_h = random_f32((uint64_t)BM * IH, -0.5f, 0.5f);
+        uint32_t *sel_h = calloc((size_t)BM * SEL_STRIDE, sizeof(uint32_t));
+        for (uint32_t r = 0; r < BM; r++)
+            for (uint32_t i = 0; i < SEL_STRIDE; i++) sel_h[(size_t)r * SEL_STRIDE + i] = (i * 17u + r * 3u) % 2048u;
+        ds4_gpu_tensor *gqa = upload_f32(qa_h, (uint64_t)BM * 64u * KV);
+        ds4_gpu_tensor *gq = upload_q_rot(qr_h, (uint64_t)BM * 64u, KEY, ROT);
+        ds4_gpu_tensor *gkv = upload_f32(kv_h, (uint64_t)BM * (KV + ROT));
+        ds4_gpu_tensor *glat = poisoned((uint64_t)BM * KV * sizeof(float));
+        ds4_gpu_tensor *grot = poisoned((uint64_t)BM * ROT * sizeof(float));
+        ds4_gpu_tensor *giv = upload_f32(iv_h, (uint64_t)BM * IDXW);
+        ds4_gpu_tensor *gig = upload_f32(ig_h, (uint64_t)BM * IDXW);
+        ds4_gpu_tensor *giq = upload_f32(iq_h, (uint64_t)BM * IH * IDXW);
+        ds4_gpu_tensor *giw = upload_f32(iw_h, (uint64_t)BM * IH);
+        ds4_gpu_tensor *gsc = poisoned((uint64_t)BM * NPOOL * sizeof(float));
+        ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)BM * SEL_STRIDE * sizeof(uint32_t));
+        ds4_gpu_tensor *gout = poisoned((uint64_t)BM * 64u * KV * sizeof(float));
+        require_ok(gsel && ds4_gpu_tensor_write(gsel, 0, sel_h, (uint64_t)BM * SEL_STRIDE * sizeof(uint32_t)), "bm sel");
+        ds4_gpu_hy4_kv_fold_row kvd[BM];
+        ds4_gpu_hy4_pool_step_row pld[BM];
+        ds4_gpu_hy4_select_row sld[BM];
+        ds4_gpu_hy4_topk_row tkd[BM];
+        ds4_gpu_hy4_attn_row awd[BM], asd[BM];
+        ds4_gpu_tensor *rls[BM], *rrs[BM], *pls[BM], *crs[BM];
+        float *lh = random_f32((uint64_t)RING * KV, -1.0f, 1.0f);
+        float *rh = random_f32((uint64_t)RING * ROT, -1.0f, 1.0f);
+        float *ph = random_f32((uint64_t)NPOOL * IDXW, -1.0f, 1.0f);
+        float *ch = random_f32((uint64_t)RATIO * 2u * IDXW, -1.0f, 1.0f);
+        for (uint32_t r = 0; r < BM; r++) {
+            const uint32_t pos = 2040u + (r % RATIO);
+            rls[r] = upload_ring(lh, (uint64_t)RING * KV, true);
+            rrs[r] = upload_ring(rh, (uint64_t)RING * ROT, true);
+            pls[r] = upload_f32(ph, (uint64_t)NPOOL * IDXW);
+            crs[r] = upload_f32(ch, (uint64_t)RATIO * 2u * IDXW);
+            kvd[r] = (ds4_gpu_hy4_kv_fold_row){ rls[r], rrs[r], RING, pos, pos };
+            pld[r] = (ds4_gpu_hy4_pool_step_row){ pls[r], crs[r], pos, pos / RATIO, (pos + 1u) / RATIO - pos / RATIO, false };
+            sld[r] = (ds4_gpu_hy4_select_row){ pls[r], NPOOL, pos };
+            tkd[r] = (ds4_gpu_hy4_topk_row){ NPOOL, NPOOL, pos };
+            awd[r] = (ds4_gpu_hy4_attn_row){ rls[r], rrs[r], RING, pos, 0u };
+            asd[r] = (ds4_gpu_hy4_attn_row){ rls[r], rrs[r], RING, pos, SEL_STRIDE };
+        }
+        free(lh); free(rh); free(ph); free(ch);
+        for (int sparse = 0; sparse < 2; sparse++) {
+            const uint32_t NH = sparse ? 32u : 64u;
+            const uint32_t ns[4] = { 1u, 4u, 8u, 16u };
+            for (size_t ni = 0; ni < 4u; ni++) {
+                const uint32_t B = ns[ni];
+                const char *nsgs[3] = { "1", "2", "4" };
+                double t_nsg[3] = { 0.0, 0.0, 0.0 };
+                for (int si = 0; si < 3; si++) {
+                    setenv("DS4_HY4_ATTN_MERGE_NSG", nsgs[si], 1);
+                    setenv("DS4_HY4_ATTN_WAVE", "8", 1);
+                    for (int it = 0; it < WARM; it++) {
+                        require_ok(ds4_gpu_begin_commands(), "bm merge warm b");
+                        require_ok(B == 1u
+                            ? ds4_gpu_hy4_attention_nax_tensor(gout, gqa, gq, rls[0], rrs[0], g_arena.base, g_arena.size,
+                                                               sinks64, sparse ? gsel : NULL, NH, NH, 0u, KV, ROT, KEY,
+                                                               RING, 2040u, 1u, WIN, sparse ? SEL_STRIDE : 0u, sparse != 0)
+                            : ds4_gpu_hy4_attention_nax_batch_tensor(gout, gqa, gq, sparse ? asd : awd, g_arena.base,
+                                                                     g_arena.size, sinks64, sparse ? gsel : NULL,
+                                                                     SEL_STRIDE, NH, NH, 0u, KV, ROT, KEY, B, WIN,
+                                                                     sparse != 0), "bm merge warm");
+                        require_ok(ds4_gpu_end_commands(), "bm merge warm e");
+                    }
+                    ds4_gpu_synchronize();
+                    double t0 = now_sec();
+                    require_ok(ds4_gpu_begin_commands(), "bm merge b");
+                    for (int it = 0; it < ITERS; it++) {
+                        require_ok(B == 1u
+                            ? ds4_gpu_hy4_attention_nax_tensor(gout, gqa, gq, rls[0], rrs[0], g_arena.base, g_arena.size,
+                                                               sinks64, sparse ? gsel : NULL, NH, NH, 0u, KV, ROT, KEY,
+                                                               RING, 2040u, 1u, WIN, sparse ? SEL_STRIDE : 0u, sparse != 0)
+                            : ds4_gpu_hy4_attention_nax_batch_tensor(gout, gqa, gq, sparse ? asd : awd, g_arena.base,
+                                                                     g_arena.size, sinks64, sparse ? gsel : NULL,
+                                                                     SEL_STRIDE, NH, NH, 0u, KV, ROT, KEY, B, WIN,
+                                                                     sparse != 0), "bm merge");
+                    }
+                    require_ok(ds4_gpu_end_commands(), "bm merge e");
+                    ds4_gpu_synchronize();
+                    t_nsg[si] = (now_sec() - t0) * 1e6 / ITERS;
+                }
+                unsetenv("DS4_HY4_ATTN_MERGE_NSG");
+                unsetenv("DS4_HY4_ATTN_WAVE");
+                printf("  attn_nax_batch merge_nsg (%s %uh, B=%u): s1 %.1f us | s2 %.1f us | s4 %.1f us\n",
+                       sparse ? "sparse" : "window", NH, B, t_nsg[0], t_nsg[1], t_nsg[2]);
+            }
+        }
+        for (size_t bi = 0; bi < 2u; bi++) {
+            const uint32_t B = bs_list[bi];
+            const char *waves[3] = { "4", "8", "16" };
+            for (int sparse = 0; sparse < 2; sparse++) {
+                const uint32_t NH = sparse ? 32u : 64u;
+                double tw[3] = { 0.0, 0.0, 0.0 };
+                for (int wi = 0; wi < 3; wi++) {
+                    setenv("DS4_HY4_ATTN_WAVE", waves[wi], 1);
+                    for (int it = 0; it < WARM; it++) {
+                        require_ok(ds4_gpu_begin_commands(), "bm wave warm b");
+                        require_ok(ds4_gpu_hy4_attention_nax_batch_tensor(gout, gqa, gq, sparse ? asd : awd, g_arena.base,
+                                                                          g_arena.size, sinks64, sparse ? gsel : NULL,
+                                                                          SEL_STRIDE, NH, NH, 0u, KV, ROT, KEY, B, WIN,
+                                                                          sparse != 0), "bm wave warm");
+                        require_ok(ds4_gpu_end_commands(), "bm wave warm e");
+                    }
+                    ds4_gpu_synchronize();
+                    double t0 = now_sec();
+                    require_ok(ds4_gpu_begin_commands(), "bm wave b");
+                    for (int it = 0; it < ITERS; it++) {
+                        require_ok(ds4_gpu_hy4_attention_nax_batch_tensor(gout, gqa, gq, sparse ? asd : awd, g_arena.base,
+                                                                          g_arena.size, sinks64, sparse ? gsel : NULL,
+                                                                          SEL_STRIDE, NH, NH, 0u, KV, ROT, KEY, B, WIN,
+                                                                          sparse != 0), "bm wave");
+                    }
+                    require_ok(ds4_gpu_end_commands(), "bm wave e");
+                    ds4_gpu_synchronize();
+                    tw[wi] = (now_sec() - t0) * 1e6 / ITERS;
+                }
+                unsetenv("DS4_HY4_ATTN_WAVE");
+                double t_per_row = 0.0;
+                require_ok(ds4_gpu_begin_commands(), "bm pr b");
+                double t0 = now_sec();
+                for (int it = 0; it < ITERS; it++) {
+                    for (uint32_t r = 0; r < B; r++) {
+                        require_ok(ds4_gpu_hy4_attention_nax_tensor(gout, gqa, gq, rls[r], rrs[r], g_arena.base, g_arena.size,
+                                                                    sinks64, sparse ? gsel : NULL, NH, NH, 0u, KV, ROT, KEY,
+                                                                    RING, 2040u, 1u, WIN, sparse ? SEL_STRIDE : 0u, sparse != 0),
+                                   "bm pr");
+                    }
+                }
+                require_ok(ds4_gpu_end_commands(), "bm pr e");
+                ds4_gpu_synchronize();
+                t_per_row = (now_sec() - t0) * 1e6 / ITERS;
+                printf("  attn_nax_batch wave (%s %uh, B=%u): per-row %.1f us | w4 %.1f us (%.2fx) | w8 %.1f us (%.2fx) | w16 %.1f us (%.2fx)\n",
+                       sparse ? "sparse" : "window", NH, B, t_per_row, tw[0], t_per_row / tw[0],
+                       tw[1], t_per_row / tw[1], tw[2], t_per_row / tw[2]);
+            }
+            double t_own_pr = 0.0, t_own_bat = 0.0, t_idx_pr = 0.0, t_idx_bat = 0.0;
+            require_ok(ds4_gpu_begin_commands(), "bm own pr b");
+            double t0 = now_sec();
+            for (int it = 0; it < ITERS; it++) {
+                for (uint32_t r = 0; r < B; r++) {
+                    require_ok(ds4_gpu_hy4_kv_fold_tensor(rls[r], rrs[r], glat, grot, gkv, g_arena.base, g_arena.size,
+                                                          kv_norm, KV, ROT, RING, kvd[r].pos0, kvd[r].rope_pos0, 65536u,
+                                                          1.0e7f, 1u, 1e-6f, true) &&
+                               ds4_gpu_hy4_pool_write_tensor(pls[r], giv, gig, crs[r], g_arena.base, g_arena.size,
+                                                             ape_off, IDXW, pld[r].pos0, 1u, RATIO, pld[r].first_pool,
+                                                             pld[r].n_new) &&
+                               ds4_gpu_hy4_pool_carry_tensor(crs[r], giv, gig, IDXW, pld[r].pos0, 1u, RATIO) &&
+                               (!pld[r].n_new ||
+                                ds4_gpu_hy4_pool_norm_rope_tensor(pls[r], g_arena.base, g_arena.size, pool_norm, 1e-5f,
+                                                                  1.0e7f, IDXW, ROT, pld[r].first_pool, pld[r].n_new,
+                                                                  RATIO, NULL, 0u, 0u)), "bm own pr");
+                }
+            }
+            require_ok(ds4_gpu_end_commands(), "bm own pr e");
+            ds4_gpu_synchronize();
+            t_own_pr = (now_sec() - t0) * 1e6 / ITERS;
+
+            require_ok(ds4_gpu_begin_commands(), "bm own bat b");
+            t0 = now_sec();
+            for (int it = 0; it < ITERS; it++) {
+                require_ok(ds4_gpu_hy4_kv_fold_batch_tensor(kvd, glat, grot, gkv, g_arena.base, g_arena.size, kv_norm,
+                                                            KV, ROT, 65536u, 1.0e7f, B, 1e-6f, true) &&
+                           ds4_gpu_hy4_pool_step_batch_tensor(pld, giv, gig, g_arena.base, g_arena.size, ape_off,
+                                                              pool_norm, 1e-5f, 1.0e7f, IDXW, ROT, RATIO, NULL, 0u, 0u,
+                                                              B), "bm own bat");
+            }
+            require_ok(ds4_gpu_end_commands(), "bm own bat e");
+            ds4_gpu_synchronize();
+            t_own_bat = (now_sec() - t0) * 1e6 / ITERS;
+
+            require_ok(ds4_gpu_begin_commands(), "bm idx pr b");
+            t0 = now_sec();
+            for (int it = 0; it < ITERS; it++) {
+                for (uint32_t r = 0; r < B; r++) {
+                    require_ok(ds4_gpu_hy4_select_score_tensor(gsc, giq, pls[r], giw, IH, IDXW, NPOOL, sld[r].pos0, 1u,
+                                                               RATIO, true) &&
+                               ds4_gpu_hy4_topk_expand_tensor(gsel, gsc, NPOOL, NPOOL, tkd[r].pos0, 1u, RATIO),
+                               "bm idx pr");
+                }
+            }
+            require_ok(ds4_gpu_end_commands(), "bm idx pr e");
+            ds4_gpu_synchronize();
+            t_idx_pr = (now_sec() - t0) * 1e6 / ITERS;
+
+            require_ok(ds4_gpu_begin_commands(), "bm idx bat b");
+            t0 = now_sec();
+            for (int it = 0; it < ITERS; it++) {
+                require_ok(ds4_gpu_hy4_select_score_batch_tensor(gsc, NPOOL, giq, sld, giw, IH, IDXW, RATIO, B) &&
+                           ds4_gpu_hy4_topk_expand_batch_tensor(gsel, SEL_STRIDE, gsc, NPOOL, tkd, RATIO, B),
+                           "bm idx bat");
+            }
+            require_ok(ds4_gpu_end_commands(), "bm idx bat e");
+            ds4_gpu_synchronize();
+            t_idx_bat = (now_sec() - t0) * 1e6 / ITERS;
+            printf("  own/idx batch (B=%u): kv+pool per-row %.1f us -> batch %.1f us (%.2fx) | select+topk per-row %.1f us -> batch %.1f us (%.2fx)\n",
+                   B, t_own_pr, t_own_bat, t_own_pr / t_own_bat, t_idx_pr, t_idx_bat, t_idx_pr / t_idx_bat);
+        }
+        for (uint32_t r = 0; r < BM; r++) {
+            ds4_gpu_tensor_free(rls[r]); ds4_gpu_tensor_free(rrs[r]);
+            ds4_gpu_tensor_free(pls[r]); ds4_gpu_tensor_free(crs[r]);
+        }
+        free(qa_h); free(qr_h); free(kv_h); free(iv_h); free(ig_h); free(iq_h); free(iw_h); free(sel_h);
+        ds4_gpu_tensor_free(gqa); ds4_gpu_tensor_free(gq); ds4_gpu_tensor_free(gkv); ds4_gpu_tensor_free(glat);
+        ds4_gpu_tensor_free(grot); ds4_gpu_tensor_free(giv); ds4_gpu_tensor_free(gig); ds4_gpu_tensor_free(giq);
+        ds4_gpu_tensor_free(giw); ds4_gpu_tensor_free(gsc); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gout);
+    }
+
+    {
+        ds4_gpu_tensor *tiny = ds4_gpu_tensor_alloc(64u * sizeof(float));
+        require_ok(tiny != NULL, "tiny batch attn rejection tensor");
+        ds4_gpu_hy4_kv_fold_row bad_kv = { tiny, tiny, 0u, 0u, 0u };
+        ds4_gpu_hy4_pool_step_row bad_pl = { tiny, tiny, 0u, 0u, 2u, false };
+        ds4_gpu_hy4_pool_step_row pos_pl = { tiny, tiny, 3u, 0u, 1u, true };
+        ds4_gpu_hy4_select_row bad_sl = { tiny, 0u, 0u };
+        ds4_gpu_hy4_topk_row bad_tk = { 512u, 0u, 0u };
+        ds4_gpu_hy4_attn_row bad_at = { tiny, tiny, 0u, 0u, 0u };
+        require_ok(!ds4_gpu_hy4_kv_fold_batch_tensor(NULL, tiny, tiny, tiny, g_arena.base, g_arena.size, kv_norm, KV, ROT, 65536u, 1.0e4f, 1u, 1e-6f, true) &&
+                   !ds4_gpu_hy4_kv_fold_batch_tensor(&bad_kv, tiny, tiny, tiny, g_arena.base, g_arena.size, kv_norm, KV, ROT, 65536u, 1.0e4f, 0u, 1e-6f, true) &&
+                   !ds4_gpu_hy4_kv_fold_batch_tensor(&bad_kv, tiny, tiny, tiny, g_arena.base, g_arena.size, kv_norm, 8u, 2u, 65536u, 1.0e4f, 2u, 1e-6f, true) &&
+                   !ds4_gpu_hy4_pool_step_batch_tensor(&bad_pl, tiny, tiny, g_arena.base, g_arena.size, ape_off, pool_norm, 1e-5f, 1.0e7f, IDXW, ROT, RATIO, NULL, 0u, 0u, 1u) &&
+                   !ds4_gpu_hy4_pool_step_batch_tensor(&pos_pl, tiny, tiny, g_arena.base, g_arena.size, ape_off, pool_norm, 1e-5f, 1.0e7f, IDXW, ROT, RATIO, NULL, 0u, 0u, 1u) &&
+                   !ds4_gpu_hy4_select_score_batch_tensor(tiny, 128u, tiny, &bad_sl, tiny, IH, IDXW, RATIO, 1u) &&
+                   !ds4_gpu_hy4_topk_expand_batch_tensor(tiny, SEL_STRIDE, tiny, 512u, &bad_tk, RATIO, 1u) &&
+                   !ds4_gpu_hy4_attention_nax_batch_tensor(tiny, tiny, tiny, &bad_at, g_arena.base, g_arena.size, sinks64, NULL, 0u, 64u, 64u, 0u, KV, ROT, KEY, 1u, WIN, false),
+                   "batch attention/cache kernels reject invalid descriptors and bounds");
+        if (ds4_gpu_hy4_attention_nax_batch_available()) {
+            const uint32_t R5 = 5u, NH = 32u, RING = 64u;
+            const uint64_t out_n = (uint64_t)R5 * NH * KV, q_n = (uint64_t)R5 * NH * KEY;
+            ds4_gpu_tensor *out5 = poisoned(out_n * sizeof(float));
+            ds4_gpu_tensor *qa5 = poisoned(out_n * sizeof(float));
+            ds4_gpu_tensor *q5 = poisoned(q_n * sizeof(float));
+            ds4_gpu_tensor *sel5 = ds4_gpu_tensor_alloc((uint64_t)R5 * SEL_STRIDE * sizeof(uint32_t));
+            ds4_gpu_tensor *rl5 = ds4_gpu_tensor_alloc((uint64_t)RING * KV * sizeof(uint16_t));
+            ds4_gpu_tensor *rr5 = ds4_gpu_tensor_alloc((uint64_t)RING * ROT * sizeof(uint16_t));
+            require_ok(out5 && qa5 && q5 && sel5 && rl5 && rr5, "multi-wave rejection tensors");
+            float *before = download_f32(out5, out_n);
+            ds4_gpu_hy4_attn_row d5[5];
+            for (uint32_t i = 0; i < 4u; i++) d5[i] = (ds4_gpu_hy4_attn_row){ rl5, rr5, RING, 32u, 64u };
+            d5[4] = (ds4_gpu_hy4_attn_row){ rl5, rr5, 0u, 32u, 64u };
+            require_ok(ds4_gpu_begin_commands() != 0, "multi-wave rejection begin");
+            const int rc = ds4_gpu_hy4_attention_nax_batch_tensor(out5, qa5, q5, d5, g_arena.base, g_arena.size,
+                                                                  sinks64, sel5, SEL_STRIDE, NH, NH, 0u, KV, ROT, KEY,
+                                                                  R5, WIN, true);
+            require_ok(ds4_gpu_end_commands() != 0 && rc == 0,
+                       "multi-wave sparse attention rejects invalid row in wave 1 without partial encode");
+            float *after = download_f32(out5, out_n);
+            require_ok(memcmp(before, after, (size_t)(out_n * sizeof(float))) == 0,
+                       "multi-wave rejection leaves wave-0 output bytes untouched");
+            free(before); free(after);
+            ds4_gpu_tensor_free(out5); ds4_gpu_tensor_free(qa5); ds4_gpu_tensor_free(q5);
+            ds4_gpu_tensor_free(sel5); ds4_gpu_tensor_free(rl5); ds4_gpu_tensor_free(rr5);
+        }
+        ds4_gpu_tensor_free(tiny);
+    }
+
+    g_arena.used = mark;
+    printf("  batch attention/cache kernels: kv_fold_batch (half/f32), pool_step_batch (mixed n_new/mrope), "
+           "select_score_nax_batch, topk_expand_batch, attention_nax_batch (32h/64h, TP slices, s1/s2/s4, R=1..65) "
+           "all 0-ULP bit-exact\n");
 }
 
 int main(int argc, char **argv) {
@@ -4057,9 +4946,18 @@ int main(int argc, char **argv) {
     printf("HY4-Flash Engram delta\n");
     test_engram_delta();
     printf("HY4-Flash Engram delta: PASS\n");
+    printf("HY4-Flash Engram gather\n");
+    test_engram_gather();
+    printf("HY4-Flash Engram gather: PASS\n");
     printf("HY4-Flash interleaved MRoPE\n");
     test_mrope();
     printf("HY4-Flash interleaved MRoPE: PASS\n");
+    printf("HY4-Flash batch tail RoPE\n");
+    test_rope_tail_batch();
+    printf("HY4-Flash batch tail RoPE: PASS\n");
+    printf("HY4-Flash batch attention and cache kernels\n");
+    test_attn_batch_kernels();
+    printf("HY4-Flash batch attention and cache kernels: PASS\n");
     printf("HY4-Flash head verify rows\n");
     test_head_rows();
     printf("HY4-Flash head verify rows: PASS\n");

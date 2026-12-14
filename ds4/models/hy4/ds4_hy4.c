@@ -1128,7 +1128,7 @@ static void hy4_engram_early_drop(struct hy4_engram_early *x) {
 }
 
 typedef struct {
-    bool drafts, verify;
+    bool drafts, verify, batch_snap;
     uint32_t block, sel_width, picked, key_width;
     uint32_t snap, snap_pos0, snap_rows;
     uint32_t verify_pos0, verify_rows;
@@ -1196,6 +1196,7 @@ struct ds4_hy4_graph {
     ds4_gpu_tensor *pos3, *pool_pos3;
     uint64_t eng_table_offset;
     uint64_t eng_table_rows;
+    bool eng_gpu_used;
     ds4_steering steer;
     uint32_t power;
     uint32_t step_pos, step_rows;
@@ -1742,6 +1743,12 @@ static uint64_t hy4_xin_bytes(uint32_t rows, uint64_t row_stride) {
     return hy4_xin_lat_off(rows, row_stride) + (uint64_t)rows * HY4_N_FF_EXP * sizeof(float);
 }
 
+static bool hy4_tp_xin_batch_fits(uint32_t rows, uint64_t vec) {
+    return vec > DS4_TP_SELECT_FOOTER_BYTES &&
+           2u * hy4_xin_wts_off(rows) <= vec - DS4_TP_SELECT_FOOTER_BYTES &&
+           hy4_xin_bytes(rows, vec) <= (uint64_t)rows * vec;
+}
+
 static uint32_t hy4_tp_layer_gates(uint32_t il) {
     if (il >= HY4_N_TRUNK) return 0;
     const bool moe = il >= HY4_N_LEADING_DENSE;
@@ -1986,9 +1993,7 @@ static bool hy4_graph_alloc_tp(struct ds4_hy4_graph *g, uint32_t ls, uint32_t le
     if (!g->tp_bounce_out || !g->tp_bounce_in || !g->tp_sum) return false;
     if (g_hy4_tp_arm != HY4_TP_EXPERTS) return true;
     const uint64_t vec = (uint64_t)DS4_N_EMBD * sizeof(float);
-    if (hy4_xin_bytes(1, 0) > vec - DS4_TP_SELECT_FOOTER_BYTES ||
-        2u * hy4_xin_wts_off(DS4_TP_BATCH_MAX_ROWS) > vec - DS4_TP_SELECT_FOOTER_BYTES ||
-        hy4_xin_bytes(DS4_TP_BATCH_MAX_ROWS, vec) > (uint64_t)DS4_TP_BATCH_MAX_ROWS * vec)
+    if (vec <= DS4_TP_SELECT_FOOTER_BYTES || hy4_xin_bytes(1, 0) > vec - DS4_TP_SELECT_FOOTER_BYTES)
         return false;
     if (g->owns_scratch) {
         g->tp_xin_out = hy4_alloc(z.xin);
@@ -2109,15 +2114,57 @@ static bool hy4_dense_join_each(const struct ds4_hy4_graph *g, const ds4_model *
                                 ds4_gpu_tensor *const *out, const ds4_tensor *const *w,
                                 const ds4_gpu_tensor *const *x, uint32_t rows) {
     ds4_gpu_matvec_join_item items[4];
-    bool join = rows >= 1u && rows <= 8u && n >= 2u && n <= 4u;
+    const uint32_t wtype = n ? w[0]->type : 0u;
+    const uint32_t join_max = g->rows_exact ? 16u : 8u;
+    bool join = rows >= 1u && rows <= join_max && n >= 2u && n <= 4u &&
+                (wtype == DS4_TENSOR_Q8_0 || (rows >= 2u && wtype == DS4_TENSOR_Q4_K));
     for (uint32_t i = 0; join && i < n; i++) {
-        join = w[i]->type == DS4_TENSOR_Q8_0 && w[i]->dim[0] == w[0]->dim[0];
-        items[i] = (ds4_gpu_matvec_join_item){out[i], w[i]->abs_offset, DS4_TENSOR_Q8_0, w[i]->dim[1], x[i]};
+        join = w[i]->type == wtype && w[i]->dim[0] == w[0]->dim[0];
+        items[i] = (ds4_gpu_matvec_join_item){out[i], w[i]->abs_offset, wtype, w[i]->dim[1], x[i]};
     }
     if (join && rows == 1u && ds4_gpu_matmul_join_decode_takes(items, (int)n, w[0]->dim[0]))
         return ds4_gpu_matmul_join_decode_tensor(items, (int)n, m->map, m->size, w[0]->dim[0], x[0]) != 0;
     if (join && rows >= 2u && ds4_gpu_matmul_join_rows_takes(items, (int)n, w[0]->dim[0], rows))
         return ds4_gpu_matmul_join_rows_tensor(items, (int)n, m->map, m->size, w[0]->dim[0], x[0], rows) != 0;
+    if (join && rows > 8u && wtype == DS4_TENSOR_Q4_K &&
+        ds4_gpu_matmul_join_rows_takes(items, (int)n, w[0]->dim[0], 8u)) {
+        const uint64_t in_dim = w[0]->dim[0];
+        for (uint32_t r0 = 0; r0 < rows; r0 += 8u) {
+            const uint32_t cn = rows - r0 < 8u ? rows - r0 : 8u;
+            ds4_gpu_tensor *ov[4] = {0}, *xv[4] = {0};
+            ds4_gpu_matvec_join_item sub[4];
+            bool ok = true;
+            for (uint32_t i = 0; ok && i < n; i++) {
+                ov[i] = ds4_gpu_tensor_view(out[i], (uint64_t)r0 * w[i]->dim[1] * sizeof(float),
+                                            (uint64_t)cn * w[i]->dim[1] * sizeof(float));
+                xv[i] = ds4_gpu_tensor_view(x[i], (uint64_t)r0 * in_dim * sizeof(float),
+                                            (uint64_t)cn * in_dim * sizeof(float));
+                ok = ov[i] != NULL && xv[i] != NULL;
+                sub[i] = (ds4_gpu_matvec_join_item){ov[i], w[i]->abs_offset, wtype, w[i]->dim[1], xv[i]};
+            }
+            if (ok) {
+                if (cn == 1u) {
+                    if (ds4_gpu_matmul_join_decode_takes(sub, (int)n, in_dim)) {
+                        ok = ds4_gpu_matmul_join_decode_tensor(sub, (int)n, m->map, m->size, in_dim, xv[0]) != 0;
+                    } else {
+                        for (uint32_t i = 0; ok && i < n; i++)
+                            ok = hy4_dense(g, ov[i], m, w[i], xv[i], 1u);
+                    }
+                } else if (ds4_gpu_matmul_join_rows_takes(sub, (int)n, in_dim, cn)) {
+                    ok = ds4_gpu_matmul_join_rows_tensor(sub, (int)n, m->map, m->size, in_dim, xv[0], cn) != 0;
+                } else {
+                    for (uint32_t i = 0; ok && i < n; i++)
+                        ok = hy4_dense(g, ov[i], m, w[i], xv[i], cn);
+                }
+            }
+            for (uint32_t i = 0; i < n; i++) {
+                ds4_gpu_tensor_free(xv[i]);
+                ds4_gpu_tensor_free(ov[i]);
+            }
+            if (!ok) return false;
+        }
+        return true;
+    }
     for (uint32_t i = 0; i < n; i++)
         if (!hy4_dense(g, out[i], m, w[i], x[i], rows)) return false;
     return true;
@@ -2460,8 +2507,177 @@ static bool hy4_range_has_engram(uint32_t layer_start, uint32_t layer_end) {
     return false;
 }
 
+static int g_hy4_engram_gpu = -1;
+static const uint8_t *g_hy4_engram_kept_map, *g_hy4_engram_refused_map;
+static uint64_t g_hy4_engram_kept_bytes, g_hy4_engram_refused_bytes;
+static uint64_t g_hy4_engram_gpu_calls;
+
+static void hy4_engram_gpu_reset(void) {
+    g_hy4_engram_kept_map = NULL;
+    g_hy4_engram_kept_bytes = 0u;
+    g_hy4_engram_refused_map = NULL;
+    g_hy4_engram_refused_bytes = 0u;
+}
+
+static int hy4_family_prepare(ds4_engine *e, const ds4_engine_options *opt, const ds4_family_load *load) {
+    (void)e; (void)opt; (void)load;
+    hy4_engram_gpu_reset();
+    return 0;
+}
+
+static bool hy4_engram_gpu_on(void) {
+    if (g_hy4_engram_gpu < 0) g_hy4_engram_gpu = ds4_env_flag("DS4_HY4_ENGRAM_GPU", true) ? 1 : 0;
+    return g_hy4_engram_gpu != 0;
+}
+
+static uint64_t hy4_engram_map_bytes(const ds4_model *m) {
+    return m && m->ngram_map ? m->ngram_map_bytes : 0u;
+}
+
+static bool hy4_engram_table_readable(const ds4_model *m) {
+    const ds4_tensor *t = m ? m->ngram_tensor : NULL;
+    const uint64_t page = (uint64_t)getpagesize();
+    if (!t || !m->ngram_map || page == 0u ||
+        ds4_disk_rows_leader() || ds4_disk_rows_tables_remote())
+        return false;
+    if (t->type != DS4_TENSOR_F8_E4M3 || t->dim[0] != HY4_N_PLE_HEAD_DIM ||
+        t->dim[1] == 0u || t->dim[1] > UINT32_MAX ||
+        t->bytes != t->dim[1] * HY4_N_PLE_HEAD_DIM)
+        return false;
+    if (((uintptr_t)m->ngram_map & (uintptr_t)(page - 1u)) != 0 ||
+        m->ngram_map_bytes == 0u || (m->ngram_map_bytes % page) != 0)
+        return false;
+    const uint64_t delta = (uint64_t)m->ngram_map_delta;
+    return delta <= m->ngram_map_bytes && t->bytes <= m->ngram_map_bytes - delta;
+}
+
+static bool hy4_engram_gpu_engine_ok(const ds4_engine *e) {
+    if (!e || !hy4_engram_gpu_on() || e->backend != DS4_BACKEND_METAL || e->ssd_streaming)
+        return false;
+    if ((g_hy4_tp_worker || e->tp.planned_worker || (e->tp.active && e->tp.rank != 0)) &&
+        g_hy4_tp_arm == HY4_TP_EXPERTS)
+        return false;
+    uint32_t ls = e->weights.bound_layer_start;
+    uint32_t le = e->weights.bound_layer_end;
+    if (e->distributed.role != DS4_DISTRIBUTED_NONE && e->distributed.layers.set) {
+        ls = e->distributed.layers.start;
+        le = e->distributed.layers.end;
+    }
+    if (!hy4_range_has_engram(ls, le)) return false;
+    return hy4_engram_table_readable(&e->model) && ds4_gpu_model_residency_planned();
+}
+
+static uint64_t hy4_family_gpu_table_bytes(const ds4_engine *e) {
+    return hy4_engram_gpu_engine_ok(e) ? hy4_engram_map_bytes(&e->model) : 0u;
+}
+
+static bool hy4_engram_gpu_table_ready(const ds4_engine *e) {
+    const ds4_model *m = e ? &e->model : NULL;
+    return e && !e->gpu_table_refused && !e->ssd_streaming && hy4_engram_table_readable(m) &&
+           g_hy4_engram_kept_map == m->ngram_map && g_hy4_engram_kept_bytes == m->ngram_map_bytes;
+}
+
+static bool hy4_engram_gpu_table(const ds4_engine *e) {
+    const ds4_model *m = e ? &e->model : NULL;
+    if (!e || e->gpu_table_refused || e->ssd_streaming || !hy4_engram_table_readable(m)) return false;
+    const ds4_tensor *t = m->ngram_tensor;
+    if (g_hy4_engram_kept_map == m->ngram_map && g_hy4_engram_kept_bytes == m->ngram_map_bytes) return true;
+    if (g_hy4_engram_refused_map == m->ngram_map && g_hy4_engram_refused_bytes == m->ngram_map_bytes) return false;
+    const double t0 = now_sec();
+    uint64_t resident = 0, limit = 0;
+    const int kept = ds4_gpu_keep_weight_map_resident(m->ngram_map, m->ngram_map_bytes,
+                                                      e->launch_session_bytes, &resident, &limit);
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    fprintf(stderr, "ds4: HY4-Flash Engram table: %.1f GiB %s, %.1f GiB resident with it and the launch's sessions "
+            "against %.1f GiB the GPU may hold (the working set less 2 GiB, or the memory ceiling) (%.1f ms)\n",
+            (double)t->bytes / gib,
+            kept == DS4_GPU_KEEP_RESIDENT ? "mapped for the GPU and kept resident"
+            : kept == DS4_GPU_KEEP_TOO_BIG ? "not mapped for the GPU: it would pass what the GPU may hold"
+            : kept == DS4_GPU_KEEP_NO_SET ? "not mapped for the GPU: this process keeps no weights residency set"
+                                          : "not mapped for the GPU: Metal made no view of it",
+            (double)resident / gib, (double)limit / gib, 1e3 * (now_sec() - t0));
+    if (kept == DS4_GPU_KEEP_RESIDENT) {
+        g_hy4_engram_kept_map = m->ngram_map;
+        g_hy4_engram_kept_bytes = m->ngram_map_bytes;
+    } else {
+        g_hy4_engram_refused_map = m->ngram_map;
+        g_hy4_engram_refused_bytes = m->ngram_map_bytes;
+    }
+    return kept == DS4_GPU_KEEP_RESIDENT;
+}
+
+static bool hy4_engram_gpu_wanted(const ds4_engine *e, const struct ds4_hy4_graph *g) {
+    if (!e || !g || !g->emb || g->tp_experts_only) return false;
+    if (!hy4_engram_gpu_on() || e->backend != DS4_BACKEND_METAL) return false;
+    if (!e->model.ngram_tensor || g->eng_table_rows != e->model.ngram_tensor->dim[1]) return false;
+    return hy4_engram_gpu_table_ready(e);
+}
+
+static bool hy4_family_tp_auto_leader_tables(const ds4_engine *e, bool is_worker) {
+    if (!e || e->backend != DS4_BACKEND_METAL || e->ssd_streaming) return false;
+    const ds4_model *m = &e->model;
+    if (!m->ngram_tensor) return false;
+    if (hy4_engram_gpu_on() && hy4_engram_gpu_engine_ok(e)) (void)hy4_engram_gpu_table(e);
+    if (!is_worker) return hy4_engram_gpu_table_ready(e) || m->ngram_map != NULL;
+    return !hy4_engram_gpu_table_ready(e);
+}
+
+static bool hy4_engram_stage_gpu(struct ds4_hy4_graph *g, const ds4_model *m, uint32_t rows) {
+    const uint32_t cols = HY4_N_PLE_COLS, dim = HY4_N_PLE_HEAD_DIM;
+    uint32_t mods[HY4_N_ENGRAM_TABLES];
+    const uint32_t n_mod = hy4_engram_owned(g, mods);
+    if (!n_mod) return true;
+    if (!g || !g->emb || rows == 0u || rows > 4096u || !hy4_engram_table_readable(m)) return false;
+    const ds4_tensor *t = m->ngram_tensor;
+    const uint64_t per = (uint64_t)rows * cols;
+    bool ok = true;
+    for (uint32_t k = 0; ok && k < n_mod; k++) {
+        const uint32_t e = mods[k];
+        if (!g->eng_ids[e] || !g->eng_valid[e] || !g->eng_any[e] || !g->eng_val[e]) {
+            ok = false;
+            break;
+        }
+        ok = ds4_gpu_tensor_write(g->eng_ids[e], 0, g_hy4_eng_ids + (size_t)e * 4096u * cols,
+                                  per * sizeof(uint32_t)) != 0 &&
+             ds4_gpu_tensor_write(g->eng_valid[e], 0, g_hy4_eng_valid + (size_t)e * 4096u * cols,
+                                  per * sizeof(float)) != 0 &&
+             ds4_gpu_tensor_write(g->eng_any[e], 0, g_hy4_eng_any + (size_t)e * 4096u,
+                                  (uint64_t)rows * sizeof(float)) != 0 &&
+             ds4_gpu_hy4_engram_gather_tensor(g->eng_val[e], g->emb, g->eng_ids[e],
+                                              m->ngram_map, m->ngram_map_bytes, (uint64_t)m->ngram_map_delta,
+                                              t->dim[1], cols, dim, rows, k == 0u) != 0;
+    }
+    if (ok) {
+        g->eng_gpu_used = true;
+        g_hy4_engram_gpu_calls++;
+        static bool said;
+        if (!said) {
+            said = true;
+            fprintf(stderr, "ds4: HY4-Flash gathers Engram rows on the GPU from the resident table "
+                            "(DS4_HY4_ENGRAM_GPU=0 reads them on the host)\n");
+        }
+    }
+    return ok;
+}
+
+static bool hy4_engram_gpu_ok(struct ds4_hy4_graph *g) {
+    if (!g || !g->eng_gpu_used) return true;
+    g->eng_gpu_used = false;
+    if (!g->emb) return false;
+    uint32_t bad = 0u;
+    if (!ds4_gpu_tensor_read(g->emb, 0, &bad, sizeof(bad))) return false;
+    if (bad != 0u) {
+        errno = EDOM;
+        fprintf(stderr, "ds4: HY4-Flash Engram rows: %s\n", strerror(EDOM));
+        return false;
+    }
+    return true;
+}
+
 static bool hy4_tp_batch_rows(const struct ds4_hy4_graph *g, uint32_t T) {
-    return T > 1u && g->tp_batch_out && g->tp_batch_in && ds4_tp_rows_take_flag_gate(T);
+    const uint64_t vec = (uint64_t)DS4_N_EMBD * sizeof(float);
+    return T > 1u && g->tp_batch_out && g->tp_batch_in && ds4_tp_rows_take_flag_gate(T) &&
+           (g_hy4_tp_arm != HY4_TP_EXPERTS || hy4_tp_xin_batch_fits(T, vec));
 }
 
 static ds4_gpu_tensor *hy4_tp_partial(const struct ds4_hy4_graph *g, uint32_t il, uint32_t gate, uint32_t T) {
@@ -2666,14 +2882,44 @@ static void hy4_rows_slots(hy4_rows *v, ds4_gpu_tensor **slots[HY4_ROW_VIEWS]) {
 }
 
 static void hy4_rows_free(hy4_rows *v) {
-    if (!v->owned) return;
-    ds4_gpu_tensor **slots[HY4_ROW_VIEWS];
-    hy4_rows_slots(v, slots);
-    ds4_rows_views_free(slots, HY4_ROW_VIEWS);
+    if (v->owned) {
+        ds4_gpu_tensor **slots[HY4_ROW_VIEWS];
+        hy4_rows_slots(v, slots);
+        ds4_rows_views_free(slots, HY4_ROW_VIEWS);
+        v->owned = false;
+    }
     if (v->steer_x) ds4_gpu_tensor_free(v->steer_x);
     v->steer_x = NULL;
     v->steer = NULL;
-    v->owned = false;
+}
+
+static bool hy4_rows_span_view(hy4_rows *v, const struct ds4_hy4_graph *o, uint32_t row0,
+                               uint32_t span_rows, uint32_t nh) {
+    hy4_rows whole = hy4_rows_whole(o);
+    ds4_gpu_tensor **slots[HY4_ROW_VIEWS], *bases[HY4_ROW_VIEWS];
+    hy4_rows_slots(&whole, slots);
+    for (uint32_t i = 0; i < HY4_ROW_VIEWS; i++) bases[i] = *slots[i];
+    const uint64_t widths[HY4_ROW_VIEWS] = {
+        (uint64_t)nh * HY4_N_HEAD_DIM, HY4_N_KV_LORA, HY4_N_ROT, (uint64_t)nh * HY4_N_KV_LORA,
+        (uint64_t)nh * HY4_N_KV_LORA, HY4_N_INDEXER_HEAD_DIM, HY4_N_INDEXER_HEAD_DIM,
+        (uint64_t)HY4_N_INDEXER_HEAD * HY4_N_INDEXER_HEAD_DIM, HY4_N_INDEXER_HEAD, o->pool_rows, HY4_N_INDEXER_TOP_K,
+        HY4_N_INDEXER_TOP_K, 3u, 3u, (uint64_t)HY4_N_KV_LORA + HY4_N_ROT,
+    };
+    *v = (hy4_rows){.owned = true};
+    hy4_rows_slots(v, slots);
+    for (uint32_t i = 0; i < HY4_ROW_VIEWS; i++) {
+        if (!bases[i]) {
+            *slots[i] = NULL;
+            continue;
+        }
+        const uint64_t row_bytes = widths[i] * sizeof(float);
+        *slots[i] = ds4_gpu_tensor_view(bases[i], (uint64_t)row0 * row_bytes, (uint64_t)span_rows * row_bytes);
+        if (!*slots[i]) {
+            hy4_rows_free(v);
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool hy4_rows_view(hy4_rows *v, const struct ds4_hy4_graph *o, uint32_t r, uint32_t nh) {
@@ -2710,18 +2956,23 @@ static bool hy4_dfly_stash(struct ds4_hy4_graph *g, const hy4_rows *v, uint32_t 
            ds4_gpu_tensor_copy(df->stash_g[il], 0, v->idx_g, 0, bytes);
 }
 
-static bool hy4_dfly_snap_sel(struct ds4_hy4_graph *g, const hy4_rows *v, uint32_t il, uint32_t rows,
-                              uint32_t sel_width) {
+static bool hy4_dfly_snap_sel_at(struct ds4_hy4_graph *g, const ds4_gpu_tensor *idx_sel, uint64_t base_off,
+                                 uint32_t il, uint32_t rows, uint32_t sel_width) {
     hy4_dfly_state *df = g->df;
     if (sel_width != df->sel_width || df->snap > rows) return false;
     const uint64_t row_bytes = (uint64_t)sel_width * sizeof(uint32_t);
     for (uint32_t i = 0; i < HY4_DFLY_LAYERS; i++) {
         if (g_hy4_dfly.index_layer[i] != il) continue;
-        if (!ds4_gpu_tensor_copy(df->sel[i], 0, v->idx_sel, (uint64_t)(rows - df->snap) * row_bytes,
+        if (!ds4_gpu_tensor_copy(df->sel[i], 0, idx_sel, base_off + (uint64_t)(rows - df->snap) * row_bytes,
                                  (uint64_t)df->snap * row_bytes))
             return false;
     }
     return true;
+}
+
+static bool hy4_dfly_snap_sel(struct ds4_hy4_graph *g, const hy4_rows *v, uint32_t il, uint32_t rows,
+                              uint32_t sel_width) {
+    return hy4_dfly_snap_sel_at(g, v->idx_sel, 0u, il, rows, sel_width);
 }
 
 static const ds4_tensor *hy4_seam_next(const struct ds4_hy4_graph *g, const ds4_layer_weights *l, uint32_t il,
@@ -2837,9 +3088,9 @@ static bool hy4_attn_in(struct ds4_hy4_graph *g, const ds4_model *m, const ds4_l
            hy4_dense(g, g->idx_w, m, l->indexer_proj, g->normed, rows);
 }
 
-static bool hy4_attn_own(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_model *m,
-                         const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t rows, bool kv_done,
-                         bool rope_later) {
+static bool hy4_attn_own_step(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_model *m,
+                              const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t rows, bool kv_done,
+                              bool rope_later, bool idx_rope_later, bool stash_here) {
     const uint32_t KV = HY4_N_KV_LORA, R = HY4_N_ROT, P = HY4_POOL_RATIO, IDXW = HY4_N_INDEXER_HEAD_DIM;
     ds4_hy4_layer_cache *c = &g->layer[il];
     const float base = hy4_rope_base(il);
@@ -2855,13 +3106,13 @@ static bool hy4_attn_own(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_m
                 !ds4_gpu_hy4_kv_norm_tensor(v->kv_lat, v->kv_rot, v->kv, m->map, m->size,
                                             l->attn_kv_a_norm->abs_offset, KV, R, rows, g_ds4_shape.rms_eps)) ||
                !hy4_rope(g, v->pos3, v->kv_rot, rows, 1, R, base) ||
-               !hy4_rope(g, v->pos3, v->q, rows, ds4_hy4_layer_n_head(il), HY4_N_HEAD_DIM, base) ||
+               (!rope_later && !hy4_rope(g, v->pos3, v->q, rows, ds4_hy4_layer_n_head(il), HY4_N_HEAD_DIM, base)) ||
                !ds4_gpu_hy4_kv_store_tensor(c->ring_latent, c->ring_rot, v->kv_lat, v->kv_rot,
                                             KV, R, c->ring_rows, pos0, rows, hy4_kv_half())) return false;
     if (!ds4_hy4_layer_is_sparse(il)) return true;
     const uint32_t first_pool = pos0 / P;
     const uint32_t new_pools = (pos0 + rows) / P - first_pool;
-    if (g->df && g->df->verify && !hy4_dfly_stash(g, v, il, rows)) return false;
+    if (stash_here && g->df && g->df->verify && !hy4_dfly_stash(g, v, il, rows)) return false;
     if (!ds4_gpu_hy4_pool_write_tensor(c->pool, v->idx_v, v->idx_g, c->pool_carry, m->map, m->size,
                                        l->attn_compressor_ape->abs_offset, IDXW, pos0, rows, P,
                                        first_pool, new_pools) ||
@@ -2872,7 +3123,13 @@ static bool hy4_attn_own(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_m
                                            DS4_RMS_EPS, base, IDXW, R, first_pool, new_pools, P,
                                            g->mrope ? v->pool_pos3 : NULL, HY4_MROPE_H, HY4_MROPE_W))
         return false;
-    return hy4_rope(g, v->pos3, v->idx_q, rows, HY4_N_INDEXER_HEAD, IDXW, base);
+    return idx_rope_later || hy4_rope(g, v->pos3, v->idx_q, rows, HY4_N_INDEXER_HEAD, IDXW, base);
+}
+
+static bool hy4_attn_own(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_model *m,
+                         const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t rows, bool kv_done,
+                         bool rope_later) {
+    return hy4_attn_own_step(g, v, m, l, il, pos0, rows, kv_done, rope_later, false, true);
 }
 
 static bool hy4_head_dot_mm(const struct ds4_hy4_graph *g, const ds4_tensor *w, uint32_t n_in, uint32_t x_stride,
@@ -2906,8 +3163,9 @@ static bool hy4_attn_mid(struct ds4_hy4_graph *g, const ds4_model *m, const ds4_
     return hy4_head_dot(g, g->q_abs, g->q, m, l->attn_k_b, il, HY4_N_KEY_MLA, HY4_N_HEAD_DIM, HY4_N_KV_LORA, rows);
 }
 
-static bool hy4_attn_look(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_model *m,
-                          const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t rows) {
+static bool hy4_attn_look_step(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_model *m,
+                               const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t rows,
+                               bool snap_sel_here) {
     const bool sparse = ds4_hy4_layer_is_sparse(il);
     const uint32_t NH = ds4_hy4_layer_n_head(il), h0 = g->tp_head0[il], hrun = g->tp_heads[il];
     const uint32_t P = HY4_POOL_RATIO;
@@ -2928,7 +3186,7 @@ static bool hy4_attn_look(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_
                                                         HY4_TOPK_SORT_ROWS) ||
                      !ds4_gpu_hy4_pool_expand_tensor(v->idx_sel, v->idx_picked, n_top, n_comp, pos0, rows, P)))
             return false;
-        if (g->df && g->df->snap && !hy4_dfly_snap_sel(g, v, il, rows, sel_width)) return false;
+        if (snap_sel_here && g->df && g->df->snap && !hy4_dfly_snap_sel(g, v, il, rows, sel_width)) return false;
     }
     const bool chunk = !g->rows_exact && rows >= HY4_PREFILL_MM_ROWS;
     if ((chunk ? hy4_attn_nax() : hy4_attn_nax_rows()) && hy4_kv_half() && ds4_gpu_hy4_attention_nax_available())
@@ -2941,6 +3199,11 @@ static bool hy4_attn_look(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_
                                         m->map, m->size, l->attn_sinks->abs_offset, sparse ? v->idx_sel : NULL,
                                         NH, hrun, h0, HY4_N_KV_LORA, HY4_N_ROT, HY4_N_HEAD_DIM, c->ring_rows,
                                         pos0, rows, HY4_N_SWA, sel_width, sparse, hy4_kv_half()) != 0;
+}
+
+static bool hy4_attn_look(struct ds4_hy4_graph *g, const hy4_rows *v, const ds4_model *m,
+                          const ds4_layer_weights *l, uint32_t il, uint32_t pos0, uint32_t rows) {
+    return hy4_attn_look_step(g, v, m, l, il, pos0, rows, true);
 }
 
 static bool hy4_attn_out_slice(struct ds4_hy4_graph *g, const ds4_model *m, const ds4_layer_weights *l,
@@ -3016,9 +3279,17 @@ static bool hy4_expert_nax_available(const ds4_layer_weights *l) {
                                             HY4_N_FF_EXP, HY4_N_FF_EXP, HY4_N_FF_EXP, HY4_N_EXPERT);
 }
 
+static int g_hy4_moe_tiled = -1;
+
+static bool hy4_moe_tiled(void) {
+    if (g_hy4_moe_tiled < 0) g_hy4_moe_tiled = ds4_env_flag("DS4_HY4_MOE_TILED", true) ? 1 : 0;
+    return g_hy4_moe_tiled != 0;
+}
+
 static bool hy4_expert_pairs(const struct ds4_hy4_graph *g, ds4_gpu_tensor *part, const ds4_model *m,
                              const ds4_layer_weights *l, uint32_t il, uint32_t rows, const hy4_xin *x,
-                             const uint64_t *row_bytes, const ds4_gpu_moe_tail *tail, bool *tail_done) {
+                             const uint64_t *row_bytes, const ds4_gpu_moe_tail *tail, bool *sum_done,
+                             bool *tail_done) {
     const uint32_t K = HY4_N_EXPERT_USED, LAT = HY4_N_FF_EXP;
     const bool tp = g->tp_world >= 2u;
     const bool tiles = !g->rows_exact && rows >= HY4_MOE_TILES_MIN_ROWS && (tp || hy4_moe_tiles());
@@ -3041,16 +3312,21 @@ static bool hy4_expert_pairs(const struct ds4_hy4_graph *g, ds4_gpu_tensor *part
                                                         (uint64_t)LAT * row_bytes[2], row_bytes[2], LAT, LAT, LAT,
                                                         x->sel, x->wts, HY4_N_EXPERT, K, DS4_SWIGLU_CLAMP_EXP, il,
                                                         x->lat, rows, K * LAT, tp, DS4_GPU_MOE_SUM_COMPACT) != 0;
-    if (rows >= 2u && rows <= 16u &&
-        (l->ffn_gate_exps->type != DS4_TENSOR_Q4_K || l->ffn_down_exps->type != DS4_TENSOR_Q4_K) &&
-        ds4_gpu_core_moe_tiled_tensor(part, g->moe_mid, m->map, m->size,
-                                      l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
-                                      l->ffn_down_exps->abs_offset,
-                                      l->ffn_gate_exps->type, l->ffn_up_exps->type, l->ffn_down_exps->type,
-                                      LAT, LAT, LAT, x->sel, x->wts, HY4_N_EXPERT, K,
-                                      DS4_SWIGLU_CLAMP_EXP, il, x->lat, rows, DS4_GPU_MOE_SUM_COMPACT) != 0)
-        return true;
+    if (rows >= 2u && rows <= 16u && hy4_moe_tiled()) {
+        const ds4_gpu_moe_sum_format sum_fmt = tp ? DS4_GPU_MOE_SUM_COMPACT : DS4_GPU_MOE_SUM_F32;
+        ds4_gpu_tensor *dst = tp ? part : g->moe;
+        if (ds4_gpu_core_moe_tiled_tensor(dst, g->moe_mid, m->map, m->size,
+                                          l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
+                                          l->ffn_down_exps->abs_offset,
+                                          l->ffn_gate_exps->type, l->ffn_up_exps->type, l->ffn_down_exps->type,
+                                          LAT, LAT, LAT, x->sel, x->wts, HY4_N_EXPERT, K,
+                                          DS4_SWIGLU_CLAMP_EXP, il, x->lat, rows, sum_fmt) != 0) {
+            if (!tp) *sum_done = true;
+            return true;
+        }
+    }
     if (tail) {
+        *sum_done = true;
         *tail_done = true;
         return ds4_gpu_core_moe_pair_batch_tail_tensor(part, g->moe_mid, m->map, m->size,
                                                        l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
@@ -3134,16 +3410,16 @@ static bool hy4_experts(struct ds4_hy4_graph *g, const ds4_model *m, const ds4_l
 #define HY4_STEP(name, call) do { if (!(call)) { step = name; goto failed; } } while (0)
     const ds4_gpu_moe_tail t = {g->moe, tail_swiglu ? g->shared_gate : NULL, tail_swiglu ? g->shared_up : NULL,
                                 tail_swiglu ? g->shared_mid : NULL, tail_swiglu ? LAT : 0u};
-    bool tail_done = false;
+    bool sum_done = false, tail_done = false;
     if (hy4_moe_per_row()) {
         HY4_STEP("expert pair per row", hy4_experts_per_row(g, m, l, il, rows, row_bytes));
     } else {
         ds4_gpu_tensor *part = g->tp_world >= 2u ? hy4_tp_partial(g, il, DS4_TP_GATE_FFN, rows) : g->moe_exact;
         HY4_STEP("expert pairs", hy4_expert_pairs(g, part, m, l, il, rows, x, row_bytes, tail ? &t : NULL,
-                                                  &tail_done));
+                                                  &sum_done, &tail_done));
         if (g->tp_world >= 2u) {
             HY4_STEP("expert gate", hy4_tp_ffn_gate(g, il, rows));
-        } else if (!tail_done) {
+        } else if (!sum_done) {
             HY4_STEP("expert sum", ds4_gpu_core_moe_exact_to_f32_compact_tensor(g->moe, g->moe_exact, rows, LAT));
         }
     }
@@ -3187,8 +3463,9 @@ static bool hy4_layer_ffn_body(struct ds4_hy4_graph *g, const ds4_model *m,
                                                        g->shared_up, g->shared_mid, HY4_N_FF_DENSE, rows));
         HY4_STEP("dense down", hy4_dense(g, g->ffn_out, m, l->ffn_down, g->shared_mid, rows));
     } else {
-        const bool join = rows <= 8u && !hy4_tp_expert_servers(g);
-        const bool tail = hy4_moe_tail() && g->tp_world < 2u && !hy4_moe_per_row() && rows <= 8u;
+        const uint32_t join_max = g->rows_exact ? 16u : 8u;
+        const bool join = rows <= join_max && !hy4_tp_expert_servers(g);
+        const bool tail = hy4_moe_tail() && g->tp_world < 2u && !hy4_moe_per_row() && rows <= join_max;
         const bool tail_swiglu = rows == 1u && join && tail;
         HY4_STEP("expert inputs", hy4_xin_take(g, il, rows, false, &xin));
         if (join) {
@@ -3477,33 +3754,36 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
     if (df) {
         df->snap = 0;
         df->snap_rows = 0;
+        df->batch_snap = false;
     }
     int32_t tail[HY4_N_PLE_NGRAM - 1];
     if (pos0 == 0)
         for (uint32_t i = 0; i < HY4_N_PLE_NGRAM - 1u; i++) tail[i] = DS4_ENGRAM_DEAD;
     else
         memcpy(tail, g->eng_tail, sizeof(tail));
-    const bool overlap = g->tp_world < 2u && hy4_step_overlap();
-    bool staged = !tokens || !hy4_range_has_engram(layer_start, layer_end);
+    const bool has_engram = tokens && hy4_range_has_engram(layer_start, layer_end);
+    const bool gpu_engram = has_engram && hy4_engram_gpu_wanted(e, g);
+    const bool overlap = !gpu_engram && g->tp_world < 2u && hy4_step_overlap();
+    bool staged = !has_engram;
     const bool early = overlap && !staged && hy4_engram_early() && !hy4_engram_ahead_pending(g, pos0);
     if (tokens && (!hy4_engram_ids_build(g, tokens, pos0, rows, 0, tail) ||
-                   (!overlap && !staged && !hy4_engram_stage(g, m, pos0, rows)) ||
+                   (!gpu_engram && !overlap && !staged && !hy4_engram_stage(g, m, pos0, rows)) ||
                    (early && !hy4_engram_early_start(g, m, rows)))) {
         fprintf(stderr, "ds4: HY4-Flash could not read the Engram rows for %u rows from %u\n", rows, pos0);
         hy4_engram_early_drop(g->eng_early);
         return false;
     }
-    if (!overlap) staged = true;
+    if (!gpu_engram && !overlap) staged = true;
     uint32_t first_engram = UINT32_MAX;
     for (uint32_t il = layer_start; early && first_engram == UINT32_MAX && il <= layer_end && il < DS4_N_LAYER; il++)
         if (ds4_hy4_layer_has_engram(il)) first_engram = il;
     g->rows_exact = rows == 1u;
     g->seam_fn = g->seam_read = NULL;
     g->step_rows = 0;
+    g->eng_gpu_used = false;
     if (pos0 == 0)
         for (uint32_t i = 0; i < HY4_N_PLE_NGRAM - 1u; i++) g->eng_tail[i] = DS4_ENGRAM_DEAD;
     hy4_state_pack(g, g->step_before);
-    if (tokens) memcpy(g->eng_tail, tail, sizeof(tail));
     if (!hy4_positions(g, g, 0, pos0, rows)) {
         fprintf(stderr, "ds4: HY4-Flash could not lay out the positions of %u rows from %u\n", rows, pos0);
         hy4_engram_early_drop(g->eng_early);
@@ -3532,6 +3812,14 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
         ok = ok && hy4_spread_embedding(g, rows);
     } else if (input_hc) {
         if (!ds4_gpu_tensor_write(g->x, 0, input_hc, (uint64_t)rows * HY4_N_HC * HY4_N_EMBD * sizeof(float))) ok = false;
+    }
+    if (ok && gpu_engram) {
+        if (!hy4_engram_stage_gpu(g, m, rows)) {
+            fprintf(stderr, "ds4: HY4-Flash could not read the Engram rows for %u rows from %u\n", rows, pos0);
+            ok = false;
+        } else {
+            staged = true;
+        }
     }
     bool reported = false;
     const bool finite = hy4_finite_wanted() || g->check_finite;
@@ -3575,6 +3863,8 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
     }
     if (!ok) (void)ds4_gpu_synchronize();
     if (tp_window && !hy4_tp_window_end()) ok = false;
+    if (ok && !hy4_engram_gpu_ok(g)) ok = false;
+    g->eng_gpu_used = false;
     if (df) {
         df->snap_pos0 = pos0 + rows - df->snap;
         df->snap_rows = ok ? df->snap : 0u;
@@ -3584,6 +3874,7 @@ static bool hy4_forward(struct ds4_hy4_graph *g, ds4_engine *e, const int *token
         hy4_engram_early_drop(g->eng_early);
         return false;
     }
+    if (tokens) memcpy(g->eng_tail, tail, sizeof(tail));
     g->pos = pos0 + rows;
     hy4_state_pack(g, g->step_after);
     g->step_pos = pos0;
@@ -3660,7 +3951,9 @@ static int hy4_stage_eval(ds4_session *s, const int *tokens, uint32_t n_tokens, 
 static void hy4_family_stage_read_ahead(ds4_session *s, uint32_t pos0, const int *tokens, uint32_t rows,
                                         uint32_t next_rows) {
     struct ds4_hy4_graph *g = s->hy4_graph;
-    if (!g || (pos0 != 0u && g->pos != pos0) || g->layer_start != 0u || next_rows > g->cap) return;
+    if (!g || (pos0 != 0u && g->pos != pos0) || g->layer_start != 0u || next_rows > g->cap ||
+        hy4_engram_gpu_wanted(s->engine, g))
+        return;
     g->vis_spans = s->sync_images;
     g->vis_span_count = s->sync_image_count;
     hy4_engram_read_ahead(g, &s->engine->model, pos0, tokens, rows, next_rows);
@@ -3806,7 +4099,10 @@ static int hy4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t 
 }
 
 static void hy4_dfly_forget(struct ds4_hy4_graph *g) {
-    if (g && g->df) g->df->snap_rows = 0;
+    if (g && g->df) {
+        g->df->snap_rows = 0;
+        g->df->batch_snap = false;
+    }
 }
 
 static int hy4_session_load_payload(ds4_session *s, FILE *fp, uint32_t *h, uint64_t remaining,
@@ -3964,6 +4260,7 @@ static bool hy4_tp_attn_output_ok(const ds4_weights *w, uint32_t *bad_layer, uin
 
 static bool hy4_family_tp_open(ds4_engine *e, const ds4_engine_options *opt, bool tp_shard) {
     (void)tp_shard;
+    hy4_engram_gpu_reset();
     g_hy4_tp_arm = HY4_TP_EXPERTS;
     g_hy4_tp_world = 0;
     g_hy4_tp_worker = false;
@@ -4084,6 +4381,7 @@ static int hy4_family_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *splits, si
         snprintf(err, errlen, "tp: HY4-Flash could not agree on routed expert arithmetic");
         return 0;
     }
+    if (hy4_engram_gpu_engine_ok(e)) (void)hy4_engram_gpu_table(e);
     const uint32_t world = ds4_tp_world(tp), rank = (uint32_t)e->tp.rank;
     ds4_tp_splits_add(splits, splits_cap, "experts by rank, exact integer sum in the latent");
     if (g_hy4_tp_arm == HY4_TP_EXPERTS) {
@@ -4439,6 +4737,7 @@ static int hy4_session_create(ds4_session **out, ds4_session *s, ds4_engine *e, 
     }
     if (share && !e->session_workspace) hy4_workspace_hold(e, g);
     if (!g->owns_scratch) e->session_workspace_users++;
+    if (!g->tp_experts_only && hy4_engram_gpu_engine_ok(e)) (void)hy4_engram_gpu_table(e);
     s->prefill_cap = s->hy4_graph->cap;
     s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
     s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
@@ -4558,7 +4857,7 @@ static int hy4_prefill(ds4_session *s, const ds4_tokens *prompt, char *err, size
         const uint32_t remaining = (uint32_t)(prompt->len - i);
         const uint32_t count = remaining < g->cap ? remaining : g->cap;
         const bool last = count == remaining;
-        if (!last)
+        if (!last && !hy4_engram_gpu_wanted(s->engine, g))
             hy4_engram_read_ahead(g, &s->engine->model, (uint32_t)i, prompt->v + i, count,
                                   remaining - count < g->cap ? remaining - count : g->cap);
         ds4_helper_carried c;
@@ -4826,6 +5125,7 @@ static uint32_t hy4_dfly_draft(ds4_session *s, int parent, uint32_t at, int *dra
         return 0;
     ds4_engine *e = s->engine;
     const ds4_model *m = &e->model, *dm = &e->mtp_model;
+    if (!dm->map || !g_hy4_dfly.fuse_enorm) return 0;
     const ds4_tensor *embd = e->weights.token_embd;
     const uint32_t E = HY4_N_EMBD, row = at - 1u - df->snap_pos0;
     uint32_t ids[HY4_DFLY_CHUNK];
@@ -5079,41 +5379,288 @@ static bool hy4_family_batch_session_ok(ds4_session *s, const ds4_engine *e) {
 static bool hy4_rows_inputs(struct ds4_hy4_graph *o, struct ds4_hy4_graph **g, const int *tok, const uint32_t *pos,
                             uint32_t n, const ds4_engine *e) {
     const bool engram = hy4_range_has_engram(0, HY4_N_TRUNK - 1u);
+    const bool gpu_engram = engram && hy4_engram_gpu_wanted(e, o);
     bool ok = true;
     int32_t tail[HY4_BATCH_MAX][HY4_N_PLE_NGRAM - 1];
+    o->eng_gpu_used = false;
     if (n > HY4_BATCH_MAX) return false;
     for (uint32_t r = 0; ok && r < n; r++) {
         for (uint32_t i = 0; i < HY4_N_PLE_NGRAM - 1u; i++) tail[r][i] = pos[r] ? g[r]->eng_tail[i] : DS4_ENGRAM_DEAD;
         ok = hy4_engram_ids_build(g[r], &tok[r], pos[r], 1, r, tail[r]);
     }
-    if (ok && engram) ok = hy4_engram_stage(o, &e->model, pos[0], n);
+    if (ok && engram && !gpu_engram) ok = hy4_engram_stage(o, &e->model, pos[0], n);
     if (!ok) fprintf(stderr, "ds4: HY4-Flash could not read the Engram rows of a %u-session batch\n", n);
-    for (uint32_t r = 0; ok && r < n; r++) {
-        memcpy(g[r]->eng_tail, tail[r], sizeof(tail[r]));
-        ok = hy4_positions(g[r], o, r, pos[r], 1);
-    }
+    for (uint32_t r = 0; ok && r < n; r++) ok = hy4_positions(g[r], o, r, pos[r], 1);
     ok = ok && hy4_embed_tokens(o, e, tok, n);
     for (uint32_t r = 0; ok && r < n; r++) ok = hy4_place_image_rows(g[r], o->emb, r, pos[r], 1);
-    return ok && hy4_spread_embedding(o, n);
+    ok = ok && hy4_spread_embedding(o, n);
+    if (ok && gpu_engram) {
+        ok = hy4_engram_stage_gpu(o, &e->model, n);
+        if (!ok) fprintf(stderr, "ds4: HY4-Flash could not read the Engram rows of a %u-session batch\n", n);
+    }
+    for (uint32_t r = 0; ok && r < n; r++) memcpy(g[r]->eng_tail, tail[r], sizeof(tail[r]));
+    return ok;
 }
 
-static bool hy4_rows_layer(struct ds4_hy4_graph *o, struct ds4_hy4_graph **g, hy4_rows *const *v,
+static int g_hy4_batch_tapes = -1;
+static int g_hy4_attn_batch = -1;
+static uint64_t g_hy4_batch_tapes_calls, g_hy4_batch_rope_calls;
+static uint64_t g_hy4_attn_batch_own_calls, g_hy4_attn_batch_look_calls;
+
+static bool hy4_batch_tapes_on(void) {
+    if (g_hy4_batch_tapes < 0)
+        g_hy4_batch_tapes = ds4_env_flag("DS4_HY4_BATCH_TAPES", true) ? 1 : 0;
+    return g_hy4_batch_tapes != 0;
+}
+
+static bool hy4_attn_batch_on(void) {
+    if (g_hy4_attn_batch < 0)
+        g_hy4_attn_batch = ds4_env_flag("DS4_HY4_ATTN_BATCH", true) ? 1 : 0;
+    return g_hy4_attn_batch != 0;
+}
+
+static bool hy4_rows_taped_run(uint32_t n, ds4_rows_tape_row_fn fn, void *ctx, bool allow_tape) {
+    if (allow_tape && n >= 2u && hy4_batch_tapes_on()) {
+        const ds4_rows_taped_result taped = ds4_rows_taped(n, fn, ctx);
+        if (taped == DS4_ROWS_TAPED_REPLAYED) {
+            static bool said;
+            g_hy4_batch_tapes_calls++;
+            ds4_session_batch_say_once(&said, "ds4: HY4-Flash's session batch replays %u rows' own attention and cache "
+                                              "stages side by side (DS4_HY4_BATCH_TAPES=0 runs them one row at a time)\n",
+                                       n);
+            return true;
+        }
+        if (taped != DS4_ROWS_TAPED_UNRECORDED) return false;
+    }
+    for (uint32_t r = 0; r < n; r++)
+        if (!fn(ctx, r)) return false;
+    return true;
+}
+
+typedef struct {
+    struct ds4_hy4_graph **g;
+    const hy4_rows *vs;
+    const uint32_t *pos;
+    const ds4_model *m;
+    const ds4_layer_weights *l;
+    uint32_t il;
+    bool rope_done;
+} hy4_rows_stage_ctx;
+
+static bool hy4_rows_own_cb(void *ctx, uint32_t r) {
+    const hy4_rows_stage_ctx *c = ctx;
+    return hy4_attn_own_step(c->g[r], &c->vs[r], c->m, c->l, c->il, c->pos[r], 1u, false, c->rope_done, c->rope_done,
+                             false);
+}
+
+static bool hy4_rows_look_cb(void *ctx, uint32_t r) {
+    const hy4_rows_stage_ctx *c = ctx;
+    return hy4_attn_look_step(c->g[r], &c->vs[r], c->m, c->l, c->il, c->pos[r], 1u, false);
+}
+
+static bool hy4_rows_batch_rope(struct ds4_hy4_graph *o, const uint32_t *rope_pos, uint32_t total_rows, uint32_t il) {
+    const float base = hy4_rope_base(il);
+    if (!ds4_gpu_hy4_rope_tail_batch_tensor(o->q, rope_pos, total_rows, ds4_hy4_layer_n_head(il), HY4_N_HEAD_DIM,
+                                            HY4_N_ROT, (uint32_t)DS4_ROPE_ORIG_CTX, base))
+        return false;
+    if (ds4_hy4_layer_is_sparse(il) &&
+        !ds4_gpu_hy4_rope_tail_batch_tensor(o->idx_q, rope_pos, total_rows, HY4_N_INDEXER_HEAD,
+                                            HY4_N_INDEXER_HEAD_DIM, HY4_N_ROT, (uint32_t)DS4_ROPE_ORIG_CTX, base))
+        return false;
+    g_hy4_batch_rope_calls++;
+    return true;
+}
+
+static bool hy4_rows_own_batch(struct ds4_hy4_graph *o, struct ds4_hy4_graph **g, const uint32_t *pos,
+                               uint32_t n, const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
+    enum { STACK_N = 64u };
+    const uint32_t KV = HY4_N_KV_LORA, R = HY4_N_ROT, P = HY4_POOL_RATIO, IDXW = HY4_N_INDEXER_HEAD_DIM;
+    const float base = hy4_rope_base(il);
+    ds4_gpu_hy4_kv_fold_row kv_stack[STACK_N];
+    ds4_gpu_hy4_kv_fold_row *kv_desc = n <= STACK_N ? kv_stack : malloc((size_t)n * sizeof(*kv_desc));
+    if (!kv_desc) return false;
+    for (uint32_t r = 0; r < n; r++) {
+        ds4_hy4_layer_cache *c = &g[r]->layer[il];
+        kv_desc[r] = (ds4_gpu_hy4_kv_fold_row){
+            c->ring_latent, c->ring_rot, c->ring_rows, pos[r], g[r]->rope_pos0,
+        };
+    }
+    bool ok = ds4_gpu_hy4_kv_fold_batch_tensor(kv_desc, o->kv_lat, o->kv_rot, o->kv, m->map, m->size,
+                                               l->attn_kv_a_norm->abs_offset, KV, R, (uint32_t)DS4_ROPE_ORIG_CTX,
+                                               base, n, g_ds4_shape.rms_eps, hy4_kv_half()) != 0;
+    if (kv_desc != kv_stack) free(kv_desc);
+    if (!ok) return false;
+    if (ds4_hy4_layer_is_sparse(il)) {
+        ds4_gpu_hy4_pool_step_row pool_stack[STACK_N];
+        ds4_gpu_hy4_pool_step_row *pool_desc = n <= STACK_N ? pool_stack : malloc((size_t)n * sizeof(*pool_desc));
+        if (!pool_desc) return false;
+        for (uint32_t r = 0; r < n; r++) {
+            ds4_hy4_layer_cache *c = &g[r]->layer[il];
+            const uint32_t first_pool = pos[r] / P;
+            const uint32_t new_pools = (pos[r] + 1u) / P - first_pool;
+            pool_desc[r] = (ds4_gpu_hy4_pool_step_row){
+                c->pool, c->pool_carry, pos[r], first_pool, new_pools, g[r]->mrope,
+            };
+        }
+        ok = ds4_gpu_hy4_pool_step_batch_tensor(pool_desc, o->idx_v, o->idx_g, m->map, m->size,
+                                                l->attn_compressor_ape->abs_offset,
+                                                l->attn_compressor_norm->abs_offset, DS4_RMS_EPS, base,
+                                                IDXW, R, P, o->pool_pos3, HY4_MROPE_H, HY4_MROPE_W, n) != 0;
+        if (pool_desc != pool_stack) free(pool_desc);
+        if (!ok) return false;
+    }
+    g_hy4_attn_batch_own_calls++;
+    return true;
+}
+
+static bool hy4_rows_look_batch_possible(struct ds4_hy4_graph **g, const uint32_t *pos, uint32_t n, uint32_t il) {
+    if (n < 2u || n > HY4_BATCH_MAX || !hy4_attn_batch_on() || !hy4_attn_nax_rows() || !hy4_kv_half() ||
+        !ds4_gpu_hy4_attention_nax_batch_available())
+        return false;
+    const uint32_t h0 = g[0]->tp_head0[il], hrun = g[0]->tp_heads[il];
+    for (uint32_t r = 1u; r < n; r++)
+        if (g[r]->tp_head0[il] != h0 || g[r]->tp_heads[il] != hrun) return false;
+    if (!ds4_hy4_layer_is_sparse(il)) return true;
+    if (!hy4_select_nax() || !ds4_gpu_hy4_select_score_nax_available() || !hy4_topk_radix()) return false;
+    const uint32_t P = HY4_POOL_RATIO;
+    for (uint32_t r = 0; r < n; r++) {
+        const uint32_t n_top = hy4_top_pool_count(g[r]->pool_rows);
+        const uint32_t live = (pos[r] + 1u + P - 1u) / P;
+        const uint32_t want = live > n_top ? live : n_top;
+        const uint32_t n_comp = want < g[r]->pool_rows ? want : g[r]->pool_rows;
+        if (!ds4_gpu_hy4_topk_expand_takes(n_top, n_comp)) return false;
+    }
+    return true;
+}
+
+static bool hy4_rows_look_batch(struct ds4_hy4_graph *o, struct ds4_hy4_graph **g, const uint32_t *pos,
+                                uint32_t n, const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
+    enum { STACK_N = 64u };
+    const bool sparse = ds4_hy4_layer_is_sparse(il);
+    const uint32_t NH = ds4_hy4_layer_n_head(il), h0 = g[0]->tp_head0[il], hrun = g[0]->tp_heads[il];
+    const uint32_t P = HY4_POOL_RATIO;
+    bool ok = true;
+    if (sparse) {
+        ds4_gpu_hy4_select_row sel_stack[STACK_N];
+        ds4_gpu_hy4_topk_row topk_stack[STACK_N];
+        ds4_gpu_hy4_select_row *sel_desc = n <= STACK_N ? sel_stack : malloc((size_t)n * sizeof(*sel_desc));
+        ds4_gpu_hy4_topk_row *topk_desc = n <= STACK_N ? topk_stack : malloc((size_t)n * sizeof(*topk_desc));
+        if (!sel_desc || !topk_desc) {
+            if (sel_desc != sel_stack) free(sel_desc);
+            if (topk_desc != topk_stack) free(topk_desc);
+            return false;
+        }
+        for (uint32_t r = 0; r < n; r++) {
+            const uint32_t n_top = hy4_top_pool_count(g[r]->pool_rows);
+            const uint32_t live = (pos[r] + 1u + P - 1u) / P;
+            const uint32_t want = live > n_top ? live : n_top;
+            const uint32_t n_comp = want < g[r]->pool_rows ? want : g[r]->pool_rows;
+            sel_desc[r] = (ds4_gpu_hy4_select_row){ g[r]->layer[il].pool, n_comp, pos[r] };
+            topk_desc[r] = (ds4_gpu_hy4_topk_row){ n_comp, n_top, pos[r] };
+        }
+        ok = ds4_gpu_hy4_select_score_batch_tensor(o->idx_scores, o->pool_rows, o->idx_q, sel_desc, o->idx_w,
+                                                   HY4_N_INDEXER_HEAD, HY4_N_INDEXER_HEAD_DIM, P, n) != 0 &&
+             ds4_gpu_hy4_topk_expand_batch_tensor(o->idx_sel, HY4_N_INDEXER_TOP_K, o->idx_scores, o->pool_rows,
+                                                  topk_desc, P, n) != 0;
+        if (sel_desc != sel_stack) free(sel_desc);
+        if (topk_desc != topk_stack) free(topk_desc);
+        if (!ok) return false;
+    }
+    ds4_gpu_hy4_attn_row attn_stack[STACK_N];
+    ds4_gpu_hy4_attn_row *attn_desc = n <= STACK_N ? attn_stack : malloc((size_t)n * sizeof(*attn_desc));
+    if (!attn_desc) return false;
+    for (uint32_t r = 0; r < n; r++) {
+        ds4_hy4_layer_cache *c = &g[r]->layer[il];
+        const uint32_t sel_width = sparse ? hy4_top_pool_count(g[r]->pool_rows) * P + P : 0u;
+        attn_desc[r] = (ds4_gpu_hy4_attn_row){ c->ring_latent, c->ring_rot, c->ring_rows, pos[r], sel_width };
+    }
+    ok = ds4_gpu_hy4_attention_nax_batch_tensor(o->heads_abs, o->q_abs, o->q, attn_desc, m->map, m->size,
+                                                l->attn_sinks->abs_offset, sparse ? o->idx_sel : NULL,
+                                                HY4_N_INDEXER_TOP_K, NH, hrun, h0, HY4_N_KV_LORA, HY4_N_ROT,
+                                                HY4_N_HEAD_DIM, n, HY4_N_SWA, sparse) != 0;
+    if (attn_desc != attn_stack) free(attn_desc);
+    if (!ok) return false;
+    static bool said;
+    ds4_session_batch_say_once(&said, "ds4: HY4-Flash's session batch runs %u rows' KV fold, key pool, indexer and "
+                                      "attention in direct batched dispatches (DS4_HY4_ATTN_BATCH=0 rolls back to "
+                                      "taped replay)\n", n);
+    g_hy4_attn_batch_look_calls++;
+    return true;
+}
+
+static bool hy4_rows_views_ensure(hy4_rows *v[2], bool ready[2], const struct ds4_hy4_graph *o, uint32_t n,
+                                  bool sparse) {
+    const uint32_t k = sparse ? 1u : 0u;
+    if (ready[k]) return true;
+    const uint32_t nh = sparse ? HY4_N_HEAD : HY4_N_HEAD_SWA;
+    for (uint32_t r = 0; r < n; r++) {
+        ds4_gpu_tensor *sx = v[k][r].steer_x;
+        const ds4_steering *st = v[k][r].steer;
+        if (!hy4_rows_view(&v[k][r], o, r, nh)) {
+            v[k][r].steer_x = sx;
+            v[k][r].steer = st;
+            fprintf(stderr, "ds4: HY4-Flash could not make views for batch row %u\n", r);
+            return false;
+        }
+        v[k][r].steer_x = sx;
+        v[k][r].steer = st;
+    }
+    ready[k] = true;
+    return true;
+}
+
+static bool hy4_rows_layer(struct ds4_hy4_graph *o, struct ds4_hy4_graph **g, hy4_rows *v[2], bool views_ready[2],
                            const uint32_t *pos, uint32_t n, const ds4_model *m, const ds4_layer_weights *l,
                            uint32_t il, const hy4_batch_steering *batch) {
-    const hy4_rows *vs = v[ds4_hy4_layer_is_sparse(il) ? 1 : 0];
+    const bool sparse = ds4_hy4_layer_is_sparse(il);
     if (ds4_hy4_layer_has_engram(il) && !hy4_layer_engram(o, m, l, il, pos[0], n)) return false;
     if (!hy4_hc_read_in(o, m, l, false, n) || !hy4_attn_in(o, m, l, il, n, false, 0u))
         return false;
-    for (uint32_t r = 0; r < n; r++)
-        if (!hy4_attn_own(g[r], &vs[r], m, l, il, pos[r], 1, false, false)) return false;
+    bool any_mrope = false;
+    for (uint32_t r = 0; r < n && !any_mrope; r++) any_mrope = g[r]->chunk_mrope;
+    const bool batch_rope = n >= 2u && n <= HY4_BATCH_MAX && (hy4_attn_batch_on() || hy4_batch_tapes_on()) && !any_mrope;
+    if (batch_rope) {
+        uint32_t rope_pos[HY4_BATCH_MAX];
+        for (uint32_t r = 0; r < n; r++) rope_pos[r] = g[r]->rope_pos0;
+        if (!hy4_rows_batch_rope(o, rope_pos, n, il)) return false;
+    }
+    if (batch_rope && hy4_attn_batch_on() && hy4_decode_fold()) {
+        if (!hy4_rows_own_batch(o, g, pos, n, m, l, il)) return false;
+    } else {
+        if (!hy4_rows_views_ensure(v, views_ready, o, n, sparse)) return false;
+        const hy4_rows_stage_ctx sc = {g, v[sparse ? 1 : 0], pos, m, l, il, batch_rope};
+        if (!hy4_rows_taped_run(n, hy4_rows_own_cb, (void *)&sc, true)) return false;
+    }
     if (!hy4_attn_mid(o, m, l, il, n, false)) return false;
-    for (uint32_t r = 0; r < n; r++)
-        if (!hy4_attn_look(g[r], &vs[r], m, l, il, pos[r], 1)) return false;
+    if (hy4_rows_look_batch_possible(g, pos, n, il)) {
+        if (!hy4_rows_look_batch(o, g, pos, n, m, l, il)) return false;
+    } else {
+        if (!hy4_rows_views_ensure(v, views_ready, o, n, sparse)) return false;
+        const hy4_rows_stage_ctx sc = {g, v[sparse ? 1 : 0], pos, m, l, il, batch_rope};
+        const bool tape_look = hy4_attn_nax_rows() && hy4_kv_half() && ds4_gpu_hy4_attention_nax_available();
+        if (!hy4_rows_taped_run(n, hy4_rows_look_cb, (void *)&sc, tape_look)) return false;
+    }
+    if (sparse) {
+        for (uint32_t r = 0; r < n; r++) {
+            if (!g[r]->df || !g[r]->df->snap) continue;
+            const uint32_t sel_width = hy4_top_pool_count(g[r]->pool_rows) * HY4_POOL_RATIO + HY4_POOL_RATIO;
+            const uint64_t row_off = (uint64_t)r * HY4_N_INDEXER_TOP_K * sizeof(uint32_t);
+            if (!hy4_dfly_snap_sel_at(g[r], o->idx_sel, row_off, il, 1u, sel_width)) return false;
+        }
+    }
     return hy4_attn_out(o, m, l, il, n, batch) && hy4_layer_ffn(o, m, l, il, n, batch);
 }
 
+static int g_hy4_batch_dfly_snap = -1;
+
+static bool hy4_batch_dfly_snap_on(void) {
+    if (g_hy4_batch_dfly_snap < 0)
+        g_hy4_batch_dfly_snap = ds4_env_flag("DS4_HY4_BATCH_DFLY_SNAP", true) ? 1 : 0;
+    return g_hy4_batch_dfly_snap != 0;
+}
+
 static const char *hy4_rows_head(struct ds4_hy4_graph *o, struct ds4_hy4_graph *const *g, uint32_t n,
-                                 const ds4_engine *e) {
+                                 const ds4_engine *e, bool gpu_argmax) {
     const ds4_weights *w = &e->weights;
     const char *step = hy4_head_mix(o, w, &e->model, n);
     for (uint32_t c0 = 0; !step && c0 < n; c0 += DS4_SESSION_BATCH_ROWS) {
@@ -5121,12 +5668,27 @@ static const char *hy4_rows_head(struct ds4_hy4_graph *o, struct ds4_hy4_graph *
         ds4_gpu_tensor *logits[DS4_SESSION_BATCH_ROWS];
         for (uint32_t i = 0; i < cn; i++) logits[i] = g[c0 + i]->logits;
         step = hy4_head_project(o, w, &e->model, c0, cn, o->normed, o->batch_logits);
-        if (!step && !ds4_rows_logits_copy(logits, o->batch_logits, cn)) step = "logits copy";
+        if (!step) {
+            if (gpu_argmax) {
+                if (!ds4_gpu_core_argmax_rows_tensor(o->tok_ids, o->batch_logits, DS4_N_VOCAB, cn))
+                    step = "batch argmax";
+            } else if (!ds4_rows_logits_copy(logits, o->batch_logits, cn)) {
+                step = "logits copy";
+            }
+        }
+        for (uint32_t i = 0; !step && i < cn; i++) {
+            hy4_dfly_state *df = g[c0 + i]->df;
+            if (df && df->snap &&
+                !ds4_gpu_tensor_copy(df->hidden, 0, o->normed, (uint64_t)i * HY4_N_EMBD * sizeof(float),
+                                     (uint64_t)HY4_N_EMBD * sizeof(float)))
+                step = "drafter hidden copy";
+        }
     }
     return step;
 }
 
-static bool hy4_rows_step(struct ds4_hy4_graph *o, ds4_decode_item *items, uint32_t n, const ds4_engine *e) {
+static bool hy4_rows_step_mode(struct ds4_hy4_graph *o, ds4_decode_item *items, uint32_t n, const ds4_engine *e,
+                               bool gpu_argmax) {
     const ds4_model *m = &e->model;
     const ds4_weights *w = &e->weights;
     struct ds4_hy4_graph *g[HY4_BATCH_MAX];
@@ -5135,14 +5697,20 @@ static bool hy4_rows_step(struct ds4_hy4_graph *o, ds4_decode_item *items, uint3
     if (n == 0 || n > o->cap || n > sizeof(g) / sizeof(g[0]) || !hy4_head_bound(w)) return false;
     hy4_rows *v[2] = {calloc(n, sizeof(hy4_rows)), calloc(n, sizeof(hy4_rows))};
     hy4_batch_steering batch = {.views = v[0]};
+    const bool dfly_snap = hy4_batch_dfly_snap_on();
     bool ok = v[0] && v[1];
     for (uint32_t r = 0; r < n; r++) {
         g[r] = items[r].session->hy4_graph;
         pos[r] = g[r]->pos;
         tok[r] = items[r].token;
+        if (g[r]->df) {
+            g[r]->df->snap_rows = 0u;
+            g[r]->df->batch_snap = false;
+            g[r]->df->snap = dfly_snap && g[r]->df->drafts ? 1u : 0u;
+        }
     }
+    bool views_ready[2] = {false, false};
     for (uint32_t r = 0; ok && r < n; r++) {
-        ok = hy4_rows_view(&v[0][r], o, r, HY4_N_HEAD_SWA) && hy4_rows_view(&v[1][r], o, r, HY4_N_HEAD);
         const ds4_steering *st = &g[r]->steer;
         const bool attn = ds4_steering_on(st, true), ffn = ds4_steering_on(st, false);
         batch.attn |= attn;
@@ -5156,31 +5724,54 @@ static bool hy4_rows_step(struct ds4_hy4_graph *o, ds4_decode_item *items, uint3
     }
     ds4_gpu_hy4_attention_counters_reset();
     o->rows_exact = true;
+    const uint32_t prev_verify_exact = ds4_gpu_verify_rows_exact();
+    if (n > prev_verify_exact) ds4_gpu_set_verify_rows_exact(n);
     o->seam_fn = NULL;
     o->seam_read = NULL;
     ok = ok && hy4_rows_inputs(o, g, tok, pos, n, e);
     bool finite = hy4_finite_wanted(), reported = false;
     for (uint32_t r = 0; r < n; r++) finite = finite || g[r]->check_finite;
+    const bool flush = o->tp_world < 2u && !finite && hy4_layer_flush();
     for (uint32_t il = 0; ok && il < HY4_N_TRUNK; il++) {
-        ok = hy4_rows_layer(o, g, v, pos, n, m, &w->layer[il], il, &batch);
+        ok = hy4_rows_layer(o, g, v, views_ready, pos, n, m, &w->layer[il], il, &batch);
         if (!ok) fprintf(stderr, "ds4: HY4-Flash's session batch failed at layer %u (%u sessions)\n", il, n);
         uint32_t bad = n;
         if (ok && finite) ok = hy4_finite_check(o, pos, 0, n, il, "the layer", &reported, &bad);
         if (bad < n) g[bad]->check_finite = true;
+        if (ok && flush && il + 1u < HY4_N_TRUNK && ds4_core_commit_after(il, 0u, HY4_FLUSH_LAYERS) &&
+            !ds4_gpu_flush_commands()) {
+            fprintf(stderr, "ds4: HY4-Flash's session batch could not commit its batch after layer %u\n", il);
+            ok = false;
+        }
     }
-    const char *step = ok ? hy4_rows_head(o, g, n, e) : NULL;
+    const char *step = ok ? hy4_rows_head(o, g, n, e, gpu_argmax) : NULL;
     if (step) {
         fprintf(stderr, "ds4: HY4-Flash's session batch %s failed (%u sessions)\n", step, n);
         ok = false;
     }
     for (uint32_t r = 0; r < n; r++) {
+        if (g[r]->df) {
+            g[r]->df->batch_snap = ok && g[r]->df->snap == 1u;
+            g[r]->df->snap = 0u;
+        }
         if (v[0]) hy4_rows_free(&v[0][r]);
         if (v[1]) hy4_rows_free(&v[1][r]);
     }
     free(v[0]);
     free(v[1]);
+    ds4_gpu_set_verify_rows_exact(prev_verify_exact);
     return ok;
 }
+
+static bool hy4_rows_step(struct ds4_hy4_graph *o, ds4_decode_item *items, uint32_t n, const ds4_engine *e) {
+    return hy4_rows_step_mode(o, items, n, e, false);
+}
+
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+static bool hy4_rows_step_argmax(struct ds4_hy4_graph *o, ds4_decode_item *items, uint32_t n, const ds4_engine *e) {
+    return hy4_rows_step_mode(o, items, n, e, true);
+}
+#endif
 
 typedef bool (*hy4_batch_encode_group_fn)(struct ds4_hy4_graph *, ds4_decode_item *, uint32_t, const ds4_engine *);
 
@@ -5197,8 +5788,14 @@ static bool hy4_batch_encode_groups(ds4_decode_item *items, int count, const ds4
     if (e->tp.active && count > (int)(HY4_ROWS_MIN / 2u) && !ds4_gpu_tp_agree_min_u32(&group)) return false;
     bool prev_ended = false;
     for (uint32_t off = 0; off < (uint32_t)count;) {
-        if (off && !prev_ended && !(ds4_gpu_end_commands() && ds4_gpu_wait_committed() && ds4_gpu_begin_commands()))
-            return false;
+        if (off && !prev_ended) {
+            if (!(ds4_gpu_end_commands() && ds4_gpu_wait_committed())) {
+                o->eng_gpu_used = false;
+                return false;
+            }
+            if (!hy4_engram_gpu_ok(o)) return false;
+            if (!ds4_gpu_begin_commands()) return false;
+        }
         const uint32_t remain = (uint32_t)count - off;
         const uint32_t n = remain < group ? remain : group;
         const bool tp_window = hy4_tp_window_wanted(o, n, o->layer_start, o->layer_end);
@@ -5209,32 +5806,145 @@ static bool hy4_batch_encode_groups(ds4_decode_item *items, int count, const ds4
             if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
             if (!ok) (void)ds4_gpu_synchronize();
             if (!hy4_tp_window_end()) ok = false;
+            if (ok && !hy4_engram_gpu_ok(o)) ok = false;
+            o->eng_gpu_used = false;
             if (ok && !ds4_gpu_begin_commands()) ok = false;
             prev_ended = true;
         }
-        if (!ok) return false;
+        if (!ok) {
+            o->eng_gpu_used = false;
+            return false;
+        }
         off += n;
     }
     return true;
 }
 
+enum { HY4_WIDE_MAX_MEMBERS = 16, HY4_WIDE_GROUP_ROWS = DS4_TP_BATCH_MAX_ROWS };
+
 static bool hy4_family_batch_support_ok(const ds4_engine *e) {
     return e->support_kind == DS4_SUPPORT_DFLASH;
 }
+
+static bool hy4_family_batch_supported(ds4_decode_item *items, int count, const ds4_engine *e) {
+    if (!items || count < 2 || !e || e->backend != DS4_BACKEND_METAL) return false;
+    bool any_repeat = false;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        if (!s || s->engine != e || s->distributed || ds4_session_is_cpu(s) ||
+            !s->checkpoint_valid || !hy4_family_batch_session_ok(s, e))
+            return false;
+        int span_start = i;
+        while (span_start > 0 && items[span_start - 1].session == s) span_start--;
+        if (span_start < i) any_repeat = true;
+        for (int k = 0; k < span_start; k++)
+            if (items[k].session == s) return false;
+    }
+    if (!any_repeat) return true;
+    if (!e->tp.active || e->tp.rank == 0 || count > HY4_WIDE_GROUP_ROWS) return false;
+    const struct ds4_hy4_graph *o = hy4_batch_owner(items, count);
+    if (!o || o->cap < (uint32_t)count) return false;
+    for (int i = 0; i < count;) {
+        ds4_session *s = items[i].session;
+        const struct ds4_hy4_graph *g = s->hy4_graph;
+        int j = i + 1;
+        while (j < count && items[j].session == s) j++;
+        const uint32_t span_rows = (uint32_t)(j - i);
+        if (g->pos + span_rows > g->ctx) return false;
+        if (!g->tp_experts_only && span_rows > 1u &&
+            (!g->df || g->df->verify || span_rows > HY4_DFLY_CHUNK))
+            return false;
+        i = j;
+    }
+    return true;
+}
+
+typedef struct {
+    ds4_session *s;
+    struct ds4_hy4_graph *g;
+    const int *tokens;
+    uint32_t pos0, rows, row0;
+    bool sampled;
+} hy4_wide_span;
+
+static bool hy4_rows_step_spans(struct ds4_hy4_graph *o, const hy4_wide_span *spans, uint32_t n_spans,
+                                uint32_t total_rows, const ds4_engine *e);
 
 static bool hy4_family_batch_encode(ds4_decode_item *items, int count, ds4_engine *e, ds4_session *prefill,
                                     const ds4_tokens *prefill_prompt, uint32_t prefill_rows,
                                     ds4_batch_paths *paths) {
     (void)prefill; (void)prefill_prompt; (void)prefill_rows;
+    bool any_repeat = false;
+    for (int i = 1; i < count && !any_repeat; i++)
+        any_repeat = items[i].session == items[i - 1].session;
     if (items[0].session->hy4_graph->tp_experts_only) {
         const bool ok = hy4_batch_encode_groups(items, count, e, hy4_rows_experts);
-        if (ok) paths->hy4_rows = true;
+        if (ok) {
+            paths->hy4_rows = true;
+            if (any_repeat) paths->decode_logits = DS4_BATCH_LOGITS_MISSING;
+        }
         return ok;
     }
+    if (any_repeat) {
+        if (!e->tp.active || e->tp.rank == 0 || count <= 0 || count > HY4_WIDE_GROUP_ROWS)
+            return false;
+        struct ds4_hy4_graph *o = hy4_batch_owner(items, count);
+        if (!o || o->cap < (uint32_t)count) return false;
+        hy4_wide_span spans[HY4_WIDE_MAX_MEMBERS];
+        int flat_toks[HY4_WIDE_GROUP_ROWS];
+        uint32_t n_spans = 0u;
+        for (int i = 0; i < count;) {
+            if (n_spans >= HY4_WIDE_MAX_MEMBERS) return false;
+            ds4_session *s = items[i].session;
+            struct ds4_hy4_graph *g = s->hy4_graph;
+            int j = i;
+            while (j < count && items[j].session == s) {
+                flat_toks[j] = items[j].token;
+                j++;
+            }
+            const uint32_t span_rows = (uint32_t)(j - i);
+            if (!g->df) return false;
+            g->df->verify_rows = 0u;
+            if (span_rows > 1u) {
+                if (!hy4_verify_begin(g, g->pos, span_rows)) return false;
+                memcpy(g->df->verify_tokens, flat_toks + i, (size_t)span_rows * sizeof(int));
+            }
+            spans[n_spans++] = (hy4_wide_span){
+                .s = s, .g = g, .tokens = flat_toks + i,
+                .pos0 = g->pos, .rows = span_rows, .row0 = (uint32_t)i, .sampled = false,
+            };
+            i = j;
+        }
+        const bool ok = hy4_rows_step_spans(o, spans, n_spans, (uint32_t)count, e);
+        if (ok) {
+            paths->hy4_rows = true;
+            paths->decode_logits = DS4_BATCH_LOGITS_MISSING;
+        }
+        return ok;
+    }
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    bool any_finite = hy4_finite_wanted();
+    for (int i = 0; i < count && !any_finite; i++) any_finite = items[i].session->hy4_graph->check_finite;
+    const bool gpu_argmax = count >= 2 && count <= (int)DS4_SESSION_BATCH_ROWS &&
+                            !(e->tp.active && e->tp.rank != 0) && !any_finite &&
+                            hy4_batch_owner(items, count)->cap >= (uint32_t)count &&
+                            ds4_batch_gpu_argmax_wanted(items, count, e);
+    const bool ok = hy4_batch_encode_groups(items, count, e, gpu_argmax ? hy4_rows_step_argmax : hy4_rows_step);
+#else
+    const bool gpu_argmax = false;
     const bool ok = hy4_batch_encode_groups(items, count, e, hy4_rows_step);
+#endif
     static bool said;
     if (ok) {
         paths->hy4_rows = true;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+        if (gpu_argmax) {
+            paths->decode_gpu_argmax = true;
+            paths->decode_logits = DS4_BATCH_LOGITS_FAMILY;
+        }
+#else
+        (void)gpu_argmax;
+#endif
         ds4_session_batch_say_once(&said, "ds4: HY4-Flash's session batch runs %d sessions' rows in one step, every "
                                           "dense projection over all rows on the core's exact multi-row forms; each "
                                           "session's rope, caches, indexer and attention on its own rows\n", count);
@@ -5248,8 +5958,27 @@ static ds4_gpu_tensor *hy4_session_logits(const ds4_session *s) {
 
 static bool hy4_family_batch_read_logits(ds4_decode_item *items, int count, ds4_engine *e, ds4_session *prefill,
                                          const ds4_batch_paths *paths) {
-    (void)e; (void)prefill; (void)paths;
+    (void)e; (void)prefill;
     if (items[0].session->hy4_graph->tp_experts_only) return true;
+    struct ds4_hy4_graph *o = hy4_batch_owner(items, count);
+    if (!hy4_engram_gpu_ok(o)) return false;
+    if (paths && paths->decode_logits == DS4_BATCH_LOGITS_MISSING) return true;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (paths && paths->decode_gpu_argmax) {
+        if (count <= 0 || count > (int)DS4_SESSION_BATCH_ROWS) return false;
+        int32_t ids[DS4_SESSION_BATCH_ROWS];
+        if (!ds4_gpu_tensor_read(o->tok_ids, 0, ids, (uint64_t)count * sizeof(ids[0]))) return false;
+        const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            if (ds4_session_publish_batch_argmax(s, ids[i])) continue;
+            if (!ds4_gpu_tensor_read(o->batch_logits, (uint64_t)i * row_bytes, s->logits, row_bytes)) return false;
+            hy4_logits_check(s->hy4_graph, s->hy4_graph->pos, s->logits);
+            ds4_session_publish_batch_host_logits(s);
+        }
+        return true;
+    }
+#endif
     if (!ds4_session_batch_read_logits(items, count, hy4_session_logits)) return false;
     for (int i = 0; i < count; i++) {
         ds4_session *s = items[i].session;
@@ -5260,14 +5989,651 @@ static bool hy4_family_batch_read_logits(ds4_decode_item *items, int count, ds4_
 
 static void hy4_family_batch_committed(ds4_session *s, uint32_t pos, bool dense_updated,
                                        const ds4_batch_paths *paths) {
-    (void)dense_updated; (void)paths;
+    (void)dense_updated;
     struct ds4_hy4_graph *g = s->hy4_graph;
     g->pos = pos + 1u;
     g->tp_last_rows = 1u;
     g->valid = true;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (!(paths && paths->decode_gpu_argmax)) s->logits_behind = g->tp_experts_only;
+#else
     s->logits_behind = g->tp_experts_only;
+#endif
     s->spec_window.n = 0;
-    hy4_dfly_forget(g);
+    if (paths && paths->hy4_rows && !g->tp_experts_only && g->df && g->df->drafts && g->df->batch_snap) {
+        g->df->snap_pos0 = pos;
+        g->df->snap_rows = 1u;
+        g->df->batch_snap = false;
+        s->spec_window.draw_drafts = true;
+    } else {
+        s->spec_window.draw_drafts = false;
+        hy4_dfly_forget(g);
+    }
+}
+
+static int g_hy4_batch_spec_wide = -1;
+static uint64_t g_hy4_wide_groups, g_hy4_wide_members;
+
+static bool hy4_batch_spec_wide_on(void) {
+    if (g_hy4_batch_spec_wide < 0)
+        g_hy4_batch_spec_wide = ds4_env_flag("DS4_HY4_BATCH_SPEC_WIDE", true) ? 1 : 0;
+    return g_hy4_batch_spec_wide != 0;
+}
+
+static bool hy4_batch_spec_sampled_on(void) {
+    const char *v = getenv("DS4_BATCH_SPEC_SAMPLED");
+    return !(v && strcmp(v, "0") == 0);
+}
+
+typedef struct {
+    ds4_session *s;
+    ds4_spec_greedy_round round;
+    int32_t argmax[HY4_DFLY_CHUNK];
+    double target_s;
+    bool sampled;
+} hy4_wide_member;
+
+static bool hy4_rows_span_inputs(struct ds4_hy4_graph *o, const hy4_wide_span *spans, uint32_t n_spans,
+                                 uint32_t total_rows, const ds4_engine *e) {
+    const bool engram = hy4_range_has_engram(0, HY4_N_TRUNK - 1u);
+    const bool gpu_engram = engram && hy4_engram_gpu_wanted(e, o);
+    bool ok = total_rows > 0u && total_rows <= HY4_WIDE_GROUP_ROWS && n_spans <= HY4_WIDE_MAX_MEMBERS;
+    int32_t tail[HY4_WIDE_MAX_MEMBERS][HY4_N_PLE_NGRAM - 1];
+    int flat_tok[HY4_WIDE_GROUP_ROWS];
+    o->eng_gpu_used = false;
+    for (uint32_t s = 0; ok && s < n_spans; s++) {
+        const hy4_wide_span *sp = &spans[s];
+        for (uint32_t i = 0; i < HY4_N_PLE_NGRAM - 1u; i++)
+            tail[s][i] = sp->pos0 ? sp->g->eng_tail[i] : DS4_ENGRAM_DEAD;
+        ok = hy4_engram_ids_build(sp->g, sp->tokens, sp->pos0, sp->rows, sp->row0, tail[s]);
+        for (uint32_t r = 0; r < sp->rows; r++) flat_tok[sp->row0 + r] = sp->tokens[r];
+    }
+    if (ok && engram && !gpu_engram) ok = hy4_engram_stage(o, &e->model, spans[0].pos0, total_rows);
+    for (uint32_t s = 0; ok && s < n_spans; s++)
+        ok = hy4_positions(spans[s].g, o, spans[s].row0, spans[s].pos0, spans[s].rows);
+    ok = ok && hy4_embed_tokens(o, e, flat_tok, total_rows);
+    for (uint32_t s = 0; ok && s < n_spans; s++)
+        ok = hy4_place_image_rows(spans[s].g, o->emb, spans[s].row0, spans[s].pos0, spans[s].rows);
+    ok = ok && hy4_spread_embedding(o, total_rows);
+    if (ok && gpu_engram) ok = hy4_engram_stage_gpu(o, &e->model, total_rows);
+    for (uint32_t s = 0; ok && s < n_spans; s++) memcpy(spans[s].g->eng_tail, tail[s], sizeof(tail[s]));
+    return ok;
+}
+
+typedef struct {
+    const hy4_wide_span *spans;
+    const hy4_rows *vs;
+    const ds4_model *m;
+    const ds4_layer_weights *l;
+    uint32_t il;
+    bool rope_done;
+} hy4_spans_stage_ctx;
+
+static bool hy4_spans_own_cb(void *ctx, uint32_t s) {
+    const hy4_spans_stage_ctx *c = ctx;
+    return hy4_attn_own_step(c->spans[s].g, &c->vs[s], c->m, c->l, c->il, c->spans[s].pos0, c->spans[s].rows, false,
+                             c->rope_done, c->rope_done, false);
+}
+
+static bool hy4_spans_look_cb(void *ctx, uint32_t s) {
+    const hy4_spans_stage_ctx *c = ctx;
+    return hy4_attn_look_step(c->spans[s].g, &c->vs[s], c->m, c->l, c->il, c->spans[s].pos0, c->spans[s].rows, false);
+}
+
+static bool hy4_rows_span_layer(struct ds4_hy4_graph *o, const hy4_wide_span *spans, uint32_t n_spans,
+                                uint32_t total_rows, hy4_rows *const *v, const ds4_model *m,
+                                const ds4_layer_weights *l, uint32_t il) {
+    const bool sparse = ds4_hy4_layer_is_sparse(il);
+    const hy4_rows *vs = v[sparse ? 1 : 0];
+    if (ds4_hy4_layer_has_engram(il) && !hy4_layer_engram(o, m, l, il, spans[0].pos0, total_rows)) return false;
+    if (!hy4_hc_read_in(o, m, l, false, total_rows) || !hy4_attn_in(o, m, l, il, total_rows, false, 0u))
+        return false;
+    if (sparse) {
+        for (uint32_t s = 0; s < n_spans; s++) {
+            if (spans[s].g->df && spans[s].g->df->verify && !hy4_dfly_stash(spans[s].g, &vs[s], il, spans[s].rows))
+                return false;
+        }
+    }
+    bool any_mrope = false;
+    for (uint32_t s = 0; s < n_spans && !any_mrope; s++) any_mrope = spans[s].g->chunk_mrope;
+    const bool batch_rope = n_spans >= 2u && total_rows <= HY4_WIDE_GROUP_ROWS && hy4_batch_tapes_on() && !any_mrope;
+    if (batch_rope) {
+        uint32_t rope_pos[HY4_WIDE_GROUP_ROWS];
+        for (uint32_t s = 0; s < n_spans; s++)
+            for (uint32_t j = 0; j < spans[s].rows; j++)
+                rope_pos[spans[s].row0 + j] = spans[s].g->rope_pos0 + j;
+        if (!hy4_rows_batch_rope(o, rope_pos, total_rows, il)) return false;
+    }
+    const hy4_spans_stage_ctx sc = {spans, vs, m, l, il, batch_rope};
+    if (!hy4_rows_taped_run(n_spans, hy4_spans_own_cb, (void *)&sc, true)) return false;
+    if (!hy4_attn_mid(o, m, l, il, total_rows, false)) return false;
+    const bool tape_look = hy4_attn_nax_rows() && hy4_kv_half() && ds4_gpu_hy4_attention_nax_available();
+    if (!hy4_rows_taped_run(n_spans, hy4_spans_look_cb, (void *)&sc, tape_look)) return false;
+    if (sparse) {
+        for (uint32_t s = 0; s < n_spans; s++) {
+            if (!spans[s].g->df || !spans[s].g->df->snap) continue;
+            const uint32_t sel_width = hy4_top_pool_count(spans[s].g->pool_rows) * HY4_POOL_RATIO + HY4_POOL_RATIO;
+            if (!hy4_dfly_snap_sel(spans[s].g, &vs[s], il, spans[s].rows, sel_width)) return false;
+        }
+    }
+    return hy4_attn_out(o, m, l, il, total_rows, NULL) && hy4_layer_ffn(o, m, l, il, total_rows, NULL);
+}
+
+static const char *hy4_rows_span_head(struct ds4_hy4_graph *o, const hy4_wide_span *spans, uint32_t total_rows,
+                                      const uint32_t *row_owner, const uint32_t *row_local, const ds4_engine *e) {
+    const ds4_weights *w = &e->weights;
+    const uint64_t E_bytes = (uint64_t)HY4_N_EMBD * sizeof(float);
+    const uint64_t V_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    const char *step = hy4_head_mix(o, w, &e->model, total_rows);
+    for (uint32_t c0 = 0; !step && c0 < total_rows; c0 += DS4_SESSION_BATCH_ROWS) {
+        const uint32_t cn = total_rows - c0 < DS4_SESSION_BATCH_ROWS ? total_rows - c0 : DS4_SESSION_BATCH_ROWS;
+        step = hy4_head_project(o, w, &e->model, c0, cn, o->normed, o->batch_logits);
+        if (!step) {
+            ds4_gpu_tensor *pick = c0 ? ds4_gpu_tensor_view(o->tok_ids, (uint64_t)c0 * sizeof(int32_t),
+                                                            (uint64_t)cn * sizeof(int32_t))
+                                      : o->tok_ids;
+            const bool aok = pick && ds4_gpu_core_argmax_rows_tensor(pick, o->batch_logits, DS4_N_VOCAB, cn) != 0;
+            if (c0 && pick) ds4_gpu_tensor_free(pick);
+            if (!aok) step = "verify argmax";
+        }
+        for (uint32_t i = 0; !step && i < cn; i++) {
+            const uint32_t r = c0 + i, si = row_owner[r], lr = row_local[r];
+            hy4_dfly_state *df = spans[si].g->df;
+            if (!ds4_gpu_tensor_copy(df->hidden, (uint64_t)lr * E_bytes, o->normed, (uint64_t)i * E_bytes, E_bytes)) {
+                step = "drafter hidden copy";
+                break;
+            }
+            if (!ds4_gpu_tensor_copy(df->logits, (uint64_t)lr * V_bytes, o->batch_logits,
+                                     (uint64_t)i * V_bytes, V_bytes)) {
+                step = "verify logits copy";
+                break;
+            }
+        }
+    }
+    return step;
+}
+
+static bool hy4_rows_step_spans(struct ds4_hy4_graph *o, const hy4_wide_span *spans, uint32_t n_spans,
+                                uint32_t total_rows, const ds4_engine *e) {
+    const ds4_model *m = &e->model;
+    const ds4_weights *w = &e->weights;
+    const bool run_head = !(e->tp.active && e->tp.rank > 0);
+    if (n_spans == 0u || n_spans > HY4_WIDE_MAX_MEMBERS || total_rows == 0u ||
+        total_rows > HY4_WIDE_GROUP_ROWS || total_rows > o->cap || (run_head && !hy4_head_bound(w)))
+        return false;
+    uint32_t row_owner[HY4_WIDE_GROUP_ROWS], row_local[HY4_WIDE_GROUP_ROWS], flat_pos[HY4_WIDE_GROUP_ROWS];
+    for (uint32_t s = 0; s < n_spans; s++) {
+        for (uint32_t r = 0; r < spans[s].rows; r++) {
+            const uint32_t at = spans[s].row0 + r;
+            if (at >= total_rows) return false;
+            row_owner[at] = s;
+            row_local[at] = r;
+            flat_pos[at] = spans[s].pos0 + r;
+        }
+    }
+    hy4_rows *v[2] = { calloc(n_spans, sizeof(hy4_rows)), calloc(n_spans, sizeof(hy4_rows)) };
+    bool ok = v[0] && v[1];
+    for (uint32_t s = 0; s < n_spans; s++) {
+        hy4_dfly_state *df = spans[s].g->df;
+        df->snap_rows = 0u;
+        df->batch_snap = false;
+        df->snap = df->drafts ? spans[s].rows : 0u;
+        df->verify = spans[s].rows > 1u;
+    }
+    for (uint32_t s = 0; ok && s < n_spans; s++) {
+        ok = hy4_rows_span_view(&v[0][s], o, spans[s].row0, spans[s].rows, HY4_N_HEAD_SWA) &&
+             hy4_rows_span_view(&v[1][s], o, spans[s].row0, spans[s].rows, HY4_N_HEAD);
+    }
+    ds4_gpu_hy4_attention_counters_reset();
+    o->rows_exact = true;
+    const uint32_t prev_verify_exact = ds4_gpu_verify_rows_exact();
+    if (total_rows > prev_verify_exact) ds4_gpu_set_verify_rows_exact(total_rows);
+    o->seam_fn = NULL;
+    o->seam_read = NULL;
+    const bool tp_window = ok && hy4_tp_window_wanted(o, total_rows, o->layer_start, o->layer_end);
+    if (tp_window && !hy4_tp_window_begin(o, total_rows, o->layer_start, o->layer_end)) ok = false;
+    if (ok) ok = hy4_rows_span_inputs(o, spans, n_spans, total_rows, e);
+    bool finite = hy4_finite_wanted(), reported = false;
+    for (uint32_t s = 0; s < n_spans; s++) finite = finite || spans[s].g->check_finite;
+    const bool flush = o->tp_world < 2u && !finite && hy4_layer_flush();
+    for (uint32_t il = 0; ok && il < HY4_N_TRUNK; il++) {
+        ok = hy4_rows_span_layer(o, spans, n_spans, total_rows, v, m, &w->layer[il], il);
+        uint32_t bad = total_rows;
+        if (ok && finite) ok = hy4_finite_check(o, flat_pos, 0, total_rows, il, "the layer", &reported, &bad);
+        if (bad < total_rows) spans[row_owner[bad]].g->check_finite = true;
+        if (ok && flush && il + 1u < HY4_N_TRUNK && ds4_core_commit_after(il, 0u, HY4_FLUSH_LAYERS) &&
+            !ds4_gpu_flush_commands())
+            ok = false;
+    }
+    if (tp_window) {
+        if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+        if (!ok) (void)ds4_gpu_synchronize();
+        if (!hy4_tp_window_end()) ok = false;
+        if (ok && !hy4_engram_gpu_ok(o)) ok = false;
+        o->eng_gpu_used = false;
+        if (ok && !ds4_gpu_begin_commands()) ok = false;
+    }
+    const char *step = (ok && run_head) ? hy4_rows_span_head(o, spans, total_rows, row_owner, row_local, e) : NULL;
+    if (step) {
+        fprintf(stderr, "ds4: HY4-Flash's packed verify %s failed (%u sessions, %u rows)\n", step, n_spans, total_rows);
+        ok = false;
+    }
+    for (uint32_t s = 0; s < n_spans; s++) {
+        hy4_dfly_state *df = spans[s].g->df;
+        df->verify = false;
+        df->snap = 0u;
+        if (ok) {
+            if (df->drafts) {
+                df->snap_pos0 = spans[s].pos0;
+                df->snap_rows = spans[s].rows;
+            }
+            if (spans[s].rows > 1u) df->verify_rows = spans[s].rows;
+        } else {
+            df->snap_rows = 0u;
+            df->verify_rows = 0u;
+        }
+        if (v[0]) hy4_rows_free(&v[0][s]);
+        if (v[1]) hy4_rows_free(&v[1][s]);
+    }
+    free(v[0]);
+    free(v[1]);
+    ds4_gpu_set_verify_rows_exact(prev_verify_exact);
+    return ok;
+}
+
+static bool hy4_wide_keep(void *ctx, uint32_t pos, uint32_t kept, uint32_t ran, int next) {
+    ds4_session *s = ctx;
+    struct ds4_hy4_graph *g = s->hy4_graph;
+    hy4_dfly_state *df = g->df;
+    const uint64_t V_bytes = (uint64_t)DS4_N_VOCAB * sizeof(s->logits[0]);
+    (void)next;
+    if (pos != df->verify_pos0 || ran != df->verify_rows || kept == 0u || kept > ran) return false;
+    if (!hy4_verify_rewind(g, kept)) return false;
+    if (s->spec_sampling) {
+        memcpy(s->logits, df->host_logits + (size_t)(kept - 1u) * DS4_N_VOCAB, (size_t)V_bytes);
+    } else if (!ds4_gpu_tensor_read(df->logits, (uint64_t)(kept - 1u) * V_bytes, s->logits, V_bytes)) {
+        return false;
+    }
+    hy4_logits_check(g, pos + kept - 1u, s->logits);
+    df->verify_rows = 0u;
+    s->logits_behind = false;
+    s->checkpoint_valid = true;
+    return true;
+}
+
+static bool hy4_spec_wide_admit(const ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                const ds4_engine *e, int stride, uint32_t *group_limit_out) {
+    if (!hy4_batch_spec_wide_on() || !items || !e || count < 2 || count > HY4_WIDE_MAX_MEMBERS || stride < 1)
+        return false;
+    if (e->backend != DS4_BACKEND_METAL || e->support_kind != DS4_SUPPORT_DFLASH ||
+        e->distributed.role != DS4_DISTRIBUTED_NONE || e->ssd_streaming ||
+        !hy4_head_bound(&e->weights))
+        return false;
+    const bool tp_leader = e->tp.active;
+    if (tp_leader && (e->tp.rank != 0 || e->tp.vocab_split || !e->tp.ctx ||
+                      !g_tp_block_ctx || ds4_tp_failed(e->tp.ctx)))
+        return false;
+    if (g_hy4_dfly.block < 2u || g_hy4_dfly.block > HY4_DFLY_CHUNK) return false;
+    const bool sampled_ok = hy4_batch_spec_sampled_on();
+    uint32_t max_block = 2u;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        const struct ds4_hy4_graph *g = s ? s->hy4_graph : NULL;
+        if (!s || s->engine != e || !g || !g->df || !g->df->drafts || g->df->verify ||
+            !g->df->hidden || !g->df->logits || !g->df->chain || !g->df->argmax || !g->df->host_logits ||
+            g->df->block < 2u || g->df->block > HY4_DFLY_CHUNK || g->cap < g->df->block)
+            return false;
+        if (!hy4_family_batch_session_ok(s, e) || g->tp_experts_only ||
+            g->steer.dirs || s->spec_next_held || s->spec_held.cb)
+            return false;
+        if (tp_leader) {
+            if (g->tp_world != 2u || g->tp_rank != 0u || s->tp_session_id == 0 ||
+                s->tp_workers_behind || s->tp_alone_whole || !g->tp_batch_out || !g->tp_batch_in)
+                return false;
+        } else if (g->tp_world > 1u) {
+            return false;
+        }
+        if (items[i].token < 0 || (uint32_t)items[i].token >= DS4_N_VOCAB) return false;
+        if (s->spec_sampling && (!sampled_ok || !s->spec_sampling->rng || !(s->spec_sampling->temperature > 0.0f)))
+            return false;
+        if (masks && masks[i].exclude_stop && ds4_spec_greedy_stop(s, &masks[i], items[i].token))
+            return false;
+        for (int j = 0; j < i; j++)
+            if (items[j].session == s) return false;
+        if (g->df->block > max_block) max_block = g->df->block;
+    }
+    const struct ds4_hy4_graph *o = hy4_batch_owner((ds4_decode_item *)items, count);
+    const uint32_t min_group = tp_leader ? max_block + 2u : max_block;
+    const uint32_t limit = o ? (o->cap < HY4_WIDE_GROUP_ROWS ? o->cap : HY4_WIDE_GROUP_ROWS) : 0u;
+    if (!o || limit < min_group || (tp_leader && !hy4_tp_batch_rows(o, limit))) return false;
+    if (group_limit_out) *group_limit_out = limit;
+    return true;
+}
+
+static int hy4_wide_finish_sampled(hy4_wide_member *m, const ds4_decode_mask *mask, int *out, int stride,
+                                   char *err, size_t errlen) {
+    ds4_session *s = m->s;
+    struct ds4_hy4_graph *g = s->hy4_graph;
+    hy4_dfly_state *df = g->df;
+    const uint32_t T = m->round.rows;
+    const int *toks = m->round.tokens;
+    if (!s->sample_probs) s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
+    ds4_spec_draws draws;
+    ds4_spec_draws_fill(&draws, s->spec_sampling, T - 1u);
+    uint32_t kept = T;
+    int replacement = -1;
+    for (uint32_t r = 0; r + 1u < T; r++) {
+        if (ds4_spec_greedy_stop(s, mask, toks[r + 1u])) {
+            kept = r + 1u;
+            break;
+        }
+        int repl = -1;
+        const int k = ds4_spec_keep_sampled(&draws, r, df->host_logits + (size_t)r * DS4_N_VOCAB,
+                                            DS4_N_VOCAB, toks + r + 1u, 1u, s->sample_probs, &repl);
+        if (k < 0) {
+            if (err && errlen) snprintf(err, errlen, "HY4-Flash packed verify: exact sampling target distribution failed");
+            return -1;
+        }
+        if (k == 0) {
+            kept = r + 1u;
+            replacement = repl;
+            break;
+        }
+    }
+    if (!hy4_wide_keep(s, m->round.pos, kept, T, m->argmax[kept - 1u])) {
+        if (err && errlen) snprintf(err, errlen, "HY4-Flash packed verify: keeping verified sampled rows failed");
+        return -1;
+    }
+    for (uint32_t i = 0; i < kept; i++) {
+        token_vec_push(&s->checkpoint, toks[i]);
+        out[i] = toks[i];
+    }
+    s->mtp_draft_valid = false;
+    ds4_session_discard_deferred_logits(s);
+    ds4_spec_window *win = &s->spec_window;
+    win->cycles++;
+    win->forwards += m->round.forwards;
+    win->drafted += T - 1u;
+    win->kept += kept - 1u;
+    if (kept == T) win->full++;
+    win->hist[kept - 1u]++;
+    win->verify_s += m->target_s;
+    win->last_end = now_sec();
+    win->n = 0;
+    int got = (int)kept;
+    if (replacement >= 0) {
+        if (!ds4_spec_block_takes(s, toks, kept, replacement)) {
+            if (got < stride) out[got++] = replacement;
+            win->draw_drafts = false;
+        } else {
+            ds4_spec_hold_next(s, replacement);
+            win->draw_drafts = true;
+        }
+    } else {
+        win->draw_drafts = true;
+    }
+    return got;
+}
+
+static int hy4_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                      ds4_engine *e, int *accepted, int stride, int *n_accepted,
+                                      char *err, size_t errlen) {
+    uint32_t group_limit = 0u;
+    if (!accepted || !n_accepted || !hy4_spec_wide_admit(items, masks, count, e, stride, &group_limit))
+        return DS4_BATCH_ROWS_REFUSED;
+    struct ds4_hy4_graph *o = hy4_batch_owner(items, count);
+    const ds4_spec_window_ops ops = {
+        .chunk = g_hy4_dfly.block,
+        .steps_alone = true,
+        .by_cost = true,
+        .block_drafts = true,
+        .guard = true,
+        .holds = true,
+        .begin = hy4_window_begin,
+        .keep = hy4_wide_keep,
+        .draft = hy4_window_draft,
+        .logits = hy4_window_logits,
+    };
+    hy4_wide_member members[HY4_WIDE_MAX_MEMBERS] = {0};
+    ds4_spec_window saved_win[HY4_WIDE_MAX_MEMBERS];
+    bool saved_held[HY4_WIDE_MAX_MEMBERS];
+    const bool tp_mirror = e->tp.active && e->tp.rank == 0;
+    const uint32_t fair_rows = (uint32_t)count > 0u && group_limit >= 2u * (uint32_t)count
+        ? group_limit / (uint32_t)count : 2u;
+    uint32_t remaining = 0u, n_multi = 0u;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        struct ds4_hy4_graph *g = s->hy4_graph;
+        hy4_wide_member *m = &members[i];
+        saved_win[i] = s->spec_window;
+        saved_held[i] = s->spec_next_held;
+        m->s = s;
+        m->sampled = s->spec_sampling != NULL;
+        s->spec_next_held = false;
+        if (m->sampled && !s->spec_window.n && g->pos > 0u && g->df->snap_rows &&
+            g->pos - 1u >= g->df->snap_pos0 && g->pos - 1u - g->df->snap_pos0 < g->df->snap_rows)
+            s->spec_window.draw_drafts = true;
+        const uint32_t win_rows = g->df->block < fair_rows ? g->df->block : fair_rows;
+        ds4_spec_greedy_prepare(s, &ops, s, items[i].token, g->pos, g->ctx, win_rows, stride, &m->round);
+        remaining += m->round.rows;
+        if (m->round.rows > 1u) n_multi++;
+    }
+    if (tp_mirror && (remaining <= (uint32_t)count ||
+                      n_multi < (remaining + group_limit - 1u) / group_limit)) {
+        for (int i = 0; i < count; i++) {
+            items[i].session->spec_window = saved_win[i];
+            items[i].session->spec_next_held = saved_held[i];
+        }
+        return DS4_BATCH_ROWS_REFUSED;
+    }
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++) {
+        struct ds4_hy4_graph *g = items[i].session->hy4_graph;
+        hy4_wide_member *m = &members[i];
+        if (m->round.rows > 1u) {
+            ok = hy4_verify_begin(g, m->round.pos, m->round.rows);
+            if (ok) memcpy(g->df->verify_tokens, m->round.tokens, m->round.rows * sizeof(int));
+        }
+    }
+    int order[HY4_WIDE_MAX_MEMBERS];
+    for (int i = 0; i < count; i++) order[i] = i;
+    for (int i = 1; i < count; i++) {
+        const int idx = order[i];
+        int j = i - 1;
+        while (j >= 0 && members[order[j]].round.rows < members[idx].round.rows) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = idx;
+    }
+    bool placed[HY4_WIDE_MAX_MEMBERS] = {0};
+    int done_members = 0;
+    uint32_t groups_run = 0u;
+    const uint64_t V_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    while (ok && done_members < count) {
+        hy4_wide_span spans[HY4_WIDE_MAX_MEMBERS];
+        int span_member[HY4_WIDE_MAX_MEMBERS];
+        uint32_t n_spans = 0u, total_rows = 0u;
+        for (int k = 0; k < count; k++) {
+            const int idx = order[k];
+            if (placed[idx]) continue;
+            hy4_wide_member *m = &members[idx];
+            if (total_rows + m->round.rows > group_limit) continue;
+            if (tp_mirror && remaining > group_limit &&
+                remaining - (total_rows + m->round.rows) == 1u && total_rows >= 2u) continue;
+            if (tp_mirror && remaining > group_limit && total_rows > n_spans && m->round.rows > 1u) {
+                const uint32_t rem_after = remaining - (total_rows + m->round.rows);
+                uint32_t rem_multi = 0u;
+                for (int r_idx = k + 1; r_idx < count; r_idx++) {
+                    if (!placed[order[r_idx]] && members[order[r_idx]].round.rows > 1u) rem_multi++;
+                }
+                const uint32_t min_rem_groups = (rem_after + group_limit - 1u) / group_limit;
+                if (rem_after > 0u && rem_multi < min_rem_groups) continue;
+            }
+            spans[n_spans] = (hy4_wide_span){
+                .s = m->s, .g = m->s->hy4_graph, .tokens = m->round.tokens,
+                .pos0 = m->round.pos, .rows = m->round.rows, .row0 = total_rows, .sampled = m->sampled,
+            };
+            span_member[n_spans] = idx;
+            placed[idx] = true;
+            total_rows += m->round.rows;
+            n_spans++;
+            done_members++;
+        }
+        if (n_spans == 0u || (tp_mirror && total_rows <= n_spans)) {
+            ok = false;
+            break;
+        }
+        remaining -= total_rows;
+        if (tp_mirror) {
+            ds4_tp_batch_item wire[HY4_WIDE_GROUP_ROWS];
+            for (uint32_t si = 0; si < n_spans; si++) {
+                const hy4_wide_span *sp = &spans[si];
+                for (uint32_t r = 0; r < sp->rows; r++)
+                    wire[sp->row0 + r] = (ds4_tp_batch_item){
+                        .session_id = sp->s->tp_session_id, .token = (int32_t)sp->tokens[r],
+                    };
+            }
+            if (!ds4_tp_send_eval_batch(e->tp.ctx, wire, total_rows)) {
+                if (err && errlen) snprintf(err, errlen, "tp: HY4-Flash spec_wide worker batch send failed");
+                ok = false;
+                break;
+            }
+        }
+        const double started = now_sec();
+#if defined(__APPLE__)
+        const uint32_t tp_exec = tp_mirror ? ds4_tp_batch_rows_descriptor(NULL, (int)total_rows, e) : 0u;
+        const bool session_batch_mode = tp_mirror &&
+            !ds4_tp_batch_coherent_gates_wanted(NULL, (int)total_rows, e, NULL, tp_exec);
+        if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(1);
+#endif
+        ok = (!tp_mirror || ds4_gpu_wait_committed() != 0) &&
+             ds4_gpu_begin_commands() != 0 && hy4_rows_step_spans(o, spans, n_spans, total_rows, e);
+        ok = ds4_gpu_end_commands() != 0 && ok;
+#if defined(__APPLE__)
+        if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(0);
+#endif
+        if (e->tp.active && ds4_gpu_tp_failed()) {
+            ds4_tp_mark_failed(e->tp.ctx);
+            if (ok && err && errlen) snprintf(err, errlen, "tp: HY4-Flash spec_wide gate transport failed");
+            ok = false;
+        }
+        ok = ok && hy4_engram_gpu_ok(o);
+        const double elapsed = now_sec() - started;
+        if (ok) groups_run++;
+        int32_t group_argmax[HY4_WIDE_GROUP_ROWS];
+        ok = ok && ds4_gpu_tensor_read(o->tok_ids, 0, group_argmax, (uint64_t)total_rows * sizeof(int32_t)) != 0;
+        for (uint32_t si = 0; ok && si < n_spans; si++) {
+            hy4_wide_member *m = &members[span_member[si]];
+            hy4_dfly_state *df = m->s->hy4_graph->df;
+            const uint32_t sr = m->round.rows;
+            memcpy(m->argmax, group_argmax + spans[si].row0, (size_t)sr * sizeof(int32_t));
+            for (uint32_t r = 0; ok && r < sr; r++)
+                if (m->argmax[r] < 0 || (uint32_t)m->argmax[r] >= DS4_N_VOCAB) ok = false;
+            if (ok && m->sampled)
+                ok = ds4_gpu_tensor_read(df->logits, 0, df->host_logits, (uint64_t)sr * V_bytes) != 0;
+            m->round.forwards = 1u;
+            m->target_s = elapsed;
+        }
+        if (ok && tp_mirror)
+            ok = ds4_tp_leader_wait_command_ack(e->tp.ctx, 0, "HY4-Flash spec_wide verify", err, errlen);
+    }
+    for (int i = 0; ok && i < count; i++) {
+        hy4_wide_member *m = &members[i];
+        ds4_session *s = m->s;
+        struct ds4_hy4_graph *g = s->hy4_graph;
+        int *out = accepted + (size_t)i * (size_t)stride;
+        const ds4_decode_mask *mask = masks ? &masks[i] : NULL;
+        int got = -1;
+        if (m->round.rows == 1u) {
+            if (m->sampled) memcpy(s->logits, g->df->host_logits, (size_t)V_bytes);
+            else ok = ds4_gpu_tensor_read(g->df->logits, 0, s->logits, V_bytes) != 0;
+            if (ok) {
+                hy4_logits_check(g, m->round.pos, s->logits);
+                g->pos = m->round.pos + 1u;
+                g->valid = true;
+                s->logits_behind = false;
+                s->checkpoint_valid = true;
+                s->mtp_draft_valid = false;
+                token_vec_push(&s->checkpoint, m->round.tokens[0]);
+                ds4_session_discard_deferred_logits(s);
+                m->round.started = now_sec() - m->target_s;
+                got = ds4_spec_greedy_finish(s, &ops, s, &m->round, m->argmax, mask, out, err, errlen);
+            }
+        } else if (m->sampled) {
+            got = hy4_wide_finish_sampled(m, mask, out, stride, err, errlen);
+        } else {
+            s->mtp_draft_valid = false;
+            ds4_session_discard_deferred_logits(s);
+            m->round.started = now_sec() - m->target_s;
+            got = ds4_spec_greedy_finish(s, &ops, s, &m->round, m->argmax, mask, out, err, errlen);
+        }
+        ok = ok && got > 0;
+        if (ok && tp_mirror && s->checkpoint.len < (int)(m->round.pos + m->round.rows)) {
+            if (!ds4_tp_send_rewind(e->tp.ctx, s->tp_session_id, s->checkpoint.len)) {
+                s->checkpoint_valid = false;
+                if (err && errlen && !err[0]) snprintf(err, errlen, "tp: HY4-Flash spec_wide worker rewind send failed");
+                ok = false;
+            }
+        }
+        if (ok) {
+            n_accepted[i] = got;
+            for (int j = got; j < stride; j++) out[j] = -1;
+        }
+    }
+    if (!ok) {
+        (void)ds4_gpu_synchronize();
+        o->eng_gpu_used = false;
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            struct ds4_hy4_graph *g = s->hy4_graph;
+            s->spec_next_held = false;
+            s->spec_window.n = 0;
+            s->spec_window.draw_drafts = false;
+            g->valid = false;
+            g->eng_gpu_used = false;
+            if (g->df) {
+                g->df->verify = false;
+                g->df->snap = 0u;
+                g->df->snap_rows = 0u;
+                g->df->verify_rows = 0u;
+                g->df->batch_snap = false;
+            }
+        }
+        if (err && errlen && !err[0]) snprintf(err, errlen, "HY4-Flash DFly2 packed verify failed");
+        return 1;
+    }
+    g_hy4_wide_groups += groups_run;
+    g_hy4_wide_members += (uint64_t)count;
+    return 0;
+}
+
+static bool hy4_family_drafts_rewind_in_place(const ds4_session *s) {
+    (void)s;
+    return false;
+}
+
+static bool hy4_family_rewind_state(ds4_session *s, int pos) {
+    if (!s || !s->hy4_graph || pos <= 0) return false;
+    struct ds4_hy4_graph *g = s->hy4_graph;
+    if (!g->valid) return false;
+    if (g->tp_experts_only) {
+        if ((uint32_t)pos >= g->pos) return false;
+        g->pos = (uint32_t)pos;
+        s->logits_behind = true;
+        return true;
+    }
+    hy4_dfly_state *df = g->df;
+    if (!df || df->verify_rows <= 1u || df->verify_pos0 + df->verify_rows != g->pos)
+        return false;
+    if ((uint32_t)pos <= df->verify_pos0 || (uint32_t)pos >= g->pos)
+        return false;
+    const uint32_t kept = (uint32_t)pos - df->verify_pos0;
+    const bool ok = hy4_verify_rewind(g, kept) && g->pos == (uint32_t)pos;
+    df->verify_rows = 0u;
+    if (ok) s->logits_behind = true;
+    else g->valid = false;
+    return ok;
 }
 #endif
 
@@ -5313,6 +6679,7 @@ const ds4_family_ops ds4_family_hy4 = {
     .load.check = hy4_family_check,
     .load.vision_supported = hy4_family_vision_supported,
 #ifndef DS4_NO_GPU
+    .load.prepare = hy4_family_prepare,
     .load.vision_bind = hy4_family_vision_bind,
     .load.vision_encode_image = hy4_family_vision_encode_image,
 #endif
@@ -5361,6 +6728,8 @@ const ds4_family_ops ds4_family_hy4 = {
     .session.steering_loaded = ds4_steering_session_loaded,
     .session.steering_ffn = ds4_steering_session_ffn,
     .session.set_steering_ffn = ds4_steering_session_set_ffn,
+    .session.drafts_rewind_in_place = hy4_family_drafts_rewind_in_place,
+    .session.rewind_state = hy4_family_rewind_state,
     .session.draft_counts = ds4_spec_window_draft_counts,
     .spec.draft_tokens = hy4_family_draft_tokens,
     .spec.argmax_cycle = hy4_family_argmax_cycle,
@@ -5403,6 +6772,7 @@ const ds4_family_ops ds4_family_hy4 = {
     .stage.helps_images = true,
     .stage.set_position = hy4_family_stage_set_position,
     .tp.disk_tables = ds4_model_ngram_disk_tables,
+    .tp.auto_leader_tables = hy4_family_tp_auto_leader_tables,
     .prefill = hy4_prefill,
     .decode = hy4_decode,
     .verify = hy4_verify,
@@ -5410,11 +6780,14 @@ const ds4_family_ops ds4_family_hy4 = {
     .memory.shares_workspace = ds4_engine_session_workspace_allowed,
     .memory.free_workspace = hy4_workspace_free,
     .memory.session_context = hy4_family_session_context,
+    .memory.gpu_table_bytes = hy4_family_gpu_table_bytes,
     .batch.support_ok = hy4_family_batch_support_ok,
+    .batch.supported = hy4_family_batch_supported,
     .batch.session_ok = hy4_family_batch_session_ok,
     .batch.encode = hy4_family_batch_encode,
     .batch.read_logits = hy4_family_batch_read_logits,
     .batch.committed = hy4_family_batch_committed,
+    .batch.spec_wide = hy4_family_batch_spec_wide,
     .batch.log_family = "hy4",
     .batch.no_mixed_prefill = true,
 #endif

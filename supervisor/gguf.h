@@ -41,6 +41,7 @@ typedef struct {
     uint64_t resident_bytes;
     uint64_t disk_only_bytes;
     uint64_t expert_bytes;
+    uint64_t ergo_attn_bytes, ergo_ffn_dense_bytes, ergo_ffn_shared_bytes;
     uint32_t expert_count;
     uint32_t expert_used_count;
     uint32_t expert_type;

@@ -1,0 +1,128 @@
+{
+  "schema": "jucee.bench.v1",
+  "client": {
+    "build": "jucee-supervisor-2458914",
+    "buildsMatch": true,
+    "source": "cli",
+    "scrubber": "1.2.0"
+  },
+  "run": {
+    "date": "2026-10-12",
+    "durationSeconds": 800
+  },
+  "model": {
+    "name": "DeepSeek V4 Flash",
+    "quant": "Q4",
+    "family": "deepseek",
+    "file": "DeepSeek-V4-Flash-Q4.gguf"
+  },
+  "setup": {
+    "strategy": "pipeline",
+    "ctx": 32768,
+    "ssdStreaming": false,
+    "drafter": "dspark",
+    "interconnect": {
+      "kind": "thunderbolt-rdma",
+      "cables": 2,
+      "linkGbps": 80
+    },
+    "machines": [
+      {
+        "product": "Mac Studio",
+        "chip": "M3 Ultra",
+        "memoryGB": 256,
+        "leads": true,
+        "share": "0:21",
+        "peakMemoryGiB": 54
+      },
+      {
+        "product": "Mac Studio",
+        "chip": "M2 Ultra",
+        "memoryGB": 192,
+        "share": "22:output",
+        "peakMemoryGiB": 47
+      }
+    ]
+  },
+  "performance": {
+    "generationTokens": 128,
+    "repeats": 1,
+    "rows": [
+      {
+        "target": 1024,
+        "trial": 1,
+        "promptTokens": 1031,
+        "promptRawTokens": 1031,
+        "completionTokens": 128,
+        "ttftSeconds": 0.412,
+        "prefillTokensPerSecond": 402.6,
+        "tokensPerSecond": 31.8,
+        "seconds": 4.43
+      },
+      {
+        "target": 4096,
+        "trial": 1,
+        "promptTokens": 4113,
+        "promptRawTokens": 4113,
+        "completionTokens": 128,
+        "ttftSeconds": 1.287,
+        "prefillTokensPerSecond": 512.9,
+        "tokensPerSecond": 30.9,
+        "seconds": 5.43
+      },
+      {
+        "target": 16384,
+        "trial": 1,
+        "promptTokens": 4121,
+        "promptRawTokens": 16407,
+        "completionTokens": 128,
+        "ttftSeconds": 4.902,
+        "prefillTokensPerSecond": 538.4,
+        "tokensPerSecond": 28.7,
+        "seconds": 9.36,
+        "specPrefill": true,
+        "specPrefillTokensPerSecond": 13295.8
+      }
+    ],
+    "atOnce": [
+      {
+        "target": 1024,
+        "requests": 2,
+        "aloneMean": 31.75,
+        "totalTokensPerSecond": 32.08,
+        "ratio": 1.01,
+        "text": "prose"
+      },
+      {
+        "target": 4096,
+        "requests": 2,
+        "aloneMean": 30.3,
+        "totalTokensPerSecond": 30.47,
+        "ratio": 1.006,
+        "text": "prose"
+      }
+    ]
+  },
+  "intelligence": [
+    {
+      "set": "mmlu",
+      "label": "MMLU",
+      "kind": "choice",
+      "asked": 100,
+      "correct": 81,
+      "unanswered": 0,
+      "seconds": 143.2,
+      "thinking": false
+    },
+    {
+      "set": "gsm8k",
+      "label": "GSM8K",
+      "kind": "number",
+      "asked": 50,
+      "correct": 44,
+      "unanswered": 1,
+      "seconds": 611.8,
+      "thinking": false
+    }
+  ]
+}

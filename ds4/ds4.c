@@ -1656,6 +1656,7 @@ void ds4_gpu_pipeline_keepalive_stop(void) {}
 uint64_t ds4_gpu_current_allocated_size(void) { return 0; }
 uint64_t ds4_gpu_memory_ceiling(void) { return 0; }
 uint64_t ds4_gpu_memory_limit(void) { return 0; }
+uint64_t ds4_gpu_streaming_memory_limit(void) { return 0; }
 int ds4_gpu_commands_active(void) { return 0; }
 #endif
 
@@ -2471,13 +2472,26 @@ static uint32_t g_tp_prefill_expert_shares[DS4_TP_SHARE_SLOTS];
 static uint32_t g_tp_prefill_expert_share_world;
 static bool g_tp_prefill_rows_home;
 static bool g_tp_decode_leader;
+static ds4_tp_leader_batch_mode g_tp_decode_leader_batch;
 static bool g_tp_prefill_drop;
 static uint32_t g_tp_prefill_drop_at;
 static int g_tp_test_stall_rank = -1;
 static uint32_t g_tp_test_stall_chunk;
 
+static ds4_tp_leader_batch_mode ds4_tp_leader_batch_mode_parse(const char *v, bool *valid) {
+    if (valid) *valid = true;
+    if (!v || !v[0] || strcmp(v, "auto") == 0) return DS4_TP_LEADER_BATCH_AUTO;
+    if (strcmp(v, "alone") == 0 || strcmp(v, "leader") == 0 || strcmp(v, "1") == 0)
+        return DS4_TP_LEADER_BATCH_ALONE;
+    if (strcmp(v, "ranks") == 0 || strcmp(v, "all") == 0 || strcmp(v, "0") == 0 || strcmp(v, "off") == 0)
+        return DS4_TP_LEADER_BATCH_RANKS;
+    if (valid) *valid = false;
+    return DS4_TP_LEADER_BATCH_AUTO;
+}
+
 bool ds4_tp_prefill_rows_home(void) { return g_tp_prefill_rows_home; }
 bool ds4_tp_decode_leader(void) { return g_tp_decode_leader; }
+ds4_tp_leader_batch_mode ds4_tp_decode_leader_batch_mode(void) { return g_tp_decode_leader_batch; }
 bool ds4_tp_prefill_drop(void) { return g_tp_prefill_drop; }
 uint32_t ds4_tp_prefill_drop_at(void) { return g_tp_prefill_drop_at; }
 
@@ -2563,6 +2577,28 @@ bool ds4_tp_decode_experts(uint32_t rank, uint32_t world, uint32_t *first, uint3
     *first = before;
     *count = g_decode_follow.now.experts[rank];
     return true;
+}
+
+static void ds4_tp_sync_active_shares(uint32_t world) {
+    if (world == 0 || world > DS4_TP_SHARE_SLOTS) {
+        ds4_tp_set_active_shares(NULL, 0);
+        return;
+    }
+    if (g_tp_dense_share_world == world) {
+        ds4_tp_set_active_shares(g_tp_dense_shares, world);
+        return;
+    }
+    if (g_decode_follow.limits.n_expert && g_decode_follow.world == world) {
+        uint32_t live[DS4_TP_SHARE_SLOTS] = {0};
+        for (uint32_t r = 0; r < world; r++) live[r] = g_decode_follow.now.experts[r];
+        ds4_tp_set_active_shares(live, world);
+        return;
+    }
+    if (g_tp_expert_share_world == world) {
+        ds4_tp_set_active_shares(g_tp_expert_shares, world);
+        return;
+    }
+    ds4_tp_set_active_shares(NULL, 0);
 }
 
 static pthread_mutex_t g_tp_sessions_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3998,16 +4034,39 @@ bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *out) {
     return true;
 }
 
+#define DS4_MODEL_CLOSE_DONTNEED_MIN_BYTES (1ULL << 30)
+
+static bool ds4_model_close_dontneed_enabled(void) {
+    const char *env = getenv("DS4_MODEL_CLOSE_DONTNEED");
+    return !(env && strcmp(env, "0") == 0);
+}
+
 static void model_close(ds4_model *m) {
     if (!m) return;
 #ifndef DS4_NO_GPU
     if (m->map) ds4_gpu_narrow_forget(m->map);
 #endif
-    if (m->ngram_map) munmap((void *)m->ngram_map, (size_t)m->ngram_map_bytes);
+    if (m->ngram_map) {
+#if defined(POSIX_MADV_DONTNEED)
+        if (m->ngram_map_bytes >= DS4_MODEL_CLOSE_DONTNEED_MIN_BYTES &&
+            ds4_model_close_dontneed_enabled()) {
+            (void)posix_madvise((void *)m->ngram_map, (size_t)m->ngram_map_bytes, POSIX_MADV_DONTNEED);
+        }
+#endif
+        munmap((void *)m->ngram_map, (size_t)m->ngram_map_bytes);
+    }
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->kv);
     free(m->tensors);
-    if (m->map) munmap((void *)m->map, (size_t)m->size);
+    if (m->map) {
+#if defined(POSIX_MADV_DONTNEED)
+        if (m->size >= DS4_MODEL_CLOSE_DONTNEED_MIN_BYTES &&
+            ds4_model_close_dontneed_enabled()) {
+            (void)posix_madvise((void *)m->map, (size_t)m->size, POSIX_MADV_DONTNEED);
+        }
+#endif
+        munmap((void *)m->map, (size_t)m->size);
+    }
     if (m->fd >= 0) close(m->fd);
     memset(m, 0, sizeof(*m));
     m->fd = -1;
@@ -4277,11 +4336,16 @@ bool ds4_model_ngram_disk_tables(ds4_engine *e, ds4_disk_rows_server *server) {
     const ds4_model *m = &e->model;
     const ds4_tensor *t = m->ngram_tensor;
     server->count = 0;
+    server->map[0] = NULL;
     if (!t) return true;
-    if (m->ngram_fd < 0) return false;
+    if (m->ngram_fd < 0 && !m->ngram_map) return false;
     server->table[0] = (ds4_disk_rows_table){
         m->ngram_fd, t->abs_offset, (uint32_t)t->dim[1], (uint32_t)(t->bytes / t->dim[1]),
     };
+    if (m->ngram_map && (uint64_t)m->ngram_map_delta <= m->ngram_map_bytes &&
+        t->bytes <= m->ngram_map_bytes - (uint64_t)m->ngram_map_delta) {
+        server->map[0] = m->ngram_map + m->ngram_map_delta;
+    }
     server->count = 1;
     return true;
 }
@@ -6504,6 +6568,24 @@ ds4_gpu_stream_expert_table graph_stream_expert_table_make(
     return table;
 }
 #endif
+static uint64_t ds4_streaming_safe_model_target(
+        uint64_t working_set,
+        uint64_t stream_limit,
+        uint64_t ctx_bytes) {
+    const uint64_t gib = 1024ull * 1024ull * 1024ull;
+    if (working_set == 0 && stream_limit == 0) return 0;
+    uint64_t target = working_set > UINT64_MAX / 7ull ?
+        UINT64_MAX : (working_set * 7ull) / 8ull;
+    if (stream_limit != 0 && (target == 0 || stream_limit < target)) {
+        target = stream_limit;
+    }
+    uint64_t safe = 0;
+    if (target > ctx_bytes) safe = target - ctx_bytes;
+    safe = (safe / gib) * gib;
+    if (safe == 0) safe = gib;
+    return safe;
+}
+
 static uint64_t ds4_streaming_manual_cache_safe_bytes(
         ds4_backend backend,
         int         ctx_size,
@@ -6516,22 +6598,15 @@ static uint64_t ds4_streaming_manual_cache_safe_bytes(
     (void)ssd_streaming;
     return 0;
 #else
-    const uint64_t gib = 1024ull * 1024ull * 1024ull;
     const uint64_t recommended = ds4_gpu_recommended_working_set_size();
-    if (recommended == 0) return 0;
-
-    uint64_t target = recommended > UINT64_MAX / 7ull ?
-        UINT64_MAX : (recommended * 7ull) / 8ull;
+    const uint64_t stream_limit = ds4_gpu_streaming_memory_limit();
+    if (recommended == 0 && stream_limit == 0) return 0;
     const ds4_context_memory ctx_mem =
         ds4_context_memory_estimate_with_prefill_mode(backend,
                                                       ctx_size,
                                                       prefill_chunk,
                                                       ssd_streaming);
-    uint64_t safe = 0;
-    if (target > ctx_mem.total_bytes) safe = target - ctx_mem.total_bytes;
-    safe = (safe / gib) * gib;
-    if (safe == 0) safe = gib;
-    return safe;
+    return ds4_streaming_safe_model_target(recommended, stream_limit, ctx_mem.total_bytes);
 #endif
 }
 
@@ -19797,7 +19872,10 @@ bool ds4_session_materialize_logits(ds4_session *s) {
 }
 
 void ds4_session_discard_deferred_logits(ds4_session *s) {
-    if (s) s->tp_vocab_deferred = false;
+    if (s) {
+        s->tp_vocab_deferred = false;
+        s->batch_argmax_valid = false;
+    }
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (s) s->qwen4_device_logits_valid = false;
 #endif
@@ -23276,6 +23354,7 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e, int ctx_siz
     if (streaming_dense_slice(&e->weights) || streaming_bypasses_cache()) return true;
 
     const uint64_t recommended = ds4_gpu_recommended_working_set_size();
+    const uint64_t stream_limit = ds4_gpu_streaming_memory_limit();
     if (recommended == 0) {
         fprintf(stderr,
                 "ds4: SSD streaming auto cache: recommended working set unavailable; "
@@ -23316,6 +23395,7 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e, int ctx_siz
     if (!g_ds4_family->streaming.wide_margin) cache_percent = 86;
 #else
     (void)ctx_size;
+    if (stream_limit != 0) model_limit = stream_limit;
 #endif
     if (!ds4_ssd_auto_cache_plan(recommended,
                                  cache_percent,
@@ -23419,10 +23499,18 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e, int ctx_siz
     e->ssd_streaming_cache_bytes = effective_cache_bytes;
     fprintf(stderr,
             "ds4: SSD streaming auto cache budget\n");
-    fprintf(stderr,
-            "ds4:   %s recommends %.2f GiB working set\n",
-            ds4_backend_name(e->backend),
-            (double)recommended / 1073741824.0);
+    if (stream_limit != 0 && stream_limit < recommended) {
+        fprintf(stderr,
+                "ds4:   %s recommends %.2f GiB working set (streaming wireable cap %.2f GiB)\n",
+                ds4_backend_name(e->backend),
+                (double)recommended / 1073741824.0,
+                (double)stream_limit / 1073741824.0);
+    } else {
+        fprintf(stderr,
+                "ds4:   %s recommends %.2f GiB working set\n",
+                ds4_backend_name(e->backend),
+                (double)recommended / 1073741824.0);
+    }
     fprintf(stderr,
             "ds4:   using %.0f%% total for model + cached experts: %.2f GiB\n",
             recommended != 0 ?
@@ -25355,9 +25443,9 @@ static bool engine_check_slice(const ds4_engine *e, const ds4_engine_options *op
     if (snprintf(path, sizeof(path), "%s.slice", opt->model_path) >= (int)sizeof(path)) return true;
     FILE *fp = fopen(path, "rb");
     if (!fp) return true;
-    if (e->ssd_streaming) {
+    if (e->ssd_streaming && plan->kind != DS4_MAP_SLICE) {
         fclose(fp);
-        fprintf(stderr, "ds4: %s is a slice, and SSD streaming reads every routed expert\n",
+        fprintf(stderr, "ds4: %s is a slice, and SSD streaming reads every routed expert unless running a pipeline layer slice\n",
                 opt->model_path);
         return false;
     }
@@ -25891,6 +25979,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         }
     }
     g_tp_decode_leader = false;
+    g_tp_decode_leader_batch = DS4_TP_LEADER_BATCH_AUTO;
     const char *decode_leader = getenv("DS4_TP_DECODE_LEADER");
     if (opt->tp.role != DS4_TP_NONE && decode_leader && decode_leader[0] && strcmp(decode_leader, "0") != 0) {
         if (!g_ds4_family->tp.leader_alone || !g_ds4_family->tp.lockstep_min_rows ||
@@ -25898,9 +25987,20 @@ static int ds4_engine_open_internal(ds4_engine **out,
             fprintf(stderr, "ds4: DS4_TP_DECODE_LEADER is not used: this family's decode does not run on the leader alone\n");
         } else {
             g_tp_decode_leader = true;
+            const char *batch_mode = getenv("DS4_TP_DECODE_LEADER_BATCH");
+            bool batch_valid = true;
+            g_tp_decode_leader_batch = ds4_tp_leader_batch_mode_parse(batch_mode, &batch_valid);
+            if (!batch_valid) {
+                fprintf(stderr, "ds4: DS4_TP_DECODE_LEADER_BATCH='%s' is not auto, alone or ranks; using auto\n",
+                        batch_mode);
+            }
             ds4_status_decode_leader();
             fprintf(stderr, "ds4: a tensor world's decode and its short prefills run on the leader alone; a worker's "
                             "state follows by copy before a prompt's prefill by rank (DS4_TP_DECODE_LEADER)\n");
+            fprintf(stderr, "ds4: multi-session decode batches under DS4_TP_DECODE_LEADER use mode '%s' "
+                            "(DS4_TP_DECODE_LEADER_BATCH)\n",
+                    g_tp_decode_leader_batch == DS4_TP_LEADER_BATCH_ALONE ? "alone"
+                    : g_tp_decode_leader_batch == DS4_TP_LEADER_BATCH_RANKS ? "ranks" : "auto");
         }
     }
     ds4_tp_set_leader_carries_on(g_tp_decode_leader);
@@ -26022,6 +26122,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     g_tp_dense_share_world = 0;
     memset(g_tp_dense_shares, 0, sizeof(g_tp_dense_shares));
+    ds4_tp_sync_active_shares(e->tp.planned_world);
     if (opt->tp.role != DS4_TP_NONE) {
         uint32_t shares[DS4_TP_SHARE_SLOTS];
         const int n = ds4_tp_dense_shares(shares);
@@ -26038,6 +26139,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (n != 0) {
             memcpy(g_tp_dense_shares, shares, sizeof(g_tp_dense_shares));
             g_tp_dense_share_world = world;
+            ds4_tp_sync_active_shares(world);
             fprintf(stderr, "ds4: dense shares: %s\n", getenv("DS4_TP_DENSE_SHARES"));
         }
     }
@@ -26158,7 +26260,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
 #endif
     if (opt->print_spans) {
-        if (e->ssd_streaming) {
+        if (e->ssd_streaming && map_plan.kind != DS4_MAP_SLICE) {
             fprintf(stderr, "ds4: --print-spans: SSD streaming reads every routed expert; send the whole file\n");
             ds4_engine_close(e);
             *out = NULL;
@@ -26605,7 +26707,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_q4_selected_paths_off(g_ds4_family->load.gpu_q4_selected_paths_off);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
-        if (fit_streamed_rank) e->ssd_drafter_budget_bytes = ds4_gpu_resident_limit();
+        if (fit_streamed_rank) {
+            uint64_t budget = ds4_gpu_resident_limit();
+            const uint64_t stream_cap = ds4_gpu_streaming_memory_limit();
+            if (stream_cap != 0 && (budget == 0 || stream_cap < budget)) budget = stream_cap;
+            e->ssd_drafter_budget_bytes = budget;
+        }
         if (!ds4_engine_configure_streaming_auto_cache(e, opt->context_size)) {
             ds4_engine_close(e);
             *out = NULL;
@@ -28095,20 +28202,17 @@ static int ds4_engine_tp_big_exchange(void *ud, uint32_t layer, uint64_t seq,
     return ds4_tp_big_gate_route(e->tp.ctx, layer, seq, out, bytes, in, in_bytes, shape);
 }
 #endif
-static void ds4_engine_tp_balance_report(ds4_engine *e, uint32_t rank, uint32_t world) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!e || world < 2u || DS4_N_EXPERT == 0) return;
-    if (g_tp_expert_slot_world == world) {
-        fprintf(stderr, "ds4-tp: rows' experts by slot: no balance report for the planner\n");
-        return;
-    }
+static bool ds4_tp_balance_expert_shape(ds4_engine *e, uint32_t *moe_layers_out,
+                                        uint64_t *expert_bytes_out, uint32_t *probe_layer_out) {
+    if (!e) return false;
     const int main_layers = ds4_engine_layer_count(e);
     uint64_t expert_bytes = 0;
     uint32_t moe_layers = 0, probe_layer = UINT32_MAX;
     for (int il = 0; il < main_layers; il++) {
         const ds4_layer_weights *l = &e->weights.layer[il];
         const ds4_tensor *x[3] = { l->ffn_gate_exps, l->ffn_up_exps, l->ffn_down_exps };
-        if (!x[0] || x[0]->ndim != 3) continue;
+        const ds4_tensor *lead = x[0] ? x[0] : x[1];
+        if (!lead || lead->ndim != 3) continue;
         uint64_t layer_bytes = 0;
         for (int t = 0; t < 3; t++) {
             if (!x[t]) continue;
@@ -28121,7 +28225,23 @@ static void ds4_engine_tp_balance_report(ds4_engine *e, uint32_t rank, uint32_t 
         if (moe_layers == 1u + (uint32_t)main_layers / 4u || probe_layer == UINT32_MAX)
             probe_layer = (uint32_t)il;
     }
-    if (!moe_layers || !expert_bytes) return;
+    if (!moe_layers || !expert_bytes) return false;
+    if (moe_layers_out) *moe_layers_out = moe_layers;
+    if (expert_bytes_out) *expert_bytes_out = expert_bytes;
+    if (probe_layer_out) *probe_layer_out = probe_layer;
+    return true;
+}
+
+static void ds4_engine_tp_balance_report(ds4_engine *e, uint32_t rank, uint32_t world) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (!e || world < 2u || DS4_N_EXPERT == 0) return;
+    if (g_tp_expert_slot_world == world) {
+        fprintf(stderr, "ds4-tp: rows' experts by slot: no balance report for the planner\n");
+        return;
+    }
+    uint64_t expert_bytes = 0;
+    uint32_t moe_layers = 0, probe_layer = UINT32_MAX;
+    if (!ds4_tp_balance_expert_shape(e, &moe_layers, &expert_bytes, &probe_layer)) return;
     uint32_t first = 0, count = 0;
     ds4_tp_expert_range(rank, world, DS4_N_EXPERT, &first, &count);
     uint32_t pf_first = first, pf_count = count;
@@ -28150,7 +28270,9 @@ static void ds4_engine_tp_balance_report(ds4_engine *e, uint32_t rank, uint32_t 
         }
     }
     double gbps = 0.0;
-    const ds4_tensor *gate = e->weights.layer[probe_layer].ffn_gate_exps;
+    const ds4_tensor *gate = e->weights.layer[probe_layer].ffn_gate_exps
+        ? e->weights.layer[probe_layer].ffn_gate_exps
+        : e->weights.layer[probe_layer].ffn_up_exps;
     if (gate && !e->ssd_streaming) {
         uint64_t in_dim = 0, out_dim = 0, row_bytes = 0;
         (void)tensor_expert_bytes(&e->model, gate, 0, &in_dim, &out_dim, &row_bytes);
@@ -28274,6 +28396,7 @@ static bool ds4_engine_decode_tables_set(ds4_engine *e, const ds4_decode_tables 
         return false;
     }
     g_decode_follow.now = *tables;
+    ds4_tp_sync_active_shares(limits->world);
     if (limits->n_head && g_ds4_family->tp.decode_heads_moved) {
         pthread_mutex_lock(&g_tp_sessions_mu);
         for (ds4_session *s = e->tp.sessions; s; s = s->tp_next) g_ds4_family->tp.decode_heads_moved(s);
@@ -28324,6 +28447,7 @@ static void ds4_engine_decode_follow_bind(ds4_engine *e, ds4_tp *tp) {
     const uint32_t n_expert = (uint32_t)DS4_N_EXPERT;
     memset(&g_decode_follow, 0, sizeof(g_decode_follow));
     ds4_gpu_tp_set_decode_expert_plan(NULL, 0);
+    ds4_tp_sync_active_shares(world);
     if (world < 2u || world > DS4_DECODE_FOLLOW_RANKS) return;
     ds4_decode_tables launch;
     ds4_decode_limits limits = {.world = world};
@@ -28370,6 +28494,7 @@ static void ds4_engine_decode_follow_bind(ds4_engine *e, ds4_tp *tp) {
     g_decode_follow.limits = limits;
     g_decode_follow.on = limits.n_expert || limits.n_head;
     g_decode_follow.heads_world = limits.n_head ? world : 0u;
+    ds4_tp_sync_active_shares(world);
     if (!g_decode_follow.on) {
         fprintf(stderr, "ds4-tp: balance follow: rank %u of %u keeps its launch split though DS4_TP_DECODE_FOLLOW "
                         "is set: %s%s\n", rank, world, stays ? stays : g_ds4_family->name,
@@ -28617,31 +28742,55 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
         fprintf(stderr, "ds4: tensor splits on rank %d: %s\n", ds4_tp_rank(tp),
                 on[0] ? on : "none besides the experts");
     }
-    if (ds4_disk_rows_from_leader_wanted() && g_ds4_family->tp.disk_tables) {
-        if (ds4_tp_rank(tp) == 0) {
-            static ds4_disk_rows_server server;
-            server = (ds4_disk_rows_server){0};
-            if (!g_ds4_family->tp.disk_tables(e, &server) ||
-                (server.count && !ds4_tp_side_serve(tp, ds4_disk_rows_serve, &server))) {
-                snprintf(err, errlen, "the leader could not serve its disk-only tables to its workers");
+    {
+        const char *leader_tbl_env = getenv("DS4_TP_TABLES_FROM_LEADER");
+        const bool tbl_disabled = leader_tbl_env && strcmp(leader_tbl_env, "0") == 0;
+        const bool explicit_tbl = ds4_disk_rows_from_leader_wanted();
+        const bool is_worker = ds4_tp_rank(tp) > 0;
+        bool local_auto = !tbl_disabled && !explicit_tbl && g_ds4_family->tp.auto_leader_tables &&
+                          g_ds4_family->tp.auto_leader_tables(e, is_worker);
+        bool auto_tbl = false;
+        if (g_ds4_family->tp.auto_leader_tables && g_ds4_family->tp.disk_tables) {
+            uint32_t vote = !is_worker ? (local_auto ? 2u : 0u) : (local_auto ? 1u : 2u);
+            if (!ds4_tp_agree_min_u32(tp, &vote)) {
+                snprintf(err, errlen, "the ranks could not agree on leader table serving");
                 goto fail;
             }
-            fprintf(stderr, "ds4: the leader serves %u disk-only table(s) to its workers on the side channel\n",
-                    server.count);
-        } else if (ds4_disk_rows_tables_remote()) {
-            const int fd = ds4_tp_side_connect(tp, err, errlen);
-            ds4_disk_rows_client *client = fd >= 0 ? ds4_disk_rows_client_open(fd) : NULL;
-            if (!client) {
-                if (fd >= 0) close(fd);
-                goto fail;
+            auto_tbl = (vote == 1u) && (!is_worker || local_auto);
+        }
+        if ((explicit_tbl || auto_tbl) && g_ds4_family->tp.disk_tables) {
+            if (!is_worker) {
+                static ds4_disk_rows_server server;
+                server = (ds4_disk_rows_server){0};
+                if (!g_ds4_family->tp.disk_tables(e, &server) ||
+                    (server.count && !ds4_tp_side_serve(tp, ds4_disk_rows_serve, &server))) {
+                    if (explicit_tbl) {
+                        snprintf(err, errlen, "the leader could not serve its disk-only tables to its workers");
+                        goto fail;
+                    }
+                } else if (server.count) {
+                    fprintf(stderr, "ds4: the leader serves %u disk-only table(s) to its workers on the side channel\n",
+                            server.count);
+                }
+            } else if (ds4_disk_rows_tables_remote() || auto_tbl) {
+                char side_err[256] = "";
+                const int fd = ds4_tp_side_connect(tp, explicit_tbl ? err : side_err,
+                                                   explicit_tbl ? errlen : sizeof(side_err));
+                ds4_disk_rows_client *client = fd >= 0 ? ds4_disk_rows_client_open(fd) : NULL;
+                if (!client) {
+                    if (fd >= 0) close(fd);
+                    if (explicit_tbl) goto fail;
+                } else {
+                    e->tp.disk_rows_leader = client;
+                    ds4_disk_rows_use_leader(client);
+                    fprintf(stderr, "ds4: rank %d reads its disk-only tables' rows from the leader; it holds none\n",
+                            ds4_tp_rank(tp));
+                }
             }
-            e->tp.disk_rows_leader = client;
-            ds4_disk_rows_use_leader(client);
-            fprintf(stderr, "ds4: rank %d reads its disk-only tables' rows from the leader; it holds none\n",
-                    ds4_tp_rank(tp));
         }
     }
     e->tp.eval_seq = 0;
+    memset(e->tp.leader_batch, 0, sizeof(e->tp.leader_batch));
     e->tp.active = true;
     e->tp.bound = true;
     if (e->tp.shard_warm_pending && e->backend == DS4_BACKEND_METAL) {
@@ -28675,6 +28824,7 @@ void ds4_engine_tp_unbind(ds4_engine *e) {
     if (!e->tp.ctx) return;
     g_decode_follow.on = false;
     g_decode_follow.heads_world = 0;
+    ds4_tp_set_active_shares(NULL, 0);
     if (g_ds4_family && g_ds4_family->tp.unbind) g_ds4_family->tp.unbind();
     ds4_gpu_tp_shutdown();
     ds4_tp_detach_slab(e->tp.ctx);
@@ -28788,11 +28938,6 @@ void ds4_engine_close(ds4_engine *e) {
     ds4_draft_head_free(&e->ds41_draft_head);
     for (size_t i = 0; i < sizeof(e->ds41_dfly_ac_q4) / sizeof(e->ds41_dfly_ac_q4[0]); i++)
         ds4_gpu_tensor_free(e->ds41_dfly_ac_q4[i]);
-#endif
-    if (e->mtp_model.map) model_close(&e->mtp_model);
-    if (e->vision_model.map) model_close(&e->vision_model);
-    model_close(&e->model);
-#ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_GPU
     qwen4_state_pool_free(e);
     if (e->qwen4_shared_workspace) {
@@ -28817,6 +28962,9 @@ void ds4_engine_close(ds4_engine *e) {
     if (g_ds4_family && g_ds4_family->tp.free_pack) g_ds4_family->tp.free_pack(e);
     ds4_gpu_cleanup();
 #endif
+    if (e->mtp_model.map) model_close(&e->mtp_model);
+    if (e->vision_model.map) model_close(&e->vision_model);
+    model_close(&e->model);
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
     free(e->directional_steering_dirs);
@@ -29929,6 +30077,7 @@ int ds4_session_eval_layer_slice(ds4_session *s,
         return 1;
     }
     const bool verify = ds4_session_stage_verifies(s, n_tokens);
+    s->batch_argmax_valid = false;
     const int rc = g_ds4_family->stage.eval(s, tokens, n_tokens, pos0, layer_start, layer_end,
                                             input_hc, output_hc, output_logits, logits, err, errlen);
     if (rc == 0 && s->checkpoint_valid && !s->distributed) {
@@ -29944,7 +30093,10 @@ void ds4_session_note_prefill_progress(void *ud, const char *event, int current,
     ds4_sync_progress *p = ud;
     if (!p || !p->session || !p->prompt) return;
     if (!strcmp(event, "prefill_chunk") && current > 0 && current <= p->prompt->len) {
-        if (current != p->session->checkpoint.len) p->session->logits_behind = false;
+        if (current != p->session->checkpoint.len) {
+            p->session->logits_behind = false;
+            p->session->batch_argmax_valid = false;
+        }
         p->session->checkpoint.len = 0;
         for (int i = 0; i < current; i++) token_vec_push(&p->session->checkpoint, p->prompt->v[i]);
         p->session->checkpoint_valid = true;
@@ -30292,7 +30444,10 @@ static int ds4_session_sync_lockstep(ds4_session *s, const ds4_tokens *prompt,
 }
 
 static int ds4_session_sync_ranks(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
-    if (s) s->spec_next_held = false;
+    if (s) {
+        s->spec_next_held = false;
+        s->batch_argmax_valid = false;
+    }
     if (s && s->checkpoint_valid && !ds4_session_vision_prefix_matches(
                      s, s->sync_images, s->sync_image_count)) {
         ds4_session_invalidate(s);
@@ -30430,6 +30585,13 @@ static bool ds4_session_tp_catch_up(ds4_session *s, char *err, size_t errlen) {
     return reached;
 }
 
+static bool ds4_session_tp_batch_holds_ranks(const ds4_session *s, const ds4_engine *e) {
+    if (!s) return false;
+    if (ds4_session_tp_state_split(s)) return true;
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4_EXP &&
+           e && e->placement_session_count_hint > 2;
+}
+
 static bool ds4_session_tp_sync_alone(ds4_session *s, const ds4_tokens *prompt, ds4_tp_alone *alone,
                                       char *err, size_t errlen) {
     *alone = (ds4_tp_alone){0};
@@ -30447,7 +30609,9 @@ static bool ds4_session_tp_sync_alone(ds4_session *s, const ds4_tokens *prompt, 
     const int common = ds4_session_common_prefix(s, prompt);
     int kept = common == s->checkpoint.len ? ds4_session_resume_pos(s) : 0;
     const int lockstep_min = (int)g_ds4_family->tp.lockstep_min_rows();
-    if (prompt->len - kept < lockstep_min) {
+    const bool batch_holds_ranks = ds4_session_tp_batch_holds_ranks(s, e) &&
+                                   g_tp_decode_leader_batch != DS4_TP_LEADER_BATCH_ALONE;
+    if (prompt->len - kept < lockstep_min && !batch_holds_ranks) {
         *alone = ds4_session_tp_alone_begin(s);
         if (alone->e) return true;
     }
@@ -30577,6 +30741,7 @@ static bool ds4_engine_tp_carry_on(ds4_engine *e) {
         s->tp_alone_whole = false;
     }
     e->tp.active = false;
+    memset(e->tp.leader_batch, 0, sizeof(e->tp.leader_batch));
 #if !defined(DS4_NO_GPU) && defined(__APPLE__)
     ds4_gpu_tp_suspend_expert_sharding(1);
 #endif
@@ -30754,6 +30919,7 @@ int ds4_session_prefill_cpu(ds4_session *s, const ds4_tokens *prompt, char *err,
                                                      &s->cpu_scratch);
             token_vec_push(&s->checkpoint, prompt->v[i]);
             s->logits_behind = false;
+            s->batch_argmax_valid = false;
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
         }
         s->checkpoint_valid = true;
@@ -30775,6 +30941,7 @@ int ds4_session_prefill_cpu(ds4_session *s, const ds4_tokens *prompt, char *err,
     ds4_tokens_copy(&s->checkpoint, prompt);
     s->checkpoint_valid = true;
     s->logits_behind = false;
+    s->batch_argmax_valid = false;
     s->mtp_draft_valid = false;
     ds4_session_dspark_capture_note_checkpoint(s);
     if (s->progress) s->progress(s->progress_ud, "prefill_chunk", prompt->len, prompt->len);
@@ -30885,7 +31052,9 @@ int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
 }
 
 int ds4_session_argmax(ds4_session *s) {
-    if (!s || !s->checkpoint_valid || s->logits_behind || !s->logits) return -1;
+    if (!s || !s->checkpoint_valid) return -1;
+    if (s->batch_argmax_valid) return s->batch_argmax_token;
+    if (s->logits_behind || !s->logits) return -1;
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (s->qwen4_device_logits_valid) return s->qwen4_device_logits_argmax;
 #endif
@@ -30899,7 +31068,10 @@ int ds4_session_argmax(ds4_session *s) {
 }
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
-    if (!s || !s->checkpoint_valid || s->logits_behind || !s->logits) return -1;
+    if (!s || !s->checkpoint_valid) return -1;
+    if (s->batch_argmax_valid && s->batch_argmax_token != excluded_id)
+        return s->batch_argmax_token;
+    if (s->logits_behind || !s->logits) return -1;
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (s->qwen4_device_logits_valid &&
         s->qwen4_device_logits_argmax != excluded_id) {
@@ -30926,7 +31098,12 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
 
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
-    if (!s || !s->checkpoint_valid || s->logits_behind || !s->logits) return -1;
+    if (!s || !s->checkpoint_valid) return -1;
+    if (s->batch_argmax_valid &&
+        !ds4_token_is_stop_for_think_mode(s->engine, s->batch_argmax_token, think_mode)) {
+        return s->batch_argmax_token;
+    }
+    if (s->logits_behind || !s->logits) return -1;
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (s->qwen4_device_logits_valid &&
         !ds4_token_is_stop_for_think_mode(
@@ -30955,7 +31132,12 @@ int ds4_session_sample_ignoring_stop(ds4_session *s,
                                      float temperature, int top_k,
                                      float top_p, float min_p, uint64_t *rng,
                                      ds4_think_mode think_mode) {
-    if (!s || !s->checkpoint_valid || s->logits_behind || !s->logits || !rng) return -1;
+    if (!s || !s->checkpoint_valid || !rng) return -1;
+    if (temperature <= 0.0f && s->batch_argmax_valid &&
+        !ds4_token_is_stop_for_think_mode(s->engine, s->batch_argmax_token, think_mode)) {
+        return s->batch_argmax_token;
+    }
+    if (s->logits_behind || !s->logits) return -1;
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
     if (temperature <= 0.0f && s->qwen4_device_logits_valid &&
         !ds4_token_is_stop_for_think_mode(
@@ -31014,7 +31196,9 @@ int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
 }
 
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng) {
-    if (!s || !s->checkpoint_valid || s->logits_behind || !s->logits) return -1;
+    if (!s || !s->checkpoint_valid) return -1;
+    if (temperature <= 0.0f && s->batch_argmax_valid) return s->batch_argmax_token;
+    if (s->logits_behind || !s->logits) return -1;
     int tp_token = -1;
     ds4_session_tp_vocab_note_sampler(s, temperature, top_k, rng, 0u);
     int held = -1;
@@ -31208,13 +31392,17 @@ const char ds4_tp_prefill_keeps_decode_dense[] =
 int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      char *err, size_t errlen) {
     if (!s) return 1;
+    const bool had_argmax = s->batch_argmax_valid;
+    s->batch_argmax_valid = false;
     if (s->distributed) {
         if (!s->checkpoint_valid) {
             if (errlen) snprintf(err, errlen, "distributed decode requires a valid checkpoint");
             return 1;
         }
         (void)probe_mtp;
-        return ds4_dist_session_eval(s->distributed, s, &s->checkpoint, token, s->logits, err, errlen);
+        const int rc = ds4_dist_session_eval(s->distributed, s, &s->checkpoint, token, s->logits, err, errlen);
+        if (rc == 0) ds4_session_release_batch_argmax_behind(s, had_argmax, NULL);
+        return rc;
     }
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
@@ -31243,7 +31431,10 @@ int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
     snprintf(err, errlen, "GPU support is not compiled in");
     return 1;
 #else
-    return g_ds4_family->decode(s, token, probe_mtp, err, errlen);
+    const int rc = g_ds4_family->decode(s, token, probe_mtp, err, errlen);
+    if (rc == 0 && (!s->engine || !s->engine->tp.active || s->engine->tp.rank == 0))
+        ds4_session_release_batch_argmax_behind(s, had_argmax, NULL);
+    return rc;
 #endif
 }
 
@@ -31469,6 +31660,24 @@ static void ds4_sessions_invalidate_batch(ds4_decode_item *items, int count) {
     for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
 }
 
+static bool has_contiguous_repeated_sessions(const ds4_decode_item *items, int count) {
+    if (!items || count < 2 || count > DS4_TP_BATCH_MAX_ROWS) return false;
+    bool any_repeat = false;
+    for (int i = 0; i < count; ) {
+        const ds4_session *s = items[i].session;
+        if (!s) return false;
+        for (int j = 0; j < i; j++) {
+            if (items[j].session == s) return false;
+        }
+        int span = 1;
+        while (i + span < count && items[i + span].session == s) span++;
+        if (span > 1) any_repeat = true;
+        if (s->checkpoint.len < 0 || span > s->ctx_size - s->checkpoint.len) return false;
+        i += span;
+    }
+    return any_repeat;
+}
+
 #ifndef DS4_NO_GPU
 void ds4_session_batch_refused(const char *why) {
     static char last[DS4_BATCH_REFUSAL_CAP];
@@ -31637,6 +31846,17 @@ static int ds4_sessions_eval_batch_native_impl(
         char *err,
         size_t errlen) {
     const bool mirror = e->tp.active && e->tp.rank == 0;
+    const bool worker_spec_spans = !prefill && e->tp.active && e->tp.rank > 0 &&
+                                   has_contiguous_repeated_sessions(items, count);
+    if (prefill) {
+        prefill->batch_argmax_prev = prefill->batch_argmax_valid;
+        prefill->batch_argmax_valid = false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (i > 0 && items[i].session == items[i - 1].session) continue;
+        items[i].session->batch_argmax_prev = items[i].session->batch_argmax_valid;
+        items[i].session->batch_argmax_valid = false;
+    }
     if (!prefill) ds4_sessions_clear_batch_deferred_vocab(items, count);
     if (mirror) {
         bool sent;
@@ -31651,6 +31871,8 @@ static int ds4_sessions_eval_batch_native_impl(
             free(wire);
         }
         if (!sent) {
+            if (prefill) prefill->batch_argmax_prev = false;
+            for (int i = 0; i < count; i++) items[i].session->batch_argmax_prev = false;
             if (err && errlen) snprintf(err, errlen,
                                         "tp: worker decode batch send failed");
             return 1;
@@ -31658,7 +31880,9 @@ static int ds4_sessions_eval_batch_native_impl(
     }
 
 #if defined(__APPLE__)
-    if (e->tp.active) ds4_gpu_tp_set_session_batch_mode(1);
+    const bool session_batch_mode = e->tp.active &&
+        !ds4_tp_batch_coherent_gates_wanted(items, count, e, prefill, exec);
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(1);
 #endif
     bool ok = ds4_gpu_wait_committed() != 0 && ds4_gpu_begin_commands() != 0;
     *paths = (ds4_batch_paths){ .tp_exec = (uint8_t)(exec & DS4_TP_BATCH_EXEC_FORM_MASK) };
@@ -31666,7 +31890,7 @@ static int ds4_sessions_eval_batch_native_impl(
                                             prefill_rows, paths);
     if (!ds4_gpu_end_commands()) ok = false;
 #if defined(__APPLE__)
-    if (e->tp.active) ds4_gpu_tp_set_session_batch_mode(0);
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(0);
 #endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (e->tp.active && ds4_gpu_tp_failed()) {
@@ -31676,7 +31900,14 @@ static int ds4_sessions_eval_batch_native_impl(
     }
 #endif
 
-    if (ok) ok = g_ds4_family->batch.read_logits(items, count, e, prefill, paths);
+    if (ok) {
+        if (worker_spec_spans) {
+            paths->decode_gpu_argmax = false;
+            paths->decode_logits = DS4_BATCH_LOGITS_MISSING;
+        } else {
+            ok = g_ds4_family->batch.read_logits(items, count, e, prefill, paths);
+        }
+    }
     if (ok && mirror) {
         ok = ds4_tp_leader_wait_command_ack(e->tp.ctx, prefill ? prefill->tp_session_id : 0, "decode batch",
                                             err, errlen) &&
@@ -31684,6 +31915,8 @@ static int ds4_sessions_eval_batch_native_impl(
                                           err, errlen);
     }
     if (!ok) {
+        if (prefill) prefill->batch_argmax_prev = false;
+        for (int i = 0; i < count; i++) items[i].session->batch_argmax_prev = false;
         if (err && errlen && !err[0]) {
             snprintf(err, errlen, "%s batched decode failed", ds4_backend_name(e->backend));
         }
@@ -31691,22 +31924,31 @@ static int ds4_sessions_eval_batch_native_impl(
     }
 
     if (prefill) {
+        const bool prefill_had_argmax = prefill->batch_argmax_prev;
+        prefill->batch_argmax_prev = false;
         ds4_tokens_copy(&prefill->checkpoint, prefill_prompt);
         prefill->checkpoint_valid = true;
         prefill->mtp_draft_valid = false;
+        if (prefill_had_argmax && paths->prefill_logits != DS4_BATCH_LOGITS_MISSING)
+            prefill->logits_behind = false;
         ds4_session_publish_batch_logits(prefill, paths->prefill_logits);
     }
     for (int i = 0; i < count; i++) {
         ds4_session *s = items[i].session;
+        const bool span_head = i == 0 || items[i - 1].session != s;
+        const bool span_tail = i + 1 == count || items[i + 1].session != s;
+        const bool had_argmax = span_head ? s->batch_argmax_prev : false;
+        if (span_head) s->batch_argmax_prev = false;
         const uint32_t pos = (uint32_t)s->checkpoint.len;
         const bool updates_dense = g_ds4_family->batch.dense_update &&
             g_ds4_family->batch.dense_update(s, pos);
         token_vec_push(&s->checkpoint, items[i].token);
         s->checkpoint_valid = true;
         s->mtp_draft_valid = false;
+        if (span_head) ds4_session_release_batch_argmax_behind(s, had_argmax, paths);
         if (g_ds4_family->batch.committed)
             g_ds4_family->batch.committed(s, pos, updates_dense, paths);
-        ds4_session_publish_batch_logits(s, paths->decode_logits);
+        if (span_tail) ds4_session_finish_batch_logits(s, paths);
     }
     if (prefill && prefill->progress) {
         if (mirror) e->tp.in_step++;
@@ -31810,6 +32052,17 @@ static int ds4_sessions_eval_batch_metal(
         ds4_decode_item *items, int count, ds4_engine *e,
         unsigned *native_rows, char *err, size_t errlen) {
     if (e->backend != DS4_BACKEND_METAL) return DS4_BATCH_ROWS_REFUSED;
+    if (e->tp.active && e->tp.rank > 0 && has_contiguous_repeated_sessions(items, count)) {
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            if (s->distributed || ds4_session_is_cpu(s) || !s->checkpoint_valid) {
+                if (err && errlen)
+                    snprintf(err, errlen, "tp: worker verify span session %d is not ready", i);
+                return 1;
+            }
+        }
+        return ds4_sessions_eval_batch_native_report(items, count, e, NULL, NULL, native_rows, err, errlen);
+    }
     const int width = g_ds4_family->batch.group_width;
     const bool can_negotiate = e->tp.active && e->tp.rank == 0;
     const bool check_whole = can_negotiate &&
@@ -32153,12 +32406,31 @@ static int ds4_sessions_eval_batch_speculative_argmax_impl(
 #else
         for (int i = 0; i < count; i++) {
             ds4_session *s = items[i].session;
-            if (s->spec_sampling || !s->checkpoint_valid || ds4_session_cancelled(s) ||
+            if (!s->checkpoint_valid || ds4_session_cancelled(s) ||
                 (masks && masks[i].exclude_stop && ds4_spec_greedy_stop(s, &masks[i], items[i].token)))
                 return DS4_BATCH_ROWS_REFUSED;
         }
+        for (int i = 0; i < count; i++) {
+            items[i].session->batch_argmax_prev = items[i].session->batch_argmax_valid;
+            items[i].session->batch_argmax_valid = false;
+        }
         const int rc = g_ds4_family->batch.spec_wide(items, masks, count, e, accepted, stride, n_accepted, err, errlen);
-        if (rc != 0 && rc != DS4_BATCH_ROWS_REFUSED) ds4_sessions_invalidate_batch(items, count);
+        if (rc == 0) {
+            for (int i = 0; i < count; i++) {
+                ds4_session *s = items[i].session;
+                const bool had = s->batch_argmax_prev;
+                s->batch_argmax_prev = false;
+                if (!s->batch_argmax_valid) {
+                    ds4_session_release_batch_argmax_behind(s, had, NULL);
+                }
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                if (rc == DS4_BATCH_ROWS_REFUSED) items[i].session->batch_argmax_valid = items[i].session->batch_argmax_prev;
+                items[i].session->batch_argmax_prev = false;
+            }
+            if (rc != DS4_BATCH_ROWS_REFUSED) ds4_sessions_invalidate_batch(items, count);
+        }
         return rc;
 #endif
     }
@@ -32166,19 +32438,51 @@ static int ds4_sessions_eval_batch_speculative_argmax_impl(
     for (int i = 0; masks && i < count; i++) masked = masked || masks[i].exclude_stop;
     for (int i = 0; i < count; i++) masked = masked || items[i].session->block_limit != NULL;
     if (g_ds4_family->batch.spec_argmax && !masked && !(e->ssd_streaming && (e->dflash || e->dspark))) {
+        for (int i = 0; i < count; i++) {
+            items[i].session->batch_argmax_prev = items[i].session->batch_argmax_valid;
+            items[i].session->batch_argmax_valid = false;
+        }
         const int rc = g_ds4_family->batch.spec_argmax(items, count, e, accepted, stride,
                                                        n_accepted, err, errlen);
+        if (rc == 0) {
+            for (int i = 0; i < count; i++) {
+                ds4_session *s = items[i].session;
+                const bool had = s->batch_argmax_prev;
+                s->batch_argmax_prev = false;
+                if (!s->batch_argmax_valid) {
+                    ds4_session_release_batch_argmax_behind(s, had, NULL);
+                }
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                if (rc == -2 || rc == DS4_BATCH_ROWS_REFUSED)
+                    items[i].session->batch_argmax_valid = items[i].session->batch_argmax_prev;
+                items[i].session->batch_argmax_prev = false;
+            }
+        }
         if (rc != -2) return rc;
     }
     for (int i = 0; i < count; i++) {
         int toks[DS4_BATCH_SPEC_MAX_TOKENS];
         const int room = items[i].session->ctx_size - items[i].session->checkpoint.len;
         const int cap = room < stride ? room : stride;
-        const int n = masks && masks[i].exclude_stop ?
-            ds4_session_eval_speculative_argmax_ignoring_eos(items[i].session, items[i].token, cap,
-                    masks[i].eos_token, masks[i].think_mode, toks, stride, err, errlen) :
-            ds4_session_eval_speculative_argmax(items[i].session, items[i].token,
-                    cap, -1, toks, stride, err, errlen);
+        const ds4_spec_sampling *sp = items[i].session->spec_sampling;
+        int n;
+        if (sp && sp->rng && sp->temperature > 0.0f) {
+            const ds4_decode_mask mask = masks ? masks[i] : (ds4_decode_mask){ .eos_token = -1 };
+            items[i].session->spec_sampling = NULL;
+            n = ds4_session_eval_speculative_masked(
+                    items[i].session, items[i].token, cap, &mask,
+                    sp->temperature, sp->top_k, sp->top_p, sp->min_p, sp->rng,
+                    toks, stride, err, errlen);
+            items[i].session->spec_sampling = sp;
+        } else {
+            n = masks && masks[i].exclude_stop ?
+                ds4_session_eval_speculative_argmax_ignoring_eos(items[i].session, items[i].token, cap,
+                        masks[i].eos_token, masks[i].think_mode, toks, stride, err, errlen) :
+                ds4_session_eval_speculative_argmax(items[i].session, items[i].token,
+                        cap, -1, toks, stride, err, errlen);
+        }
         if (n <= 0) {
             for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
             return 1;
@@ -32190,9 +32494,124 @@ static int ds4_sessions_eval_batch_speculative_argmax_impl(
     return 0;
 }
 
+static bool ds4_sessions_batch_items_valid(const ds4_decode_item *items, int count,
+                                           const ds4_engine *e) {
+    if (!items || count < 2 || !e) return false;
+    for (int i = 0; i < count; i++) {
+        const ds4_session *s = items[i].session;
+        if (!s || s->engine != e) return false;
+        if (items[i].token < 0 || items[i].token >= (int)DS4_N_VOCAB) return false;
+        if (s->checkpoint.len >= s->ctx_size) return false;
+        for (int j = 0; j < i; j++) {
+            if (items[j].session == s) return false;
+        }
+    }
+    return true;
+}
+
+static int ds4_tp_leader_batch_slot(int count);
+static bool ds4_tp_leader_batch_wants_ranks(ds4_tp_leader_batch_mode mode,
+                                            const ds4_tp_leader_batch_probe *p);
+static bool ds4_tp_leader_batch_wider_alone(const ds4_engine *e, int slot);
+static bool ds4_sessions_tp_ranks_ready(const ds4_decode_item *items, int count);
+static bool ds4_sessions_tp_catch_up_batch(ds4_decode_item *items, int count,
+                                           bool *fatal, char *err, size_t errlen);
+
+#ifndef DS4_NO_GPU
+static bool ds4_sessions_tp_spec_force_alone(const ds4_decode_item *items, int count,
+                                             ds4_engine *e, bool alone_eligible) {
+    if (!alone_eligible) return false;
+    if (g_tp_decode_leader_batch == DS4_TP_LEADER_BATCH_ALONE) return true;
+    if (g_tp_decode_leader_batch != DS4_TP_LEADER_BATCH_AUTO || !e || !items || count <= 0 ||
+        !items[0].session)
+        return false;
+    const int slot = ds4_tp_leader_batch_slot(count);
+    ds4_tp_leader_batch_probe *probe = slot >= 0 ? &e->tp.leader_batch[slot] : NULL;
+    if (ds4_session_tp_batch_holds_ranks(items[0].session, e))
+        return probe && probe->phase == DS4_TP_LB_DECIDED_ALONE;
+    bool any_behind = false;
+    for (int i = 0; i < count; i++) {
+        if (items[i].session && items[i].session->tp_workers_behind) {
+            any_behind = true;
+            break;
+        }
+    }
+    if (probe && probe->phase == DS4_TP_LB_PROBE_INIT && any_behind &&
+        ds4_tp_leader_batch_wider_alone(e, slot)) {
+        probe->phase = DS4_TP_LB_DECIDED_ALONE;
+        probe->steps = 0;
+    }
+    if (probe && !ds4_tp_leader_batch_wants_ranks(g_tp_decode_leader_batch, probe)) return true;
+    if (any_behind && (!probe || probe->phase != DS4_TP_LB_DECIDED_RANKS)) return true;
+    return false;
+}
+#endif
+
 static int ds4_sessions_eval_batch_speculative_argmax_alone(
         ds4_decode_item *items, const ds4_decode_mask *masks, int count, int *accepted, int stride,
         int *n_accepted, char *err, size_t errlen) {
+#ifndef DS4_NO_GPU
+    if (count >= 2 && items && accepted && n_accepted && items[0].session &&
+        items[0].session->engine && g_ds4_family && g_ds4_family->batch.spec_argmax) {
+        ds4_engine *e = items[0].session->engine;
+        const bool alone_eligible = ds4_session_tp_alone_wanted(items[0].session) &&
+                                    ds4_session_tp_alone_allowed(items[0].session);
+        const bool force_alone = ds4_sessions_tp_spec_force_alone(items, count, e, alone_eligible);
+        bool masked = false;
+        for (int i = 0; masks && i < count; i++) masked = masked || masks[i].exclude_stop;
+        for (int i = 0; i < count && items[i].session; i++)
+            masked = masked || items[i].session->block_limit != NULL;
+        if (e->tp.active && e->tp.rank == 0 && !force_alone && !masked &&
+            !(e->ssd_streaming && (e->dflash || e->dspark)) &&
+            ds4_sessions_batch_items_valid(items, count, e) &&
+            ds4_sessions_tp_ranks_ready(items, count)) {
+            bool fatal = false;
+            const bool caught_up = ds4_sessions_tp_catch_up_batch(items, count, &fatal, err, errlen);
+            if (!caught_up) {
+                if (fatal) {
+                    ds4_sessions_invalidate_batch(items, count);
+                    return 1;
+                }
+                if (err && errlen) err[0] = '\0';
+            } else {
+                for (int i = 0; i < count; i++) {
+                    items[i].session->batch_argmax_prev = items[i].session->batch_argmax_valid;
+                    items[i].session->batch_argmax_valid = false;
+                }
+                const int rc = g_ds4_family->batch.spec_argmax(items, count, e, accepted, stride,
+                                                               n_accepted, err, errlen);
+                if (rc == 0) {
+                    for (int i = 0; i < count; i++) {
+                        ds4_session *s = items[i].session;
+                        const bool had = s->batch_argmax_prev;
+                        s->batch_argmax_prev = false;
+                        if (!s->batch_argmax_valid) {
+                            ds4_session_release_batch_argmax_behind(s, had, NULL);
+                        }
+                    }
+                    if (e->tp.active) {
+                        const int slot = ds4_tp_leader_batch_slot(count);
+                        if (slot >= 0) {
+                            e->tp.leader_batch[slot].spec_ranks_ok = true;
+                            e->tp.leader_batch[slot].since_spec_ranks = 0;
+                        }
+                    }
+                    return 0;
+                }
+                for (int i = 0; i < count; i++) {
+                    if (rc == -2 || rc == DS4_BATCH_ROWS_REFUSED)
+                        items[i].session->batch_argmax_valid = items[i].session->batch_argmax_prev;
+                    items[i].session->batch_argmax_prev = false;
+                }
+                if (rc != -2 && rc != DS4_BATCH_ROWS_REFUSED) {
+                    if (ds4_tp_failed(e->tp.ctx)) (void)ds4_engine_tp_carry_on(e);
+                    return rc;
+                }
+                if (err && errlen) err[0] = '\0';
+            }
+        }
+    }
+#endif
     const ds4_tp_alone alone = ds4_sessions_tp_alone_begin(items, count);
     const int rc = ds4_sessions_eval_batch_speculative_argmax_impl(
         items, masks, count, accepted, stride, n_accepted, false, err, errlen);
@@ -32229,10 +32648,65 @@ int ds4_sessions_try_batch_verify(
         ds4_decode_item *items, const ds4_decode_mask *masks, int count,
         int (*accepted)[DS4_BATCH_SPEC_MAX_TOKENS], int *n_accepted,
         char *err, size_t errlen) {
-    if (count <= 8 || count > 16 || !g_ds4_family || !g_ds4_family->batch.spec_wide)
+    if (count < 2 || count > 16 || !g_ds4_family || !g_ds4_family->batch.spec_wide)
         return DS4_BATCH_ROWS_REFUSED;
-    return ds4_sessions_eval_batch_speculative_argmax_impl(
+    if (!items || !accepted || !n_accepted || !items[0].session ||
+        !ds4_sessions_batch_items_valid(items, count, items[0].session->engine)) {
+        return ds4_sessions_eval_batch_speculative_argmax_impl(
+            items, masks, count, (int *)accepted, DS4_BATCH_SPEC_MAX_TOKENS, n_accepted, true, err, errlen);
+    }
+#ifdef DS4_NO_GPU
+    (void)masks;
+    (void)err;
+    (void)errlen;
+    return DS4_BATCH_ROWS_REFUSED;
+#else
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        if (!s->checkpoint_valid || ds4_session_cancelled(s) ||
+            (masks && masks[i].exclude_stop && ds4_spec_greedy_stop(s, &masks[i], items[i].token)))
+            return DS4_BATCH_ROWS_REFUSED;
+    }
+    ds4_engine *e = items[0].session->engine;
+    const bool alone_eligible = ds4_session_tp_alone_wanted(items[0].session) &&
+                                ds4_session_tp_alone_allowed(items[0].session);
+    const bool force_alone = ds4_sessions_tp_spec_force_alone(items, count, e, alone_eligible);
+    if (e->tp.active && e->tp.rank == 0 && !force_alone) {
+        if (ds4_sessions_tp_ranks_ready(items, count)) {
+            bool fatal = false;
+            const bool caught_up = ds4_sessions_tp_catch_up_batch(items, count, &fatal, err, errlen);
+            if (!caught_up) {
+                if (fatal) {
+                    ds4_sessions_invalidate_batch(items, count);
+                    return 1;
+                }
+                if (err && errlen) err[0] = '\0';
+            } else {
+                const int rc = ds4_sessions_eval_batch_speculative_argmax_impl(
+                    items, masks, count, (int *)accepted, DS4_BATCH_SPEC_MAX_TOKENS,
+                    n_accepted, true, err, errlen);
+                if (rc != DS4_BATCH_ROWS_REFUSED) {
+                    if (rc != 0 && ds4_tp_failed(e->tp.ctx)) (void)ds4_engine_tp_carry_on(e);
+                    if (rc == 0 && e->tp.active) {
+                        const int slot = ds4_tp_leader_batch_slot(count);
+                        if (slot >= 0) {
+                            e->tp.leader_batch[slot].spec_ranks_ok = true;
+                            e->tp.leader_batch[slot].since_spec_ranks = 0;
+                        }
+                    }
+                    return rc;
+                }
+                if (err && errlen) err[0] = '\0';
+            }
+        }
+        if (!alone_eligible) return DS4_BATCH_ROWS_REFUSED;
+    }
+    const ds4_tp_alone alone = ds4_sessions_tp_alone_begin(items, count);
+    const int rc = ds4_sessions_eval_batch_speculative_argmax_impl(
         items, masks, count, (int *)accepted, DS4_BATCH_SPEC_MAX_TOKENS, n_accepted, true, err, errlen);
+    ds4_session_tp_alone_end(alone);
+    return rc;
+#endif
 }
 
 static int ds4_sessions_eval_batch_pipeline(ds4_decode_item *items, int count, bool rows_only,
@@ -32295,37 +32769,54 @@ static int ds4_sessions_eval_batch_ranks(ds4_decode_item *items, int count, bool
             }
             return 1;
         }
-        for (int j = 0; j < i; j++) {
-            if (items[j].session == s) {
+    }
+    const bool worker_spec_spans = !rows_only && e->tp.active && e->tp.rank > 0 &&
+                                   has_contiguous_repeated_sessions(items, count);
+    if (!worker_spec_spans) {
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            for (int j = 0; j < i; j++) {
+                if (items[j].session == s) {
+                    if (err && errlen) {
+                        snprintf(err, errlen,
+                                 "decode batch repeats session at items %d and %d",
+                                 j, i);
+                    }
+                    return 1;
+                }
+            }
+            if (s->checkpoint.len >= s->ctx_size) {
                 if (err && errlen) {
                     snprintf(err, errlen,
-                             "decode batch repeats session at items %d and %d",
-                             j, i);
+                             "decode batch item %d reached its context limit", i);
                 }
                 return 1;
             }
         }
-        if (s->checkpoint.len >= s->ctx_size) {
-            if (err && errlen) {
-                snprintf(err, errlen,
-                         "decode batch item %d reached its context limit", i);
-            }
-            return 1;
-        }
     }
 
-    const int piped = ds4_sessions_eval_batch_pipeline(items, count, rows_only, err, errlen);
-    if (piped != DS4_BATCH_ROWS_REFUSED) return piped;
+    if (!worker_spec_spans) {
+        const int piped = ds4_sessions_eval_batch_pipeline(items, count, rows_only, err, errlen);
+        if (piped != DS4_BATCH_ROWS_REFUSED) return piped;
+    }
 
 #ifndef DS4_NO_GPU
     if (e->backend == DS4_BACKEND_CUDA) {
         if (rows_only) return DS4_BATCH_ROWS_REFUSED;
+        if (worker_spec_spans) {
+            if (err && errlen) snprintf(err, errlen, "tp: worker verify spans require Metal");
+            return 1;
+        }
         return ds4_sessions_eval_batch_cuda(items, count, native_rows, err, errlen);
     }
     const int metal = ds4_sessions_eval_batch_metal(items, count, e, native_rows, err, errlen);
     if (metal != DS4_BATCH_ROWS_REFUSED) return metal;
 #endif
     if (rows_only) return DS4_BATCH_ROWS_REFUSED;
+    if (worker_spec_spans) {
+        if (err && errlen) snprintf(err, errlen, "tp: worker verify spans require native Metal batch");
+        return 1;
+    }
     ds4_sessions_clear_batch_deferred_vocab(items, count);
     for (int i = 0; i < count; i++) {
         if (ds4_session_eval(items[i].session, items[i].token,
@@ -32337,11 +32828,283 @@ static int ds4_sessions_eval_batch_ranks(ds4_decode_item *items, int count, bool
     return 0;
 }
 
+static int ds4_tp_leader_batch_slot(int count) {
+    if (count < 2) return -1;
+    return count < DS4_TP_LEADER_BATCH_CAP ? count : DS4_TP_LEADER_BATCH_CAP - 1;
+}
+
+static bool ds4_tp_leader_batch_wants_ranks(ds4_tp_leader_batch_mode mode,
+                                            const ds4_tp_leader_batch_probe *p) {
+    if (mode == DS4_TP_LEADER_BATCH_ALONE) return false;
+    if (mode == DS4_TP_LEADER_BATCH_RANKS) return true;
+    if (!p) return false;
+    return p->phase == DS4_TP_LB_PROBE_INIT ||
+           p->phase == DS4_TP_LB_PROBE_RANKS_WARM ||
+           p->phase == DS4_TP_LB_PROBE_RANKS_TIME ||
+           p->phase == DS4_TP_LB_DECIDED_RANKS;
+}
+
+static bool ds4_tp_leader_batch_wider_alone(const ds4_engine *e, int slot) {
+    if (!e || slot < 2) return false;
+    for (int w = slot + 1; w < DS4_TP_LEADER_BATCH_CAP; w++) {
+        if (e->tp.leader_batch[w].phase == DS4_TP_LB_DECIDED_ALONE) return true;
+    }
+    return false;
+}
+
+static double ds4_tp_leader_batch_trimmed_ns(const double *samples, int n) {
+    if (!samples || n <= 0) return 0.0;
+    if (n < 3) {
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) sum += samples[i];
+        return sum / (double)n;
+    }
+    int worst = 0;
+    for (int i = 1; i < n; i++) {
+        if (samples[i] > samples[worst]) worst = i;
+    }
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        if (i != worst) sum += samples[i];
+    }
+    return sum / (double)(n - 1);
+}
+
+static void ds4_tp_leader_batch_note(ds4_tp_leader_batch_probe *p, int count,
+                                     bool ran_ranks, bool native_ok,
+                                     uint64_t elapsed_ns, bool log) {
+    if (!p) return;
+    if (ran_ranks && !native_ok) {
+        if (p->phase != DS4_TP_LB_DECIDED_ALONE && log) {
+            fprintf(stderr,
+                    "ds4: tensor batch of %d sessions stays on the leader alone: "
+                    "all-rank native batch is unavailable (DS4_TP_DECODE_LEADER_BATCH=auto)\n",
+                    count);
+        }
+        p->phase = DS4_TP_LB_DECIDED_ALONE;
+        p->steps = 0;
+        return;
+    }
+    switch (p->phase) {
+    case DS4_TP_LB_PROBE_INIT:
+        if (!ran_ranks) return;
+        p->phase = DS4_TP_LB_PROBE_RANKS_WARM;
+        p->steps = 1;
+        if (p->steps >= DS4_TP_LEADER_BATCH_WARMUP) {
+            p->phase = DS4_TP_LB_PROBE_RANKS_TIME;
+            p->steps = 0;
+            p->ranks_ns = 0.0;
+        }
+        break;
+    case DS4_TP_LB_PROBE_RANKS_WARM:
+        if (!ran_ranks) return;
+        p->steps++;
+        if (p->steps >= DS4_TP_LEADER_BATCH_WARMUP) {
+            p->phase = DS4_TP_LB_PROBE_RANKS_TIME;
+            p->steps = 0;
+            p->ranks_ns = 0.0;
+        }
+        break;
+    case DS4_TP_LB_PROBE_RANKS_TIME:
+        if (!ran_ranks) return;
+        if (p->steps < DS4_TP_LEADER_BATCH_SAMPLES)
+            p->ranks_samples_ns[p->steps] = (double)elapsed_ns;
+        p->steps++;
+        if (p->steps >= DS4_TP_LEADER_BATCH_SAMPLES) {
+            p->ranks_ns = ds4_tp_leader_batch_trimmed_ns(p->ranks_samples_ns, DS4_TP_LEADER_BATCH_SAMPLES);
+            p->phase = DS4_TP_LB_PROBE_ALONE_WARM;
+            p->steps = 0;
+        }
+        break;
+    case DS4_TP_LB_PROBE_ALONE_WARM:
+        if (ran_ranks) return;
+        if (!native_ok) {
+            p->phase = DS4_TP_LB_DECIDED_RANKS;
+            p->steps = 0;
+            return;
+        }
+        p->steps++;
+        if (p->steps >= DS4_TP_LEADER_BATCH_WARMUP) {
+            p->phase = DS4_TP_LB_PROBE_ALONE_TIME;
+            p->steps = 0;
+            p->alone_ns = 0.0;
+        }
+        break;
+    case DS4_TP_LB_PROBE_ALONE_TIME:
+        if (ran_ranks) return;
+        if (!native_ok) {
+            p->phase = DS4_TP_LB_DECIDED_RANKS;
+            p->steps = 0;
+            return;
+        }
+        if (p->steps < DS4_TP_LEADER_BATCH_SAMPLES)
+            p->alone_samples_ns[p->steps] = (double)elapsed_ns;
+        p->steps++;
+        if (p->steps >= DS4_TP_LEADER_BATCH_SAMPLES) {
+            p->alone_ns = ds4_tp_leader_batch_trimmed_ns(p->alone_samples_ns, DS4_TP_LEADER_BATCH_SAMPLES);
+            const double ranks_ms = p->ranks_ns / 1e6;
+            const double alone_ms = p->alone_ns / 1e6;
+            const bool ranks_wins = p->ranks_ns > 0.0 && p->ranks_ns * 100.0 < p->alone_ns * 97.0;
+            p->phase = ranks_wins ? DS4_TP_LB_DECIDED_RANKS : DS4_TP_LB_DECIDED_ALONE;
+            p->steps = 0;
+            if (log) {
+                fprintf(stderr,
+                        "ds4: tensor batch of %d sessions %s: %.2f ms/step across every rank vs "
+                        "%.2f ms/step on the leader alone (DS4_TP_DECODE_LEADER_BATCH=auto)\n",
+                        count, ranks_wins ? "decodes on every rank" : "stays on the leader alone",
+                        ranks_ms, alone_ms);
+            }
+        }
+        break;
+    case DS4_TP_LB_DECIDED_RANKS:
+    case DS4_TP_LB_DECIDED_ALONE:
+    default:
+        break;
+    }
+}
+
+static bool ds4_sessions_tp_ranks_ready(const ds4_decode_item *items, int count) {
+    for (int i = 0; i < count; i++) {
+        const ds4_session *s = items[i].session;
+        if (!s || s->distributed || !s->checkpoint_valid || s->tp_session_id == 0) return false;
+    }
+    return true;
+}
+
+static bool ds4_sessions_tp_ranks_precheck(ds4_decode_item *items, int count, ds4_engine *e) {
+#ifndef DS4_NO_GPU
+    if (e->backend != DS4_BACKEND_METAL) return false;
+    if (ds4_sessions_eval_batch_metal_probe(items, count, e, false, NULL) != 0) return true;
+    const int width = g_ds4_family->batch.group_width;
+    const bool can_group = width > 0 && width <= DS4_TP_BATCH_MAX_ROWS &&
+        count > width && count <= 2 * width && ds4_tp_native_batch_groups_enabled();
+    if (!can_group) return false;
+    const int first_count = (count + 1) / 2;
+    return ds4_sessions_eval_batch_metal_probe(items, first_count, e, false, NULL) != 0 &&
+           ds4_sessions_eval_batch_metal_probe(items + first_count, count - first_count, e, false, NULL) != 0;
+#else
+    (void)items;
+    (void)count;
+    (void)e;
+    return false;
+#endif
+}
+
+static bool ds4_sessions_tp_catch_up_batch(ds4_decode_item *items, int count,
+                                           bool *fatal, char *err, size_t errlen) {
+    if (fatal) *fatal = false;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        if (!s || !s->tp_workers_behind) continue;
+        char local_err[256] = "";
+        if (!ds4_session_tp_catch_up(s, local_err, sizeof(local_err))) {
+            ds4_engine *e = s->engine;
+            if (ds4_tp_failed(e->tp.ctx) && ds4_engine_tp_carry_on(e)) {
+                bool all_valid = true;
+                for (int j = 0; j < count; j++) all_valid &= items[j].session->checkpoint_valid;
+                if (all_valid) return false;
+            }
+            if (ds4_tp_failed(e->tp.ctx) || !s->checkpoint_valid) {
+                if (fatal) *fatal = true;
+                if (err && errlen) {
+                    snprintf(err, errlen, "%s",
+                             local_err[0] ? local_err : "tp: failed to sync workers before batch decode");
+                }
+            }
+            return false;
+        }
+        s->tp_workers_behind = false;
+    }
+    return true;
+}
+
 int ds4_sessions_eval_batch_report(ds4_decode_item *items, int count, bool rows_only,
                                    unsigned *native_rows, char *err, size_t errlen) {
-    const ds4_tp_alone alone = count > 1 ? ds4_sessions_tp_alone_begin(items, count) : (ds4_tp_alone){0};
-    const int rc = ds4_sessions_eval_batch_ranks(items, count, rows_only, native_rows, err, errlen);
+    if (count <= 1 || !items || !items[0].session ||
+        !ds4_session_tp_alone_wanted(items[0].session) ||
+        !ds4_session_tp_alone_allowed(items[0].session)) {
+        return ds4_sessions_eval_batch_ranks(items, count, rows_only, native_rows, err, errlen);
+    }
+    ds4_engine *e = items[0].session->engine;
+    if (!ds4_sessions_batch_items_valid(items, count, e)) {
+        return ds4_sessions_eval_batch_ranks(items, count, rows_only, native_rows, err, errlen);
+    }
+
+    const ds4_tp_leader_batch_mode mode = g_tp_decode_leader_batch;
+    const int slot = ds4_tp_leader_batch_slot(count);
+    ds4_tp_leader_batch_probe *probe = slot >= 0 ? &e->tp.leader_batch[slot] : NULL;
+    const bool auto_mode = mode == DS4_TP_LEADER_BATCH_AUTO && probe != NULL;
+
+    if (auto_mode && probe->phase == DS4_TP_LB_PROBE_INIT && ds4_tp_leader_batch_wider_alone(e, slot)) {
+        bool any_behind = false;
+        for (int i = 0; i < count; i++) any_behind |= items[i].session->tp_workers_behind;
+        if (any_behind) {
+            probe->phase = DS4_TP_LB_DECIDED_ALONE;
+            probe->steps = 0;
+        }
+    }
+
+    const bool hold_ranks_for_spec = auto_mode && rows_only && probe->spec_ranks_ok &&
+                                     probe->since_spec_ranks < 4u;
+    const bool hold_ranks_for_state_split = auto_mode &&
+                                            probe->phase != DS4_TP_LB_DECIDED_ALONE &&
+                                            ds4_session_tp_batch_holds_ranks(items[0].session, e);
+    bool hold_ranks_for_follow = false;
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    hold_ranks_for_follow = auto_mode && probe->phase != DS4_TP_LB_DECIDED_ALONE &&
+                            g_decode_follow.on &&
+                            g_decode_follow.judged < 2u * (uint64_t)DS4_TP_DECODE_WINDOW_PASSES &&
+                            g_decode_follow.awaited <= 3u * (uint64_t)DS4_TP_DECODE_WINDOW_PASSES;
+#endif
+    if (auto_mode && probe->since_spec_ranks < UINT16_MAX) probe->since_spec_ranks++;
+    const bool ranks_ready = ds4_sessions_tp_ranks_ready(items, count);
+    if ((ds4_tp_leader_batch_wants_ranks(mode, probe) || hold_ranks_for_spec ||
+         hold_ranks_for_state_split || hold_ranks_for_follow) && ranks_ready) {
+        bool try_ranks = ds4_sessions_tp_ranks_precheck(items, count, e);
+        bool caught_up = true;
+        if (try_ranks) {
+            bool fatal = false;
+            caught_up = ds4_sessions_tp_catch_up_batch(items, count, &fatal, err, errlen);
+            if (!caught_up) {
+                if (fatal) {
+                    ds4_sessions_invalidate_batch(items, count);
+                    return 1;
+                }
+                if (err && errlen) err[0] = '\0';
+                try_ranks = false;
+            }
+        }
+        if (try_ranks) {
+            unsigned step_native = 0;
+            const uint64_t t0 = auto_mode ? ds4_now_ns() : 0;
+            const int rc = ds4_sessions_eval_batch_ranks(items, count, true, &step_native, err, errlen);
+            const uint64_t elapsed = auto_mode ? ds4_now_ns() - t0 : 0;
+            if (rc != DS4_BATCH_ROWS_REFUSED) {
+                if (rc != 0 && ds4_tp_failed(e->tp.ctx)) (void)ds4_engine_tp_carry_on(e);
+                if (native_rows) *native_rows = step_native;
+                if (rc == 0 && auto_mode &&
+                    !((hold_ranks_for_follow || hold_ranks_for_state_split) && step_native > 0u) &&
+                    e->tp.active &&
+                    (step_native > 0u || probe->phase != DS4_TP_LB_DECIDED_RANKS))
+                    ds4_tp_leader_batch_note(probe, count, true, step_native > 0u, elapsed, true);
+                return rc;
+            }
+            if (err && errlen) err[0] = '\0';
+        }
+        if (auto_mode && caught_up && e->tp.active && probe->phase != DS4_TP_LB_DECIDED_RANKS)
+            ds4_tp_leader_batch_note(probe, count, true, false, 0, true);
+    }
+
+    unsigned step_native = 0;
+    const ds4_tp_alone alone = ds4_sessions_tp_alone_begin(items, count);
+    const uint64_t t0 = auto_mode ? ds4_now_ns() : 0;
+    const int rc = ds4_sessions_eval_batch_ranks(items, count, rows_only, &step_native, err, errlen);
+    const uint64_t elapsed = auto_mode ? ds4_now_ns() - t0 : 0;
     ds4_session_tp_alone_end(alone);
+    if (native_rows) *native_rows = step_native;
+    if (auto_mode && alone.e != NULL && e->tp.active &&
+        (rc == 0 || (rc == DS4_BATCH_ROWS_REFUSED && ranks_ready)))
+        ds4_tp_leader_batch_note(probe, count, false, rc == 0 && step_native > 0u, elapsed, true);
     return rc;
 }
 
@@ -35400,13 +36163,17 @@ static int ds4_session_eval_speculative_argmax_impl(
         accepted[0] = first_token;
         return 1;
     }
-    if (g_ds4_family->spec.argmax_cycle)
-        return g_ds4_family->spec.argmax_cycle(s, first_token, max_tokens, eos_token,
-                                               ignore_eos, think_mode, accepted, accepted_cap,
-                                               err, errlen);
-    return ds4_session_eval_speculative_argmax_support(s, first_token, max_tokens, eos_token,
-                                                       ignore_eos, think_mode, accepted, accepted_cap,
-                                                       err, errlen);
+    const bool had_argmax = s->batch_argmax_valid;
+    s->batch_argmax_valid = false;
+    const int n = g_ds4_family->spec.argmax_cycle ?
+        g_ds4_family->spec.argmax_cycle(s, first_token, max_tokens, eos_token,
+                                        ignore_eos, think_mode, accepted, accepted_cap,
+                                        err, errlen) :
+        ds4_session_eval_speculative_argmax_support(s, first_token, max_tokens, eos_token,
+                                                    ignore_eos, think_mode, accepted, accepted_cap,
+                                                    err, errlen);
+    if (n > 0) ds4_session_release_batch_argmax_behind(s, had_argmax, NULL);
+    return n;
 }
 
 int ds4_session_eval_speculative_argmax_support(
@@ -35463,6 +36230,7 @@ int ds4_session_eval_speculative_argmax_support(
         can_prepare_support_draft &&
         e->support_kind == DS4_SUPPORT_DSPARK &&
         ds4_session_dspark_seed_batch_enabled(s) &&
+        !s->logits_behind &&
         sample_argmax(s->logits, DS4_N_VOCAB) == first_token;
     if (align_rocm_dspark && can_prepare_support_draft && !seed_batch_dspark) {
         (void)ds4_session_prepare_dspark_draft(s, first_token, (uint32_t)s->checkpoint.len);
@@ -36204,9 +36972,12 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
         accepted[0] = first_token;
         return 1;
     }
+    const bool had_argmax = s->batch_argmax_valid;
+    s->batch_argmax_valid = false;
     const ds4_tp_alone alone = ds4_session_tp_alone_begin(s);
     const int n = g_ds4_family->verify(s, first_token, max_tokens, eos_token, temperature, top_k,
                                        top_p, min_p, rng, accepted, accepted_cap, err, errlen);
+    if (n > 0) ds4_session_release_batch_argmax_behind(s, had_argmax, NULL);
     ds4_session_tp_alone_end(alone);
     return n;
 }
@@ -36239,6 +37010,7 @@ void ds4_session_invalidate(ds4_session *s) {
     }
     s->checkpoint_valid = false;
     s->tp_alone_whole = false;
+    s->batch_argmax_prev = false;
     ds4_session_discard_deferred_logits(s);
     if (s->checkpoint.len != 0) s->layer_slice_started = true;
     s->checkpoint.len = 0;
@@ -36281,7 +37053,7 @@ ds4_rewind_outcome ds4_session_rewind(ds4_session *s, int pos) {
         ds4_session_tp_alone_end(alone);
     }
 #endif
-    if (pos < s->checkpoint.len) s->tp_vocab_deferred = false;
+    ds4_session_discard_deferred_logits(s);
     s->checkpoint.len = pos;
     if (state_ok) {
         while (s->checkpoint_image_count > 0 &&
@@ -36335,8 +37107,7 @@ int ds4_session_restore_prefill_snapshot(ds4_session *s, int pos) {
         s->checkpoint_valid = false;
         return -1;
     }
-    memcpy(s->logits, e->logits, (size_t)DS4_N_VOCAB * sizeof(float));
-    s->checkpoint.len = pos;
+    ds4_session_apply_restored_logits(s, e->logits, pos);
     for (uint32_t i = 0; i < g->prefill_snap_count; i++)
         if (g->prefill_snaps[i].valid && g->prefill_snaps[i].pos > (uint32_t)pos)
             g->prefill_snaps[i].valid = false;
@@ -36348,9 +37119,7 @@ int ds4_session_restore_prefill_snapshot(ds4_session *s, int pos) {
     g->snap_logit_rows = 0;
     g->mtp_last_rows = 0;
     if (g->mtp_pos > (uint32_t)pos) g->mtp_pos = (uint32_t)pos;
-    s->mtp_draft_valid = false;
     s->qwen4_rewound = false;
-    ds4_session_discard_deferred_logits(s);
     return 0;
 #else
     (void)s; (void)pos;
@@ -36412,6 +37181,113 @@ void ds4_session_set_block_limit(ds4_session *s, ds4_block_limit_fn fn, void *ud
 
 void ds4_session_set_greedy_request(ds4_session *s, bool greedy) {
     if (s) s->spec_greedy_request = greedy;
+}
+
+void ds4_session_set_spec_sampling(ds4_session *s, const ds4_spec_sampling *sp) {
+    if (!s) return;
+    s->spec_sampling = (sp && sp->rng && sp->temperature > 0.0f) ? sp : NULL;
+}
+
+void ds4_session_set_batch_gpu_argmax(ds4_session *s, bool allow, const ds4_decode_mask *mask) {
+    if (!s) return;
+    s->batch_gpu_argmax_allow = allow;
+    s->batch_gpu_argmax_exclude_stop = allow && mask && mask->exclude_stop;
+    s->batch_gpu_argmax_think_mode = allow && mask ? mask->think_mode : DS4_THINK_NONE;
+}
+
+bool ds4_batch_gpu_argmax_env_enabled(void) {
+    const char *v = getenv("DS4_METAL_BATCH_GPU_ARGMAX");
+    return !v || strcmp(v, "0") != 0;
+}
+
+bool ds4_session_batch_gpu_argmax_wanted(const ds4_session *s) {
+    return s && s->batch_gpu_argmax_allow && s->spec_greedy_request &&
+           !s->distributed && ds4_batch_gpu_argmax_env_enabled();
+}
+
+bool ds4_batch_gpu_argmax_wanted(const ds4_decode_item *items, int count, const ds4_engine *e) {
+    if (!items || count < 2 || count > (int)DS4_SESSION_BATCH_ROWS || !e || e->backend != DS4_BACKEND_METAL)
+        return false;
+    if (e->tp.active && (e->tp.rank != 0 || e->tp.vocab_split || e->tp.vocab_reduced)) return false;
+    if (!ds4_batch_gpu_argmax_env_enabled()) return false;
+    for (int i = 0; i < count; i++) {
+        if (!ds4_session_batch_gpu_argmax_wanted(items[i].session)) return false;
+    }
+    return true;
+}
+
+bool ds4_session_publish_batch_argmax(ds4_session *s, int token) {
+    if (!s || token < 0 || (uint32_t)token >= DS4_N_VOCAB) return false;
+    if (s->batch_gpu_argmax_exclude_stop && s->engine &&
+        ds4_token_is_stop_for_think_mode(s->engine, token, s->batch_gpu_argmax_think_mode)) {
+        return false;
+    }
+    ds4_session_discard_deferred_logits(s);
+    s->batch_argmax_token = token;
+    s->batch_argmax_valid = true;
+    s->logits_behind = true;
+    return true;
+}
+
+void ds4_session_publish_batch_host_logits(ds4_session *s) {
+    if (!s) return;
+    ds4_session_discard_deferred_logits(s);
+    s->logits_behind = false;
+}
+
+void ds4_session_finish_batch_logits(ds4_session *s, const ds4_batch_paths *paths) {
+    if (!s || !paths) return;
+    if (paths->decode_gpu_argmax) {
+        if (s->batch_argmax_valid) s->logits_behind = true;
+    } else if (paths->decode_logits != DS4_BATCH_LOGITS_FAMILY) {
+        ds4_session_discard_deferred_logits(s);
+        s->logits_behind = paths->decode_logits == DS4_BATCH_LOGITS_MISSING;
+    }
+}
+
+void ds4_session_release_batch_argmax_behind(ds4_session *s, bool had_batch_argmax,
+                                             const ds4_batch_paths *paths) {
+    if (!s || !had_batch_argmax) return;
+    if (paths && (paths->decode_gpu_argmax || paths->decode_logits == DS4_BATCH_LOGITS_MISSING))
+        return;
+    s->logits_behind = false;
+}
+
+void ds4_session_apply_restored_logits(ds4_session *s, const float *logits, int pos) {
+    if (!s || !logits) return;
+    memcpy(s->logits, logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    s->checkpoint.len = pos;
+    s->logits_behind = false;
+    s->mtp_draft_valid = false;
+    ds4_session_discard_deferred_logits(s);
+}
+
+bool ds4_tp_batch_coherent_gates_wanted(ds4_decode_item *items, int count,
+                                        const ds4_engine *e, const ds4_session *prefill,
+                                        uint32_t exec) {
+    const char *env = getenv("DS4_TP_BATCH_COHERENT_GATES");
+    if (env && strcmp(env, "0") == 0) return false;
+    if (!e || !e->tp.active || prefill != NULL ||
+        count < 1 || count > DS4_TP_BATCH_MAX_ROWS) {
+        return false;
+    }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA && !ds4_model_is_glm53()) return false;
+#ifndef DS4_NO_GPU
+    if (!ds4_tp_rows_take_flag_gate((uint32_t)count)) return false;
+    if (exec == 0 && e->tp.rank > 0 && items && has_contiguous_repeated_sessions(items, count)) {
+        exec = ds4_tp_batch_rows_descriptor(items, count, e);
+    } else if (exec == 0 && g_ds4_family && g_ds4_family->batch.checked_descriptor) {
+        if (!items) return false;
+        exec = g_ds4_family->batch.checked_descriptor(items, count, e);
+        if (exec == 0) return false;
+    }
+#else
+    (void)items;
+#endif
+    const uint32_t form = exec & DS4_TP_BATCH_EXEC_FORM_MASK;
+    if (form == DS4_TP_BATCH_EXEC_MEMBERS || form == DS4_TP_BATCH_EXEC_BIG_ROWS) return false;
+    return true;
 }
 
 bool ds4_session_get_spec_stats(const ds4_session *s,

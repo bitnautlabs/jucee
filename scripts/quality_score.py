@@ -161,7 +161,8 @@ _DRAFTER_RAN_KEYS = frozenset({'drafter', 'exactSampling'})
 _DRAFTER_ARGV_FLAGS = frozenset({'--mtp', '--dflash', '--dspark', '--mtp-exact-sampling'})
 _DRAFTER_ARGV_VALUE_FLAGS = frozenset({'--mtp-model', '--mtp-draft'})
 _CACHE_ARGV_FLAGS = frozenset({'--kv-cache-reject-different-quant'})
-_CACHE_ARGV_VALUE_FLAGS = frozenset({'--kv-mem-cache'})
+_CACHE_ARGV_VALUE_FLAGS = frozenset({'--kv-mem-cache', '--kv-mem-ceiling-mb', '--kv-mem-ceiling-bytes'})
+_CTX_INVARIANT_SCORE_ARCHES = frozenset({'ergo'})
 _OVERRIDES = {'env', 'environment', 'extra_env', 'extra_args', 'extraEnv', 'extraArgs'}
 _PLACEMENT = {'role', 'layers', 'coordinator', 'listen', 'transport', 'tensor_parallel', 'tensorParallel'}
 _SINGLE_LAUNCH_KEYS = {'modelId', 'ctx', 'batchedSessions', 'ssdStreaming', 'sessionsFit'}
@@ -225,7 +226,7 @@ def official_context(model, suite):
     return ctx
 
 
-def _clean_argv(argv, *, is_tensor=False):
+def _clean_argv(argv, *, is_tensor=False, strip_ctx=False):
     cleaned = []
     skip = 0
     for word in argv:
@@ -238,6 +239,11 @@ def _clean_argv(argv, *, is_tensor=False):
                 if ceiling is not None:
                     _positive_int(ceiling, 'engine memory ceiling')
             skip = 1
+            continue
+        if strip_ctx and word == '--ctx':
+            skip = 1
+            continue
+        if strip_ctx and word.startswith('--ctx='):
             continue
         if is_tensor and word in ('--listen', '--coordinator'):
             skip = 2
@@ -313,7 +319,8 @@ def _configuration(record, model, instance, suite, *, pair_machines=None):
     port = instance.get('port')
     _require(type(port) is int and 0 < port < 65536 and _arg(argv, '--port', required=True) == str(port),
              'actual engine arguments do not identify the benchmark instance port')
-    cleaned = _clean_argv(argv, is_tensor=is_tensor)
+    strip_ctx = suite.arch in _CTX_INVARIANT_SCORE_ARCHES
+    cleaned = _clean_argv(argv, is_tensor=is_tensor, strip_ctx=strip_ctx)
     ran_cmp = {k: v for k, v in ran.items() if k not in _DRAFTER_RAN_KEYS}
     if not is_tensor:
         return (model['id'], record['summary']['ranOnNode'], context, tuple(sorted(config.items())),
@@ -346,7 +353,7 @@ def _configuration(record, model, instance, suite, *, pair_machines=None):
                  'actual worker model file does not match the Studio registry')
         rank = _positive_int(_arg(w_argv, '--tp-rank', required=True), 'worker TP rank')
         w_ran_cmp = {k: v for k, v in w_ran.items() if k not in _DRAFTER_RAN_KEYS}
-        worker_rows.append((rank, machine['nodeId'], w_ran_cmp, _clean_argv(w_argv, is_tensor=True)))
+        worker_rows.append((rank, machine['nodeId'], w_ran_cmp, _clean_argv(w_argv, is_tensor=True, strip_ctx=strip_ctx)))
     worker_rows.sort(key=lambda item: (item[0], item[1]))
     nodes_key = ','.join([leader_node, *(item[1] for item in worker_rows)])
     all_ran = [ran_cmp, *(item[2] for item in worker_rows)]
@@ -503,16 +510,41 @@ def read_score(record, model, suite, studio_node, *, allow_pair=False):
     return Score(ident, suite.build, suite, start, end, mean, se, config, tuple(cases), n)
 
 
-def config_diff(expected, actual):
-    if expected == actual:
-        return ''
+def _config_ctx(config):
+    return config[2] if isinstance(config, tuple) and len(config) == 6 and type(config[2]) is int else None
+
+
+def _ctx_match_allowed(expected_ctx, actual_ctx, arch, min_ctx, max_ctx=None):
+    if arch not in _CTX_INVARIANT_SCORE_ARCHES:
+        return False
+    if type(expected_ctx) is not int or type(actual_ctx) is not int or type(min_ctx) is not int or min_ctx <= 0:
+        return False
+    upper = expected_ctx if max_ctx is None else max_ctx
+    if type(upper) is not int:
+        return False
+    return min_ctx <= expected_ctx <= upper and min_ctx <= actual_ctx <= upper
+
+
+def config_diff(expected, actual, *, arch=None, min_ctx=None, max_ctx=None):
     if not isinstance(expected, tuple) or not isinstance(actual, tuple) or len(expected) != 6 or len(actual) != 6:
-        return 'configuration tuple differs'
+        return '' if expected == actual else 'configuration tuple differs'
+    if expected == actual:
+        if min_ctx is not None and (type(actual[2]) is not int or actual[2] < min_ctx):
+            return f'ctx: {actual[2]} < suite {min_ctx}'
+        if max_ctx is not None and (type(max_ctx) is not int or type(actual[2]) is not int or actual[2] > max_ctx):
+            return f'ctx: {actual[2]} > {max_ctx}'
+        return ''
     diffs = []
-    for label, a, b in (('model', expected[0], actual[0]), ('node', expected[1], actual[1]),
-                        ('ctx', expected[2], actual[2])):
+    for label, a, b in (('model', expected[0], actual[0]), ('node', expected[1], actual[1])):
         if a != b:
             diffs.append(f'{label}: {a} != {b}')
+    if expected[2] != actual[2]:
+        if not _ctx_match_allowed(expected[2], actual[2], arch, min_ctx, max_ctx):
+            diffs.append(f'ctx: {expected[2]} != {actual[2]}')
+    elif min_ctx is not None and (type(actual[2]) is not int or actual[2] < min_ctx):
+        diffs.append(f'ctx: {actual[2]} < suite {min_ctx}')
+    elif max_ctx is not None and (type(max_ctx) is not int or type(actual[2]) is not int or actual[2] > max_ctx):
+        diffs.append(f'ctx: {actual[2]} > {max_ctx}')
     if expected[3] != actual[3]:
         ea, eb = dict(expected[3]), dict(actual[3])
         for key in sorted(ea.keys() | eb.keys()):
@@ -527,8 +559,17 @@ def config_diff(expected, actual):
 
 def compare(anchor, previous, candidate, mode):
     _require(mode in ('exact', 'budget'), f'unknown quality comparison mode: {mode!r}')
+    anchor_ctx = _config_ctx(anchor.config)
     for label, baseline in (('anchor', anchor), ('previous', previous)):
-        diff = config_diff(baseline.config, candidate.config)
+        arch = candidate.suite.arch if baseline.suite.key == candidate.suite.key else None
+        max_ctx = anchor_ctx if label == 'previous' else None
+        diff = config_diff(
+            baseline.config,
+            candidate.config,
+            arch=arch,
+            min_ctx=candidate.suite.context,
+            max_ctx=max_ctx,
+        )
         _require(not diff, f'{label} and candidate model or configuration differ ({diff})')
         _require(baseline.suite.key == candidate.suite.key, f'{label} and candidate official suite pins differ')
         _require(len(baseline.cases) == len(candidate.cases) and
@@ -537,6 +578,20 @@ def compare(anchor, previous, candidate, mode):
     for label, score in (('anchor', anchor), ('previous', previous), ('candidate', candidate)):
         print(f'{label} {score.id} ({score.build[:12]}): {score.suite.id}, {score.tokens} tokens, '
               f'mean NLL {score.mean:.9g}, SE {score.standard_error:.9g}', flush=True)
+    cand_ctx = _config_ctx(candidate.config)
+    ctx_diffs = []
+    if cand_ctx is not None:
+        for label, baseline in (('anchor', anchor), ('previous', previous)):
+            base_ctx = _config_ctx(baseline.config)
+            if base_ctx is not None and cand_ctx != base_ctx:
+                op = '<' if cand_ctx < base_ctx else '>'
+                ctx_diffs.append(f'{op} {label} ctx {base_ctx}')
+    if ctx_diffs:
+        print(
+            f'note: {candidate.suite.arch} candidate ran at launch ctx {cand_ctx} '
+            f'({", ".join(ctx_diffs)}; suite requires >= {candidate.suite.context})',
+            flush=True,
+        )
     if mode == 'exact':
         for ident, before, after in zip(candidate.suite.case_ids, previous.cases, candidate.cases):
             for index, (a, b) in enumerate(zip(before, after), 1):

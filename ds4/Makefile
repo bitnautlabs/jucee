@@ -400,6 +400,13 @@ tests/test_family_contract: tests/test_family_contract.c ds4_unity.c $(ENGINE_SR
 test-family-contract: tests/test_family_contract
 	./tests/test_family_contract
 
+tests/test_engine_teardown: tests/test_engine_teardown.c ds4_unity.c $(ENGINE_SRCS) $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -o $@ tests/test_engine_teardown.c $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS)) $(METAL_LDLIBS)
+
+.PHONY: test-engine-teardown
+test-engine-teardown: tests/test_engine_teardown
+	./tests/test_engine_teardown
+
 .PHONY: test-hy4-escape
 test-hy4-escape: tests/test_hy4_escape tests/hy4_marker_texts.txt
 	./tests/test_hy4_escape
@@ -1062,6 +1069,16 @@ test-glm53-batch-rows-mtp: tests/test_glm_batch_rows
 	fi
 	./tests/test_glm_batch_rows --mtp "$(DS4_TEST_MODEL)"
 
+tests/test_glm53_stream_pipeline.o: tests/test_glm53_stream_pipeline.c ds4_unity.c $(ENGINE_SRCS) ds4_gpu.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
+
+tests/test_glm53_stream_pipeline: tests/test_glm53_stream_pipeline.o $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-glm53-stream-pipeline
+test-glm53-stream-pipeline: tests/test_glm53_stream_pipeline
+	./tests/test_glm53_stream_pipeline
+
 tests/test_glm_batch_ffn.o: tests/test_glm_batch_ffn.c ds4_unity.c $(ENGINE_SRCS) ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
 
@@ -1247,6 +1264,15 @@ tests/test_qwen4_ngram_gpu: tests/test_qwen4_ngram_gpu.o $(filter-out ds4.o $(FA
 .PHONY: test-qwen4-ngram-gpu
 test-qwen4-ngram-gpu: tests/test_qwen4_ngram_gpu
 	./tests/test_qwen4_ngram_gpu
+
+tests/test_qwen4_tp_batch_split.o: tests/test_qwen4_tp_batch_split.c ds4_unity.c $(ENGINE_SRCS) ds4.h ds4_gpu.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
+
+tests/test_qwen4_tp_batch_split: tests/test_qwen4_tp_batch_split.o $(filter-out ds4.o $(FAMILY_OBJS),$(CORE_OBJS))
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(METAL_LDLIBS)
+
+test-qwen4-tp-batch-split: tests/test_qwen4_tp_batch_split
+	./tests/test_qwen4_tp_batch_split
 
 tests/test_qwen4_round.o: tests/test_qwen4_round.c ds4_unity.c $(ENGINE_SRCS) ds4.h ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
@@ -1976,7 +2002,7 @@ clean:
 	rm -f tests/test_deepseek41_metal
 	rm -f tests/test_deepseek41_gguf
 	rm -f tests/test_deepseek41_graph tests/test_deepseek41_cli tests/test_coprefill_slice tests/test_deepseek41_batch_rows
-	rm -f tests/test_deepseek41_prefill tests/test_deepseek41_pipeline tests/deepseek41_graph_bytes tests/muse_graph_bytes tests/family_graph_bytes tests/hy4_graph_bytes tests/ergo_graph_bytes tests/test_ergo_gpu tests/test_ergo_cli tests/test_ergo_session tests/test_muse_tokenizer tests/test_joyai_tokenizer tests/test_hy4_escape tests/test_hy4_dfly2_gguf tests/test_hy4_dfly2 tests/test_glm53_dfly2_gguf tests/test_glm53_dfly2
+	rm -f tests/test_deepseek41_prefill tests/test_deepseek41_pipeline tests/deepseek41_graph_bytes tests/muse_graph_bytes tests/family_graph_bytes tests/hy4_graph_bytes tests/ergo_graph_bytes tests/test_ergo_gpu tests/test_ergo_cli tests/test_ergo_session tests/test_muse_tokenizer tests/test_joyai_tokenizer tests/test_hy4_escape tests/test_hy4_dfly2_gguf tests/test_hy4_dfly2 tests/test_glm53_dfly2_gguf tests/test_glm53_dfly2 tests/test_glm53_stream_pipeline
 	rm -f tests/test_metal_tp_bulk
 	rm -f tests/test_quality_api
 	rm -f tests/test_glm_attention

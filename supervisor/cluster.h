@@ -48,6 +48,7 @@ int peer_build_epoch(const peer *p);
 bool peer_can_serve_build(const peer *p);
 void *probe_loop(void *arg);
 void peers_wake_probe(void);
+void peers_probe_sync(double timeout_s);
 void link_add(link_fact *links, int *count, const char *a, const char *b,
                      const char *from, bool answered, bool offline,
                      bool has_rtt, double rtt_ms, const peer_cable *cables, int cable_count);
@@ -107,8 +108,8 @@ bool peer_auto_rank_allowed(const char *host, int port, bool required, bool *gua
 bool launch_refusal_proven(const char *answer);
 bool send_model_then_start(buf *b, const char *host, int port, const char *ip,
                                   const char *id, const char *model_path,
-                                  const char *launch_body, const char *answer, bool slice, unsigned long stop_epoch,
-                                  char *refused, size_t refused_cap);
+                                  const char *launch_body, const char *answer, bool slice, bool allow_topup,
+                                  unsigned long stop_epoch, char *refused, size_t refused_cap);
 typedef struct companion_main_pin {
     struct companion_main_pin *next;
     const char *path;
@@ -127,6 +128,10 @@ int recover_launch_companions(const reg_entry *entry, const char *model, const s
                               const char *from_ip, bool trusted_local, unsigned long stop_epoch,
                               bool respect_load_hold, uint64_t replay_owner,
                               buf *reply, char *why, size_t why_cap);
+int recover_launch_slice(const reg_entry *entry, const char *model_path, const placement *pl,
+                         const char *body_in, const char *from_ip, bool allow_topup,
+                         unsigned long stop_epoch, bool respect_load_hold, uint64_t replay_owner,
+                         buf *reply, char *why, size_t why_cap);
 void cancel_launch_companions(void);
 void cancel_inbound_transfer(void);
 bool model_transfer_pending(const char *path);

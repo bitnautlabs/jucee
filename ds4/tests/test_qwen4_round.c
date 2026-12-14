@@ -1720,6 +1720,178 @@ static void check_cold_batch_room(ds4_engine *e) {
     puts("Qwen3.8: cold prefill kept target state; combined native reservations refused before advancing");
 }
 
+static void batch_ngram_gpu_arm(ds4_engine *e, const ds4_tokens *prompt) {
+    const char *config = "batched GPU n-gram gather";
+    if (!qwen4_ngram_gpu_table(e)) {
+        printf("Qwen3.8 %s: this machine does not keep the table resident; skipped\n", config);
+        return;
+    }
+    const bool saved_share = e->share_session_prefill_workspace;
+    const bool saved_refused = e->gpu_table_refused;
+    const uint32_t saved_width = e->qwen4_batch_width;
+    e->share_session_prefill_workspace = true;
+    char err[256] = {0};
+    const uint32_t V = DS4_N_VOCAB;
+    enum { PLAIN_N = 4, PLAIN_STEPS = 3, SPEC_N = 2, SPEC_STEPS = 4 };
+    float *plain_ref = xmalloc((size_t)PLAIN_N * V * sizeof(float));
+    int plain_tok_ref[PLAIN_N * PLAIN_STEPS];
+    for (int mode = 0; mode < 3; mode++) {
+        if (mode == 0) setenv("DS4_QWEN4_BATCH_NGRAM_GPU", "0", 1);
+        else unsetenv("DS4_QWEN4_BATCH_NGRAM_GPU");
+        g_qwen4_batch_ngram_gpu = -1;
+        e->gpu_table_refused = mode == 2;
+        e->qwen4_batch_width = 0;
+        ds4_session *s[PLAIN_N] = {0};
+        ds4_decode_item items[PLAIN_N];
+        for (int i = 0; i < PLAIN_N; i++) {
+            ds4_tokens p = *prompt;
+            assert(p.len > PLAIN_N);
+            p.len -= i;
+            assert(ds4_session_create(&s[i], e, 4096) == 0);
+            assert(ds4_session_sync(s[i], &p, err, sizeof(err)) == 0);
+            items[i] = (ds4_decode_item){ .session = s[i], .token = ds4_session_argmax(s[i]) };
+        }
+        const uint64_t calls0 = g_qwen4_batch_ngram_gpu_calls;
+        for (int step = 0; step < PLAIN_STEPS; step++) {
+            assert(ds4_sessions_eval_batch_rows(items, PLAIN_N, err, sizeof(err)) == 0);
+            for (int i = 0; i < PLAIN_N; i++) {
+                const int tok = ds4_session_argmax(s[i]);
+                if (mode == 0) plain_tok_ref[step * PLAIN_N + i] = tok;
+                else require(tok == plain_tok_ref[step * PLAIN_N + i], "plain batch token (CPU vs GPU n-gram)",
+                             config, (uint64_t)(uint32_t)tok, (uint64_t)(uint32_t)plain_tok_ref[step * PLAIN_N + i]);
+                items[i].token = tok;
+            }
+        }
+        const uint64_t delta = g_qwen4_batch_ngram_gpu_calls - calls0;
+        const uint64_t want_calls = mode == 1 ? PLAIN_STEPS : 0u;
+        require(delta == want_calls, "plain batch GPU n-gram gather count", config, delta, want_calls);
+        for (int i = 0; i < PLAIN_N; i++) {
+            if (mode == 0) memcpy(plain_ref + (size_t)i * V, s[i]->logits, (size_t)V * sizeof(float));
+            else assert(memcmp(plain_ref + (size_t)i * V, s[i]->logits, (size_t)V * sizeof(float)) == 0);
+            ds4_session_free(s[i]);
+        }
+    }
+    free(plain_ref);
+
+    float *spec_ref = xmalloc((size_t)SPEC_N * V * sizeof(float));
+    int spec_tok_ref[SPEC_N * SPEC_STEPS * DS4_BATCH_SPEC_MAX_TOKENS];
+    int spec_n_ref[SPEC_N * SPEC_STEPS];
+    e->gpu_table_refused = false;
+    round_switch(1);
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode == 0) setenv("DS4_QWEN4_BATCH_NGRAM_GPU", "0", 1);
+        else unsetenv("DS4_QWEN4_BATCH_NGRAM_GPU");
+        g_qwen4_batch_ngram_gpu = -1;
+        e->qwen4_batch_width = 0;
+        ds4_session *s[SPEC_N] = {0};
+        ds4_decode_item items[SPEC_N];
+        for (int i = 0; i < SPEC_N; i++) {
+            ds4_tokens p = *prompt;
+            p.len -= i;
+            assert(ds4_session_create(&s[i], e, 4096) == 0);
+            assert(ds4_session_sync(s[i], &p, err, sizeof(err)) == 0);
+            items[i] = (ds4_decode_item){ .session = s[i], .token = ds4_session_argmax(s[i]) };
+        }
+        const uint64_t calls0 = g_qwen4_batch_ngram_gpu_calls;
+        for (int step = 0; step < SPEC_STEPS; step++) {
+            int accepted[SPEC_N][DS4_BATCH_SPEC_MAX_TOKENS] = {{0}}, n[SPEC_N] = {0};
+            assert(ds4_sessions_eval_batch_speculative_argmax_wide(items, SPEC_N, accepted, n, err, sizeof(err)) == 0);
+            for (int i = 0; i < SPEC_N; i++) {
+                const int idx = step * SPEC_N + i;
+                if (mode == 0) {
+                    spec_n_ref[idx] = n[i];
+                    memcpy(&spec_tok_ref[idx * DS4_BATCH_SPEC_MAX_TOKENS], accepted[i], sizeof(accepted[i]));
+                } else {
+                    require(n[i] == spec_n_ref[idx], "spec batch accepted count (CPU vs GPU n-gram)",
+                            config, (uint64_t)n[i], (uint64_t)spec_n_ref[idx]);
+                    assert(memcmp(&spec_tok_ref[idx * DS4_BATCH_SPEC_MAX_TOKENS], accepted[i], sizeof(accepted[i])) == 0);
+                }
+                items[i].token = ds4_session_argmax(s[i]);
+            }
+        }
+        const uint64_t delta = g_qwen4_batch_ngram_gpu_calls - calls0;
+        const uint64_t want_calls = mode == 1 ? SPEC_STEPS : 0u;
+        require(delta == want_calls, "spec ragged batch GPU n-gram gather count", config, delta, want_calls);
+        for (int i = 0; i < SPEC_N; i++) {
+            if (mode == 0) memcpy(spec_ref + (size_t)i * V, s[i]->logits, (size_t)V * sizeof(float));
+            else assert(memcmp(spec_ref + (size_t)i * V, s[i]->logits, (size_t)V * sizeof(float)) == 0);
+            ds4_session_free(s[i]);
+        }
+    }
+    free(spec_ref);
+    unsetenv("DS4_QWEN4_BATCH_NGRAM_GPU");
+    g_qwen4_batch_ngram_gpu = -1;
+    e->gpu_table_refused = saved_refused;
+    e->qwen4_batch_width = saved_width;
+    e->share_session_prefill_workspace = saved_share;
+    printf("Qwen3.8 %s: 4-session plain (%d steps) and 2-session ragged spec (%d steps) match CPU bit-for-bit, "
+           "refused fallback verified OK\n", config, PLAIN_STEPS, SPEC_STEPS);
+}
+
+static void batch_mtp_sync_in_cb_arm(ds4_engine *e, const ds4_tokens *prompt) {
+    if (!e || DS4_N_NEXTN_PREDICT == 0u || !e->weights.layer[DS4_N_LAYER - 1u].nextn_eh_proj || prompt->len < 16) return;
+    enum { N = 4, STEPS = 4 };
+    const char *config = "plain batch in-CB MTP sync";
+    const uint32_t V = DS4_N_VOCAB;
+    const bool saved_share = e->share_session_prefill_workspace;
+    const uint32_t saved_width = e->qwen4_batch_width;
+    e->share_session_prefill_workspace = true;
+    char err[256] = {0};
+
+    float *logits_ref = xmalloc((size_t)N * V * sizeof(float));
+    wide_predictor kv_ref[N];
+    uint32_t mtp_pos_ref[N] = {0}, prefill_mtp[N] = {0};
+    memset(kv_ref, 0, sizeof(kv_ref));
+    for (int mode = 0; mode < 2; mode++) {
+        setenv("DS4_QWEN4_BATCH_MTP_SYNC_FUSED", mode ? "1" : "0", 1);
+        setenv("DS4_QWEN4_BATCH_EARLY_FLUSH", mode ? "1" : "0", 1);
+        e->qwen4_batch_width = 0;
+        ds4_session *s[N] = {0};
+        ds4_decode_item items[N];
+        for (int i = 0; i < N; i++) {
+            ds4_tokens p = *prompt;
+            p.len -= i;
+            assert(ds4_session_create(&s[i], e, 4096) == 0);
+            assert(ds4_session_sync(s[i], &p, err, sizeof(err)) == 0);
+            if (mode == 0) prefill_mtp[i] = s[i]->qwen4_graph.mtp_pos;
+            else require(s[i]->qwen4_graph.mtp_pos == prefill_mtp[i], "plain batch prefill MTP pos",
+                         config, s[i]->qwen4_graph.mtp_pos, prefill_mtp[i]);
+            items[i] = (ds4_decode_item){ .session = s[i], .token = ds4_session_argmax(s[i]) };
+        }
+        const uint64_t calls0 = g_qwen4_batch_mtp_sync_in_cb_calls;
+        for (int step = 0; step < STEPS; step++) {
+            assert(ds4_sessions_eval_batch_native(items, N, e, NULL, NULL, err, sizeof(err)) == 0);
+            for (int i = 0; i < N; i++) items[i].token = ds4_session_argmax(s[i]);
+        }
+        const uint64_t delta = g_qwen4_batch_mtp_sync_in_cb_calls - calls0;
+        require(delta == (mode ? (uint64_t)STEPS : 0u), "plain batch in-CB MTP sync call count",
+                config, delta, mode ? (uint64_t)STEPS : 0u);
+        for (int i = 0; i < N; i++) {
+            const uint32_t mp = s[i]->qwen4_graph.mtp_pos;
+            if (mode == 0) {
+                memcpy(logits_ref + (size_t)i * V, s[i]->logits, (size_t)V * sizeof(float));
+                mtp_pos_ref[i] = mp;
+                kv_ref[i] = wide_read_predictor(s[i], 0u, mp);
+            } else {
+                require(mp == mtp_pos_ref[i], "plain batch MTP pos parity", config, mp, mtp_pos_ref[i]);
+                assert(memcmp(logits_ref + (size_t)i * V, s[i]->logits, (size_t)V * sizeof(float)) == 0);
+                wide_predictor got = wide_read_predictor(s[i], 0u, mp);
+                wide_compare_predictor(&got, &kv_ref[i], prefill_mtp[i], config);
+                wide_free_predictor(&got);
+                wide_free_predictor(&kv_ref[i]);
+            }
+            ds4_session_free(s[i]);
+        }
+    }
+    free(logits_ref);
+    unsetenv("DS4_QWEN4_BATCH_MTP_SYNC_FUSED");
+    unsetenv("DS4_QWEN4_BATCH_EARLY_FLUSH");
+    e->qwen4_batch_width = saved_width;
+    e->share_session_prefill_workspace = saved_share;
+    printf("Qwen3.8 %s: 4-session plain (%d steps) fused in-CB + early flush matches rollback (exact logits/prefix, near primed KV)\n",
+           config, STEPS);
+}
+
 int main(int argc, char **argv) {
     const bool window = argc == 3 && strcmp(argv[2], "wide-window") == 0;
     if (argc < 2 || argc > 3 || (argc == 3 && !window && strcmp(argv[2], "hashes") != 0 &&
@@ -1845,6 +2017,10 @@ int main(int argc, char **argv) {
     free(on.hashes);
     free(mid.hashes);
     if (hashes) unlink(hash_path);
+    if (argc == 2) {
+        batch_ngram_gpu_arm(engine, &prompt);
+        batch_mtp_sync_in_cb_arm(engine, &prompt);
+    }
     ds4_tokens_free(&prompt);
     if (argc == 2 && qwen4_session_wide_requested()) run_wide_spec(engine);
     ds4_engine_close(engine);

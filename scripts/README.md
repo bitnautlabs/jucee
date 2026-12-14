@@ -19,5 +19,5 @@ Repository guards, linters, and release gates. Run every static guard with `make
 - `scripts/gate_reach.py` — executable authority mapping changed files to families and gates (`long-path`, `speed`), pass reuse, and GPU CLTM clock-clamp detection.
 - `scripts/long-path-gate.py` — post-install pair/solo ~12K-token path, drafter, TP gate-wait, pipeline, co-prefill, and checkpoint gate (`ds4/docs/TESTING.md`).
 - `scripts/speed-gate.py` — Studio-alone decode and prefill speed regression gate (`check`, `record`, interactive `approve`).
-- `scripts/quality-gate.py` / `scripts/quality_score.py` — official per-token logprob quality budget gate (`exact` vs `budget`, `RELEASE_FAMILIES` vs `NONRELEASE_DIRS`, `refs/tags/quality-base/`).
+- `scripts/quality-gate.py` / `scripts/quality_score.py`: official per-token logprob quality budget gate (`baseline`, `record`, interactive operator `reanchor`, `arms`, `check`, `accept`; `exact` vs `budget`, `RELEASE_FAMILIES` vs `NONRELEASE_DIRS`, `refs/tags/quality-base/`).
 - `scripts/defaults-check.py` — compares live `/models` entries on one or more hosts against `supervisor/defaults.tsv`.

@@ -237,6 +237,121 @@ static void bench(void) {
     unsetenv(ROLLBACK_ENV);
 }
 
+static void check_b16_decode_multi_pair(void) {
+    const uint32_t b16_shapes[] = {0u, 2u, 3u, 4u, 12u};
+    const uint32_t b16_rows[] = {9u, 12u, 16u};
+    for (size_t si = 0; si < sizeof(b16_shapes) / sizeof(b16_shapes[0]); si++) {
+        const uint32_t s = b16_shapes[si];
+        const shape *sh = &g_shapes[s];
+        for (size_t ri = 0; ri < sizeof(b16_rows) / sizeof(b16_rows[0]); ri++) {
+            const uint32_t rows = b16_rows[ri];
+            if (sh->out > 8192u && rows != 16u) continue;
+            const uint64_t xf = (uint64_t)rows * sh->in;
+            const uint64_t of = (uint64_t)rows * sh->out;
+            float *x = malloc(xf * sizeof(float));
+            float *ref = malloc(of * sizeof(float));
+            float *got = malloc((of + SENTINEL_FLOATS) * sizeof(float));
+            float *got2 = malloc((of + SENTINEL_FLOATS) * sizeof(float));
+            for (uint64_t i = 0; i < xf; i++) x[i] = rnd();
+            ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc(xf * sizeof(float));
+            ds4_gpu_tensor *to = ds4_gpu_tensor_alloc((of + SENTINEL_FLOATS) * sizeof(float));
+            ds4_gpu_tensor *to2 = ds4_gpu_tensor_alloc((of + SENTINEL_FLOATS) * sizeof(float));
+            ds4_gpu_tensor_write(tx, 0, x, xf * sizeof(float));
+            for (uint32_t r = 0; r < rows; r++) {
+                ds4_gpu_tensor *xr = ds4_gpu_tensor_view(tx, (uint64_t)r * sh->in * sizeof(float), (uint64_t)sh->in * sizeof(float));
+                ds4_gpu_tensor *yr = ds4_gpu_tensor_view(to, (uint64_t)r * sh->out * sizeof(float), (uint64_t)sh->out * sizeof(float));
+                if (!xr || !yr || !ds4_gpu_core_matmul_bf16_decode_rows_tensor(yr, g_map, g_map_bytes, g_offsets[s],
+                                                                                sh->in, sh->out, xr, 1u)) {
+                    fail("b16 ref call failed", sh->name, sh->in, sh->out, rows, "ref");
+                }
+                ds4_gpu_tensor_free(xr); ds4_gpu_tensor_free(yr);
+            }
+            ds4_gpu_tensor_read(to, 0, ref, of * sizeof(float));
+            for (int rb = 0; rb < 3; rb++) {
+                if (rb == 1) {
+                    setenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16", "1", 1);
+                    unsetenv("DS4_METAL_BF16_WIDE_SH16_MIN_BYTES");
+                } else if (rb == 2) {
+                    unsetenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16");
+                    setenv("DS4_METAL_BF16_WIDE_SH16_MIN_BYTES", "0", 1);
+                } else {
+                    unsetenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16");
+                    unsetenv("DS4_METAL_BF16_WIDE_SH16_MIN_BYTES");
+                }
+                const char *mode = rb == 1 ? "b16-tok8-rollback" : (rb == 2 ? "b16-wide-sh16" : "b16-default");
+                for (uint64_t i = 0; i < of + SENTINEL_FLOATS; i++) got[i] = got2[i] = SENTINEL;
+                ds4_gpu_tensor_write(to, 0, got, (of + SENTINEL_FLOATS) * sizeof(float));
+                if (!ds4_gpu_core_matmul_bf16_decode_rows_tensor(to, g_map, g_map_bytes, g_offsets[s],
+                                                                 sh->in, sh->out, tx, rows) ||
+                    !ds4_gpu_tensor_read(to, 0, got, (of + SENTINEL_FLOATS) * sizeof(float)) ||
+                    memcmp(ref, got, of * sizeof(float)) != 0) {
+                    fail("decode_rows_tensor mismatch vs 1-row", sh->name, sh->in, sh->out, rows, mode);
+                }
+                for (uint32_t i = 0; i < SENTINEL_FLOATS; i++) {
+                    if (got[of + i] != SENTINEL) { fail("decode_rows overrun", sh->name, sh->in, sh->out, rows, mode); break; }
+                }
+                for (uint64_t i = 0; i < of + SENTINEL_FLOATS; i++) got[i] = got2[i] = SENTINEL;
+                ds4_gpu_tensor_write(to, 0, got, (of + SENTINEL_FLOATS) * sizeof(float));
+                ds4_gpu_tensor_write(to2, 0, got2, (of + SENTINEL_FLOATS) * sizeof(float));
+                const ds4_gpu_matvec_item items[2] = {
+                    {to, g_offsets[s], sh->in, sh->out, tx},
+                    {to2, g_offsets[s], sh->in, sh->out, tx},
+                };
+                if (!ds4_gpu_core_matmul_bf16_multi_rows_tensor(items, 2, rows, g_map, g_map_bytes) ||
+                    !ds4_gpu_tensor_read(to, 0, got, (of + SENTINEL_FLOATS) * sizeof(float)) ||
+                    !ds4_gpu_tensor_read(to2, 0, got2, (of + SENTINEL_FLOATS) * sizeof(float)) ||
+                    memcmp(ref, got, of * sizeof(float)) != 0 || memcmp(ref, got2, of * sizeof(float)) != 0) {
+                    fail("multi_rows_tensor mismatch vs 1-row", sh->name, sh->in, sh->out, rows, mode);
+                }
+                if (sh->out < 512u) {
+                    for (uint64_t i = 0; i < of + SENTINEL_FLOATS; i++) got[i] = got2[i] = SENTINEL;
+                    ds4_gpu_tensor_write(to, 0, got, (of + SENTINEL_FLOATS) * sizeof(float));
+                    ds4_gpu_tensor_write(to2, 0, got2, (of + SENTINEL_FLOATS) * sizeof(float));
+                    if (!ds4_gpu_core_matmul_bf16_pair_rows(to, to2, g_map, g_map_bytes, g_offsets[s], g_offsets[s],
+                                                            sh->in, sh->out, tx, rows) ||
+                        !ds4_gpu_tensor_read(to, 0, got, (of + SENTINEL_FLOATS) * sizeof(float)) ||
+                        !ds4_gpu_tensor_read(to2, 0, got2, (of + SENTINEL_FLOATS) * sizeof(float)) ||
+                        memcmp(ref, got, of * sizeof(float)) != 0 || memcmp(ref, got2, of * sizeof(float)) != 0) {
+                        fail("pair_rows mismatch vs 1-row", sh->name, sh->in, sh->out, rows, mode);
+                    }
+                }
+            }
+            unsetenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16");
+            unsetenv("DS4_METAL_BF16_WIDE_SH16_MIN_BYTES");
+            ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(to); ds4_gpu_tensor_free(to2);
+            free(x); free(ref); free(got); free(got2);
+        }
+    }
+    const uint32_t timing_shapes[] = {0u, 2u, 3u};
+    for (size_t ti = 0; ti < sizeof(timing_shapes) / sizeof(timing_shapes[0]); ti++) {
+        const uint32_t s = timing_shapes[ti];
+        const shape *sh = &g_shapes[s];
+        const uint32_t rows = 16u;
+        const uint32_t iters = sh->out > 8192u ? 10u : 25u;
+        ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)rows * sh->in * sizeof(float));
+        ds4_gpu_tensor *to = ds4_gpu_tensor_alloc((uint64_t)rows * sh->out * sizeof(float));
+        double t8 = 0.0, t16 = 0.0;
+        for (int rb = 0; rb < 2; rb++) {
+            if (rb) setenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16", "1", 1);
+            else unsetenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16");
+            for (int w = 0; w < 3; w++)
+                ds4_gpu_core_matmul_bf16_decode_rows_tensor(to, g_map, g_map_bytes, g_offsets[s], sh->in, sh->out, tx, rows);
+            ds4_gpu_begin_commands();
+            const double t0 = now_s();
+            for (uint32_t i = 0; i < iters; i++)
+                ds4_gpu_core_matmul_bf16_decode_rows_tensor(to, g_map, g_map_bytes, g_offsets[s], sh->in, sh->out, tx, rows);
+            ds4_gpu_end_commands();
+            const double us = (now_s() - t0) * 1e6 / iters;
+            if (rb) t8 = us; else t16 = us;
+        }
+        unsetenv("DS4_METAL_DISABLE_BF16_ROWS_TOK16");
+        const double bytes = (double)sh->in * sh->out * 2.0;
+        printf("b16 timing bf16 %-22s (%u->%u) rows=16: tok8=%.1f us, tok16=%.1f us (%.2fx, %.1f GB/s)\n",
+               sh->name, sh->in, sh->out, t8, t16, t8 / t16, bytes / (t16 * 1e-6) / 1e9);
+        ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(to);
+    }
+}
+
 int main(int argc, char **argv) {
     build_map();
     if (!ds4_gpu_init() || !ds4_gpu_set_model_map(g_map, g_map_bytes)) {
@@ -285,10 +400,12 @@ int main(int argc, char **argv) {
              g_shapes[3].name, g_shapes[3].in, g_shapes[3].out, 1, "both");
     (void)narrow_orig;
 
+    check_b16_decode_multi_pair();
+
     if (g_failures) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    printf("glm53 bf16 matvec: every shape, 1..8 tokens, both kernels, ok\n");
+    printf("glm53 bf16 matvec: every shape, 1..16 tokens, wide/splitk/multi/pair, ok\n");
     return 0;
 }

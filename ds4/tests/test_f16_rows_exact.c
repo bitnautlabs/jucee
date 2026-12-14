@@ -213,6 +213,81 @@ static void run_shape(const shape *s) {
         fflush(stdout);
     }
 
+    if (s->width >= 1024u && s->outputs <= 512u && (s->width % 128u) == 0u) {
+        const uint32_t b16_rows[] = {9u, 12u, 16u};
+        ds4_gpu_tensor *out_b = ds4_gpu_tensor_alloc_managed(((uint64_t)16u * s->outputs + GUARD) * sizeof(float));
+        require(out_b != NULL, "f16 pair b16 tensor");
+        for (size_t bi = 0; bi < sizeof(b16_rows) / sizeof(b16_rows[0]); bi++) {
+            const uint32_t rows = b16_rows[bi];
+            const size_t floats = (size_t)rows * s->outputs;
+            poison(out, floats + GUARD);
+            require(ds4_gpu_matmul_f16_rows_exact_tensor(out, s->outputs, model, model_bytes, 0,
+                                                         s->width, s->outputs, in, rows) &&
+                    ds4_gpu_synchronize(), "f16 rows exact b16");
+            outcome o = {0};
+            compare(&o, out, expected, floats);
+            require(exact(&o), "f16 rows exact b16 bit-exact");
+            poison(out, floats + GUARD);
+            poison(out_b, floats + GUARD);
+            require(ds4_gpu_matmul_f16_pair_rows_tensor(out, out_b, s->outputs, model, model_bytes, 0, 0,
+                                                        s->width, s->outputs, in, rows) &&
+                    ds4_gpu_synchronize(), "f16 pair rows b16");
+            outcome oa = {0}, ob = {0};
+            compare(&oa, out, expected, floats);
+            compare(&ob, out_b, expected, floats);
+            require(exact(&oa) && exact(&ob), "f16 pair rows b16 bit-exact");
+        }
+        ds4_gpu_tensor_free(out_b);
+        if ((s->width % 32u) == 0u && (s->outputs % 32u) == 0u) {
+            const size_t cbytes = (size_t)s->width * s->outputs;
+            const size_t sbytes = (size_t)(s->width / 32u) * (s->outputs / 32u) * sizeof(float);
+            uint8_t *codes_h = malloc(cbytes);
+            float *scales_h = malloc(sbytes);
+            ds4_gpu_tensor *codes_t = ds4_gpu_tensor_alloc(cbytes);
+            ds4_gpu_tensor *scales_t = ds4_gpu_tensor_alloc(sbytes);
+            ds4_gpu_tensor *eref = ds4_gpu_tensor_alloc_managed(((uint64_t)16u * s->outputs + GUARD) * sizeof(float));
+            require(codes_h && scales_h && codes_t && scales_t && eref, "e4m3b alloc");
+            for (size_t i = 0; i < cbytes; i++) {
+                uint8_t c = (uint8_t)(next_random() & 0xffu);
+                if ((c & 0x7fu) == 0x7fu) c &= 0xfeu;
+                codes_h[i] = c;
+            }
+            for (size_t i = 0; i < sbytes / sizeof(float); i++) {
+                scales_h[i] = ldexpf(1.0f, (int)(next_random() & 7u) - 4);
+            }
+            require(ds4_gpu_tensor_write(codes_t, 0, codes_h, cbytes) &&
+                    ds4_gpu_tensor_write(scales_t, 0, scales_h, sbytes), "e4m3b write");
+            require(ds4_gpu_begin_commands(), "e4m3b ref begin");
+            for (uint32_t t = 0; t < 16u; t++) {
+                ds4_gpu_tensor *xr = ds4_gpu_tensor_view(in, (uint64_t)t * s->width * sizeof(float),
+                                                         (uint64_t)s->width * sizeof(float));
+                ds4_gpu_tensor *yr = ds4_gpu_tensor_view(eref, (uint64_t)t * s->outputs * sizeof(float),
+                                                         (uint64_t)s->outputs * sizeof(float));
+                require(xr && yr && ds4_gpu_matmul_e4m3b_tensor(yr, codes_t, scales_t, s->width, s->outputs, xr),
+                        "e4m3b one-row ref");
+                ds4_gpu_tensor_free(yr);
+                ds4_gpu_tensor_free(xr);
+            }
+            require(ds4_gpu_end_commands() && ds4_gpu_synchronize(), "e4m3b ref end");
+            const float *eexp = ds4_gpu_tensor_contents(eref);
+            for (size_t bi = 0; bi < sizeof(b16_rows) / sizeof(b16_rows[0]); bi++) {
+                const uint32_t rows = b16_rows[bi];
+                const size_t floats = (size_t)rows * s->outputs;
+                poison(out, floats + GUARD);
+                require(ds4_gpu_matmul_e4m3b_rows_tensor(out, codes_t, scales_t, s->width, s->outputs, in, rows) &&
+                        ds4_gpu_synchronize(), "e4m3b rows b16");
+                outcome oe = {0};
+                compare(&oe, out, eexp, floats);
+                require(exact(&oe), "e4m3b rows b16 bit-exact");
+            }
+            ds4_gpu_tensor_free(eref);
+            ds4_gpu_tensor_free(scales_t);
+            ds4_gpu_tensor_free(codes_t);
+            free(scales_h);
+            free(codes_h);
+        }
+    }
+
     for (uint32_t rows = 1032; rows <= MAX_ROWS; rows = rows == 1032 ? 2048 : MAX_ROWS + 1) {
         const double grid = time_arm(&arms[0], out, model, model_bytes, s, rows, in);
         const double t = time_arm(&arms[1], out, model, model_bytes, s, rows, in);

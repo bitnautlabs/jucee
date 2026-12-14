@@ -83,6 +83,8 @@ const ui = {
   blendRenameTone: '',
   streamRun: null,
   streamRunFor: null,
+  ctxRun: null,
+  ctxRunFor: null,
   ngramRun: null,
   ngramRunFor: null,
   logsNode: 'self',
@@ -231,6 +233,7 @@ function planIncludes(answer, id) {
 function releaseSelectionForRunElsewhere(runIncludesHere) {
   if (ui.benchSetupOn || runIncludesHere || thisMachineRunning()) return;
   dropBlend();
+  clearRunCtx();
   ui.selected = null;
   saveSelected(null);
 }
@@ -1091,6 +1094,7 @@ async function tick() {
     if (selfModel && (selfModel !== lastSelfRunningId || !ui.selected)) {
       if (!ui.benchSetupOn) {
         if (!launchBesideRuns() && !stopIsPending() && !ui.queuedLaunch && !blendMatches) {
+          if (ui.selected !== selfModel) clearRunCtx();
           ui.selected = selfModel;
           ui.blend = null;
           saveSelected(ui.selected);
@@ -1175,12 +1179,14 @@ function renderSlices() {
     if (sl.inUse) {
       what.append(el('small', 'slice-busy', 'In use by the running model'
         + (sl.inUseLayers ? ': ' + sliceLayerWords(sl.inUseLayers) : '')));
+    } else if (sl.onlyCopy && sliceConfirm === sl.model) {
+      what.append(el('small', 'slice-busy', 'Removes the cluster\u2019s only copy of this part.'));
     }
     what.title = sl.model;
     row.append(what);
     const acts = el('div', 'partial-acts');
     if (sliceConfirm === sl.model) {
-      const yes = el('button', 'btn btn-stop', sliceBusy === sl.model ? 'Deleting\u2026' : 'Delete');
+      const yes = el('button', 'btn btn-stop', sliceBusy === sl.model ? 'Deleting\u2026' : (sl.onlyCopy ? 'Delete only copy' : 'Delete'));
       yes.type = 'button';
       yes.disabled = !!sliceBusy || !canControl || !!sl.inUse;
       yes.addEventListener('click', () => doSliceDelete(sl));
@@ -1236,7 +1242,10 @@ function renderPartials() {
     const what = el('div', 'partial-what');
     what.append(el('b', null, p.base || p.file));
     const kind = p.kind === 'conversion' ? 'Conversion stopped \u00b7 resume it with its script\u2019s --resume'
-      : p.kind === 'transfer' ? 'Transfer from another machine stopped' : 'Download stopped';
+      : p.kind === 'transfer' ? 'Transfer from another machine stopped'
+        : (p.kind === 'split' || p.grouped)
+          ? ('Split download stopped' + (Array.isArray(p.nodes) && p.nodes.length ? ' \u00b7 ' + p.nodes.join(', ') : ''))
+          : 'Download stopped';
     const size = measured(p.totalBytes) !== null
       ? fmtBytes(p.bytes) + ' of ' + fmtBytes(p.totalBytes) : fmtBytes(p.bytes);
     const age = measured(p.modifiedAt) !== null ? 'last written ' + fmtAgo(Date.now() / 1000 - p.modifiedAt) : null;
@@ -1245,9 +1254,12 @@ function renderPartials() {
     row.append(what);
     const acts = el('div', 'partial-acts');
     if (partialConfirm === p.file) {
-      const yes = el('button', 'btn btn-stop', partialBusy === p.file ? 'Deleting\u2026' : 'Delete');
+      const grouped = p.kind === 'split' || p.grouped === true;
+      const yesLabel = partialBusy === p.file ? 'Deleting\u2026' : (grouped ? 'Delete on all Macs' : 'Delete');
+      const yes = el('button', 'btn btn-stop', yesLabel);
       yes.type = 'button';
       yes.disabled = !!partialBusy || !canControl;
+      if (grouped) yes.title = 'Delete this unfinished split download on every participating Mac.';
       yes.addEventListener('click', () => doPartialDelete(p));
       const no = el('button', 'btn', 'Keep');
       no.type = 'button';
@@ -1260,13 +1272,20 @@ function renderPartials() {
         resume.type = 'button';
         resume.disabled = !canControl || !!ui.busyAction || !!(dl && dl.active);
         resume.title = 'Carry the download on from ' + fmtBytes(p.bytes) + '.';
-        resume.addEventListener('click', () => doFetch(p.catalogId));
+        const isSplit = p.kind === 'split' || p.grouped === true;
+        resume.addEventListener('click', () => doFetch(p.catalogId, isSplit ? {
+          forceSplit: true,
+          members: Array.isArray(p.memberIds) && p.memberIds.length ? p.memberIds : undefined,
+          mode: p.mode || undefined,
+        } : false));
         acts.append(resume);
       }
+      const grouped = p.kind === 'split' || p.grouped === true;
+      const labelName = grouped ? (p.base || p.file) : p.file;
       const rm = el('button', 'btn btn-icon btn-danger');
       rm.type = 'button';
-      rm.setAttribute('aria-label', 'Delete the unfinished ' + p.file);
-      rm.title = 'Delete ' + p.file + ' and its notes';
+      rm.setAttribute('aria-label', grouped ? ('Delete the unfinished download of ' + labelName) : ('Delete the unfinished ' + p.file));
+      rm.title = grouped ? ('Delete the unfinished download of ' + labelName + ' on all participating Macs') : ('Delete ' + p.file + ' and its notes');
       rm.disabled = !canControl || !!partialBusy;
       rm.append(svgIcon('trash'));
       rm.addEventListener('click', () => { partialConfirm = p.file; renderPartials(); });
@@ -1284,6 +1303,7 @@ async function doPartialDelete(p) {
   try {
     const r = await postJSON('models/partials?file=' + encodeURIComponent(p.file), undefined, 'DELETE');
     if (r && Array.isArray(r.partials)) partials = r.partials;
+    if (r && r.note) setActionError(r.note);
     partialConfirm = null;
   } catch (e) {
     setActionError(e.message);
@@ -2265,10 +2285,11 @@ function renderModelPicker() {
       launch.title = starting ? 'Stop ' + row.id + ' while it starts.'
         : 'Stop ' + row.id + '.';
     } else if (ui.busyAction === 'run:' + row.id || pendingRemoteStart(row, leaderNode())) {
-      word = elsewhere(row) ? 'Fetching\u2026' : 'Starting\u2026';
+      const remoteFetch = elsewhere(row) && !isSlicedOnlyRow(row);
+      word = remoteFetch ? 'Fetching\u2026' : 'Starting\u2026';
       paint('launch');
       launch.disabled = true;
-      launch.title = elsewhere(row)
+      launch.title = remoteFetch
         ? 'Fetching ' + row.id + ' for the machine that will run it.'
         : 'Waiting for this server to respond.';
     } else if (kind !== 'chat') {
@@ -2276,7 +2297,7 @@ function renderModelPicker() {
       paint(null);
       launch.disabled = true;
       launch.title = '';
-    } else if (elsewhere(row) && !entryHolders(row).length) {
+    } else if (elsewhere(row) && !entryHolders(row).length && !isSlicedOnlyRow(row)) {
       word = 'Launch';
       paint('launch');
       launch.disabled = true;
@@ -2453,6 +2474,8 @@ function renderPickerList() {
   const all = pickerRows();
   const verdicts = new Map(((mainAnswer() || {}).rows || []).map((r) => [r.id, r.runnable]));
   const runsNow = clusterRuns();
+  const pickerNodes = planNodes();
+  const pickerMode = shownPlacement();
   const shown = all.filter((m) => {
     if (needle) {
       const target = m.blend ? (modelRows().find((x) => !x.blend && x.id === m.blend) || null) : m;
@@ -2588,8 +2611,23 @@ function renderPickerList() {
     const away = !isSelfRunning && !activeRun && elsewhere(m);
     const localUnreadable = !elsewhere(m) && g.readable === false;
     const holders = entryHolders(m);
-    const missingEverywhere = away && holders.length === 0;
+    const missingEverywhere = away && holders.length === 0 && !isSlicedOnlyRow(m);
     const planRefused = verdicts.get(m.id) === false;
+    const modeAllowsStream = pickerMode !== 'helper'
+      && (pickerMode !== 'pipeline' || m.pipelineStreamsOffered !== false)
+      && (!isSlicedOnlyRow(m) || (pickerMode === 'pipeline' && m.pipelineStreamsOffered === true));
+    const streamCat = planRefused && !m.ssdStreaming && streamsOffered(m) && !missingEverywhere && modeAllowsStream
+      ? catalogItemForModel(m) : null;
+    const streamMinGb = streamCat ? catalogStreamGb(streamCat.memory) : 0;
+    const selfNode = pickerNodes.find((n) => n.self) || null;
+    const holderNodes = isSlicedOnlyRow(m) ? pickerNodes : [
+      ...(!away && selfNode ? [selfNode] : []),
+      ...holders.map((h) => pickerNodes.find((n) => n.id === h.nodeId)).filter(Boolean),
+    ];
+    const needsSsdStream = !!(streamMinGb > 0 && holderNodes.length > 0 && holderNodes.some((node) => {
+      const gb = machineGB(node);
+      return gb === null || gb >= streamMinGb;
+    }));
 
     let dotState = 'idle';
     let dotLabel = 'ready';
@@ -2610,13 +2648,16 @@ function renderPickerList() {
       row.classList.add('is-unrunnable');
       dotState = 'err';
       dotLabel = 'not on any machine';
+    } else if (needsSsdStream) {
+      dotState = 'warn';
+      dotLabel = 'needs SSD streaming';
     } else if (planRefused) {
       row.classList.add('is-unrunnable');
       dotState = 'err';
       dotLabel = "won't run";
     } else if (away) {
       dotState = 'idle';
-      dotLabel = pickerAwayWord(holders);
+      dotLabel = isSlicedOnlyRow(m) ? 'split across Macs' : pickerAwayWord(holders);
     }
     row.append(stateDot(dotState, dotLabel));
     box.append(row);
@@ -2687,7 +2728,8 @@ function renderRunBar() {
 
   box.append(field('Model', inst && inst.modelId ? inst.modelId : DASH,
                    inst && inst.modelId ? 'accent' : ''));
-  box.append(field('Context', entry && entry.ctx > 0 ? fmtInt(entry.ctx) : DASH, '',
+  const runCtx = inst && inst.ctx > 0 ? inst.ctx : (entry && entry.ctx > 0 ? entry.ctx : 0);
+  box.append(field('Context', runCtx > 0 ? fmtInt(runCtx) : DASH, '',
     entry ? 'This model doesn\'t have a context size set.'
           : 'Nothing in the registry matches this model ID, so its context size is unknown.'));
   const dead = st === 'failed';
@@ -2774,59 +2816,25 @@ function renderRunBar() {
   }
 }
 
+const pullCancelAsked = new Set();
+
 function renderTransfers() {
   const panel = $('models-transfers');
   const list = $('models-transfers-list');
   const moving = modelTransfers();
   panel.hidden = moving.length === 0;
-  clear(list);
+  const activeKeys = new Set();
+  const existing = new Map();
+  for (const child of Array.from(list.children)) {
+    if (child.dataset && child.dataset.transferKey) existing.set(child.dataset.transferKey, child);
+  }
+  const ordered = [];
   for (const t of moving) {
     const d = t.d;
-    const bar = el('div', 'fetchbar transfer');
-    bar.dataset.state = 'running';
-    bar.dataset.node = t.id || '';
-    bar.dataset.paused = String(d.reconnecting);
-    const top = el('div', 'fetchbar-top');
-    const who = el('div', 'fetchbar-who');
-    who.append(el('span', 'fetchbar-dot'));
-    who.append(el('span', 'fetchbar-verb', (t.self ? 'This machine' : t.name) + ' is receiving'));
-    const name = el('span', 'fetchbar-name', d.file || 'a model');
-    if (d.file) name.title = d.file;
-    who.append(name);
-    if (d.slice) who.append(el('span', 'fetchbar-quant', 'slice'));
-    if (d.steps) who.append(el('span', 'fetchbar-quant', 'file ' + d.step + ' of ' + d.steps));
-    top.append(who);
+    const key = t.id || (t.self ? 'self' : ((t.host || '') + ':' + String(t.port || 0)));
+    activeKeys.add(key);
     const pct = transferPercent(d);
-    const actions = el('div', 'fetchbar-actions');
-    if (pct !== null) actions.append(el('span', 'fetchbar-pct', Math.floor(pct) + '%'));
-    const cancel = el('button', 'btn', 'Cancel');
-    cancel.type = 'button';
-    cancel.dataset.action = 'cancel-pull';
-    if (t.self) cancel.dataset.self = '1';
-    else {
-      cancel.dataset.host = t.host || '';
-      cancel.dataset.port = String(t.port || 0);
-    }
-    cancel.disabled = ui.busyAction === 'cancel-pull' || !(registry && registry.canControl);
-    cancel.title = 'Stop this transfer. What has arrived stays on '
-      + (t.self ? 'this machine' : t.name)
-      + ', unregistered, and the launch it came from waits for weights that '
-      + 'will not come.';
-    actions.append(cancel);
-    top.append(actions);
-    bar.append(top);
-
-    const track = el('div', 'runprogress-track' + (pct === null ? ' indeterminate' : ''));
-    const fill = el('div', 'runprogress-fill');
-    fill.style.transform = 'scaleX(' + (pct === null ? 1 : Math.max(0, Math.min(100, pct)) / 100) + ')';
-    track.append(fill);
-    bar.append(track);
     const from = machineAt(d.from);
-    if (d.reconnecting) {
-      bar.append(el('div', 'fetchbar-stage', 'Reconnecting to ' + (from || 'the sender')
-        + ', what has arrived is kept'));
-    }
-
     const stats = [];
     if (d.have > 0 && d.total > 0) stats.push(['Downloaded', fmtBytesPair(d.have, d.total)]);
     if (d.rate !== null && d.rate > 0) {
@@ -2836,19 +2844,85 @@ function renderTransfers() {
     if (from) stats.push(['From', from]);
     const route = transferRoute(d);
     if (route) stats.push(['Over', route]);
-    if (stats.length) {
-      const row = el('div', 'fetchbar-stats');
-      stats.forEach(([label, value], i) => {
-        if (i) row.append(el('span', 'fetchbar-divider'));
-        const stat = el('span', 'fetchbar-stat');
-        stat.append(el('span', 'fetchbar-label', label));
-        stat.append(document.createTextNode(' '));
-        stat.append(el('span', 'fetchbar-value', value));
-        row.append(stat);
-      });
-      bar.append(row);
+
+    let bar = existing.get(key) || null;
+    if (!bar || !bar._live) {
+      bar = el('div', 'fetchbar transfer');
+      bar.dataset.transferKey = key;
+      bar.dataset.state = 'running';
+      const top = el('div', 'fetchbar-top');
+      const who = el('div', 'fetchbar-who');
+      who.append(el('span', 'fetchbar-dot'));
+      const verb = el('span', 'fetchbar-verb');
+      const name = el('span', 'fetchbar-name');
+      const sliceTag = el('span', 'fetchbar-quant', 'slice');
+      const stepTag = el('span', 'fetchbar-quant');
+      who.append(verb, name, sliceTag, stepTag);
+      top.append(who);
+      const actions = el('div', 'fetchbar-actions');
+      const pctEl = el('span', 'fetchbar-pct');
+      const cancel = el('button', 'btn', 'Cancel');
+      cancel.type = 'button';
+      cancel.dataset.action = 'cancel-pull';
+      actions.append(pctEl, cancel);
+      top.append(actions);
+      bar.append(top);
+      const track = el('div', 'runprogress-track');
+      const fill = el('div', 'runprogress-fill');
+      track.append(fill);
+      bar.append(track);
+      const stage = el('div', 'fetchbar-stage');
+      bar.append(stage);
+      const statsEl = el('div', 'fetchbar-stats');
+      bar.append(statsEl);
+      bar._live = { verb, name, sliceTag, stepTag, pctEl, cancel, track, fill, stage, statsEl };
     }
-    list.append(bar);
+    const live = bar._live;
+    bar.dataset.node = t.id || '';
+    bar.dataset.paused = String(d.reconnecting);
+    live.verb.textContent = (t.self ? 'This Mac' : t.name) + ' is receiving';
+    live.name.textContent = d.file || 'a model';
+    live.name.title = d.file || '';
+    live.sliceTag.hidden = !d.slice;
+    live.sliceTag.textContent = d.slice ? 'part' : '';
+    live.stepTag.hidden = !d.steps;
+    live.stepTag.textContent = d.steps ? ('file ' + d.step + ' of ' + d.steps) : '';
+    live.pctEl.hidden = pct === null;
+    live.pctEl.textContent = pct !== null ? Math.floor(pct) + '%' : '';
+    const cancelling = pullCancelAsked.has(key);
+    live.cancel.dataset.transferKey = key;
+    if (t.self) {
+      live.cancel.dataset.self = '1';
+      delete live.cancel.dataset.host;
+      delete live.cancel.dataset.port;
+    } else {
+      delete live.cancel.dataset.self;
+      live.cancel.dataset.host = t.host || '';
+      live.cancel.dataset.port = String(t.port || 0);
+    }
+    live.cancel.textContent = cancelling ? 'Cancelling\u2026' : 'Cancel';
+    live.cancel.disabled = cancelling || ui.busyAction === 'cancel-pull' || !(registry && registry.canControl);
+    live.cancel.title = 'Stop this transfer. What has arrived stays on '
+      + (t.self ? 'this machine' : t.name)
+      + ', unregistered, and the launch it came from waits for weights that '
+      + 'will not come.';
+    live.track.classList.toggle('indeterminate', pct === null);
+    live.fill.style.transform = 'scaleX(' + (pct === null ? 1 : Math.max(0, Math.min(100, pct)) / 100) + ')';
+    live.stage.hidden = !d.reconnecting;
+    live.stage.textContent = d.reconnecting
+      ? ('Reconnecting to ' + (from || 'the sender') + ', what has arrived is kept') : '';
+    live.statsEl.hidden = stats.length === 0;
+    populateFetchStats(live.statsEl, stats);
+    ordered.push(bar);
+  }
+  for (const key of Array.from(pullCancelAsked)) {
+    if (!activeKeys.has(key)) pullCancelAsked.delete(key);
+  }
+  for (const [key, node] of existing) {
+    if (!activeKeys.has(key)) node.remove();
+  }
+  for (let i = 0; i < ordered.length; i++) {
+    if (list.children[i] !== ordered[i]) list.insertBefore(ordered[i], list.children[i] || null);
   }
 }
 
@@ -3155,7 +3229,7 @@ function whereWord(m, opts) {
         || (!h.nodeId && x.name === name))) continue;
     names.push({ id: h.nodeId || null, name });
   }
-  if (!names.length) return 'not on any machine';
+  if (!names.length) return isSlicedOnlyRow(m) ? 'split across Macs' : 'not on any machine';
   if (opts && opts.compact && names.length >= 4) {
     return m && m.onDisk !== false
       ? 'on this machine + ' + (names.length - 1) + ' others'
@@ -3339,8 +3413,10 @@ function modelRow(m, canControl) {
       'This model is ' + (runPending(peerRun) ? 'starting' : 'running') + ' on ' + peerWhere + '.'));
   } else if (elsewhere(m)) {
     fact(stateDot('idle', whereWord(m, { compact: true }),
-      whereWord(m) + '. The registry is shared across your machines; the weights are not. '
-      + 'Its settings can be changed here, and it runs from a machine that has the file.'));
+      isSlicedOnlyRow(m)
+        ? 'This model is split across your Macs. It runs in Tensor or Pipeline mode across the Macs holding its parts.'
+        : whereWord(m) + '. The registry is shared across your machines; the weights are not. '
+          + 'Its settings can be changed here, and it runs from a machine that has the file.'));
   } else if (!g.readable) {
     fact(stateDot('err', 'unreadable', g.detail || 'This file couldn\'t be read.'));
     if (g.detail) fact(el('span', 'model-why', g.detail));
@@ -3978,7 +4054,7 @@ function renderBlendPanel(on) {
       ? plan.issues.filter((i) => !(word === 'busy' && i.level === 'info'
           && /left out/.test(i.text))
         && !(word === 'busy'
-          && /is already serving .* \u2014 stop .* from the list beside Launch to free this blend/.test(i.text)))
+          && /is already running .*\. Stop (?:it|those runs) first to run this blend\./.test(i.text)))
       : [];
     notes.hidden = msgs.length === 0;
     if (msgs.length) {
@@ -4065,6 +4141,8 @@ const ENGINE_FIELDS = [
     tip: 'How many concurrent conversations the model keeps in memory, each with its own state. 1 keeps one.' },
   { key: 'memoryGuardAggressive', group: 'ram', label: 'Aggressive memory guard', type: 'checkbox',
     tip: 'Gives every launch more of this machine’s memory: macOS keeps 4 GiB free instead of 6, other apps keep a fifth of their memory instead of half, and the balanced guard’s 10 GiB minimum is off.' },
+  { key: 'communityUpload', group: 'community', label: 'Upload finished benchmarks', type: 'checkbox', defaultOn: true, keepOnReset: true,
+    tip: 'Sends each finished benchmark to Community Benchmarks on jucee.ai.' },
   { key: 'kvDiskDir', group: 'disk', label: 'Cache folder', placeholder: KV_DISK_DEFAULT_DIR, wide: true,
     tip: 'Where saved conversations are kept, so an earlier conversation resumes without re-reading it.' },
   { key: 'kvDiskSpaceMb', group: 'disk', label: 'On disk', placeholder: '4', unit: 'GB',
@@ -4084,6 +4162,7 @@ const ENGINE_FIELDS = [
     unit: 'tokens',
     tip: 'The longest answer when a request names no limit of its own. A model\u2019s Max tokens overrides this.' },
   { key: 'kvCacheMinTokens', group: 'policy', label: 'Minimum tokens', placeholder: '512', unit: 'tokens',
+    inputMode: 'numeric', positive: true,
     tip: 'Requests shorter than this are never cached.' },
   { key: 'kvCacheColdMaxTokens', group: 'policy', label: 'Cold prompt limit', placeholder: '30000', unit: 'tokens',
     tip: 'A first prompt up to this long is cached before the answer starts. 0 turns it off.' },
@@ -4114,6 +4193,7 @@ function buildEngineSheet() {
     ['samp', 'Model sampling', [['sampling', null]]],
     ['life', 'Model lifetime', [['lifetime', null]]],
     ['kv', 'Conversation cache', [['ram', null], ['disk', 'Disk storage']]],
+    ['community', 'Community Benchmarks', [['community', null]]],
     ['advanced', 'Advanced settings', [['policy', 'Checkpoint policy'], ['boundary', 'Boundary saves'],
       ['compatibility', 'Compatibility']]],
   ];
@@ -4662,6 +4742,7 @@ function samplingWants(count) {
 function engineFieldValue(f) {
   const input = $('engine-' + f.key);
   if (!input) return '';
+  if (f.type === 'checkbox' && f.defaultOn) return input.checked ? '' : 'false';
   if (f.type === 'checkbox') return input.checked ? 'true' : '';
   const typed = input.value.trim();
   if (f.size === 'ram' && /^[0-9]+$/.test(typed)) return typed + 'GB';
@@ -4718,12 +4799,26 @@ function engineSizesBad() {
   return '';
 }
 
+function enginePositiveBad() {
+  for (const f of ENGINE_FIELDS) {
+    if (!f.positive) continue;
+    const input = $('engine-' + f.key);
+    if (!input) continue;
+    const typed = input.value.trim();
+    if (!typed) continue;
+    const n = Number(typed);
+    if (!Number.isInteger(n) || n < 1) return f.label + ' is a whole number above 0, like ' + (f.placeholder || '1') + '.';
+    if (n > ENGINE_DISK_MB_MAX) return f.label + ' is at most ' + fmtInt(ENGINE_DISK_MB_MAX) + '.';
+  }
+  return '';
+}
+
 function engineFieldsBad() {
-  return engineSamplingBad() || engineSizesBad() || engineKvTooBig();
+  return engineSamplingBad() || enginePositiveBad() || engineSizesBad() || engineKvTooBig();
 }
 
 function engineHasOverride() {
-  return ENGINE_FIELDS.some((f) => engineFieldValue(f) !== '');
+  return ENGINE_FIELDS.some((f) => !f.keepOnReset && engineFieldValue(f) !== '');
 }
 
 function engineValues() {
@@ -4738,7 +4833,8 @@ function fillEngineValues(values) {
   for (const f of ENGINE_FIELDS) {
     const input = $('engine-' + f.key);
     const value = values[f.key] == null ? '' : String(values[f.key]);
-    if (f.type === 'checkbox') input.checked = value === 'true' || value === '1';
+    if (f.type === 'checkbox' && f.defaultOn) input.checked = !(value === 'false' || value === '0');
+    else if (f.type === 'checkbox') input.checked = value === 'true' || value === '1';
     else if (f.scale && value !== '' && isFinite(Number(value))) input.value = String(Number(value) / f.scale);
     else if (f.size === 'ram' && /^[0-9]+(?:\.[0-9]+)?\s*Gi?B?$/i.test(value)) input.value = value.replace(/\s*Gi?B?$/i, '');
     else if (f.size === 'ram' && /^[0-9]+\s*Mi?B?$/i.test(value)) input.value = String(parseInt(value, 10) / 1024);
@@ -5096,7 +5192,7 @@ async function doEngineSave(event) {
   try {
     await postJSON('engine', body);
     engineBaseline = submitted;
-    engineSaved = 'Settings saved. The engine reads the rest on the next start; the TTL applies to the running model too.';
+    engineSaved = 'Settings saved. The TTL and Upload finished benchmarks apply right away; the engine reads the rest on the next start.';
   } catch (err) {
     engineError = err.message;
   } finally {
@@ -5355,10 +5451,14 @@ function renderConfigPanel() {
     $(sw.id).checked = offered && row[sw.key] !== false;
   }
   $('config-spec').closest('.sec-card').hidden = !anyDrafter;
-  const streamOffered = streamsOffered(row);
+  const slicedOnly = isSlicedOnlyRow(row);
+  const streamOffered = configStreamsOffered(row);
   const streamOn = streamOffered && row.ssdStreaming === true;
   const fullLayersOffered = streamFullLayersOffered(row);
   $('config-stream').checked = streamOn;
+  $('config-help-stream').textContent = slicedOnly
+    ? 'Stream weights from disk instead of RAM (Pipeline mode while split across Macs)'
+    : 'Stream weights from disk instead of RAM';
   $('config-stream-cache').value = streamOffered ? row.ssdStreamingCacheExperts || '' : '';
   $('config-stream-layers').value = !fullLayersOffered ? ''
     : row.ssdStreamingFullLayers === 0 || row.ssdStreamingFullLayers
@@ -5725,9 +5825,170 @@ function sizeTextBytes(text) {
   return Number(m[1]) * unit;
 }
 
+function nodesHaveThunderbolt(list) {
+  if (!Array.isArray(list) || list.length < 2) return false;
+  const selfIfs = (sup && sup.host && Array.isArray(sup.host.interfaces)) ? sup.host.interfaces : [];
+  const tbNames = new Set(selfIfs.filter((x) => x && x.up && x.kind === 'thunderbolt' && x.name).map((x) => x.name));
+  const peerList = (peers && Array.isArray(peers.peers)) ? peers.peers : [];
+  for (const n of list) {
+    if (n.self) continue;
+    const p = peerList.find((x) => !x.self && peerNodeId(x) === n.id);
+    if (!p) return false;
+    const cables = Array.isArray(p.cables) ? p.cables : [];
+    const via = p.route && p.route.via ? String(p.route.via) : '';
+    const fastCable = cables.some((c) => c && c.via && tbNames.has(c.via));
+    const fastRoute = !!(via && tbNames.has(via));
+    const pIfs = (p.probe && p.probe.supervisor && p.probe.supervisor.host && Array.isArray(p.probe.supervisor.host.interfaces))
+      ? p.probe.supervisor.host.interfaces : [];
+    const peerTb = pIfs.some((x) => x && x.up && x.kind === 'thunderbolt');
+    if (!fastCable && !fastRoute && !(tbNames.size > 0 && peerTb)) return false;
+  }
+  return true;
+}
+
+function catalogPipelineStreamsOffered(it) {
+  if (!it) return true;
+  const arch = String(it.arch || '');
+  if (arch) return arch !== 'deepseek41' && arch !== 'qwen4exp';
+  const id = String(it.id || '');
+  return !id.startsWith('ds41') && !id.startsWith('qwen38') && !id.startsWith('qwen4');
+}
+
+function downloadSplitPlan(it, activeNodes) {
+  const list = Array.isArray(activeNodes) && activeNodes.length ? activeNodes : [];
+  const fit = it ? packageFit(it, list) : null;
+  const splitStreamRefused = !!(fit && (fit.splitAllowed === false
+    || (fit.mode === 'stream' && !catalogPipelineStreamsOffered(it))));
+  if (splitStreamRefused) return { members: [], mode: '', splitAllowed: false };
+  let members = list;
+  if (!Array.isArray(ui.members) && fit && Array.isArray(fit.splitMembers) && fit.splitMembers.length >= 2) {
+    const byId = new Map(list.map((n) => [n.id, n]));
+    const picked = fit.splitMembers.map((id) => byId.get(id)).filter(Boolean);
+    if (picked.length >= 2) members = picked;
+  } else if (!Array.isArray(ui.members) && list.length >= 2) {
+    members = list.slice().sort((a, b) => (measured(b.memTotal) || 0) - (measured(a.memTotal) || 0));
+  }
+  let mode = '';
+  if (!ui.placementAuto && (ui.placement === 'pipeline' || ui.placement === 'tensor')) {
+    mode = ui.placement;
+  } else if (fit && (fit.splitMode === 'tensor' || fit.splitMode === 'pipeline')) {
+    mode = fit.splitMode;
+  } else if (members.length >= 2) {
+    mode = nodesHaveThunderbolt(members) ? 'tensor' : 'pipeline';
+  }
+  return { members, mode, splitAllowed: true };
+}
+
+function nodeDiskFloor(h) {
+  const f = measured(h && h.modelsDiskFloorBytes);
+  if (f !== null) return f;
+  const total = measured(h && (h.modelsDiskTotalBytes ?? h.diskTotalBytes));
+  if (total !== null && total > 0) return Math.min(Math.floor(total / 10), 64 * GIB);
+  return 0;
+}
+
+function downloadPlacement(it, activeNodes, diskFree, selfNode) {
+  if (!it || it.present) return null;
+  const fileB = measured(it.fileBytes);
+  const need = fileB !== null
+    ? fileB + (measured(it.joinBytes) || 0) + (measured(it.besideMissingBytes) || 0)
+    : sizeTextBytes(it.size);
+  if (need === null || diskFree === null) return null;
+  if (diskFree >= need) return null;
+  const list = Array.isArray(activeNodes) && activeNodes.length ? activeNodes : [];
+  const remoteWhole = list
+    .filter((n) => !n.self && n.diskFree !== null && n.diskFree >= need)
+    .sort((a, b) => b.diskFree - a.diskFree);
+  if (remoteWhole.length) {
+    const best = remoteWhole[0];
+    return {
+      mode: 'delegate', warn: false, targetName: best.name,
+      text: 'Downloads on ' + best.name + ' (' + fmtBytes(best.diskFree) + ' free) because this Mac has ' + fmtBytes(diskFree) + ' free.',
+    };
+  }
+  const sp = downloadSplitPlan(it, list);
+  if (sp.splitAllowed === false && list.filter((n) => n.diskFree !== null).length >= 2) {
+    return {
+      mode: 'short', warn: true, blockSplit: true,
+      text: 'Needs the whole model on one Mac to stream from SSD. This Mac has ' + fmtBytes(diskFree) + ' free.',
+    };
+  }
+  const splitPool = sp.members.filter((n) => n.diskFree !== null);
+  const weightBytes = fileB !== null ? fileB : need;
+  const fit = packageFit(it, list);
+  const resB = measured(it.residentBytes) ?? measured(fit && fit.residentBytes);
+  const diskOnlyB = sp.mode === 'tensor' && fileB !== null && resB !== null && resB > 0 && fileB > resB
+    ? (fileB - resB) : 0;
+  const splitWeightBytes = diskOnlyB > 0 ? resB : weightBytes;
+  if (splitPool.length >= 2) {
+    if (it.canSplit !== true) {
+      return {
+        mode: 'short', warn: true,
+        text: 'Doesn\u2019t fit on any one Mac. This Mac has ' + fmtBytes(diskFree) + ' free.',
+      };
+    }
+    const knownMem = splitPool.every((n) => n.memTotal !== null && n.memTotal > 0);
+    const totalMem = knownMem ? splitPool.reduce((s, n) => s + n.memTotal, 0) : splitPool.length;
+    const shares = splitPool.map((n) => {
+      const frac = knownMem ? (n.memTotal / totalMem) : (1 / splitPool.length);
+      return { node: n, share: splitWeightBytes * frac + diskOnlyB, room: n.diskFree, floor: n.diskFloor || 0 };
+    });
+    const selfEntry = shares.find((e) => e.node.self);
+    const selfFloor = selfNode ? (selfNode.diskFloor || 0) : nodeDiskFloor(sup && sup.host);
+    let relay = null;
+    let selfRelay = false;
+    if (selfEntry) {
+      if (selfEntry.room >= selfEntry.share + GIB + selfEntry.floor) relay = selfEntry;
+    } else if (diskFree >= GIB + selfFloor) {
+      relay = { node: selfNode || { self: true, name: selfId() ? nodeLabel(selfId()) : 'This Mac' }, share: 0, room: diskFree, floor: selfFloor };
+      selfRelay = true;
+    }
+    if (!relay) {
+      relay = shares.slice().sort((a, b) => b.room - a.room)[0];
+    }
+    const allFit = shares.every((e) => e.room >= e.share + e.floor + (!selfRelay && e === relay ? GIB : 0))
+      && (!selfRelay || relay.room >= GIB + relay.floor);
+    if (allFit && relay) {
+      const names = splitPool.map((n) => n.self ? (n.name || 'This Mac') : n.name);
+      const relayName = relay.node.self ? (relay.node.name || 'This Mac') : relay.node.name;
+      return {
+        mode: 'split', warn: false, relayName, splitMode: sp.mode, members: splitPool.map((n) => n.id),
+        text: 'Splits across ' + names.join(', ') + ' (' + relayName + ' downloads and shares each part).',
+      };
+    }
+    return {
+      mode: 'short', warn: true,
+      text: 'This Mac has ' + fmtBytes(diskFree) + ' free, and your Macs do not have enough combined free disk.',
+    };
+  }
+  return { mode: 'short', warn: true, text: 'This Mac has ' + fmtBytes(diskFree) + ' free.' };
+}
+
+function catalogPeerPresence(it) {
+  if (!it) return { holders: [], split: false };
+  const rows = modelRows();
+  const want = it.path ? baseName(String(it.path)).toLowerCase() : '';
+  const matched = rows.find((m) => m && !m.blend && m.id === it.id)
+    || (want ? rows.find((m) => m && !m.blend && rowFile(m).toLowerCase() === want) : null)
+    || null;
+  if (!matched) return { holders: [], split: false };
+  const me = selfId();
+  const seen = new Set();
+  const holders = [];
+  for (const h of entryHolders(matched)) {
+    if (me && h.nodeId === me) continue;
+    const key = h.nodeId || h.name;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    holders.push(h);
+  }
+  return { holders, split: isSlicedOnlyRow(matched) };
+}
+
 const openPackageFiles = new Set();
 function renderFetchPanel() {
   const nodes = clusterNodes();
+  const activeNodes = planNodes();
   syncCatalogPlan(nodes);
   const toggle = $('models-fetch-toggle');
   toggle.hidden = registry ? !(registry.canDownload && registry.canControl !== false) : false;
@@ -5738,14 +5999,26 @@ function renderFetchPanel() {
     lastFetchDraw.ui = null;
     return;
   }
-  const diskFree = measured(sup && sup.host ? sup.host.diskFreeBytes : null);
+  const diskFree = measured(sup && sup.host ? (sup.host.modelsDiskFreeBytes ?? sup.host.diskFreeBytes) : null);
+  const selfNode = nodes.find((n) => n.self) || null;
   const groups = catalogPackages();
-  const lowDiskIds = [];
-  if (diskFree !== null) {
-    for (const g of groups) {
-      for (const it of g.items) {
-        const b = !it.present ? sizeTextBytes(it.size) : null;
-        if (b !== null && diskFree < b) lowDiskIds.push(it.id);
+  const placementById = new Map();
+  const peerById = new Map();
+  const placementKeys = [];
+  const peerKeys = [];
+  for (const g of groups) {
+    for (const it of g.items) {
+      const peer = (it.present || it.weightsPresent) ? { holders: [], split: false } : catalogPeerPresence(it);
+      const onPeer = peer.holders.length > 0 || peer.split;
+      if (onPeer) {
+        peerById.set(it.id, peer);
+        peerKeys.push([it.id, peer.split, peer.holders.map((h) => h.name || h.nodeId)]);
+      } else {
+        const pl = downloadPlacement(it, activeNodes, diskFree, selfNode);
+        if (pl) {
+          placementById.set(it.id, pl);
+          placementKeys.push([it.id, pl.mode, pl.warn, !!pl.blockSplit, pl.targetName || '', pl.relayName || '']);
+        }
       }
     }
   }
@@ -5755,16 +6028,17 @@ function renderFetchPanel() {
   ]);
   const uiKey = JSON.stringify([ui.fetchOpen, ui.busyAction, ui.modelsSearch,
     registry && registry.canControl, registry && registry.canDownload,
+    Array.isArray(ui.members) ? ui.members.slice().sort() : null,
     nodes.map((n) => [n.self, n.name, machineGB(n), ceilingGB(n)]),
-    lowDiskIds]);
+    placementKeys, peerKeys]);
   const drawn = lastFetchDraw;
   if (catalog === drawn.catalog && catalogPlan === drawn.plan
       && dlKey === drawn.dlKey && uiKey === drawn.ui) {
-    if (lowDiskIds.length && diskFree !== null) {
-      const warnText = 'This Mac has ' + fmtBytes(diskFree) + ' free.';
-      $('models-fetch-list').querySelectorAll('.dl-warn').forEach((n) => {
-        if (n.textContent !== warnText) n.textContent = warnText;
-      });
+    for (const [id, pl] of placementById) {
+      const rowEl = $('models-fetch-list').querySelector('.dl-variant[data-variant="' + id + '"]');
+      if (!rowEl) continue;
+      const noteEl = rowEl.querySelector(pl.warn ? '.dl-warn' : '.dl-placement');
+      if (noteEl && noteEl.textContent !== pl.text) noteEl.textContent = pl.text;
     }
     return;
   }
@@ -5868,14 +6142,16 @@ function renderFetchPanel() {
       sub.append(wrap);
     }
     if (sub.childNodes.length) mid.append(sub);
-    const bytes = sizeTextBytes(it.size);
-    if (!it.present && diskFree !== null && bytes !== null && diskFree < bytes) {
-      mid.append(el('p', 'dl-warn', 'This Mac has ' + fmtBytes(diskFree) + ' free.'));
+    const placement = placementById.get(it.id) || null;
+    if (placement && placement.text) {
+      mid.append(el('p', placement.warn ? 'dl-warn' : 'dl-placement', placement.text));
     }
+    const peer = peerById.get(it.id) || null;
+    const onPeer = !!peer && (peer.holders.length > 0 || peer.split);
     const files = Array.isArray(it.files) ? it.files : [];
     const facts = [['Context', it.context ? fmtInt(it.context) + ' tokens' : ''],
       ['Engine arguments', it.extraArgs], ['Requirements', it.requirements]].filter(([, v]) => v);
-    if (files.length > 1 || facts.length || it.present) {
+    if (files.length > 1 || facts.length || it.present || onPeer) {
       const more = document.createElement('details'); more.className = 'package-files';
       more.open = openPackageFiles.has(it.id);
       more.addEventListener('toggle', () => {
@@ -5895,7 +6171,7 @@ function renderFetchPanel() {
         files.forEach((f) => fileList.append(el('li', null, f)));
         more.append(fileList);
       }
-      if (it.present) {
+      if (it.present || onPeer) {
         const again = el('div', 'dl-again');
         again.append(fetchButton(it.id, 'Download again', false));
         more.append(again);
@@ -5909,8 +6185,24 @@ function renderFetchPanel() {
       const here = el('span', 'package-size on-disk', '\u2713 On disk');
       if (it.size) here.title = 'On disk · ' + it.size;
       act.append(here);
+    } else if (onPeer) {
+      const peerLabel = peer.holders.length === 1
+        ? '\u2713 On ' + (peer.holders[0].name || 'peer Mac')
+        : peer.holders.length > 1
+          ? '\u2713 On ' + peer.holders.length + ' Macs'
+          : '\u2713 Split across Macs';
+      const awayBadge = el('span', 'package-size on-disk', peerLabel);
+      awayBadge.title = peer.holders.length
+        ? ('On ' + peer.holders.map((h) => h.name || h.nodeId).join(', ') + (it.size ? ' · ' + it.size : ''))
+        : 'Split across your Macs';
+      act.append(awayBadge);
     } else {
-      act.append(fetchButton(it.id, 'Download', true));
+      const btn = fetchButton(it.id, 'Download', true);
+      if (placement && placement.blockSplit) {
+        btn.disabled = true;
+        btn.title = placement.text;
+      }
+      act.append(btn);
     }
     row.append(act);
     return row;
@@ -5989,7 +6281,9 @@ function renderFetchBar() {
   }
   bar.hidden = false;
   const running = st === 'running';
-  const paused = running && dl.paused === true;
+  const waitingFor = running && typeof dl.waitingFor === 'string' && dl.waitingFor.trim() ? dl.waitingFor.trim() : '';
+  const userPaused = running && dl.paused === true && !waitingFor;
+  const paused = userPaused || !!waitingFor;
   const target = fetchTargetName(dl && dl.id);
   const have = measured(dl && dl.have), total = measured(dl && dl.total);
   const bytesPct = have !== null && have > 0 && total !== null && total > 0
@@ -5997,8 +6291,11 @@ function renderFetchBar() {
   const scriptPct = measured(dl && dl.percent);
   const rate = measured(dl && dl.bytesPerSecond);
   const pct = bytesPct !== null ? bytesPct : scriptPct;
-  const stageText = running && st !== 'paused' && typeof dl.stage === 'string'
+  const rawStage = running && st !== 'paused' && typeof dl.stage === 'string'
     ? dl.stage.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').trim() : '';
+  const stageText = waitingFor
+    ? 'Saved progress will resume when it comes back online.'
+    : rawStage;
   const stats = [];
   if (have !== null && have > 0 && total !== null && total > 0) {
     stats.push(['Downloaded', fmtBytesPair(have, total)]);
@@ -6013,9 +6310,12 @@ function renderFetchBar() {
   }
   const queuedIds = (dl && Array.isArray(dl.queue)) ? dl.queue.slice(st === 'queued' ? 1 : 0) : [];
   const errText = (dl && dl.error) || ui.fetchNote || '';
+  const infoNote = (dl && dl.delegatedReason)
+    || (dl && dl.delegatedName ? ('Downloading on ' + dl.delegatedName + '.') : '')
+    || (dl && dl.split && dl.summary ? dl.summary : '');
   const liveKey = running ? JSON.stringify([
-    st, paused, dl.id || '', target.name, target.quant || '', queuedIds,
-    ui.busyAction, !!(registry && registry.canControl), errText,
+    st, paused, waitingFor, dl.id || '', target.name, target.quant || '', queuedIds,
+    ui.busyAction, !!(registry && registry.canControl), errText, infoNote,
   ]) : '';
   if (running && bar._live && bar._live.key === liveKey) {
     const live = bar._live;
@@ -6037,7 +6337,7 @@ function renderFetchBar() {
 
   const who = el('div', 'fetchbar-who');
   who.append(el('span', 'fetchbar-dot'));
-  who.append(el('span', 'fetchbar-verb', running ? (paused ? 'Paused' : 'Fetching')
+  who.append(el('span', 'fetchbar-verb', running ? (waitingFor ? ('Waiting for ' + waitingFor) : paused ? 'Paused' : 'Fetching')
     : st === 'queued' ? 'Queued'
       : st === 'complete' ? 'Fetched'
       : st === 'failed' ? 'Fetch failed'
@@ -6063,14 +6363,16 @@ function renderFetchBar() {
     pctEl = el('span', 'fetchbar-pct', pct === null ? '' : Math.round(pct) + '%');
     pctEl.hidden = pct === null;
     actions.append(pctEl);
-    const pause = el('button', 'btn', paused ? 'Resume' : 'Pause');
-    pause.type = 'button';
-    pause.dataset.action = 'pause-fetch';
-    pause.disabled = ui.busyAction === 'pause-fetch';
-    pause.title = paused
-      ? 'Carry on where it stopped.'
-      : 'Stop the transfer where it is. What has arrived stays, and Resume carries on from it.';
-    actions.append(pause);
+    if (!waitingFor) {
+      const pause = el('button', 'btn', userPaused ? 'Resume' : 'Pause');
+      pause.type = 'button';
+      pause.dataset.action = 'pause-fetch';
+      pause.disabled = ui.busyAction === 'pause-fetch';
+      pause.title = userPaused
+        ? 'Carry on where it stopped.'
+        : 'Stop the transfer where it is. What has arrived stays, and Resume carries on from it.';
+      actions.append(pause);
+    }
     const cancel = el('button', 'btn', 'Cancel');
     cancel.type = 'button';
     cancel.dataset.action = 'cancel-fetch';
@@ -6122,6 +6424,9 @@ function renderFetchBar() {
     bar.append(wrap);
   }
 
+  if (infoNote && running && infoNote !== stageText) {
+    bar.append(el('div', 'fetchbar-note', infoNote));
+  }
   if (st === 'queued') {
     bar.append(el('div', 'fetchbar-note', 'Waiting for model unload. Downloading now can slow inference.'));
   } else if (st === 'complete') {
@@ -6333,6 +6638,7 @@ async function doConfigSave(event) {
   renderModels();
   try {
     await postJSON('models', body);
+    if (ui.ctxRunFor === id || ui.ctxRun !== null) clearRunCtx();
     await refreshControlPlane();
     ui.configNote = 'Saved.';
     ui.configTone = 'ok';
@@ -6366,17 +6672,18 @@ async function refreshTransfers(expected) {
 async function launchOnLeader(body, answer) {
   const lead = clusterNodeById(answer && answer.leader) || leaderNode();
   const sender = (answer && answer.weightsSender) || null;
+  const launchBody = Object.assign({ allowTopup: true }, body);
   if (sender && sender.id !== selfId()) {
     return postJSON('cluster/launch', Object.assign({
       host: lead.self ? '' : (peerAddress(lead.id) || lead.host),
       port: lead.self ? 0 : lead.port,
       viaHost: peerAddress(sender.id) || sender.host,
       viaPort: sender.port,
-    }, body));
+    }, launchBody));
   }
-  if (!lead || lead.self || !lead.host) return postJSON('instance', body);
+  if (!lead || lead.self || !lead.host) return postJSON('instance', launchBody);
   return postJSON('cluster/launch',
-    Object.assign({ host: peerAddress(lead.id) || lead.host, port: lead.port }, body));
+    Object.assign({ host: peerAddress(lead.id) || lead.host, port: lead.port }, launchBody));
 }
 
 function stopIsPending() {
@@ -6487,6 +6794,7 @@ async function doRun(id, opts) {
         + (bad.length > 1 ? ' (+' + (bad.length - 1) + ' more)' : ''));
     }
     if (ui.ngramRunFor === id) ui.ngramRun = ui.ngramRunFor = null;
+    if (ui.ctxRunFor === id) clearRunCtx();
     const leading = started && started.leader;
     if (leading && leading.downloading && /downloading the model/.test(leading.detail || '')) {
       setActionError(nodeLabel(fresh.leader || (leaderNode() || {}).id) + ': ' + leading.detail);
@@ -6713,7 +7021,7 @@ function wireCodingTerminal() {
   const panel = $('omp-chat');
   const slot = $('omp-chat-terminal');
   const chatLayout = view.querySelector('.chat-layout');
-  const menus = ':is(#model-picker, #strategy-menu, #mach-pop, #model-runs-pop, #theme-pop):not([hidden])';
+  const menus = ':is(#model-picker, #strategy-menu, #mach-pop, #model-runs-pop, #theme-pop, #plan-ctx-popover):not([hidden])';
   let sent;
   let scheduled = false;
   function place() {
@@ -7542,6 +7850,8 @@ const PACKAGE_TIERS = {
   'glm53-q4': 'fresh',
   'qwen38-q4k': 'fresh',
   'hy4-flash-q4km': 'fresh',
+  'muse-spark-mxfp4': 'fresh',
+  'ergo-iq2-mxfp4': 'fresh',
   'ds41f-q2': 'squeezed',
   'glm53-q2': 'squeezed',
   'qwen38-q2': 'squeezed',
@@ -8114,6 +8424,7 @@ async function setupLaunch(c) {
     if (sc) scan = sc;
     const id = setupRegistryId(c);
     setup.launchedIds.push(id);
+    clearRunCtx();
     ui.selected = id;
     saveSelected(id);
     ui.members = null;
@@ -8253,13 +8564,45 @@ async function doRemoveModel(withFiles) {
   }
 }
 
-async function doFetch(id, allowDuringInference = false) {
+async function doFetch(id, opts = false) {
+  const o = (opts && typeof opts === 'object') ? opts : { allowDuringInference: !!opts };
   ui.busyAction = 'fetch:' + id;
   ui.fetchNote = '';
   setActionError(null);
   renderModels();
   try {
-    const record = await postJSON('models/download', allowDuringInference ? { id, allowDuringInference: true } : { id });
+    const body = o.allowDuringInference ? { id, allowDuringInference: true } : { id };
+    if (o.forceSplit) {
+      body.forceSplit = true;
+      if (Array.isArray(o.members) && o.members.length >= 2) body.members = o.members;
+      if (o.mode === 'pipeline' || o.mode === 'tensor') body.mode = o.mode;
+    } else {
+      const allNodes = clusterNodes();
+      const planned = planNodes();
+      const selfNode = allNodes.find((n) => n.self) || null;
+      const item = ((catalog && Array.isArray(catalog.items)) ? catalog.items : []).find((x) => x.id === id) || null;
+      const diskFree = measured(sup && sup.host ? (sup.host.modelsDiskFreeBytes ?? sup.host.diskFreeBytes) : null);
+      const pl = item ? downloadPlacement(item, planned, diskFree, selfNode) : null;
+      if (pl && pl.blockSplit) {
+        ui.fetchNote = pl.text;
+        return;
+      }
+      const sp = downloadSplitPlan(item, planned);
+      if (pl && pl.mode === 'split' && Array.isArray(pl.members) && pl.members.length >= 2) {
+        body.members = pl.members;
+        if (pl.splitMode === 'pipeline' || pl.splitMode === 'tensor') body.mode = pl.splitMode;
+      } else if (Array.isArray(ui.members)) {
+        body.members = ui.members;
+        if (sp.mode === 'pipeline' || sp.mode === 'tensor') body.mode = sp.mode;
+      } else if (planned.length > 0 && planned.length < allNodes.length) {
+        body.members = planned.map((n) => n.id);
+        if (sp.mode === 'pipeline' || sp.mode === 'tensor') body.mode = sp.mode;
+      } else if (sp.members.length >= 2 && (sp.mode === 'pipeline' || sp.mode === 'tensor')) {
+        body.members = sp.members.map((n) => n.id);
+        body.mode = sp.mode;
+      }
+    }
+    const record = await postJSON('models/download', body);
     if (record && typeof record === 'object' && record.state) {
       dl = record;
     } else {
@@ -8329,6 +8672,8 @@ async function doCancelPull(btn) {
   const self = btn.dataset.self === '1';
   const host = btn.dataset.host || '';
   const port = Number(btn.dataset.port || 0);
+  const key = btn.dataset.transferKey || (self ? 'self' : (host + ':' + String(port)));
+  if (key) pullCancelAsked.add(key);
   ui.busyAction = 'cancel-pull';
   setActionError(null);
   renderModels();
@@ -8338,7 +8683,9 @@ async function doCancelPull(btn) {
       if (!host || !port) throw new Error('no address for the machine whose transfer should stop');
       await postJSON('cluster/pull-stop', { host, port });
     }
+    await refreshControlPlane().catch(() => {});
   } catch (e) {
+    if (key) pullCancelAsked.delete(key);
     setActionError(e.message);
   } finally {
     ui.busyAction = null;
@@ -10748,15 +11095,477 @@ function helperPlanWords(plan, lead, byId) {
   return words.join(' \u00b7 ');
 }
 
-function topoPlanError(issue, streamed) {
-  return issue.level === 'error' && !issue.busy && !(streamed && issue.size);
+function topoPlanError(issue) {
+  return issue.level === 'error' && !issue.busy;
+}
+
+function fmtCtxK(n) {
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v) || v <= 0) return '';
+  return v % 1024 === 0 ? (v / 1024) + 'K' : fmtInt(v);
+}
+
+function parseCtxDraft(rawText, minCtx, maxCtx) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const kMatch = /^(\d+(?:\.\d+)?)\s*[kK]$/.exec(text);
+  let raw = NaN;
+  if (kMatch) raw = Math.floor(Number(kMatch[1]) * 1024);
+  else if (/^\d{1,3}(?:,\d{3})+$/.test(text) || /^\d+$/.test(text)) raw = parseInt(text.replace(/,/g, ''), 10);
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const lo = minCtx > 0 ? minCtx : 4096;
+  if (raw < lo) return { ok: false, reason: 'min', ctx: raw, message: 'Minimum is ' + fmtCtxK(lo) };
+  if (maxCtx > 0 && raw > maxCtx) return { ok: false, reason: 'max', ctx: raw, message: 'Max for this model is ' + fmtCtxK(maxCtx) };
+  return { ok: true, ctx: raw };
+}
+
+function normalizeCtxOptions(answer) {
+  const raw = Array.isArray(answer && answer.contextOptions) ? answer.contextOptions : [];
+  const maxCtx = answer && answer.maxCtx > 0 ? answer.maxCtx : 0;
+  const savedCtx = answer && answer.savedCtx > 0 ? answer.savedCtx : 0;
+  const bestFitCtx = answer && answer.bestFitCtx > 0 ? answer.bestFitCtx : 0;
+  const seen = new Map();
+  const out = [];
+  for (const item of raw) {
+    if (!item || !(item.ctx > 0)) continue;
+    if (item.fits !== true) continue;
+    if (maxCtx > 0 && item.ctx > maxCtx) continue;
+    const prev = seen.get(item.ctx);
+    if (prev) {
+      if (item.saved) prev.saved = true;
+      if (item.bestFit) prev.bestFit = true;
+      continue;
+    }
+    const opt = {
+      ctx: item.ctx,
+      fits: true,
+      saved: item.saved === true || (savedCtx > 0 && item.ctx === savedCtx),
+      bestFit: item.bestFit === true || (bestFitCtx > 0 && item.ctx === bestFitCtx),
+    };
+    seen.set(item.ctx, opt);
+    out.push(opt);
+  }
+  out.sort((a, b) => a.ctx - b.ctx);
+  return out;
+}
+
+const ctxCombo = {
+  open: false,
+  draft: '',
+  dirty: false,
+  activeIndex: -1,
+  probeCtx: null,
+  probeFits: null,
+  probePending: false,
+  probeKey: '',
+  probeSeq: 0,
+  probeTimer: 0,
+  state: null,
+};
+
+function clearCtxProbe() {
+  if (ctxCombo.probeTimer) {
+    clearTimeout(ctxCombo.probeTimer);
+    ctxCombo.probeTimer = 0;
+  }
+  ctxCombo.probeSeq++;
+  ctxCombo.probeCtx = null;
+  ctxCombo.probeFits = null;
+  ctxCombo.probePending = false;
+  ctxCombo.probeKey = '';
+}
+
+function closeCtxCombo() {
+  ctxCombo.open = false;
+  ctxCombo.draft = '';
+  ctxCombo.dirty = false;
+  ctxCombo.activeIndex = -1;
+  clearCtxProbe();
+  const input = $('plan-ctx-input');
+  if (input && document.activeElement === input && input.blur) input.blur();
+}
+
+function ctxProbeKey(ctx) {
+  const c = planChoice({ ctx });
+  return JSON.stringify([c.model, c.blend, c.placement, c.mode, c.members, c.node, c.streamRun, c.ngramTables, c.ctx]);
+}
+
+function scheduleCtxProbe(ctx) {
+  const cs = ctxCombo.state;
+  const preset = cs && cs.options.find((o) => o.ctx === ctx);
+  if (preset) {
+    clearCtxProbe();
+    return;
+  }
+  const key = ctxProbeKey(ctx);
+  if (ctxCombo.probeKey === key && (ctxCombo.probePending || ctxCombo.probeFits !== null)) return;
+  clearCtxProbe();
+  ctxCombo.probeCtx = ctx;
+  ctxCombo.probePending = true;
+  ctxCombo.probeKey = key;
+  const seq = ++ctxCombo.probeSeq;
+  ctxCombo.probeTimer = window.setTimeout(() => {
+    ctxCombo.probeTimer = 0;
+    planNow({ ctx }).then((a) => {
+      if (seq !== ctxCombo.probeSeq || !ctxCombo.open || ctxCombo.probeKey !== key) return;
+      const issues = (a && a.plan && Array.isArray(a.plan.issues)) ? a.plan.issues : [];
+      const fits = !!(a && !a.refusal && !issues.some((i) => topoPlanError(i)));
+      ctxCombo.probePending = false;
+      ctxCombo.probeFits = fits;
+      const rowEl = $('plan-ctx');
+      if (rowEl && ctxCombo.state) syncPlanCtxMenu(rowEl, ctxCombo.state);
+    }).catch(() => {
+      if (seq !== ctxCombo.probeSeq) return;
+      ctxCombo.probePending = false;
+      const rowEl = $('plan-ctx');
+      if (rowEl && ctxCombo.state) syncPlanCtxMenu(rowEl, ctxCombo.state);
+    });
+  }, 400);
+}
+
+function ctxVisibleItems(cs) {
+  const items = [];
+  if (ctxCombo.dirty) {
+    const parsed = parseCtxDraft(ctxCombo.draft, cs.minCtx, cs.maxCtx);
+    if (parsed && parsed.ok) items.push({ custom: true, ctx: parsed.ctx });
+  }
+  for (const o of cs.options) items.push({ custom: false, ctx: o.ctx, fits: o.fits, saved: o.saved, bestFit: o.bestFit });
+  return items;
+}
+
+function syncPlanCtxActive(rowEl) {
+  const input = rowEl.querySelector('#plan-ctx-input');
+  const menu = rowEl.querySelector('#plan-ctx-listbox');
+  if (!input || !menu) return;
+  const opts = Array.from(menu.querySelectorAll('[role="option"]'));
+  if (!ctxCombo.open || !opts.length || ctxCombo.activeIndex < 0 || ctxCombo.activeIndex >= opts.length) {
+    for (const o of opts) {
+      o.classList.remove('is-active');
+      o.setAttribute('aria-selected', 'false');
+    }
+    input.removeAttribute('aria-activedescendant');
+    return;
+  }
+  opts.forEach((o, i) => {
+    const on = i === ctxCombo.activeIndex;
+    o.classList.toggle('is-active', on);
+    o.setAttribute('aria-selected', String(on));
+  });
+  const activeEl = opts[ctxCombo.activeIndex];
+  input.setAttribute('aria-activedescendant', activeEl.id);
+  if (activeEl.scrollIntoView) activeEl.scrollIntoView({ block: 'nearest' });
+}
+
+function ctxCustomPill(item, cs) {
+  const preset = cs.options.find((o) => o.ctx === item.ctx);
+  if (preset) return { text: preset.fits ? 'fits' : 'too big', cls: preset.fits ? 'is-ok' : 'is-bad' };
+  const key = ctxProbeKey(item.ctx);
+  if (ctxCombo.probeKey !== key) return { text: '', cls: '' };
+  if (ctxCombo.probePending) return { text: '\u2026', cls: 'is-wait' };
+  if (ctxCombo.probeFits !== null) return { text: ctxCombo.probeFits ? 'fits' : 'too big', cls: ctxCombo.probeFits ? 'is-ok' : 'is-bad' };
+  return { text: '', cls: '' };
+}
+
+function syncPlanCtxMenu(rowEl, cs) {
+  const trigger = rowEl.querySelector('#plan-ctx-trigger');
+  const pop = rowEl.querySelector('#plan-ctx-popover');
+  const input = rowEl.querySelector('#plan-ctx-input');
+  const menu = rowEl.querySelector('#plan-ctx-listbox');
+  if (!trigger || !pop || !input || !menu) return;
+  trigger.setAttribute('aria-expanded', String(ctxCombo.open));
+  input.setAttribute('aria-expanded', String(ctxCombo.open));
+  pop.hidden = !ctxCombo.open;
+  if (!ctxCombo.open) {
+    menu.dataset.sig = '';
+    clear(menu);
+    input.removeAttribute('aria-activedescendant');
+    return;
+  }
+  const parsed = ctxCombo.dirty ? parseCtxDraft(ctxCombo.draft, cs.minCtx, cs.maxCtx) : null;
+  const statusText = parsed && !parsed.ok ? parsed.message : '';
+  const items = ctxVisibleItems(cs);
+  if (ctxCombo.activeIndex >= items.length) ctxCombo.activeIndex = items.length - 1;
+  const rows = items.map((item) => (item.custom
+    ? { custom: true, ctx: item.ctx, pill: ctxCustomPill(item, cs) }
+    : { custom: false, ctx: item.ctx, fits: item.fits, saved: item.saved, bestFit: item.bestFit }));
+  const sig = JSON.stringify({ statusText, rows });
+  if (menu.dataset.sig === sig && menu.childElementCount > 0) {
+    syncPlanCtxActive(rowEl);
+    return;
+  }
+  menu.dataset.sig = sig;
+  clear(menu);
+  if (statusText) {
+    const st = el('div', 'plan-ctx-status', statusText);
+    st.setAttribute('role', 'status');
+    menu.append(st);
+    if (cs.options.length) {
+      const sep = el('div', 'plan-ctx-sep');
+      sep.setAttribute('role', 'presentation');
+      menu.append(sep);
+    }
+  }
+  let presetIdx = 0;
+  for (const item of rows) {
+    if (item.custom) {
+      const optEl = el('div', 'plan-ctx-opt plan-ctx-custom');
+      optEl.id = 'plan-ctx-opt-custom';
+      optEl.setAttribute('role', 'option');
+      optEl.setAttribute('aria-selected', 'false');
+      optEl.dataset.ctx = String(item.ctx);
+      const lbl = el('span', 'plan-ctx-custom-label');
+      lbl.append(el('span', 'plan-ctx-use', 'Use '), el('span', 'plan-ctx-val', fmtCtxK(item.ctx)));
+      optEl.append(lbl);
+      if (item.pill.text) optEl.append(' ', el('span', 'plan-ctx-pill ' + item.pill.cls, item.pill.text));
+      menu.append(optEl);
+      if (cs.options.length) {
+        const sep = el('div', 'plan-ctx-sep');
+        sep.setAttribute('role', 'presentation');
+        menu.append(sep);
+      }
+    } else {
+      const optEl = el('div', 'plan-ctx-opt');
+      optEl.id = 'plan-ctx-opt-' + (presetIdx++);
+      optEl.setAttribute('role', 'option');
+      optEl.setAttribute('aria-selected', 'false');
+      optEl.dataset.ctx = String(item.ctx);
+      const left = el('span', 'plan-ctx-opt-main');
+      const dot = el('span', 'plan-ctx-dot is-ok');
+      dot.setAttribute('aria-hidden', 'true');
+      left.append(dot, el('span', 'plan-ctx-val', fmtCtxK(item.ctx)));
+      optEl.append(left);
+      if (item.saved) optEl.append(' ', el('span', 'plan-ctx-tag', 'saved'));
+      else if (item.bestFit) optEl.append(' ', el('span', 'plan-ctx-tag is-ok', 'best fit'));
+      menu.append(optEl);
+    }
+  }
+  syncPlanCtxActive(rowEl);
+}
+
+function syncPlanCtxRow(rowEl, cs) {
+  ctxCombo.state = cs;
+  const tip = rowEl.querySelector('.plan-ctx-tip');
+  if (tip) {
+    tip.textContent = cs.savedCtx > 0
+      ? 'Only for this launch. Your saved Context (' + fmtCtxK(cs.savedCtx) + ') stays the same.'
+      : 'Only for this launch. Your saved Context stays the same.';
+  }
+  const trigger = rowEl.querySelector('#plan-ctx-trigger');
+  const valEl = rowEl.querySelector('.plan-ctx-trigger-val');
+  if (valEl) valEl.textContent = fmtCtxK(cs.currentCtx);
+  if (trigger) trigger.classList.toggle('is-err', !cs.currentFits);
+  const input = rowEl.querySelector('#plan-ctx-input');
+  if (input && !ctxCombo.open) input.value = '';
+  syncPlanCtxMenu(rowEl, cs);
+}
+
+function openCtxCombo(rowEl, { focusInput = !touchLed() } = {}) {
+  const cs = ctxCombo.state;
+  if (!cs) return;
+  ctxCombo.open = true;
+  ctxCombo.dirty = false;
+  ctxCombo.draft = '';
+  ctxCombo.activeIndex = -1;
+  clearCtxProbe();
+  const input = rowEl.querySelector('#plan-ctx-input');
+  if (input) input.value = '';
+  syncPlanCtxRow(rowEl, cs);
+  if (input && focusInput) input.focus();
+}
+
+function ctxInfoIconSvg() {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'reveal-icon');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const dot = document.createElementNS(NS, 'circle');
+  dot.setAttribute('cx', '8');
+  dot.setAttribute('cy', '4.75');
+  dot.setAttribute('r', '1');
+  dot.setAttribute('fill', 'currentColor');
+  const stem = document.createElementNS(NS, 'path');
+  stem.setAttribute('d', 'M8 7.5v4.25');
+  stem.setAttribute('fill', 'none');
+  stem.setAttribute('stroke', 'currentColor');
+  stem.setAttribute('stroke-width', '1.6');
+  stem.setAttribute('stroke-linecap', 'round');
+  svg.append(dot, stem);
+  return svg;
+}
+
+function buildPlanCtxRow(cs) {
+  const rowEl = el('div', 'plan-control plan-ctx');
+  rowEl.id = 'plan-ctx';
+  const label = el('span', 'plan-control-label plan-ctx-label');
+  label.append(document.createTextNode('Context'));
+  const info = el('span', 'reveal plan-ctx-info');
+  info.dataset.reveal = 'plan-ctx-info';
+  const infoBtn = el('button', 'reveal-btn plan-ctx-info-btn');
+  infoBtn.type = 'button';
+  infoBtn.setAttribute('aria-label', 'Context for this launch');
+  infoBtn.setAttribute('aria-expanded', 'false');
+  infoBtn.append(ctxInfoIconSvg());
+  const tip = el('span', 'reveal-pop plan-ctx-tip');
+  tip.setAttribute('role', 'tooltip');
+  info.append(infoBtn, tip);
+  label.append(info);
+
+  const box = el('div', 'plan-ctx-box');
+  const trigger = el('button', 'plan-ctx-trigger');
+  trigger.type = 'button';
+  trigger.id = 'plan-ctx-trigger';
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-controls', 'plan-ctx-popover');
+  trigger.setAttribute('aria-label', 'Context for this launch');
+  const trigVal = el('span', 'plan-ctx-trigger-val');
+  const chev = el('span', 'plan-ctx-chevron');
+  chev.setAttribute('aria-hidden', 'true');
+  chev.append(svgIcon('chevron'));
+  trigger.append(trigVal, chev);
+
+  const pop = el('div', 'plan-ctx-menu');
+  pop.id = 'plan-ctx-popover';
+  pop.hidden = true;
+  const inputWrap = el('div', 'plan-ctx-input-wrap');
+  const input = document.createElement('input');
+  input.className = 'plan-ctx-input';
+  input.id = 'plan-ctx-input';
+  input.type = 'text';
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false');
+  input.setAttribute('aria-controls', 'plan-ctx-listbox');
+  input.setAttribute('aria-label', 'Custom context size');
+  input.placeholder = 'Type a size (e.g. 200K)';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  inputWrap.append(input);
+  const topSep = el('div', 'plan-ctx-sep');
+  topSep.setAttribute('role', 'presentation');
+  const menu = el('div', 'plan-ctx-list');
+  menu.id = 'plan-ctx-listbox';
+  menu.setAttribute('role', 'listbox');
+  menu.setAttribute('aria-label', 'Context options');
+  pop.append(inputWrap, topSep, menu);
+  box.append(trigger, pop);
+  rowEl.append(label, box);
+
+  const toggleMenu = () => {
+    const cur = ctxCombo.state;
+    if (!cur) return;
+    if (ctxCombo.open) {
+      closeCtxCombo();
+      syncPlanCtxRow(rowEl, cur);
+    } else {
+      openCtxCombo(rowEl);
+    }
+  };
+  trigger.addEventListener('mousedown', (e) => {
+    if (ctxCombo.open) e.preventDefault();
+  });
+  trigger.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleMenu();
+  });
+  trigger.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (!ctxCombo.open) openCtxCombo(rowEl, { focusInput: true });
+      else input.focus();
+    } else if (e.key === 'Escape' && ctxCombo.open) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCtxCombo();
+      if (ctxCombo.state) syncPlanCtxRow(rowEl, ctxCombo.state);
+    }
+  });
+  input.addEventListener('input', () => {
+    const cur = ctxCombo.state;
+    if (!cur) return;
+    ctxCombo.open = true;
+    ctxCombo.draft = input.value;
+    ctxCombo.dirty = input.value.length > 0;
+    const parsed = ctxCombo.dirty ? parseCtxDraft(ctxCombo.draft, cur.minCtx, cur.maxCtx) : null;
+    if (parsed && parsed.ok) {
+      ctxCombo.activeIndex = 0;
+      scheduleCtxProbe(parsed.ctx);
+    } else {
+      clearCtxProbe();
+      ctxCombo.activeIndex = -1;
+    }
+    syncPlanCtxRow(rowEl, cur);
+  });
+  input.addEventListener('keydown', (e) => {
+    const cur = ctxCombo.state;
+    if (!cur) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const items = ctxVisibleItems(cur);
+      if (!items.length) return;
+      if (e.key === 'ArrowDown') {
+        ctxCombo.activeIndex = ctxCombo.activeIndex < 0 ? 0 : (ctxCombo.activeIndex + 1) % items.length;
+      } else {
+        ctxCombo.activeIndex = ctxCombo.activeIndex <= 0 ? items.length - 1 : ctxCombo.activeIndex - 1;
+      }
+      syncPlanCtxActive(rowEl);
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const items = ctxVisibleItems(cur);
+      if (ctxCombo.activeIndex >= 0 && ctxCombo.activeIndex < items.length) {
+        setRunCtx(items[ctxCombo.activeIndex].ctx, cur.savedCtx);
+        trigger.focus();
+        return;
+      }
+      if (ctxCombo.dirty) {
+        const parsed = parseCtxDraft(ctxCombo.draft, cur.minCtx, cur.maxCtx);
+        if (parsed && parsed.ok) {
+          setRunCtx(parsed.ctx, cur.savedCtx);
+          trigger.focus();
+        }
+      }
+      return;
+    }
+    if (e.key === 'Escape' && ctxCombo.open) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCtxCombo();
+      syncPlanCtxRow(rowEl, cur);
+      trigger.focus();
+    }
+  });
+  menu.addEventListener('mousedown', (e) => { e.preventDefault(); });
+  menu.addEventListener('click', (e) => {
+    const opt = e.target.closest && e.target.closest('[role="option"]');
+    if (!opt) return;
+    const v = Number(opt.dataset.ctx);
+    if (v > 0) {
+      setRunCtx(v, ctxCombo.state ? ctxCombo.state.savedCtx : 0);
+      trigger.focus();
+    }
+  });
+  menu.addEventListener('mouseover', (e) => {
+    const opt = e.target.closest && e.target.closest('[role="option"]');
+    if (!opt) return;
+    const idx = Array.from(menu.querySelectorAll('[role="option"]')).indexOf(opt);
+    if (idx >= 0 && idx !== ctxCombo.activeIndex) {
+      ctxCombo.activeIndex = idx;
+      syncPlanCtxActive(rowEl);
+    }
+  });
+
+  syncPlanCtxRow(rowEl, cs);
+  return rowEl;
 }
 
 function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
   const box = $('topo-plan');
   if (!box) return;
-  clear(box);
   const selNode = ui.node ? byId.get(ui.node) : null;
+  let offlineNode = null;
   if (selNode && (selNode.offline === true
       || selNode.status === 'offline' || selNode.status === 'down')) {
     const name = selNode.label || nodeLabel(selNode.id);
@@ -10765,28 +11574,31 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
     const runsOn = host ? (host.self ? 'this Mac' : (host.label || nodeLabel(host.id)))
       : used.length > 1 ? used.length + ' Macs' : '';
     const model = plan.model ? modelLabelWithTier(plan.model) : '';
-    box.append(el('div', 'plan-msg is-warn plan-offline', name + ' isn\u2019t responding'
-      + (runsOn && model && !used.includes(selNode.id) ? ', so ' + model + ' runs on ' + runsOn : '') + '.'));
+    offlineNode = el('div', 'plan-msg is-warn plan-offline', name + ' isn\u2019t responding'
+      + (runsOn && model && !used.includes(selNode.id) ? ', so ' + model + ' runs on ' + runsOn : '') + '.');
   }
   if (plan.pending) {
-    const waiting = el('div', 'plan-msg', 'Planning…');
+    closeCtxCombo();
+    clear(box);
+    if (offlineNode) box.append(offlineNode);
+    const waiting = el('div', 'plan-msg', 'Planning\u2026');
     waiting.setAttribute('role', 'status');
     box.append(waiting);
     $('topo-save-blend').hidden = true;
     return;
   }
   const streamed = !!(answer && answer.streams);
-  const errors = plan.issues.filter((i) => topoPlanError(i, streamed));
+  const errors = plan.issues.filter((i) => topoPlanError(i));
   const warns = plan.issues.filter((i) => i.level === 'warn' && !(streamed && i.size));
   const infos = plan.issues.filter((i) => i.level === 'info');
   const busy = plan.issues.find((i) => i.busy) || null;
   const onBench = ui.tab === 'bench';
-  const wrap = el('div', 'plan' + (errors.length ? ' is-bad'
-    : busy ? ' is-busy' : (warns.length ? ' is-warn' : ' is-ok')));
+  const wrapCls = 'plan' + (errors.length ? ' is-bad'
+    : busy ? ' is-busy' : (warns.length ? ' is-warn' : ' is-ok'));
 
-  const main = el('div', 'plan-main');
-  const text = el('div', 'plan-text');
   const row = plan.model;
+  const beforeNodes = [];
+  const afterNodes = [];
   const title = el('div', 'plan-title');
   const nameText = row ? modelLabelWithTier(row) : 'No model selected';
   const nameEl = el('span', 'plan-name', nameText);
@@ -10794,7 +11606,7 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
   title.append(nameEl);
   const metaEl = el('small', 'plan-meta');
   title.append(metaEl);
-  text.append(title);
+  beforeNodes.push(title);
   const modeLine = metaEl;
   const count = plan.nodes.length;
   const out = plan.leftOut ? plan.leftOut.size : 0;
@@ -10823,7 +11635,7 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
   const memory = planMemoryRow(plan, byId, lead ? lead.id : null);
   if (memory) {
     title.append(memory.free);
-    text.append(memory.wrap);
+    beforeNodes.push(memory.wrap);
   }
   const saidByBar = (issue) => !!memory && issue.split === true;
   if (memory) {
@@ -10840,30 +11652,65 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
   if (!errors.length) {
     const okText = plan.ok && notes.length && shownNote(notes[notes.length - 1])
       ? notes[notes.length - 1].text : null;
-    if (okText) text.append(el('div', 'plan-msg', okText));
+    if (okText) beforeNodes.push(el('div', 'plan-msg', okText));
   }
   const verdictIssue = errors[0] || (busy && !onBench ? busy : null) || warns[0] || null;
-  for (const issue of errors) if (issue !== verdictIssue) text.append(el('div', 'plan-msg is-err', issue.text));
-  for (const issue of warns) if (issue !== verdictIssue) text.append(el('div', 'plan-msg is-warn', issue.text));
+  for (const issue of errors) if (issue !== verdictIssue) beforeNodes.push(el('div', 'plan-msg is-err', issue.text));
+  for (const issue of warns) if (issue !== verdictIssue) beforeNodes.push(el('div', 'plan-msg is-warn', issue.text));
   for (const issue of notes) {
     if (errors.length === 0 && issue === notes[notes.length - 1]) continue;
     if (!shownNote(issue)) continue;
-    text.append(el('div', 'plan-msg', issue.text));
+    beforeNodes.push(el('div', 'plan-msg', issue.text));
   }
-  const needed = plan.issues.some((i) => i.size === true && i.level === 'error');
+
+  const ctxChoice = ui.selected && ui.ctxRunFor === ui.selected && ui.ctxRun > 0 ? ui.ctxRun : null;
+  const ctxOptions = normalizeCtxOptions(answer);
+  const ctxHasFit = !!(answer && answer.bestFitCtx > 0) || ctxOptions.some((o) => o.fits);
+  const showCtx = !onBench && !benchActive && !!(registry && registry.canControl) && !!answer && !!row
+    && (ctxChoice !== null || (answer.savedCtxFits === false && ctxHasFit));
+  let ctxState = null;
+  if (showCtx) {
+    const savedCtx = (answer && answer.savedCtx > 0 ? answer.savedCtx : 0) || (row && row.ctx > 0 ? row.ctx : 0);
+    const currentCtx = ctxChoice || (answer && answer.requestedCtx > 0 ? answer.requestedCtx : 0) || savedCtx;
+    const sizeErr = plan.issues.some((i) => i.size === true && topoPlanError(i));
+    const anyRefusal = !!(answer && answer.refusal && !plan.issues.some((i) => i.busy));
+    const currentOpt = ctxOptions.find((o) => o.ctx === currentCtx) || null;
+    const answerMatchesCtx = !!(answer && answer.requestedCtx === currentCtx);
+    const currentFits = answerMatchesCtx
+      ? (!sizeErr && !anyRefusal && !(currentOpt && !currentOpt.fits))
+      : (currentOpt ? currentOpt.fits
+        : (ctxCombo.probeCtx === currentCtx && ctxCombo.probeFits !== null ? ctxCombo.probeFits : (!sizeErr && !anyRefusal)));
+    ctxState = {
+      savedCtx,
+      currentCtx,
+      currentFits,
+      minCtx: (answer && answer.minCtx > 0) ? answer.minCtx : 4096,
+      maxCtx: (answer && answer.maxCtx > 0) ? answer.maxCtx : 0,
+      options: ctxOptions,
+    };
+  } else if (ctxCombo.open) {
+    closeCtxCombo();
+  }
+
+  const needed = plan.issues.some((i) => i.size === true
+    && (i.level === 'error' || (plan.mode === 'pipeline' && i.level === 'warn')));
   const runChoice = ui.selected && ui.streamRunFor === ui.selected && ui.streamRun !== null
     ? ui.streamRun : null;
   const offered = runChoice !== null || (needed && !streamed);
   if (offered && answer && answer.launchStreamsOffered && plan.bytes > 0
       && registry && registry.canControl) {
-    const row = el('div', 'plan-control');
+    const ctl = el('div', 'plan-control');
+    ctl.id = 'plan-stream';
     const label = el('span', 'plan-control-label');
     label.append(document.createTextNode('SSD streaming'));
     label.append(el('span', 'plan-control-state', streamed ? 'On' : 'Off'));
-    row.title = streamed
+    ctl.title = streamed
       ? 'Streaming this launch. Turn it off to load the model into memory the ordinary way.'
-      : 'Runs the weights from the file instead of holding them all in memory, which is what '
-        + 'lets a model bigger than this machine run on it.';
+      : (plan.nodes && plan.nodes.length > 1)
+        ? 'Reads weights from disk on each Mac instead of holding them all in memory, '
+          + 'letting a model larger than your Macs\u2019 combined memory run.'
+        : 'Runs the weights from the file instead of holding them all in memory, which is what '
+          + 'lets a model bigger than this machine run on it.';
     const sw = el('label', 'switch plan-switch');
     const input = document.createElement('input');
     input.type = 'checkbox';
@@ -10873,19 +11720,19 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
     track.setAttribute('aria-hidden', 'true');
     sw.append(input, track);
     input.addEventListener('change', () => setRunStream(input.checked));
-    row.append(label, sw);
-    text.append(row);
+    ctl.append(label, sw);
+    afterNodes.push(ctl);
   }
   const ngramChoice = ui.selected && ui.ngramRunFor === ui.selected ? ui.ngramRun : null;
   const ngramRefused = plan.issues.some((i) => i.ngrams && i.level === 'error');
   if ((ngramChoice || ngramRefused) && registry && registry.canControl) {
     const onSsd = ngramChoice === 'ssd';
-    const row = el('div', 'plan-control');
-    row.id = 'plan-ngrams';
+    const ctl = el('div', 'plan-control');
+    ctl.id = 'plan-ngrams';
     const label = el('span', 'plan-control-label');
     label.append(document.createTextNode('N-grams on SSD'));
     label.append(el('span', 'plan-control-state', onSsd ? 'On' : 'Off'));
-    row.title = onSsd
+    ctl.title = onSsd
       ? 'This launch reads the n-gram tables from the SSD. Turn it off to hold them in memory.'
       : 'Reads the n-gram tables from the SSD for this launch instead of holding them in memory.';
     const sw = el('label', 'switch plan-switch');
@@ -10897,10 +11744,11 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
     track.setAttribute('aria-hidden', 'true');
     sw.append(input, track);
     input.addEventListener('change', () => setRunNgrams(input.checked ? 'ssd' : 'ram'));
-    row.append(label, sw);
-    text.append(row);
+    ctl.append(label, sw);
+    afterNodes.push(ctl);
   }
-  main.append(text);
+
+  let fullBand = null;
   if (row && !(busy && !errors.length && onBench)) {
     const sizeWarn = !errors.length && warns.some((w) => w.size);
     const state = errors.length ? 'is-bad' : busy ? 'is-busy' : warns.length ? 'is-warn' : 'is-ok';
@@ -10918,7 +11766,7 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
       mark.setAttribute('aria-hidden', 'true');
       band.append(mark, head);
       if (verdictIssue) band.append(el('span', 'plan-band-why', verdictIssue.text));
-      wrap.append(band);
+      fullBand = band;
     } else {
       const mark = el('button', 'plan-band-mark reveal-btn', markText);
       mark.type = 'button';
@@ -10931,14 +11779,66 @@ function renderTopoPlan(plan, byId, runs, answer, benchActive = false) {
       title.append(band);
     }
   }
-  wrap.append(main);
+
+  const nodeSig = (n) => {
+    if (!n) return '';
+    let s = n.outerHTML;
+    const boxes = n.querySelectorAll ? n.querySelectorAll('input[type="checkbox"]') : [];
+    for (const cb of boxes) s += ':' + (cb.checked ? '1' : '0');
+    return s;
+  };
+  const planSig = JSON.stringify([
+    wrapCls,
+    nodeSig(offlineNode),
+    nodeSig(fullBand),
+    beforeNodes.map(nodeSig),
+    afterNodes.map(nodeSig),
+  ]);
+  const existingWrap = box.querySelector(':scope > .plan');
+  const existingText = existingWrap && existingWrap.querySelector(':scope > .plan-main > .plan-text');
+  const existingCtx = existingText && existingText.querySelector(':scope > #plan-ctx');
+  const reuseCtx = !!(showCtx && existingCtx);
+  if (reuseCtx) {
+    if (existingWrap.dataset.planSig !== planSig) {
+      for (const prev of Array.from(box.querySelectorAll(':scope > .plan-offline'))) prev.remove();
+      if (offlineNode) existingWrap.before(offlineNode);
+      existingWrap.className = wrapCls;
+      for (const prev of Array.from(existingWrap.querySelectorAll(':scope > .plan-band'))) prev.remove();
+      if (fullBand) existingWrap.prepend(fullBand);
+      while (existingCtx.previousSibling) existingCtx.previousSibling.remove();
+      while (existingCtx.nextSibling) existingCtx.nextSibling.remove();
+      for (const node of beforeNodes) existingCtx.before(node);
+      for (const node of afterNodes) existingText.append(node);
+      existingWrap.dataset.planSig = planSig;
+    } else {
+      const streamCb = existingText.querySelector('#plan-stream input[type="checkbox"]');
+      if (streamCb && streamCb.checked !== streamed) streamCb.checked = streamed;
+      const ngramCb = existingText.querySelector('#plan-ngrams input[type="checkbox"]');
+      if (ngramCb && ngramCb.checked !== (ngramChoice === 'ssd')) ngramCb.checked = ngramChoice === 'ssd';
+    }
+    syncPlanCtxRow(existingCtx, ctxState);
+  } else {
+    clear(box);
+    if (offlineNode) box.append(offlineNode);
+    const wrap = el('div', wrapCls);
+    wrap.dataset.planSig = planSig;
+    const main = el('div', 'plan-main');
+    const text = el('div', 'plan-text');
+    for (const node of beforeNodes) text.append(node);
+    if (showCtx) text.append(buildPlanCtxRow(ctxState));
+    for (const node of afterNodes) text.append(node);
+    main.append(text);
+    if (fullBand) wrap.append(fullBand);
+    wrap.append(main);
+    box.append(wrap);
+  }
+
   const save = $('topo-save-blend');
   if (save) {
     const can = !errors.length && !!(registry && registry.canControl) && !!plan.model;
     save.hidden = !can;
     save.onclick = can ? () => openBlendDialog(plan) : null;
   }
-  box.append(wrap);
 }
 
 let blendDialogPlan = null;
@@ -10995,6 +11895,236 @@ async function doBlendSave() {
     const state = $('blend-dialog-state');
     if (state) state.textContent = String(e && e.message ? e.message : e);
   }
+}
+
+function benchExportPath(summary, action) {
+  if (MOCK) return 'bench-' + action + '.json?id=' + encodeURIComponent(summary.id);
+  const remote = summary.ranOnNode && summary.ranOnNode !== selfId();
+  return 'bench/results/' + encodeURIComponent(summary.id) + '/' + action
+    + (remote ? '?node=' + encodeURIComponent(summary.ranOnNode) : '');
+}
+
+function benchUploadOf(id) {
+  const listed = (benchResults || []).find((r) => r.id === id);
+  return (listed && listed.upload && listed.upload.state) ? listed.upload : null;
+}
+
+function benchUploading() {
+  return (benchResults || []).some((r) => r.upload && r.upload.state === 'queued');
+}
+
+function benchUploadEl(up) {
+  if (!up) return null;
+  const line = el('span', 'bench-run-upload');
+  const said = up.message ? up.message + ' ' : '';
+  let words = null;
+  if (up.state === 'queued') words = 'Uploading to Community Benchmarks…';
+  else if (up.state === 'published') words = 'On Community Benchmarks.';
+  else if (up.state === 'review') words = 'Sent to Community Benchmarks. It shows there after a quick review.';
+  else if (up.state === 'retry') words = 'Not on Community Benchmarks yet. ' + said + 'Jucee tries again on its own.';
+  else if (up.state === 'refused') words = 'Community Benchmarks refused this run: ' + (up.message || 'it gave no reason.');
+  else if (up.state === 'skipped') words = 'Not uploaded. ' + (up.message || '');
+  else if (up.state === 'gave_up') words = 'Not uploaded. ' + said + 'Jucee stopped trying. Share sends it by hand.';
+  if (!words) return null;
+  line.append(document.createTextNode(words.trim()));
+  if (up.state === 'published' && up.link) {
+    const a = el('a', null, 'Open');
+    a.href = up.link;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    line.append(' ', a);
+  }
+  if (up.state === 'refused' || up.state === 'skipped' || up.state === 'gave_up') line.classList.add('is-off');
+  return line;
+}
+
+function benchShareRefusal(summary) {
+  if (!summary || summary.status !== 'done' || summary.error) return 'This run did not finish, so it cannot be shared.';
+  if (!registry || !registry.canControl) return 'This Jucee is read-only.';
+  return '';
+}
+
+async function benchSaveShareable(summary) {
+  try {
+    const doc = await getJSON(benchExportPath(summary, 'export'));
+    const blob = new Blob([JSON.stringify(doc, null, 2) + '\n'], { type: 'application/json' });
+    benchDownloadBlob(blob, 'benchmark-' + summary.id + '-shareable.json');
+  } catch (e) {
+    setActionError(e.message);
+  }
+}
+
+async function benchSharePost(path, body) {
+  let res;
+  try {
+    res = await fetch(urlFor(path), {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return { status: 0, text: '', payload: null };
+  }
+  const text = await res.text().catch(() => '');
+  let payload = null;
+  try { payload = JSON.parse(text); } catch (e) { payload = null; }
+  const code = payload && payload.error && payload.error.code;
+  if (res.status === 401 && (code === 'login_required' || code === 'unsigned')) requireLogin();
+  return { status: res.status, text, payload };
+}
+
+const shareDialog = { summary: null, asked: 0, opened: 0, timer: null, shown: '', body: null, ready: false,
+                      waiting: false, sending: false, said: null };
+
+function shareDialogInputs() {
+  const body = {};
+  const handle = $('share-dialog-handle').value.trim();
+  const note = $('share-dialog-note').value;
+  if (handle) body.handle = handle;
+  if (note.trim()) body.note = note;
+  return body;
+}
+
+function openShareDialog(summary, glyph) {
+  const dlg = $('share-dialog');
+  if (!dlg || !summary) return;
+  clearTimeout(shareDialog.timer);
+  Object.assign(shareDialog, { summary, timer: null, shown: '', body: null, ready: false,
+                               waiting: true, sending: false, said: null });
+  shareDialog.opened++;
+  $('share-dialog-handle').value = '';
+  $('share-dialog-note').value = '';
+  syncShareDialog();
+  openDialog(dlg, glyph || undefined);
+  askShareExport();
+}
+
+function shareInputChanged() {
+  if (!shareDialog.summary) return;
+  shareDialog.ready = false;
+  shareDialog.said = null;
+  clearTimeout(shareDialog.timer);
+  shareDialog.timer = setTimeout(askShareExport, 300);
+  syncShareDialog();
+}
+
+async function askShareExport() {
+  const summary = shareDialog.summary;
+  if (!summary) return;
+  const asked = ++shareDialog.asked;
+  const body = shareDialogInputs();
+  shareDialog.waiting = !shareDialog.shown;
+  syncShareDialog();
+  const ans = await benchSharePost(benchExportPath(summary, 'export'), body);
+  if (asked !== shareDialog.asked || shareDialog.summary !== summary) return;
+  shareDialog.waiting = false;
+  if (ans.status === 200 && ans.payload) {
+    shareDialog.shown = ans.text;
+    shareDialog.body = body;
+    shareDialog.ready = true;
+    shareDialog.said = null;
+  } else {
+    shareDialog.ready = false;
+    shareDialog.said = { text: (ans.payload && ans.payload.error && ans.payload.error.message)
+      || 'Couldn’t load this benchmark.' };
+  }
+  syncShareDialog();
+}
+
+function shareAnswerWords(ans) {
+  if (ans.status === 200 && ans.payload && typeof ans.payload.code === 'number') {
+    const a = ans.payload;
+    if (a.code === 201) return { text: 'Published.', link: a.link, done: true };
+    if (a.code === 202) return { text: 'Waiting for a quick review.', done: true };
+    if (a.code === 409) return { text: 'Already shared.', link: a.link, done: true };
+    if (a.code === 429) {
+      const minutes = Math.max(1, Math.ceil((a.retryAfter || 60) / 60));
+      return { text: 'Too many uploads. Try again in ' + minutes
+        + (minutes === 1 ? ' minute.' : ' minutes.') };
+    }
+    return { text: a.message || 'Couldn’t upload the benchmark (error ' + a.code + ').' };
+  }
+  const code = ans.payload && ans.payload.error && ans.payload.error.code;
+  if (ans.status === 0) {
+    return { text: 'Couldn’t confirm the upload. Try again.' };
+  }
+  return { text: (ans.payload && ans.payload.error && ans.payload.error.message)
+    || 'Couldn’t upload the benchmark (error ' + ans.status + ').', stale: code === 'changed' };
+}
+
+async function doShareSend() {
+  const summary = shareDialog.summary;
+  if (!summary) return;
+  if (shareDialog.said && shareDialog.said.done) { closeShareDialog(); return; }
+  if (!shareDialog.ready || shareDialog.sending) return;
+  shareDialog.sending = true;
+  syncShareDialog();
+  const opened = shareDialog.opened;
+  const ans = await benchSharePost(benchExportPath(summary, 'share'),
+    Object.assign({}, shareDialog.body, { shown: shareDialog.shown }));
+  if (shareDialog.summary !== summary || shareDialog.opened !== opened) return;
+  shareDialog.sending = false;
+  shareDialog.said = shareAnswerWords(ans);
+  if (shareDialog.said.stale) {
+    shareDialog.ready = false;
+    askShareExport();
+  }
+  syncShareDialog();
+  const dlg = $('share-dialog');
+  const send = $('share-dialog-send');
+  if (dlg && send && !send.disabled && !dlg.contains(document.activeElement)) send.focus();
+}
+
+function syncShareDialog() {
+  const pre = $('share-dialog-json');
+  const wait = $('share-dialog-wait');
+  const state = $('share-dialog-state');
+  const send = $('share-dialog-send');
+  if (!pre || !state || !send) return;
+  let pretty = '';
+  if (shareDialog.shown) {
+    try { pretty = JSON.stringify(JSON.parse(shareDialog.shown), null, 2); } catch (e) { pretty = shareDialog.shown; }
+  }
+  if (pre.textContent !== pretty) pre.textContent = pretty;
+  if (wait) {
+    wait.hidden = !shareDialog.waiting;
+    if (shareDialog.waiting && !wait.firstChild) wait.append(waitMark());
+  }
+  const said = shareDialog.said;
+  const done = !!(said && said.done);
+  clear(state);
+  if (shareDialog.sending) state.append(document.createTextNode('Sending…'));
+  else if (said) {
+    state.append(document.createTextNode(said.text));
+    if (said.link) {
+      const a = el('a', null, 'Open on jucee.ai');
+      a.href = said.link;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      state.append(a);
+    }
+  }
+  send.textContent = done ? 'Done' : 'Share';
+  send.disabled = !done && (!shareDialog.ready || shareDialog.sending);
+  $('share-dialog-cancel').hidden = done;
+  for (const id of ['share-dialog-handle', 'share-dialog-note']) $(id).disabled = done || shareDialog.sending;
+}
+
+function shareDialogClosing() {
+  const dlg = $('share-dialog');
+  const opened = dialogInvokers.get(dlg);
+  const glyph = $('bench-report-share');
+  if (opened && glyph && (!opened.control || !opened.control.isConnected)) opened.control = glyph;
+  clearTimeout(shareDialog.timer);
+  shareDialog.asked++;
+  Object.assign(shareDialog, { summary: null, timer: null, shown: '', body: null, ready: false,
+                               waiting: false, sending: false, said: null });
+}
+
+function closeShareDialog() {
+  shareDialogClosing();
+  closeDialog($('share-dialog'));
 }
 
 function renderTopoSide(m, plan, links, byId, runs) {
@@ -11993,7 +13123,7 @@ function wireExportMenuGlobals() {
 function wireExportMenuEl(toggle, menu, onPick) {
   if (!toggle || !menu) return;
   wireExportMenuGlobals();
-  const items = () => [...menu.querySelectorAll('[role="menuitem"]')];
+  const items = () => [...menu.querySelectorAll('[role="menuitem"]:not([disabled])')];
   const close = () => { menu.hidden = true; toggle.setAttribute('aria-expanded', 'false'); };
   toggle.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -13946,15 +15076,23 @@ function benchLengths(lengths, row = selectedRow()) {
   return lengths.filter((length) => benchLengthFits(length, trained));
 }
 
+const BENCH_MIN_CTX = 4096;
+const BENCH_THINKING_CTX = 16384 + 2048;
+
 function benchLaunchContext(row, tests) {
   const perf = tests.performance;
   const longest = perf && perf.promptLengths.length
     ? perf.promptLengths[perf.promptLengths.length - 1] : 0;
-  const scored = tests.intelligence ? benchSetsOffered(row)
-    .filter((s) => benchIsScore(s) && tests.intelligence.sets[s.id] && measured(s.context) !== null)
+  const intel = tests.intelligence;
+  const offered = intel ? benchSetsOffered(row) : [];
+  const scored = intel ? offered
+    .filter((s) => benchIsScore(s) && intel.sets[s.id] && measured(s.context) !== null)
     .map((s) => s.context + 512) : [];
-  const need = Math.max(longest ? longest + perf.generationTokens + 512 : 0, ...scored);
-  return Math.min(benchTrainedContext(row), Math.max(benchContext(row), need));
+  const asks = intel ? offered.some((s) => !benchIsScore(s) && intel.sets[s.id]) : false;
+  const qaNeed = asks ? (intel.thinking ? BENCH_THINKING_CTX : BENCH_MIN_CTX) : 0;
+  const perfNeed = longest ? longest + perf.generationTokens + 512 : 0;
+  const need = Math.max(BENCH_MIN_CTX, perfNeed, qaNeed, ...scored);
+  return Math.min(benchTrainedContext(row), need);
 }
 
 function benchTestsChosen(row = selectedRow()) {
@@ -14127,7 +15265,7 @@ function benchCurrentPlan(running, active) {
 }
 
 function benchPlanRefusal(answer, plan) {
-  return answer.refusalSized || plan.issues.find((issue) => topoPlanError(issue, answer.streams))?.text || '';
+  return answer.refusalSized || plan.issues.find((issue) => topoPlanError(issue))?.text || '';
 }
 
 function benchHeldMachine(machines, live) {
@@ -14388,7 +15526,7 @@ async function benchTick() {
     if (benchWasActive && !anyActive) benchResultsAt = 0;
     benchWasActive = anyActive;
     if (ui.tab === 'bench' && isSupervisor(sup)
-        && (!benchResultsAt || Date.now() - benchResultsAt > 30000)) {
+        && (!benchResultsAt || Date.now() - benchResultsAt > (benchUploading() ? 3000 : 30000))) {
       await loadBenchResults();
     }
   } finally {
@@ -16396,6 +17534,7 @@ function drawBenchReport(box) {
   }
   const actions = $('bench-report-actions');
   const expWasOpen = !!actions.querySelector('#bench-report-export-menu:not([hidden])');
+  const shareWasOpen = !!actions.querySelector('#bench-report-share-menu:not([hidden])');
   clear(actions);
   if (!two && runs[0] && runs[0].data) {
     const s = runs[0].summary;
@@ -16410,13 +17549,44 @@ function drawBenchReport(box) {
       });
       actions.append(keep);
     }
-    const share = el('button', 'btn btn-icon');
+    const shareWrap = el('div', 'export-menu');
+    const share = el('button', 'btn btn-icon export-toggle');
     share.type = 'button';
-    share.setAttribute('aria-label', 'Share a picture of this result');
+    share.id = 'bench-report-share';
+    share.setAttribute('aria-haspopup', 'menu');
+    share.setAttribute('aria-expanded', String(shareWasOpen));
+    share.setAttribute('aria-controls', 'bench-report-share-menu');
+    share.setAttribute('aria-label', 'Share this result');
     share.title = 'Share';
-    share.append(svgIcon('share'));
-    share.addEventListener('click', () => { benchShare([runs[0]]); });
-    actions.append(share);
+    const shareChev = svgEl('svg', { class: 'model-picker-chevron', viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+    shareChev.append(svgEl('path', { d: 'M6 9l6 6 6-6' }));
+    share.append(svgIcon('share'), shareChev);
+    const shareMenu = el('div', 'export-list');
+    shareMenu.id = 'bench-report-share-menu';
+    shareMenu.setAttribute('role', 'menu');
+    shareMenu.hidden = !shareWasOpen;
+    const refused = benchShareRefusal(s);
+    const uploaded = benchUploadOf(s.id);
+    const onBoard = uploaded && uploaded.state === 'published' && uploaded.link ? uploaded.link : '';
+    for (const [fmt, label] of [['picture', 'Picture'],
+                                ['community', onBoard ? 'Open on Community Benchmarks' : 'Community benchmarks']]) {
+      const opt = el('button', null, label);
+      opt.type = 'button';
+      opt.setAttribute('role', 'menuitem');
+      opt.dataset.format = fmt;
+      if (fmt === 'community' && refused) {
+        opt.disabled = true;
+        opt.title = refused;
+      }
+      shareMenu.append(opt);
+    }
+    wireExportMenuEl(share, shareMenu, (fmt) => {
+      if (fmt === 'picture') benchShare([runs[0]]);
+      else if (fmt === 'community' && onBoard) window.open(onBoard, '_blank', 'noopener');
+      else if (fmt === 'community') openShareDialog(s, $('bench-report-share'));
+    });
+    shareWrap.append(share, shareMenu);
+    actions.append(shareWrap);
     const expWrap = el('div', 'export-menu');
     const exp = el('button', 'btn btn-icon export-toggle');
     exp.type = 'button';
@@ -16433,7 +17603,7 @@ function drawBenchReport(box) {
     expMenu.id = 'bench-report-export-menu';
     expMenu.setAttribute('role', 'menu');
     expMenu.hidden = !expWasOpen;
-    for (const [fmt, label] of [['png', 'PNG'], ['json', 'JSON']]) {
+    for (const [fmt, label] of [['png', 'PNG'], ['json', 'JSON'], ['shareable', 'Shareable JSON']]) {
       const opt = el('button', null, label);
       opt.type = 'button';
       opt.setAttribute('role', 'menuitem');
@@ -16446,6 +17616,8 @@ function drawBenchReport(box) {
       } else if (fmt === 'json') {
         const blob = new Blob([JSON.stringify(runs[0].data, null, 2)], { type: 'application/json' });
         benchDownloadBlob(blob, 'benchmark-' + s.id + '.json');
+      } else if (fmt === 'shareable') {
+        benchSaveShareable(s);
       }
     });
     expWrap.append(exp, expMenu);
@@ -16512,6 +17684,8 @@ function drawBenchReport(box) {
       s.status !== 'done' ? benchStatusWord(s.status) : null]
       .filter(Boolean).join(' · ')));
     if (s.error) text.append(el('span', 'bench-run-error', s.error));
+    const upload = benchUploadEl(benchUploadOf(r.id));
+    if (upload) text.append(upload);
     chip.append(text);
     chips.append(chip);
   });
@@ -17222,7 +18396,10 @@ function clusterNodes() {
   const out = [{ id: selfId() || 'self', name: selfId() ? nodeLabel(selfId()) : 'this machine',
                  host: selfHost(), memFree: selfMem, gpu: selfGpu, memTotal: selfTotal,
                  ceiling: measured(selfHostBody.memoryCeilingBytes),
-                 guardFree: measured(selfHostBody.memoryGuardAvailableBytes), self: true }];
+                 guardFree: measured(selfHostBody.memoryGuardAvailableBytes),
+                 diskFree: measured(selfHostBody.modelsDiskFreeBytes ?? selfHostBody.diskFreeBytes),
+                 diskFloor: nodeDiskFloor(selfHostBody),
+                 reclaimable: measured(selfHostBody.modelsSliceCacheBytes) || 0, self: true }];
   const self = selfId();
   ((peers && Array.isArray(peers.peers)) ? peers.peers : []).forEach((p) => {
     if (p.self || p.offline || !p.host) return;
@@ -17237,7 +18414,10 @@ function clusterNodes() {
                gpu: measured(ph.gpuBudgetBytes),
                memTotal: measured(ph.memoryPhysicalBytes),
                ceiling: measured(ph.memoryCeilingBytes),
-               guardFree: measured(ph.memoryGuardAvailableBytes), self: false });
+               guardFree: measured(ph.memoryGuardAvailableBytes),
+               diskFree: measured(ph.modelsDiskFreeBytes ?? ph.diskFreeBytes),
+               diskFloor: nodeDiskFloor(ph),
+               reclaimable: measured(ph.modelsSliceCacheBytes) || 0, self: false });
   });
   return out;
 }
@@ -17353,8 +18533,21 @@ function blendSpread(m, mach) {
   return mode + ' across ' + count + (count === 1 ? ' machine' : ' machines');
 }
 
+function clearRunStream() {
+  ui.streamRun = null;
+  ui.streamRunFor = null;
+}
+
+function clearRunCtx() {
+  ui.ctxRun = null;
+  ui.ctxRunFor = null;
+  closeCtxCombo();
+}
+
 function selectBlend(m) {
   if (!m || !m.blend) return;
+  clearRunStream();
+  clearRunCtx();
   setPlacement(m.mode === 'pipeline' || m.mode === 'tensor' || m.mode === 'helper' ? m.mode : 'single', true);
   setStrategyAuto(false);
   ui.blend = m.id;
@@ -17379,16 +18572,25 @@ function syncBlendFromPayload() {
   if (!ui.blend) return;
   const b = blendEntry();
   if (!b) { dropBlend(); return; }
+  const prevModel = ui.selected;
   ui.selected = b.blend;
   saveSelected(ui.selected);
   const mode = b.mode === 'pipeline' || b.mode === 'tensor' || b.mode === 'helper' ? b.mode : 'single';
   setStrategyAuto(false);
   if (ui.placement !== mode) {
+    clearRunStream();
+    clearRunCtx();
     ui.placement = mode;
     if (ui.benchSetupOn) benchSetupSave();
     else try { localStorage.setItem('ds4-console-placement', mode); }
     catch (e) { }
     syncPlacement();
+  } else if (prevModel !== ui.selected) {
+    clearRunStream();
+    clearRunCtx();
+  } else if (ui.streamRun !== null && ui.streamRunFor === ui.selected) {
+    const last = planLast.get('main');
+    if (last && last.launchStreamsOffered === false) clearRunStream();
   }
 }
 
@@ -17396,6 +18598,7 @@ function syncSelectedFromPayload() {
   if (!ui.selected || ui.blend || !registry) return;
   if (modelRows().some((r) => r.configured && r.id === ui.selected)) return;
   if (selfRunningId() === ui.selected) return;
+  clearRunCtx();
   ui.selected = null;
   saveSelected(null);
 }
@@ -17420,6 +18623,7 @@ function planChoice(extra) {
     leaderPicked: !!ui.leaderPicked || beside,
     streamRun: ui.selected && ui.streamRunFor === ui.selected && ui.streamRun !== null
       ? ui.streamRun === true : null,
+    ctx: ui.selected && ui.ctxRunFor === ui.selected && ui.ctxRun > 0 ? ui.ctxRun : null,
     ngramTables: ui.selected && ui.ngramRunFor === ui.selected && ui.ngramRun ? ui.ngramRun : null,
   }, extra || {});
 }
@@ -17440,7 +18644,14 @@ function planFire(kind, key, choice, ask) {
       if (!a || !a.plan) return;
       const text = JSON.stringify(a);
       if (text !== ask.text) { ask.text = text; ask.answer = a; changed = true; }
-      if (kind !== 'bench' && planLatest.get(kind) === key) planLast.set(kind, ask.answer);
+      if (kind !== 'bench' && planLatest.get(kind) === key) {
+        planLast.set(kind, ask.answer);
+        if (kind === 'main' && a.launchStreamsOffered === false
+            && ui.streamRun !== null && ui.streamRunFor === ui.selected) {
+          clearRunStream();
+          changed = true;
+        }
+      }
     })
     .catch(() => { })
     .finally(() => {
@@ -17577,6 +18788,33 @@ function streamsOffered(row) {
   return !!row && row.streamsOffered !== false;
 }
 
+function entrySlicedHolders(m) {
+  return (m && Array.isArray(m.slicedHolders)) ? m.slicedHolders.filter((h) => h && (h.nodeId || h.name)) : [];
+}
+
+function peerHasSliceOf(row) {
+  if (!row || !row.id) return false;
+  if (entrySlicedHolders(row).length > 0) return true;
+  const list = (peers && Array.isArray(peers.peers)) ? peers.peers : [];
+  for (const p of list) {
+    if (!p || p.self || p.offline) continue;
+    const pay = peerPayload(p);
+    const sh = pay && pay.reachable ? pay.slicedHere : null;
+    if (Array.isArray(sh) && sh.indexOf(row.id) >= 0) return true;
+  }
+  return false;
+}
+
+function isSlicedOnlyRow(row) {
+  if (!row || row.onDisk) return false;
+  if (Array.isArray(row.holders) && row.holders.length > 0) return false;
+  return row.sliced === true || peerHasSliceOf(row);
+}
+
+function configStreamsOffered(row) {
+  return streamsOffered(row) && (!isSlicedOnlyRow(row) || row.pipelineStreamsOffered !== false);
+}
+
 function placementRefusal() {
   const a = mainAnswer();
   return (a && a.refusal) || '';
@@ -17606,11 +18844,17 @@ async function preselectStrategy() {
 }
 
 function setLeader(id, picked = true) {
+  const prev = ui.node;
   ui.leaderPicked = picked;
   if (ui.blend && !planNodes().some((n) => n.id === id)) dropBlend();
   ui.node = id;
+  if (id !== prev) clearRunCtx();
   if (!ui.members) return;
-  if (ui.members.indexOf(id) < 0) ui.members = ui.members.concat([id]);
+  if (ui.members.indexOf(id) < 0) {
+    ui.members = ui.members.concat([id]);
+    clearRunStream();
+    clearRunCtx();
+  }
   const all = clusterNodes().map((n) => n.id);
   if (all.length && all.every((x) => ui.members.indexOf(x) >= 0)) ui.members = null;
 }
@@ -17635,6 +18879,7 @@ function holdPress(id) {
     ui.node = id;
     ui.leaderPicked = true;
     ui.members = main ? [id, main] : [id];
+    clearRunCtx();
     return;
   }
   if (tapToggles()) {
@@ -17660,15 +18905,20 @@ function helperTap(id) {
     ui.node = helper;
     ui.leaderPicked = true;
     ui.members = [helper, main];
+    clearRunCtx();
     return;
   }
   if (!main || id === main) {
     ui.node = id;
     ui.leaderPicked = true;
     ui.members = [id];
+    clearRunStream();
+    clearRunCtx();
     return;
   }
   ui.members = [main, id];
+  clearRunStream();
+  clearRunCtx();
 }
 
 function helperSeed() {
@@ -17694,6 +18944,8 @@ function toggleMember(id) {
   const at = current.indexOf(id);
   if (at >= 0) current.splice(at, 1);
   else current.push(id);
+  clearRunStream();
+  clearRunCtx();
   if (!current.length || current.length === all.length) {
     ui.members = null;
     return;
@@ -17808,6 +19060,21 @@ function setRunNgrams(where) {
 function setRunStream(on) {
   ui.streamRun = on === true;
   ui.streamRunFor = ui.selected;
+  clearCtxProbe();
+  renderPlanningTab();
+  renderModelPicker();
+}
+
+function setRunCtx(val, savedCtx) {
+  const n = Math.round(Number(val));
+  closeCtxCombo();
+  if (!(n > 0) || (savedCtx > 0 && n === savedCtx)) {
+    ui.ctxRun = null;
+    ui.ctxRunFor = null;
+  } else {
+    ui.ctxRun = n;
+    ui.ctxRunFor = ui.selected;
+  }
   renderPlanningTab();
   renderModelPicker();
 }
@@ -17866,6 +19133,10 @@ function setPlacement(mode, persist, pressed) {
   if (mode !== 'single' && mode !== 'pipeline' && mode !== 'tensor' && mode !== 'helper') return;
   placementPresses++;
   dropBlend();
+  if (mode !== ui.placement) {
+    clearRunStream();
+    clearRunCtx();
+  }
   ui.placement = mode;
   if (pressed) setStrategyAuto(false);
   if (pressed && mode === 'helper') helperSeed();
@@ -17927,7 +19198,7 @@ function wire() {
   wireExportMenu('export', exportMetrics);
   const tablist = document.querySelector('.rail-group[role="tablist"]');
   tablist.addEventListener('keydown', (e) => {
-    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]')).filter((b) => !b.hidden);
     const forward = e.key === 'ArrowDown' || e.key === 'ArrowRight';
     const back = e.key === 'ArrowUp' || e.key === 'ArrowLeft';
     if (!forward && !back && e.key !== 'Home' && e.key !== 'End') return;
@@ -18038,6 +19309,8 @@ function wire() {
         || b.getAttribute('aria-pressed') === 'true') || items()[0])?.focus();
     });
     $('strategy-auto').addEventListener('click', (e) => {
+      clearRunStream();
+      clearRunCtx();
       setStrategyAuto(true);
       openStrategy(false);
       if (e.detail === 0) $('strategy-toggle').focus();
@@ -18288,6 +19561,14 @@ function wire() {
   $('blend-dialog-name').addEventListener('input', syncBlendSave);
   $('blend-dialog-save').addEventListener('click', () => doBlendSave());
   $('blend-dialog-cancel').addEventListener('click', closeBlendDialog);
+  $('share-dialog-handle').addEventListener('input', shareInputChanged);
+  $('share-dialog-note').addEventListener('input', shareInputChanged);
+  $('share-dialog-send').addEventListener('click', () => doShareSend());
+  $('share-dialog-cancel').addEventListener('click', closeShareDialog);
+  $('share-dialog').addEventListener('close', shareDialogClosing);
+  $('share-dialog').addEventListener('click', (e) => {
+    if (e.target === $('share-dialog')) closeShareDialog();
+  });
   $('remove-model-row').addEventListener('click', () => doRemoveModel(false));
   $('remove-model-files-go').addEventListener('click', () => doRemoveModel(true));
   $('remove-model-cancel').addEventListener('click', closeRemoveDialog);
@@ -18403,6 +19684,7 @@ function wire() {
       return;
     }
     dropBlend();
+    clearRunCtx();
     ui.selected = row.dataset.id;
     saveSelected(ui.selected);
     const keepBenchNode = ui.tab === 'bench' && ui.leaderPicked && !!ui.node && !benchBusyNodeIds().has(ui.node);
@@ -18470,8 +19752,8 @@ function wire() {
     if (!engineLoaded || engineLoading || engineSaving) return;
     for (const f of ENGINE_FIELDS) {
       const input = $('engine-' + f.key);
-      if (!input) continue;
-      if (f.type === 'checkbox') input.checked = false;
+      if (!input || f.keepOnReset) continue;
+      if (f.type === 'checkbox') input.checked = !!f.defaultOn;
       else input.value = '';
     }
     engineSaved = ''; syncEngineActions();
@@ -18523,7 +19805,24 @@ function wire() {
       $('mach-pop').hidden = true;
       $('mach-btn').setAttribute('aria-expanded', 'false');
     }
+    if (e.key === 'Escape' && ctxCombo.open) {
+      closeCtxCombo();
+      const r = $('plan-ctx');
+      if (r && ctxCombo.state) syncPlanCtxRow(r, ctxCombo.state);
+      const t = $('plan-ctx-trigger');
+      if (t) t.focus();
+    }
   });
+  const closeCtxOutside = (e) => {
+    if (!ctxCombo.open) return;
+    if (e.target && e.target.closest && e.target.closest('#plan-ctx')) return;
+    closeCtxCombo();
+    const r = $('plan-ctx');
+    if (r && ctxCombo.state) syncPlanCtxRow(r, ctxCombo.state);
+  };
+  document.addEventListener('pointerdown', closeCtxOutside);
+  document.addEventListener('click', closeCtxOutside);
+  document.addEventListener('focusin', closeCtxOutside);
 
   $('models-kind').addEventListener('change', () => {
     ui.kind = $('models-kind').value;

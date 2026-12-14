@@ -151,6 +151,7 @@
       "bytes": null,
       "packageName": "GLM 5.3 Flash",
       "quant": "Q4_K",
+      "canSplit": true,
       "memory": "",
       "requirements": "Intended for two-Mac tensor parallelism or single-Mac SSD streaming.",
       "context": 32768,

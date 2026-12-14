@@ -46,11 +46,12 @@ its role does not list stops the load:
 | Routed experts, Qwen3.8 | The same, and `F16`, `F32`, `Q4_0` | `tensor_expect_qwen4_expert_layout` (`ds4/ds4.c`) |
 | Routed experts, Muse Spark | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `muse_expert_types` (`ds4/models/muse/ds4_muse.c`) |
 | Routed experts, HY4-Flash | `Q4_K` + `Q6_K`/`Q4_K`, or `Q8_0` | `hy4_expect_expert_types` (`ds4/models/hy4/ds4_hy4.c`) |
-| Routed experts, Amazon Ergo | `IQ2_XXS`, `Q2_K`, `MXFP4` (`BF16` dense/output, `F32` `token_embd`) | `ergo_expert_type_ok` (`ds4/models/ergo/ds4_ergo.c`) |
+| Routed experts, Amazon Ergo | `IQ2_XXS`, `Q2_K`, `MXFP4` (`BF16` router/output, `F32` `token_embd`) | `ergo_expert_type_ok` (`ds4/models/ergo/ds4_ergo.c`) |
 | Dense projections, DeepSeek V4 and V4.1 | `Q8_0`, `Q4_K`, `Q4_0` | `tensor_type_is_dense_quant` (`ds4/ds4.c`) |
 | Dense projections, GLM | `Q8_0`, `Q4_K`, `Q4_0`, `BF16` | `tensor_type_is_glm_dense_quant` (`ds4/ds4.c`) |
 | Dense weights, Qwen3.8 | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, `F32` | `tensor_type_is_qwen4_dense` (`ds4/ds4.c`) |
 | Dense weights, Muse Spark | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16` | `muse_dense_types` (`ds4/models/muse/ds4_muse.c`) |
+| Dense projections, Amazon Ergo (attention, shared expert, leading dense layers) | `BF16`, `Q8_0` | `ergo_expect_dense` (`ds4/models/ergo/ds4_ergo.c`) |
 | Index tables | `I8`: V4.1's Engram rows (the FP8 row above, 264 bytes a row); `I32`: V4's hash-routing table | `ds4/models/dsv41/ds4_dsv41.c`, `ds4/models/dsv4/ds4_dsv4.c` |
 
 `Q4_1` is read only by Qwen3.8's reference row reader (`qwen4_ref_row`), and no
@@ -94,10 +95,12 @@ under `jucee/*`.
 | `qwen38-q2` | Qwen3.8 Flash Next | `IQ2_XXS` · `Q2_K` (640 inputs padded to 768), imatrix | Higher-precision dense/control; MTP; BF16 n-grams on disk | 137.10 | | 41.73 |
 | `qwen38-q4k` | Qwen3.8 Flash Next | `Q4_K` · `MXFP4`, imatrix | MTP; BF16 n-grams on disk | 165.11 | 165.11 | 69.74 |
 | `muse-spark-iq2xxs` | Muse Spark Open (816B, 42B active) | `IQ2_XXS` gate/up and down, Unsloth imatrix | `Q8_0` attention gate, K, V and latent projections; `Q6_K` Q, output and head; `Q4_K` embedding; six shards joined into one file by the downloader. Runs on one machine (a 256 GB Mac), as a pipeline and as a tensor world (§3.2) | 210.08 | | 210.08 |
+| `muse-spark-mxfp4` | Muse Spark Open (816B, 42B active) | `MXFP4` gate/up and down on layers 1 to 60 (losslessly repacked from `intel-ai/Muse-Spark-Open-816B-A42B-MXFP4`), `Q8_0` on layers 0 and 61 | `Q8_0` attention, latent projections, embedding and output head; F32 norms, residual gates and router; ten shards joined into one file by the downloader from `jucee/Muse-Spark-Open-GGUF` (allow 45 GiB free disk while joining). Fits one 512 GB Mac resident, across 512 GB+ of Macs as a pipeline or tensor world, or on 128 GB+ Macs with SSD streaming (§3.2) | 429.29 | 429.29 | 429.29 |
 | `muse-spark-q8-split` | Muse Spark Open (816B, 42B active) | `Q8_0` as published by `ggml-org` | Ten shards kept as a split folder with `imatrix_unsloth.gguf` (0.74 GiB) beside them; source archive for quantization/multi-Mac runs | 814 | | 814 |
 | `hy4-flash-q4km` | HY4-Flash (219B, 11.6B active) | `Q4_K` gate/up · `Q6_K` down on 19 layers, `Q4_K` on 22, AngelSlim's Q4_K_M | `Q8_0` attention, shared expert, latent projections and embedding; `BF16` output head and the drafter's source layer; F32 router and control; the Engram tables (59.01) read off the disk; two shards joined into one file by the downloader. Runs on one machine when its memory budget covers the weights and caches, as a pipeline and with tensor parallelism (§3.2). | 157 | 156.79 | 97.78 |
 | `hy4-flash-q8` | HY4-Flash (219B, 11.6B active) | `Q8_0` | `Q8_0` attention, shared expert, latent projections and embedding; `BF16` output head and the drafter's source layer; F32 router and control; the Engram tables (59.01) read off the disk; two shards joined into one file by the downloader from `jucee/Hy4-flash-GGUF`. Fits one 256 GB Mac resident or two 128 GB Macs as a pipeline or tensor world (§3.2). | 213.1 | 213.14 | 154.13 |
-| `ergo-q2` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · `Q2_K` down | `BF16` attention, shared expert, dense leading layers and output head; `F32` token embeddings (8.00) read off the disk; downloaded from `jucee/Amazon-Ergo-GGUF`. Fits one 512 GB Mac resident, across Macs as a tensor world or pipeline, or on 64 GB+ Macs with SSD streaming (§3.2). | 342.83 | 342.83 | 334.83 |
+| `ergo-q2` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · `Q2_K` down | `Q8_0` attention, shared expert and dense leading layers; `BF16` output head and router; `F32` token embeddings (8.00) read off the disk; eight shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 43 GiB free disk while joining). Fits one 512 GB Mac resident, across 384 GB+ of Macs as a tensor world or pipeline, or on 64 GB+ Macs with SSD streaming (§3.2). | 326.54 | 326.54 | 318.54 |
+| `ergo-iq2-mxfp4` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · lossless native `MXFP4` down | `Q8_0` attention, shared expert and dense leading layers; `BF16` output head and router; `F32` token embeddings (8.00) read off the disk; ten shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 45 GiB free disk while joining). Fits one 512 GB Mac resident, across 512 GB+ of Macs as a tensor world or pipeline, or on 128 GB+ Macs with SSD streaming (§3.2). | 428.92 | 428.92 | 420.92 |
 | `ergo-mxfp4` | Amazon Ergo (1.1T, 55B active) | `MXFP4` losslessly repacked from `Amazon-FMR/Ergo` | `BF16` attention, shared expert, dense leading layers and output head; `F32` token embeddings (8.00) read off the disk; fifteen shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 43 GiB free disk while joining). Fits 768 GB+ of Macs resident or 128 GB+ Macs with SSD streaming (§3.2). | 583.00 | 583.00 | 575.00 |
 
 `glm53-q4` (`GLM-5.3-Flash-Q4_K-AttnQ8.gguf`) is now downloaded directly from `jucee/GLM-5.3-Flash-GGUF`; the recipe that builds it from an upstream BF16-attention Q4 file stays in the tree:
@@ -146,7 +149,8 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | GLM (any) | `gguf_bf16_to_q8_0.py` | Moves chosen `BF16` tensors to `Q8_0` (the recipe above) |
 | Qwen3.8 Flash Next | `qwen4_exp_convert.py` | `--outtype q8_0\|f32`; `--experts q8_0\|mxfp4\|q4_k\|f32`; `--experts-down`; `--hc-type f16\|f32\|q8_0`; `--indexer bf16\|f16\|q8_0\|f32`; `--dense-q4` over `linear-attention`, `full-attention`, `shared-expert`, `embedding`, `output`, `ple`, `mtp` or `all` |
 | Qwen3.8 Flash Next | `qwen4_iq2.py` | `IQ2_XXS` gate/up; `--projection down` for padded `Q2_K` down |
-| Amazon Ergo | `ergo_mxfp4_convert.py`, `dspark_convert.py` | Lossless 15-shard MXFP4 GGUF repacking from `Amazon-FMR/Ergo` (`recipes/ergo-mxfp4/ergo-mxfp4.sh`); Q8_0 DSpark drafter conversion from `Amazon-FMR/Ergo-dspark` (`recipes/ergo-dspark/ergo-dspark-q8.sh`) |
+| Amazon Ergo | `ergo_mxfp4_convert.py`, `ergo_fresh_mux.py`, `gguf_split_file.py`, `dspark_convert.py` | Lossless 15-shard MXFP4 GGUF repacking from `Amazon-FMR/Ergo` (`recipes/ergo-mxfp4/ergo-mxfp4.sh`); 10-shard IQ2_XXS/MXFP4 Fresh tier muxing (`recipes/ergo-iq2-mxfp4/ergo-iq2-mxfp4.sh`); Q8_0 dense projection conversion (`recipes/ergo-q2-dense-q8.sh`) and 8-shard DenseQ8 splitting (`gguf_split_file.py`); Q8_0 DSpark drafter conversion from `Amazon-FMR/Ergo-dspark` (`recipes/ergo-dspark/ergo-dspark-q8.sh`) |
+| Muse Spark Open | `muse_spark_mxfp4_convert.py` | 10-shard MXFP4 (layers 1 to 60) + Q8_0 (layers 0, 61 and dense) GGUF repacking from `intel-ai/Muse-Spark-Open-816B-A42B-MXFP4` (`recipes/muse-spark-mxfp4/muse-spark-mxfp4.sh`) |
 
 ---
 
@@ -162,9 +166,9 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | GLM 5.3 (a fast follow: not offered in the app this release) | `glm-dsa` | IQ2_XXS/Q2_K, Q2_K-Q4_K mix | 197 | 257 | No | Built-in MTP, DFlash 2 (2.50) |
 | GLM 5.3 Flash | `glm5-next` | Q2, Q4 (`Q8_0` attention), FP8 (not runnable) | 90 | 173.23 | Yes, separate encoder | Built-in MTP, DFly2 (5.47) |
 | Qwen3.8 Flash Next | `qwen4exp` | Q2, Q4 | 137.10 (41.73 resident) | 165.11 (69.74 resident) | Yes, separate encoder | Built-in MTP |
-| Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS, Q8_0 (10-shard split) | 210.08 | 814 | Yes, separate encoder | DFlash 2 (4.43) |
+| Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS, MXFP4, Q8_0 (10-shard split) | 210.08 | 814 | Yes, separate encoder | DFlash 2 (4.43) |
 | HY4-Flash (219B, 11.6B active) | `hy_v4_flash` | Q4_K_M, Q8_0 | 157 (97.78 resident) | 213.14 (154.13 resident) | Yes, separate encoder | DFly2 (0.84) |
-| Amazon Ergo (1.1T, 55B active) | `ergo` | IQ2_XXS/Q2_K, MXFP4 | 342.83 (334.83 resident) | 583.00 (575.00 resident) | No | DSpark (`ergo-dspark`, 3.32) |
+| Amazon Ergo (1.1T, 55B active) | `ergo` | IQ2_XXS/Q2_K, IQ2_XXS/MXFP4, MXFP4 | 326.54 (318.54 resident) | 583.00 (575.00 resident) | No | DSpark (`ergo-dspark`, 3.32) |
 
 What fits where, from the guides (resident unless noted):
 
@@ -177,7 +181,7 @@ What fits where, from the guides (resident unless noted):
 | Two 128 GB Macs (pipeline) | Muse Spark Open UD-IQ2_XXS |
 | 256 GB Mac | GLM 5.3 Flash Q4; V4.1 Q2; HY4-Flash Q8_0; Muse Spark Open UD-IQ2_XXS |
 | 256 GB + 128 GB pair (tensor or pipeline) | V4.1 MXFP4; Amazon Ergo Q2 (tensor, measured over Thunderbolt 5 RDMA up to 128K context) |
-| 512 GB Mac | V4.1 MXFP4; Amazon Ergo Q2 |
+| 512 GB Mac | V4.1 MXFP4; Amazon Ergo IQ2_XXS/MXFP4 or Q2; Muse Spark Open MXFP4 |
 | 768 GB+ Macs (tensor or pipeline) | Amazon Ergo MXFP4 |
 
 ---

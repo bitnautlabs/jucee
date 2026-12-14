@@ -425,9 +425,22 @@ static bool hy4_slice_read_ahead(ds4_session *m, char *why, size_t len) {
     int toks[2 * ROWS];
     for (uint32_t i = 0; i < 2u * ROWS; i++) toks[i] = 2000 + (int)((i * 7919u) % (uint32_t)(DS4_N_VOCAB / 2));
     const uint32_t pos0 = g->pos, last = ds4_model_normal_layer_count() - 1u;
+    if (hy4_engram_gpu_wanted(m->engine, g)) {
+        ds4_session_helper_read_ahead(m, pos0, toks, ROWS, ROWS);
+        for (unsigned j = 0; g->eng_ahead && j < 2u; j++) {
+            if (g->eng_ahead->pair.live[j]) {
+                snprintf(why, len, "GPU-resident Engram still started host read-ahead at %u", pos0 + ROWS);
+                return false;
+            }
+        }
+    }
+    const int saved_eng_gpu = g_hy4_engram_gpu;
+    g_hy4_engram_gpu = 0;
     ds4_session_helper_read_ahead(m, pos0, toks, ROWS, ROWS);
     char err[256] = "";
-    if (ds4_session_eval_layer_slice(m, toks, ROWS, pos0, 0u, last, NULL, NULL, false, NULL, err, sizeof(err)) != 0) {
+    const int step_rc = ds4_session_eval_layer_slice(m, toks, ROWS, pos0, 0u, last, NULL, NULL, false, NULL, err, sizeof(err));
+    g_hy4_engram_gpu = saved_eng_gpu;
+    if (step_rc != 0) {
         snprintf(why, len, "the step over rows %u..%u failed: %s", pos0, pos0 + ROWS, err);
         return false;
     }

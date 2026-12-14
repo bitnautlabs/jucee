@@ -243,7 +243,8 @@ static void check_tiled_moe_case(const char *what, uint32_t ne, uint32_t k, uint
     ds4_gpu_tensor_write(tout, 0, poison, out_bytes);
 
     bool ok_ref = false;
-    const bool pair_ref = gtype == 12u && dtype == 12u && (fmt != DS4_GPU_MOE_SUM_F32 || clamp > 0.0f);
+    const bool pair_ref = (gtype == 12u && dtype == 14u) ||
+                          (gtype == 12u && dtype == 12u && (fmt != DS4_GPU_MOE_SUM_F32 || clamp > 0.0f));
     if (pair_ref) {
         ok_ref = ds4_gpu_core_moe_pair_batch_tensor(tout, tmid, map, mbytes, goff, uoff, doff,
             gtype, gtype, dtype, gexp, grb, gexp, grb, dexp, drb, in_dim, ff_dim, out_dim,
@@ -253,7 +254,7 @@ static void check_tiled_moe_case(const char *what, uint32_t ne, uint32_t k, uint
         else if (ok_ref && fmt == DS4_GPU_MOE_SUM_I64)
             ok_ref = ds4_gpu_core_moe_exact_to_f32_tensor(tf32, tout, B * out_dim) != 0;
         if (ok_ref) ds4_gpu_tensor_read(fmt == DS4_GPU_MOE_SUM_F32 ? tout : tf32, 0, ref, (uint64_t)B * out_dim * 4u);
-    } else if (gtype == 16u && dtype == 10u && clamp > 0.0f) {
+    } else if (((gtype == 16u && dtype == 10u) || (gtype == 39u && dtype == 39u)) && clamp > 0.0f) {
         ds4_gpu_tensor *tgate = ds4_gpu_tensor_alloc((uint64_t)B * k * ff_dim * 4u);
         ds4_gpu_tensor *tup = ds4_gpu_tensor_alloc((uint64_t)B * k * ff_dim * 4u);
         ok_ref = tgate != NULL && tup != NULL;
@@ -305,7 +306,8 @@ static void check_tiled_moe_case(const char *what, uint32_t ne, uint32_t k, uint
     if (ok_got) ds4_gpu_tensor_read(fmt == DS4_GPU_MOE_SUM_F32 ? tout : tf32, 0, got, (uint64_t)B * out_dim * 4u);
 
     const double err = (ok_ref && ok_got) ? max_rel_err(ref, got, (uint64_t)B * out_dim) : INFINITY;
-    const double tol = pair_ref ? 1e-5 : 0.0;
+    const double tol = (pair_ref || (gtype == 39u && dtype == 39u && (clamp > 0.0f || fmt != DS4_GPU_MOE_SUM_F32)))
+        ? 1e-5 : 0.0;
     if (!ok_ref || !ok_got || !(err <= tol)) {
         fprintf(stderr, "FAIL tiled MoE %s (B=%u fmt=%d): ok_ref=%d ok_got=%d rel_err=%.4g tol=%.4g\n",
                 what, B, (int)fmt, ok_ref, ok_got, err, tol);
@@ -378,6 +380,163 @@ static void check_dense_batch_case(const char *what, uint32_t type, uint32_t in_
     munmap(map, mbytes);
 }
 
+static void check_tiled_moe_shared_q8_case(const char *what, uint32_t ne, uint32_t k, uint32_t in_dim, uint32_t ff_dim,
+                                           uint32_t out_dim, uint32_t gtype, uint32_t dtype, uint32_t B,
+                                           float clamp, bool misalign_act) {
+    enum { GUARD = 64 };
+    const uint32_t guard_bits = 0x7fbadbadu;
+    const uint64_t grb = fmt_row_bytes(gtype, in_dim);
+    const uint64_t drb = fmt_row_bytes(dtype, ff_dim);
+    const uint64_t sgrb = fmt_row_bytes(8u, in_dim);
+    const uint64_t sdrb = fmt_row_bytes(8u, ff_dim);
+    const uint64_t gexp = grb * ff_dim, dexp = drb * out_dim;
+    const uint64_t sg_bytes = sgrb * ff_dim, sd_bytes = sdrb * out_dim;
+    const uint64_t goff = 16384u;
+    const uint64_t uoff = goff + gexp * ne;
+    const uint64_t doff = uoff + gexp * ne;
+    const uint64_t sgoff = (doff + dexp * ne + 63u) & ~63ull;
+    const uint64_t suoff = (sgoff + sg_bytes + 63u) & ~63ull;
+    const uint64_t sdoff = (suoff + sg_bytes + 63u) & ~63ull;
+    const uint64_t mbytes = (sdoff + sd_bytes + 16383u) & ~16383ull;
+    uint8_t *map = mmap(NULL, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (map == MAP_FAILED) { perror("mmap"); exit(1); }
+    uint64_t rng = 0x3141592653589793ull ^ ((uint64_t)B << 32) ^ ((uint64_t)ff_dim << 16) ^ out_dim;
+    for (uint64_t i = 0; i < mbytes / 8u; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        ((uint64_t *)map)[i] = rng;
+    }
+    fill_iq2_or_q2(map + goff, gexp * ne, gtype);
+    fill_iq2_or_q2(map + uoff, gexp * ne, gtype);
+    fill_iq2_or_q2(map + doff, dexp * ne, dtype);
+    fill_iq2_or_q2(map + sgoff, sg_bytes, 8u);
+    fill_iq2_or_q2(map + suoff, sg_bytes, 8u);
+    fill_iq2_or_q2(map + sdoff, sd_bytes, 8u);
+    if (!ds4_gpu_set_model_map(map, mbytes)) {
+        fprintf(stderr, "FAIL tiled shared %s: set_model_map\n", what);
+        g_failures++;
+        munmap(map, mbytes);
+        return;
+    }
+    const uint32_t n_out = k + 1u;
+    const uint64_t x_floats = (uint64_t)B * in_dim;
+    const uint64_t mid_floats = (uint64_t)B * n_out * ff_dim;
+    const uint64_t part_floats = (uint64_t)B * n_out * out_dim;
+    float *hx = malloc(x_floats * 4u);
+    int32_t *hsel = malloc((uint64_t)B * k * 4u);
+    uint32_t *mid_init = malloc((mid_floats + GUARD) * 4u);
+    uint32_t *part_init = malloc((part_floats + GUARD) * 4u);
+    float *ref_mid = malloc((mid_floats + GUARD) * 4u);
+    float *got_mid = malloc((mid_floats + GUARD) * 4u);
+    float *ref_part = malloc((part_floats + GUARD) * 4u);
+    float *got_part = malloc((part_floats + GUARD) * 4u);
+    for (uint64_t i = 0; i < x_floats; i++)
+        hx[i] = (float)((int)(i * 2654435761u % 2001) - 1000) * 1e-3f;
+    for (uint32_t t = 0; t < B; t++) {
+        for (uint32_t s = 0; s < k; s++) {
+            uint32_t e = (t * 7u + s * 5u) % ne;
+            for (uint32_t p = 0; p < s; p++) {
+                if ((uint32_t)hsel[t * k + p] == e) { e = (e + 1u) % ne; p = UINT32_MAX; }
+            }
+            hsel[t * k + s] = (int32_t)e;
+        }
+    }
+    const uint32_t nan_bits = 0x7fc00001u;
+    for (uint64_t i = 0; i < mid_floats; i++) mid_init[i] = nan_bits;
+    for (uint64_t i = 0; i < GUARD; i++) mid_init[mid_floats + i] = guard_bits;
+    for (uint64_t i = 0; i < part_floats; i++) part_init[i] = nan_bits;
+    for (uint64_t i = 0; i < GUARD; i++) part_init[part_floats + i] = guard_bits;
+
+    const uint64_t pad = misalign_act ? 4u : 0u;
+    ds4_gpu_tensor *tx_raw = ds4_gpu_tensor_alloc(x_floats * 4u + pad);
+    ds4_gpu_tensor *tx = pad ? ds4_gpu_tensor_view(tx_raw, pad, x_floats * 4u) : tx_raw;
+    ds4_gpu_tensor *tsel = ds4_gpu_tensor_alloc((uint64_t)B * k * 4u);
+    ds4_gpu_tensor *tmid_raw = ds4_gpu_tensor_alloc((mid_floats + GUARD) * 4u + pad);
+    ds4_gpu_tensor *tmid = pad ? ds4_gpu_tensor_view(tmid_raw, pad, (mid_floats + GUARD) * 4u) : tmid_raw;
+    ds4_gpu_tensor *tpart = ds4_gpu_tensor_alloc((part_floats + GUARD) * 4u);
+    ds4_gpu_tensor_write(tx, 0, hx, x_floats * 4u);
+    ds4_gpu_tensor_write(tsel, 0, hsel, (uint64_t)B * k * 4u);
+
+    setenv("DS4_METAL_MOE_TILED_SHARED_FAST", "0", 1);
+    ds4_gpu_tensor_write(tmid, 0, mid_init, (mid_floats + GUARD) * 4u);
+    ds4_gpu_tensor_write(tpart, 0, part_init, (part_floats + GUARD) * 4u);
+    const uint64_t c_ref0 = ds4_gpu_core_moe_mv_tiled_shared_fast_calls();
+    bool ok_ref = false;
+    if (ds4_gpu_begin_commands() != 0) {
+        ok_ref = ds4_gpu_core_moe_mv_tiles_plan_tensor(tsel, ne, B, k, gtype, dtype, ff_dim, out_dim, 0u, ne) != 0 &&
+                 ds4_gpu_core_moe_mv_mid_tiled_tensor(tmid, tx, map, mbytes, goff, uoff, gtype, ne, B, k,
+                                                      in_dim, ff_dim, clamp, sgoff, suoff, 8u) != 0 &&
+                 ds4_gpu_core_moe_mv_down_tiled_tensor(tpart, tmid, map, mbytes, doff, dtype, ne, B, k,
+                                                       ff_dim, out_dim, sdoff, 8u) != 0;
+        if (ds4_gpu_end_commands() == 0) ok_ref = false;
+    }
+    const uint64_t c_ref_delta = ds4_gpu_core_moe_mv_tiled_shared_fast_calls() - c_ref0;
+    if (ok_ref) {
+        ds4_gpu_tensor_read(tmid, 0, ref_mid, (mid_floats + GUARD) * 4u);
+        ds4_gpu_tensor_read(tpart, 0, ref_part, (part_floats + GUARD) * 4u);
+    }
+
+    unsetenv("DS4_METAL_MOE_TILED_SHARED_FAST");
+    ds4_gpu_tensor_write(tmid, 0, mid_init, (mid_floats + GUARD) * 4u);
+    ds4_gpu_tensor_write(tpart, 0, part_init, (part_floats + GUARD) * 4u);
+    const uint64_t c_fast0 = ds4_gpu_core_moe_mv_tiled_shared_fast_calls();
+    bool ok_got = false;
+    if (ds4_gpu_begin_commands() != 0) {
+        ok_got = ds4_gpu_core_moe_mv_tiles_plan_tensor(tsel, ne, B, k, gtype, dtype, ff_dim, out_dim, 0u, ne) != 0 &&
+                 ds4_gpu_core_moe_mv_mid_tiled_tensor(tmid, tx, map, mbytes, goff, uoff, gtype, ne, B, k,
+                                                      in_dim, ff_dim, clamp, sgoff, suoff, 8u) != 0 &&
+                 ds4_gpu_core_moe_mv_down_tiled_tensor(tpart, tmid, map, mbytes, doff, dtype, ne, B, k,
+                                                       ff_dim, out_dim, sdoff, 8u) != 0;
+        if (ds4_gpu_end_commands() == 0) ok_got = false;
+    }
+    const uint64_t c_fast_delta = ds4_gpu_core_moe_mv_tiled_shared_fast_calls() - c_fast0;
+    if (ok_got) {
+        ds4_gpu_tensor_read(tmid, 0, got_mid, (mid_floats + GUARD) * 4u);
+        ds4_gpu_tensor_read(tpart, 0, got_part, (part_floats + GUARD) * 4u);
+    }
+
+    bool finite_ok = ok_ref && ok_got;
+    for (uint64_t i = 0; finite_ok && i < mid_floats; i++) finite_ok = isfinite(got_mid[i]);
+    for (uint64_t i = 0; finite_ok && i < part_floats; i++) finite_ok = isfinite(got_part[i]);
+    bool guard_ok = ok_got;
+    for (uint64_t i = 0; guard_ok && i < GUARD; i++) {
+        uint32_t mb = 0, pb = 0;
+        memcpy(&mb, got_mid + mid_floats + i, 4u);
+        memcpy(&pb, got_part + part_floats + i, 4u);
+        if (mb != guard_bits || pb != guard_bits) guard_ok = false;
+    }
+    const uint64_t want_fast = misalign_act ? 0u : 2u;
+    const double mid_err = (ok_ref && ok_got) ? max_rel_err(ref_mid, got_mid, mid_floats) : INFINITY;
+    const double part_err = (ok_ref && ok_got) ? max_rel_err(ref_part, got_part, part_floats) : INFINITY;
+    const bool mid_ok = ok_ref && ok_got && memcmp(ref_mid, got_mid, mid_floats * 4u) == 0;
+    const bool part_ok = ok_ref && ok_got && memcmp(ref_part, got_part, part_floats * 4u) == 0;
+    if (!ok_ref || !ok_got || !finite_ok || !guard_ok || !mid_ok || !part_ok ||
+        c_ref_delta != 0u || c_fast_delta != want_fast) {
+        uint64_t mi = 0, pi = 0;
+        if (ok_ref && ok_got) {
+            for (uint64_t i = 0; i < mid_floats; i++) {
+                if (memcmp(ref_mid + i, got_mid + i, 4u) != 0) { mi = i; break; }
+            }
+            for (uint64_t i = 0; i < part_floats; i++) {
+                if (memcmp(ref_part + i, got_part + i, 4u) != 0) { pi = i; break; }
+            }
+        }
+        fprintf(stderr,
+                "FAIL tiled shared %s (B=%u): ok_ref=%d ok_got=%d finite=%d guard=%d mid_ok=%d(err=%.4g [%llu] %.9g vs %.9g) "
+                "part_ok=%d(err=%.4g [%llu] %.9g vs %.9g) ref_calls=%llu fast_calls=%llu want=%llu\n",
+                what, B, ok_ref, ok_got, finite_ok, guard_ok,
+                mid_ok, mid_err, (unsigned long long)mi, ok_ref ? ref_mid[mi] : 0.0f, ok_got ? got_mid[mi] : 0.0f,
+                part_ok, part_err, (unsigned long long)pi, ok_ref ? ref_part[pi] : 0.0f, ok_got ? got_part[pi] : 0.0f,
+                (unsigned long long)c_ref_delta, (unsigned long long)c_fast_delta, (unsigned long long)want_fast);
+        g_failures++;
+    }
+    if (pad) { ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(tmid); }
+    ds4_gpu_tensor_free(tx_raw); ds4_gpu_tensor_free(tsel); ds4_gpu_tensor_free(tmid_raw); ds4_gpu_tensor_free(tpart);
+    free(hx); free(hsel); free(mid_init); free(part_init);
+    free(ref_mid); free(got_mid); free(ref_part); free(got_part);
+    ds4_gpu_set_model_map(NULL, 0);
+    munmap(map, mbytes);
+}
+
 static void check_tiled_and_dense_batch(void) {
     const uint32_t bs[] = {2, 4, 5, 7, 8, 9, 12, 13, 16};
     for (int i = 0; i < 9; i++) {
@@ -387,13 +546,57 @@ static void check_tiled_and_dense_batch(void) {
         check_tiled_moe_case("q4k-compact-skew", 64u, 16u, 512u, 256u, 512u, 12u, 12u, B, true, 1, 0.5f, DS4_GPU_MOE_SUM_COMPACT, 0u, 64u, false);
         check_tiled_moe_case("q4k-i64-unif", 64u, 8u, 512u, 256u, 512u, 12u, 12u, B, false, 0, 0.0f, DS4_GPU_MOE_SUM_I64, 0u, 64u, false);
         check_tiled_moe_case("q4k-mxfp4-skew", 64u, 10u, 512u, 256u, 512u, 12u, 39u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 64u, false);
+        check_tiled_moe_case("mxfp4-mxfp4-skew", 64u, 8u, 512u, 256u, 512u, 39u, 39u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 64u, false);
+        check_tiled_moe_case("mxfp4-mxfp4-odd-concurrent", 64u, 8u, 512u, 256u, 513u, 39u, 39u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 64u, true);
+        check_tiled_moe_case("mxfp4-mxfp4-clamp", 64u, 8u, 512u, 256u, 512u, 39u, 39u, B, true, 1, 0.5f, DS4_GPU_MOE_SUM_F32, 0u, 64u, false);
+        check_tiled_moe_case("mxfp4-mxfp4-compact-odd", 64u, 8u, 512u, 256u, 513u, 39u, 39u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_COMPACT, 0u, 64u, true);
+        check_tiled_moe_case("q4k-q6k-f32-skew-odd", 64u, 16u, 512u, 256u, 513u, 12u, 14u, B, true, 1, 0.5f, DS4_GPU_MOE_SUM_F32, 0u, 64u, false);
+        check_tiled_moe_case("q4k-q6k-compact-skew", 64u, 16u, 512u, 512u, 512u, 12u, 14u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_COMPACT, 0u, 64u, false);
         check_tiled_moe_case("iq2-q2k-skew", 64u, 6u, 512u, 288u, 512u, 16u, 10u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 64u, false);
         check_tiled_moe_case("iq2-iq2-skew", 64u, 8u, 512u, 256u, 512u, 16u, 16u, B, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 64u, true);
         check_dense_batch_case("q8-4096x4096", 8u, 4096u, 4096u, B, false, false);
         check_dense_batch_case("q8-2560x6144", 8u, 2560u, 6144u, B, false, B >= 9u);
         check_dense_batch_case("q6k-1024x1024", 14u, 1024u, 1024u, B, B == 8u || B == 13u, false);
     }
+    const uint32_t sh_bs[] = {1, 2, 3, 4, 5, 7, 8, 9, 12, 16};
+    for (int i = 0; i < 10; i++) {
+        check_tiled_moe_shared_q8_case("q8-odd-clamp", 32u, 10u, 512u, 256u, 513u, 12u, 39u, sh_bs[i], 0.5f, false);
+    }
+    const uint32_t q38_bs[] = {2, 4, 5, 8, 9, 16};
+    for (int i = 0; i < 6; i++) {
+        check_tiled_moe_shared_q8_case("qwen38-shared", 16u, 10u, 2560u, 640u, 2560u, 12u, 39u, q38_bs[i], 0.0f, false);
+    }
+    check_tiled_moe_shared_q8_case("q8-one-block-odd", 16u, 4u, 256u, 32u, 515u, 12u, 39u, 5u, 0.0f, false);
+    check_tiled_moe_shared_q8_case("q8-one-block-odd", 16u, 4u, 256u, 32u, 515u, 12u, 39u, 8u, 0.0f, false);
+    check_tiled_moe_shared_q8_case("q8-misaligned-fallback", 16u, 4u, 512u, 256u, 512u, 12u, 39u, 8u, 0.0f, true);
     check_tiled_moe_case("q4k-tp-window", 64u, 8u, 512u, 256u, 512u, 12u, 12u, 12u, true, 1, 0.0f, DS4_GPU_MOE_SUM_COMPACT, 16u, 24u, false);
+    check_tiled_moe_case("q4k-q6k-i64-tp", 32u, 16u, 512u, 512u, 512u, 12u, 14u, 8u, true, 1, 0.0f, DS4_GPU_MOE_SUM_I64, 8u, 16u, false);
+    check_tiled_moe_case("hy4-q4k-q6k-b8", 32u, 16u, 3072u, 1536u, 3072u, 12u, 14u, 8u, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 32u, false);
+    check_tiled_moe_case("hy4-q4k-q6k-b16-compact", 32u, 16u, 3072u, 1536u, 3072u, 12u, 14u, 16u, true, 1, 0.0f, DS4_GPU_MOE_SUM_COMPACT, 0u, 32u, false);
+    setenv("DS4_METAL_MOE_TILED_Q6K", "0", 1);
+    if (ds4_gpu_core_moe_mv_tiled_supported(12u, 14u, 512u, 8u, 16u, 3072u, 1536u) ||
+        !ds4_gpu_core_moe_mv_tiled_supported(12u, 39u, 512u, 8u, 10u, 2560u, 640u)) {
+        fprintf(stderr, "FAIL tiled MoE q6k rollback switch\n");
+        g_failures++;
+    }
+    unsetenv("DS4_METAL_MOE_TILED_Q6K");
+    if (!ds4_gpu_core_moe_mv_tiled_supported(12u, 14u, 512u, 8u, 16u, 3072u, 1536u)) {
+        fprintf(stderr, "FAIL tiled MoE q6k re-enable after unsetenv\n");
+        g_failures++;
+    }
+    check_tiled_moe_case("muse-mxfp4-b8", 16u, 8u, 4096u, 1536u, 4096u, 39u, 39u, 8u, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 16u, false);
+    check_tiled_moe_case("muse-mxfp4-b16", 16u, 8u, 4096u, 1536u, 4096u, 39u, 39u, 16u, true, 1, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 16u, false);
+    setenv("DS4_METAL_MOE_TILED_MXFP4", "0", 1);
+    if (ds4_gpu_core_moe_mv_tiled_supported(39u, 39u, 128u, 8u, 8u, 4096u, 1536u) ||
+        !ds4_gpu_core_moe_mv_tiled_supported(12u, 39u, 512u, 8u, 10u, 2560u, 640u)) {
+        fprintf(stderr, "FAIL tiled MoE mxfp4 rollback switch\n");
+        g_failures++;
+    }
+    unsetenv("DS4_METAL_MOE_TILED_MXFP4");
+    if (!ds4_gpu_core_moe_mv_tiled_supported(39u, 39u, 128u, 8u, 8u, 4096u, 1536u)) {
+        fprintf(stderr, "FAIL tiled MoE mxfp4 re-enable after unsetenv\n");
+        g_failures++;
+    }
     check_tiled_moe_case("iq2-all-neg", 64u, 8u, 512u, 256u, 512u, 16u, 16u, 8u, false, 2, 0.0f, DS4_GPU_MOE_SUM_F32, 0u, 64u, true);
     check_tiled_moe_case("v41-iq2-q2k-384-b5", 384u, 6u, 1024u, 512u, 512u, 16u, 10u, 5u, true, 0, 10.0f, DS4_GPU_MOE_SUM_F32, 0u, 384u, false);
     check_tiled_moe_case("v41-iq2-q2k-384-b16", 384u, 6u, 1024u, 512u, 512u, 16u, 10u, 16u, true, 0, 10.0f, DS4_GPU_MOE_SUM_F32, 0u, 384u, false);
@@ -402,8 +605,305 @@ static void check_tiled_and_dense_batch(void) {
     check_tiled_moe_case("v41-iq2-q2k-full-b5", 16u, 6u, 5120u, 2048u, 5120u, 16u, 10u, 5u, true, 0, 10.0f, DS4_GPU_MOE_SUM_F32, 0u, 16u, false);
     check_dense_batch_case("q8-1280x32768-b5-bf16", 8u, 1280u, 32768u, 5u, false, true);
     check_dense_batch_case("q8-5120x129280-b5", 8u, 5120u, 129280u, 5u, false, false);
+    check_dense_batch_case("q8-5120x129280-b9", 8u, 5120u, 129280u, 9u, false, false);
+    check_dense_batch_case("q8-5120x129280-b16", 8u, 5120u, 129280u, 16u, false, false);
     check_dense_batch_case("q8-5120x2048-b5-bf16", 8u, 5120u, 2048u, 5u, false, true);
     check_dense_batch_case("q8-2048x5120-b5-bf16", 8u, 2048u, 5120u, 5u, false, true);
+    check_dense_batch_case("q6k-2048x4096-b16", 14u, 2048u, 4096u, 16u, false, false);
+    {
+        struct { const char *name; uint32_t type, in_dim, out_dim, iters; const char *rb_env; } bcases[] = {
+            {"Q8_0 V4.1 head", 8u, 5120u, 129280u, 8u, "DS4_METAL_DISABLE_Q8_EXACT_ROWS_B16"},
+            {"Q8_0 Muse head", 8u, 8192u, 202048u, 6u, "DS4_METAL_DISABLE_Q8_EXACT_ROWS_B16"},
+            {"Q8_0 dense 4k", 8u, 4096u, 4096u, 20u, "DS4_METAL_DISABLE_Q8_EXACT_ROWS_B16"},
+            {"Q6_K dense 4k", 14u, 4096u, 4096u, 20u, "DS4_METAL_DISABLE_Q6_TOK16"},
+        };
+        for (size_t bi = 0; bi < sizeof(bcases) / sizeof(bcases[0]); bi++) {
+            const uint32_t B = 16u, tp = bcases[bi].type, id = bcases[bi].in_dim, od = bcases[bi].out_dim;
+            const uint64_t rb = fmt_row_bytes(tp, id);
+            const uint64_t wbytes = (uint64_t)od * rb;
+            const uint64_t mbytes = (16384u + wbytes + 16383u) & ~16383ull;
+            uint8_t *map = mmap(NULL, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (map == MAP_FAILED) continue;
+            memset(map + 16384u, 0x11, (size_t)wbytes);
+            if (!ds4_gpu_set_model_map(map, mbytes)) { munmap(map, mbytes); continue; }
+            ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B * id * 4u);
+            ds4_gpu_tensor *to = ds4_gpu_tensor_alloc((uint64_t)B * od * 4u);
+            ds4_gpu_tensor_fill_f32(tx, 0.01f, (uint64_t)B * id);
+            double t_rb = 0.0, t_opt = 0.0;
+            for (int arm = 0; arm < 2; arm++) {
+                if (arm == 0) setenv(bcases[bi].rb_env, "1", 1); else unsetenv(bcases[bi].rb_env);
+                for (int w = 0; w < 2; w++) {
+                    if (tp == 8u) ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(to, map, mbytes, 16384u, id, od, tx, B);
+                    else ds4_gpu_matmul_q6_K_batch_rows_tensor(to, map, mbytes, 16384u, id, od, tx, B, false);
+                }
+                ds4_gpu_begin_commands();
+                const double t0 = now_s();
+                for (uint32_t it = 0; it < bcases[bi].iters; it++) {
+                    if (tp == 8u) ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(to, map, mbytes, 16384u, id, od, tx, B);
+                    else ds4_gpu_matmul_q6_K_batch_rows_tensor(to, map, mbytes, 16384u, id, od, tx, B, false);
+                }
+                ds4_gpu_end_commands();
+                const double us = (now_s() - t0) * 1e6 / bcases[bi].iters;
+                if (arm == 0) t_rb = us; else t_opt = us;
+            }
+            unsetenv(bcases[bi].rb_env);
+            printf("b16 timing %-14s (%u->%u) rows=16: base=%.1f us, opt=%.1f us (%.2fx, %.1f GB/s)\n",
+                   bcases[bi].name, id, od, t_rb, t_opt, t_rb / t_opt, (double)wbytes / (t_opt * 1e-6) / 1e9);
+            ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(to);
+            ds4_gpu_set_model_map(NULL, 0);
+            munmap(map, mbytes);
+        }
+    }
+    {
+        const uint32_t B = 16u, in_dim = 8192u, ff_dim = 4096u, n_slots = 8u, n_exp = 16u, iters = 15u;
+        const uint64_t r_rb = fmt_row_bytes(39u, in_dim), r_drb = fmt_row_bytes(39u, ff_dim);
+        const uint64_t sh_rb = fmt_row_bytes(8u, in_dim), sh_drb = fmt_row_bytes(8u, ff_dim);
+        const uint64_t re_mb = (uint64_t)ff_dim * r_rb, re_db = (uint64_t)in_dim * r_drb;
+        const uint64_t sh_mb = (uint64_t)ff_dim * sh_rb, sh_db = (uint64_t)in_dim * sh_drb;
+        uint64_t off = 16384u;
+        const uint64_t g_off = off; off += (uint64_t)n_exp * re_mb;
+        const uint64_t u_off = off; off += (uint64_t)n_exp * re_mb;
+        const uint64_t d_off = off; off += (uint64_t)n_exp * re_db;
+        const uint64_t sg_off = off; off += sh_mb;
+        const uint64_t su_off = off; off += sh_mb;
+        const uint64_t sd_off = off; off += sh_db;
+        const uint64_t mbytes = (off + 16383u) & ~16383ull;
+        uint8_t *map = mmap(NULL, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (map != MAP_FAILED) {
+            memset(map + 16384u, 0x11, (size_t)(off - 16384u));
+            if (ds4_gpu_set_model_map(map, mbytes)) {
+                ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B * in_dim * 4u);
+                ds4_gpu_tensor *tmid = ds4_gpu_tensor_alloc((uint64_t)B * (n_slots + 1u) * ff_dim * 4u);
+                ds4_gpu_tensor *tpart = ds4_gpu_tensor_alloc((uint64_t)B * (n_slots + 1u) * in_dim * 4u);
+                ds4_gpu_tensor *tsel = ds4_gpu_tensor_alloc((uint64_t)B * n_slots * 4u);
+                int32_t *sel_h = malloc((size_t)B * n_slots * sizeof(int32_t));
+                for (uint32_t i = 0; i < B * n_slots; i++) sel_h[i] = -1;
+                ds4_gpu_tensor_write(tsel, 0, sel_h, (size_t)B * n_slots * sizeof(int32_t));
+                ds4_gpu_tensor_fill_f32(tx, 0.01f, (uint64_t)B * in_dim);
+                double t8 = 0.0, t16 = 0.0;
+                for (int arm = 0; arm < 2; arm++) {
+                    if (arm == 0) setenv("DS4_METAL_DISABLE_MOE_SHARED_T16", "1", 1);
+                    else unsetenv("DS4_METAL_DISABLE_MOE_SHARED_T16");
+                    for (int w = 0; w < 2; w++) {
+                        ds4_gpu_begin_commands();
+                        ds4_gpu_core_moe_mv_tiles_plan_tensor(tsel, n_exp, B, n_slots, 39u, 39u, ff_dim, in_dim, 0u, n_exp);
+                        ds4_gpu_core_moe_mv_mid_tiled_tensor(tmid, tx, map, mbytes, g_off, u_off, 39u, n_exp, B, n_slots,
+                            in_dim, ff_dim, 0.0f, sg_off, su_off, 8u);
+                        ds4_gpu_core_moe_mv_down_tiled_tensor(tpart, tmid, map, mbytes, d_off, 39u, n_exp, B, n_slots,
+                            ff_dim, in_dim, sd_off, 8u);
+                        ds4_gpu_end_commands();
+                    }
+                    ds4_gpu_begin_commands();
+                    ds4_gpu_core_moe_mv_tiles_plan_tensor(tsel, n_exp, B, n_slots, 39u, 39u, ff_dim, in_dim, 0u, n_exp);
+                    const double t0 = now_s();
+                    for (uint32_t it = 0; it < iters; it++) {
+                        ds4_gpu_core_moe_mv_mid_tiled_tensor(tmid, tx, map, mbytes, g_off, u_off, 39u, n_exp, B, n_slots,
+                            in_dim, ff_dim, 0.0f, sg_off, su_off, 8u);
+                        ds4_gpu_core_moe_mv_down_tiled_tensor(tpart, tmid, map, mbytes, d_off, 39u, n_exp, B, n_slots,
+                            ff_dim, in_dim, sd_off, 8u);
+                    }
+                    ds4_gpu_end_commands();
+                    const double us = (now_s() - t0) * 1e6 / iters;
+                    if (arm == 0) t8 = us; else t16 = us;
+                }
+                unsetenv("DS4_METAL_DISABLE_MOE_SHARED_T16");
+                const double wbytes = (double)(2u * sh_mb + sh_db);
+                printf("b16 timing MoE shared Q8  (8192x4096) rows=16: t8=%.1f us, t16=%.1f us (%.2fx, %.1f GB/s)\n",
+                       t8, t16, t8 / t16, wbytes / (t16 * 1e-6) / 1e9);
+                free(sel_h);
+                ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(tmid); ds4_gpu_tensor_free(tpart);
+                ds4_gpu_tensor_free(tsel);
+                ds4_gpu_set_model_map(NULL, 0);
+            }
+            munmap(map, mbytes);
+        }
+    }
+}
+
+static void fill_routing_pattern(int32_t *sel, float *w, uint32_t B, uint32_t k, uint32_t ne, int pat) {
+    for (uint32_t t = 0; t < B; t++) {
+        for (uint32_t s = 0; s < k; s++) {
+            uint32_t e = 0u;
+            if (pat == 0) {
+                e = (t * k + s) % ne;
+            } else if (pat == 1) {
+                if (s < k / 2u) e = (s * 2u + ((t + s) % 2u)) % ne;
+                else if (s < (3u * k) / 4u) e = (k + (s - k / 2u) * 3u + (t % 3u)) % ne;
+                else e = (2u * k + t * 5u + s * 7u) % ne;
+            } else {
+                e = ((t / 8u) * k + s) % ne;
+            }
+            for (uint32_t p = 0; p < s; p++) {
+                if ((uint32_t)sel[t * k + p] == e) { e = (e + 1u) % ne; p = UINT32_MAX; }
+            }
+            sel[t * k + s] = (int32_t)e;
+            w[t * k + s] = 0.08f + 0.02f * (float)s;
+        }
+    }
+}
+
+static int cmp_dbl(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void check_tiled_moe_tw8_parity_and_bench(void) {
+    struct { const char *name; uint32_t ne, k, in_dim, ff_dim, out_dim, gtype, dtype; float clamp; } pcases[] = {
+        {"q4k-q4k",       32u,  8u, 512u, 256u, 512u, 12u, 12u,  0.0f},
+        {"q4k-mxfp4",     32u, 10u, 512u, 256u, 512u, 12u, 39u,  0.0f},
+        {"q4k-q6k",       32u, 16u, 512u, 256u, 513u, 12u, 14u,  0.5f},
+        {"mxfp4-mxfp4",   32u,  8u, 512u, 256u, 513u, 39u, 39u,  0.5f},
+        {"iq2-iq2-clamp", 32u,  8u, 512u, 256u, 512u, 16u, 16u,  0.0f},
+        {"iq2-q2k-clamp", 32u,  6u, 512u, 256u, 512u, 16u, 10u, 10.0f},
+    };
+    const uint32_t pbs[] = {5u, 7u, 8u, 9u, 12u, 16u};
+    for (size_t ci = 0; ci < sizeof(pcases) / sizeof(pcases[0]); ci++) {
+        const uint32_t ne = pcases[ci].ne, k = pcases[ci].k;
+        const uint32_t id = pcases[ci].in_dim, fd = pcases[ci].ff_dim, od = pcases[ci].out_dim;
+        const uint32_t gt = pcases[ci].gtype, dt = pcases[ci].dtype;
+        const uint64_t grb = fmt_row_bytes(gt, id), drb = fmt_row_bytes(dt, fd);
+        const uint64_t gexp = grb * fd, dexp = drb * od;
+        const uint64_t goff = 16384u, uoff = goff + gexp * ne, doff = uoff + gexp * ne;
+        const uint64_t mbytes = (doff + dexp * ne + 16383u) & ~16383ull;
+        uint8_t *map = mmap(NULL, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (map == MAP_FAILED) { perror("mmap"); exit(1); }
+        uint64_t rng = 0x123456789abcdef0ull ^ ((uint64_t)ci << 16);
+        for (uint64_t i = 0; i < mbytes / 8u; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            ((uint64_t *)map)[i] = rng;
+        }
+        fill_iq2_or_q2(map + goff, gexp * ne, gt);
+        fill_iq2_or_q2(map + uoff, gexp * ne, gt);
+        fill_iq2_or_q2(map + doff, dexp * ne, dt);
+        if (!ds4_gpu_set_model_map(map, mbytes)) { g_failures++; munmap(map, mbytes); continue; }
+        for (size_t bi = 0; bi < sizeof(pbs) / sizeof(pbs[0]); bi++) {
+            const uint32_t B = pbs[bi];
+            float *hx = malloc((size_t)B * id * 4u);
+            int32_t *hsel = malloc((size_t)B * k * 4u);
+            float *hw = malloc((size_t)B * k * 4u);
+            float *o4 = malloc((size_t)B * od * 4u);
+            float *o8 = malloc((size_t)B * od * 4u);
+            for (uint64_t i = 0; i < (uint64_t)B * id; i++)
+                hx[i] = (float)((int)(i * 2654435761u % 2001) - 1000) * 1e-3f;
+            for (uint32_t t = 0; t < B; t++) {
+                for (uint32_t s = 0; s < k; s++) {
+                    hsel[t * k + s] = (int32_t)((s + (t >= 10u && s == k - 1u ? 1u : 0u)) % ne);
+                    hw[t * k + s] = 0.08f + 0.03f * (float)s;
+                }
+            }
+            ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B * id * 4u);
+            ds4_gpu_tensor *tsel = ds4_gpu_tensor_alloc((uint64_t)B * k * 4u);
+            ds4_gpu_tensor *tw = ds4_gpu_tensor_alloc((uint64_t)B * k * 4u);
+            ds4_gpu_tensor *tmid = ds4_gpu_tensor_alloc((uint64_t)B * k * fd * 4u);
+            ds4_gpu_tensor *tout = ds4_gpu_tensor_alloc((uint64_t)B * od * 4u);
+            ds4_gpu_tensor_write(tx, 0, hx, (uint64_t)B * id * 4u);
+            ds4_gpu_tensor_write(tsel, 0, hsel, (uint64_t)B * k * 4u);
+            ds4_gpu_tensor_write(tw, 0, hw, (uint64_t)B * k * 4u);
+            bool ok = true;
+            for (int arm = 0; arm < 2 && ok; arm++) {
+                setenv("DS4_METAL_MOE_TILED_WIDTH", arm == 0 ? "4" : "8", 1);
+                ds4_gpu_tensor_fill_f32(tmid, NAN, (uint64_t)B * k * fd);
+                ds4_gpu_tensor_fill_f32(tout, NAN, (uint64_t)B * od);
+                ok = ds4_gpu_begin_commands() &&
+                     ds4_gpu_core_moe_tiled_tensor(tout, tmid, map, mbytes, goff, uoff, doff,
+                         gt, gt, dt, id, fd, od, tsel, tw, ne, k, pcases[ci].clamp, 1u, tx, B, DS4_GPU_MOE_SUM_F32) &&
+                     ds4_gpu_end_commands();
+                if (ok) ds4_gpu_tensor_read(tout, 0, arm == 0 ? o4 : o8, (uint64_t)B * od * 4u);
+            }
+            const bool exact_bits = ok && memcmp(o4, o8, (size_t)B * od * 4u) == 0;
+            const double rel = ok ? max_rel_err(o4, o8, (uint64_t)B * od) : INFINITY;
+            if (!ok || !exact_bits) {
+                fprintf(stderr, "FAIL tw8 parity %s B=%u: ok=%d exact=%d rel_err=%.4g\n",
+                        pcases[ci].name, B, ok, exact_bits, rel);
+                g_failures++;
+            }
+            ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(tsel); ds4_gpu_tensor_free(tw);
+            ds4_gpu_tensor_free(tmid); ds4_gpu_tensor_free(tout);
+            free(hx); free(hsel); free(hw); free(o4); free(o8);
+        }
+        ds4_gpu_set_model_map(NULL, 0);
+        munmap(map, mbytes);
+    }
+
+    struct { const char *name; uint32_t ne, k, in_dim, ff_dim, out_dim, gtype, dtype, iters; float clamp; } tcases[] = {
+        {"Qwen3.8 Q4K+MX4", 64u, 10u, 2560u,  640u, 2560u, 12u, 39u, 10u,  0.0f},
+        {"GLM53   Q4K+Q4K", 48u,  8u, 4096u, 2048u, 4096u, 12u, 12u,  6u,  0.0f},
+        {"Ergo    MX4+MX4", 48u,  8u, 4096u, 1536u, 4096u, 39u, 39u,  6u,  0.0f},
+    };
+    const char *const pnames[] = {"zipf", "hot8"};
+    const int pats[] = {1, 2};
+    for (size_t ti = 0; ti < sizeof(tcases) / sizeof(tcases[0]); ti++) {
+        const uint32_t ne = tcases[ti].ne, k = tcases[ti].k;
+        const uint32_t id = tcases[ti].in_dim, fd = tcases[ti].ff_dim, od = tcases[ti].out_dim;
+        const uint32_t gt = tcases[ti].gtype, dt = tcases[ti].dtype;
+        const uint64_t grb = fmt_row_bytes(gt, id), drb = fmt_row_bytes(dt, fd);
+        const uint64_t gexp = grb * fd, dexp = drb * od;
+        const uint64_t goff = 16384u, uoff = goff + gexp * ne, doff = uoff + gexp * ne;
+        const uint64_t mbytes = (doff + dexp * ne + 16383u) & ~16383ull;
+        uint8_t *map = mmap(NULL, mbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (map == MAP_FAILED) continue;
+        uint64_t rng = 0x9e3779b97f4a7c15ull ^ ((uint64_t)ti << 24);
+        for (uint64_t i = 16384u / 8u; i < mbytes / 8u; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            ((uint64_t *)map)[i] = rng;
+        }
+        fill_iq2_or_q2(map + goff, gexp * ne, gt);
+        fill_iq2_or_q2(map + uoff, gexp * ne, gt);
+        fill_iq2_or_q2(map + doff, dexp * ne, dt);
+        if (!ds4_gpu_set_model_map(map, mbytes)) { munmap(map, mbytes); continue; }
+        const uint32_t B = 16u;
+        ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)B * id * 4u);
+        ds4_gpu_tensor *tsel = ds4_gpu_tensor_alloc((uint64_t)B * k * 4u);
+        ds4_gpu_tensor *tw = ds4_gpu_tensor_alloc((uint64_t)B * k * 4u);
+        ds4_gpu_tensor *tmid = ds4_gpu_tensor_alloc((uint64_t)B * k * fd * 4u);
+        ds4_gpu_tensor *tout = ds4_gpu_tensor_alloc((uint64_t)B * od * 4u);
+        ds4_gpu_tensor_fill_f32(tx, 0.01f, (uint64_t)B * id);
+        int32_t *hsel = malloc((size_t)B * k * 4u);
+        float *hw = malloc((size_t)B * k * 4u);
+        for (int pi = 0; pi < 2; pi++) {
+            fill_routing_pattern(hsel, hw, B, k, ne, pats[pi]);
+            ds4_gpu_tensor_write(tsel, 0, hsel, (uint64_t)B * k * 4u);
+            ds4_gpu_tensor_write(tw, 0, hw, (uint64_t)B * k * 4u);
+            for (int arm = 0; arm < 2; arm++) {
+                if (arm == 0) setenv("DS4_METAL_MOE_TILED_WIDTH", "4", 1);
+                else unsetenv("DS4_METAL_MOE_TILED_WIDTH");
+                for (int w = 0; w < 2; w++) {
+                    ds4_gpu_begin_commands();
+                    ds4_gpu_core_moe_tiled_tensor(tout, tmid, map, mbytes, goff, uoff, doff,
+                        gt, gt, dt, id, fd, od, tsel, tw, ne, k, tcases[ti].clamp, 1u, tx, B, DS4_GPU_MOE_SUM_F32);
+                    ds4_gpu_end_commands();
+                }
+            }
+            double s4[3], s8[3];
+            for (int rnd = 0; rnd < 3; rnd++) {
+                for (int arm = 0; arm < 2; arm++) {
+                    const int a = (rnd & 1) ? (1 - arm) : arm;
+                    if (a == 0) setenv("DS4_METAL_MOE_TILED_WIDTH", "4", 1);
+                    else unsetenv("DS4_METAL_MOE_TILED_WIDTH");
+                    ds4_gpu_begin_commands();
+                    const double t0 = now_s();
+                    for (uint32_t it = 0; it < tcases[ti].iters; it++) {
+                        ds4_gpu_core_moe_tiled_tensor(tout, tmid, map, mbytes, goff, uoff, doff,
+                            gt, gt, dt, id, fd, od, tsel, tw, ne, k, tcases[ti].clamp, 1u, tx, B, DS4_GPU_MOE_SUM_F32);
+                    }
+                    ds4_gpu_end_commands();
+                    const double us = (now_s() - t0) * 1e6 / tcases[ti].iters;
+                    if (a == 0) s4[rnd] = us; else s8[rnd] = us;
+                }
+            }
+            qsort(s4, 3, sizeof(double), cmp_dbl);
+            qsort(s8, 3, sizeof(double), cmp_dbl);
+            printf("moe_tw8 %-15s B=%2u %-4s: tw4=%7.1f us, default=%7.1f us (%.3fx)\n",
+                   tcases[ti].name, B, pnames[pi], s4[1], s8[1], s4[1] / s8[1]);
+            fflush(stdout);
+        }
+        free(hsel); free(hw);
+        ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(tsel); ds4_gpu_tensor_free(tw);
+        ds4_gpu_tensor_free(tmid); ds4_gpu_tensor_free(tout);
+        ds4_gpu_set_model_map(NULL, 0);
+        munmap(map, mbytes);
+    }
+    unsetenv("DS4_METAL_MOE_TILED_WIDTH");
 }
 
 int main(int argc, char **argv) {
@@ -415,6 +915,7 @@ int main(int argc, char **argv) {
     check(512, true, 10.0f, "512 tokens on 24 of 288 experts");
     check(512, false, 0.05f, "512 tokens, clamp 0.05 biting");
     check_tiled_and_dense_batch();
+    check_tiled_moe_tw8_parity_and_bench();
     if (g_failures) { fprintf(stderr, "%d failure(s)\n", g_failures); return 1; }
     printf("glm routed experts on NAX + tiled MoE + batch dense: ok\n");
     return 0;

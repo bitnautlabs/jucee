@@ -47,6 +47,7 @@ static const shape g_shapes[] = {
     {8192, 4096, "kda_output"},
     {4096, 154880, "output head"},
     {4096, 2048, "shared expert"},
+    {2560, 6144, "qwen38 gate"},
     {96, 5, "three blocks, odd rows"},
     {4128, 7, "129 blocks, odd rows"},
 };
@@ -222,6 +223,61 @@ done:
     free(one);
 }
 
+static void check_unaligned_kslice(uint32_t s, uint32_t rows) {
+    const shape *sh = &g_shapes[s];
+    const uint64_t x_off = 3u;
+    const uint64_t x_stride = (uint64_t)sh->in + 5u;
+    const uint64_t x_floats = x_off + (uint64_t)rows * x_stride;
+    const uint64_t out_floats = (uint64_t)rows * sh->out + 64u;
+    const uint64_t one_floats = (uint64_t)sh->out + 64u;
+    float *x = malloc(x_floats * sizeof(float));
+    float *got = malloc(out_floats * sizeof(float));
+    float *one = malloc(one_floats * sizeof(float));
+    for (uint64_t i = 0; i < x_floats; i++) x[i] = rnd();
+    for (uint64_t i = 0; i < out_floats; i++) got[i] = SENTINEL;
+    ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc(x_floats * sizeof(float));
+    ds4_gpu_tensor *to = ds4_gpu_tensor_alloc(out_floats * sizeof(float));
+    ds4_gpu_tensor *t1 = ds4_gpu_tensor_alloc(one_floats * sizeof(float));
+    int ok = tx && to && t1 &&
+        ds4_gpu_tensor_write(tx, 0, x, x_floats * sizeof(float)) &&
+        ds4_gpu_tensor_write(to, 0, got, out_floats * sizeof(float)) &&
+        ds4_gpu_matmul_q8_0_kslice_tok_tensor(to, g_map, g_map_bytes, g_off[s], sh->in,
+                                              0u, sh->in, sh->out, tx, x_off, x_stride, rows) &&
+        ds4_gpu_tensor_read(to, 0, got, out_floats * sizeof(float));
+    if (!ok) {
+        fprintf(stderr, "FAIL %s rows=%u (unaligned kslice): the call returned an error\n", sh->name, rows);
+        g_failures++;
+        goto done;
+    }
+    for (uint32_t i = 0; i < 64u; i++) {
+        if (got[(uint64_t)rows * sh->out + i] != SENTINEL) {
+            fprintf(stderr, "FAIL %s rows=%u (unaligned kslice): wrote past output\n", sh->name, rows);
+            g_failures++;
+            goto done;
+        }
+    }
+    for (uint32_t t = 0; t < rows; t++) {
+        for (uint64_t i = 0; i < one_floats; i++) one[i] = SENTINEL;
+        ok = ds4_gpu_tensor_write(t1, 0, one, one_floats * sizeof(float)) &&
+            ds4_gpu_matmul_q8_0_kslice_tensor(t1, g_map, g_map_bytes, g_off[s], sh->in,
+                                              0u, sh->in, sh->out, tx, x_off + (uint64_t)t * x_stride) &&
+            ds4_gpu_tensor_read(t1, 0, one, one_floats * sizeof(float));
+        if (!ok || memcmp(one, got + (uint64_t)t * sh->out, (size_t)sh->out * sizeof(float)) != 0) {
+            fprintf(stderr, "FAIL %s rows=%u (unaligned kslice): row %u differs from one-row call\n",
+                    sh->name, rows, t);
+            g_failures++;
+            goto done;
+        }
+    }
+done:
+    ds4_gpu_tensor_free(tx);
+    ds4_gpu_tensor_free(to);
+    ds4_gpu_tensor_free(t1);
+    free(x);
+    free(got);
+    free(one);
+}
+
 static double now_s(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -259,6 +315,122 @@ static void bench(void) {
     unsetenv(ROLLBACK_ENV);
 }
 
+static void check_b16_fallbacks(void) {
+    const uint32_t b16_rows[] = {9u, 12u, 16u};
+    const shape *s0 = &g_shapes[3];
+    const uint32_t in_dim = s0->in, out_dim = s0->out;
+    float *x = malloc((size_t)16u * in_dim * sizeof(float));
+    float *o0 = malloc((size_t)16u * out_dim * sizeof(float));
+    float *o1 = malloc((size_t)16u * out_dim * sizeof(float));
+    float *o2 = malloc((size_t)16u * out_dim * sizeof(float));
+    float *r0 = malloc((size_t)16u * out_dim * sizeof(float));
+    float *r1 = malloc((size_t)16u * out_dim * sizeof(float));
+    float *r2 = malloc((size_t)16u * out_dim * sizeof(float));
+    for (uint64_t i = 0; i < (uint64_t)16u * in_dim; i++) x[i] = rnd();
+    ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)16u * in_dim * sizeof(float));
+    ds4_gpu_tensor *t0 = ds4_gpu_tensor_alloc((uint64_t)16u * out_dim * sizeof(float));
+    ds4_gpu_tensor *t1 = ds4_gpu_tensor_alloc((uint64_t)16u * out_dim * sizeof(float));
+    ds4_gpu_tensor *t2 = ds4_gpu_tensor_alloc((uint64_t)16u * out_dim * sizeof(float));
+    ds4_gpu_tensor_write(tx, 0, x, (uint64_t)16u * in_dim * sizeof(float));
+    for (size_t ri = 0; ri < sizeof(b16_rows) / sizeof(b16_rows[0]); ri++) {
+        const uint32_t rows = b16_rows[ri];
+        const size_t ob = (size_t)rows * out_dim * sizeof(float);
+        int ok = 1;
+        for (uint32_t r = 0; ok && r < rows; r++) {
+            ds4_gpu_tensor *xr = ds4_gpu_tensor_view(tx, (uint64_t)r * in_dim * sizeof(float), (uint64_t)in_dim * sizeof(float));
+            ds4_gpu_tensor *y0 = ds4_gpu_tensor_view(t0, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+            ds4_gpu_tensor *y1 = ds4_gpu_tensor_view(t1, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+            ok = xr && y0 && y1 &&
+                 ds4_gpu_matmul_q8_0_tensor(y0, g_map, g_map_bytes, g_off[3], in_dim, out_dim, xr, 1) &&
+                 ds4_gpu_matmul_q8_0_tensor(y1, g_map, g_map_bytes, g_off[0], in_dim, out_dim, xr, 1);
+            ds4_gpu_tensor_free(xr); ds4_gpu_tensor_free(y0); ds4_gpu_tensor_free(y1);
+        }
+        if (ok) ok = ds4_gpu_tensor_read(t0, 0, r0, ob) && ds4_gpu_tensor_read(t1, 0, r1, ob);
+        if (!ok ||
+            !ds4_gpu_matmul_q8_0_pair_rows_tensor(t0, t1, g_map, g_map_bytes, g_off[3], g_off[0],
+                                                  in_dim, out_dim, out_dim, tx, rows) ||
+            !ds4_gpu_tensor_read(t0, 0, o0, ob) || !ds4_gpu_tensor_read(t1, 0, o1, ob) ||
+            memcmp(r0, o0, ob) != 0 || memcmp(r1, o1, ob) != 0) {
+            fprintf(stderr, "FAIL q8_0 pair_rows rows=%u\n", rows);
+            g_failures++;
+        }
+        if (!ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(t0, g_map, g_map_bytes, g_off[3],
+                                                          in_dim, out_dim, tx, rows) ||
+            !ds4_gpu_tensor_read(t0, 0, o0, ob) || memcmp(r0, o0, ob) != 0) {
+            fprintf(stderr, "FAIL q8_0 decode_rows_exact rows=%u\n", rows);
+            g_failures++;
+        }
+        ok = 1;
+        for (uint32_t r = 0; ok && r < rows; r++) {
+            ds4_gpu_tensor *xr = ds4_gpu_tensor_view(tx, (uint64_t)r * in_dim * sizeof(float), (uint64_t)in_dim * sizeof(float));
+            ds4_gpu_tensor *yg = ds4_gpu_tensor_view(t0, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+            ds4_gpu_tensor *yu = ds4_gpu_tensor_view(t1, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+            ds4_gpu_tensor *ym = ds4_gpu_tensor_view(t2, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+            ok = xr && yg && yu && ym &&
+                 ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(yg, yu, ym, g_map, g_map_bytes,
+                                                           g_off[3], g_off[0], in_dim, out_dim, xr, 0.0f);
+            ds4_gpu_tensor_free(xr); ds4_gpu_tensor_free(yg); ds4_gpu_tensor_free(yu); ds4_gpu_tensor_free(ym);
+        }
+        if (ok) ok = ds4_gpu_tensor_read(t0, 0, r0, ob) && ds4_gpu_tensor_read(t1, 0, r1, ob) &&
+                     ds4_gpu_tensor_read(t2, 0, r2, ob);
+        if (!ok ||
+            !ds4_gpu_shared_gate_up_swiglu_q8_0_rows_scalar_tensor(t0, t1, t2, g_map, g_map_bytes,
+                                                                   g_off[3], g_off[0], in_dim, out_dim, tx, rows, 0.0f) ||
+            !ds4_gpu_tensor_read(t0, 0, o0, ob) || !ds4_gpu_tensor_read(t1, 0, o1, ob) ||
+            !ds4_gpu_tensor_read(t2, 0, o2, ob) ||
+            memcmp(r0, o0, ob) != 0 || memcmp(r1, o1, ob) != 0 || memcmp(r2, o2, ob) != 0) {
+            fprintf(stderr, "FAIL q8_0 shared_gate_up_swiglu_rows_scalar rows=%u\n", rows);
+            g_failures++;
+        }
+        ok = 1;
+        for (uint32_t r = 0; ok && r < rows; r++) {
+            ds4_gpu_tensor *xr = ds4_gpu_tensor_view(tx, (uint64_t)r * in_dim * sizeof(float), (uint64_t)in_dim * sizeof(float));
+            ds4_gpu_tensor *ym = ds4_gpu_tensor_view(t2, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+            ok = xr && ym &&
+                 ds4_gpu_shared_mid_swiglu_q8_0_rbf16_tensor(ym, g_map, g_map_bytes,
+                                                             g_off[3], g_off[0], in_dim, out_dim, xr, 0.0f);
+            ds4_gpu_tensor_free(xr); ds4_gpu_tensor_free(ym);
+        }
+        if (ok) ok = ds4_gpu_tensor_read(t2, 0, r2, ob);
+        if (!ok ||
+            !ds4_gpu_shared_mid_swiglu_q8_0_rbf16_rows_tensor(t2, g_map, g_map_bytes,
+                                                              g_off[3], g_off[0], in_dim, out_dim, tx, 0.0f, rows) ||
+            !ds4_gpu_tensor_read(t2, 0, o2, ob) || memcmp(r2, o2, ob) != 0) {
+            fprintf(stderr, "FAIL q8_0 shared_mid_swiglu_rbf16_rows rows=%u\n", rows);
+            g_failures++;
+        }
+        {
+            const uint32_t n_groups = 4u, gdim = 256u, rank = 128u;
+            const size_t lb = (size_t)rows * n_groups * rank * sizeof(float);
+            ok = 1;
+            for (uint32_t r = 0; ok && r < rows; r++) {
+                ds4_gpu_tensor *xr = ds4_gpu_tensor_view(tx, (uint64_t)r * n_groups * gdim * sizeof(float),
+                                                         (uint64_t)n_groups * gdim * sizeof(float));
+                ds4_gpu_tensor *yr = ds4_gpu_tensor_view(t0, (uint64_t)r * n_groups * rank * sizeof(float),
+                                                         (uint64_t)n_groups * rank * sizeof(float));
+                for (uint32_t g = 0; ok && g < n_groups; g++) {
+                    ds4_gpu_tensor *xg = ds4_gpu_tensor_view(xr, (uint64_t)g * gdim * sizeof(float), (uint64_t)gdim * sizeof(float));
+                    ds4_gpu_tensor *yg = ds4_gpu_tensor_view(yr, (uint64_t)g * rank * sizeof(float), (uint64_t)rank * sizeof(float));
+                    const uint64_t woff = g_off[3] + (uint64_t)g * rank * (gdim / 32u) * 34u;
+                    ok = xg && yg && ds4_gpu_matmul_q8_0_tensor(yg, g_map, g_map_bytes, woff, gdim, rank, xg, 1);
+                    ds4_gpu_tensor_free(xg); ds4_gpu_tensor_free(yg);
+                }
+                ds4_gpu_tensor_free(xr); ds4_gpu_tensor_free(yr);
+            }
+            if (ok) ok = ds4_gpu_tensor_read(t0, 0, r0, lb);
+            if (!ok ||
+                !ds4_gpu_attention_output_low_q8_rows_tensor(t0, g_map, g_map_bytes, g_off[3],
+                                                             gdim, rank, n_groups, tx, rows) ||
+                !ds4_gpu_tensor_read(t0, 0, o0, lb) || memcmp(r0, o0, lb) != 0) {
+                fprintf(stderr, "FAIL q8_0 attn_out_low_rows rows=%u\n", rows);
+                g_failures++;
+            }
+        }
+    }
+    ds4_gpu_tensor_free(tx); ds4_gpu_tensor_free(t0); ds4_gpu_tensor_free(t1); ds4_gpu_tensor_free(t2);
+    free(x); free(o0); free(o1); free(o2); free(r0); free(r1); free(r2);
+}
+
 int main(int argc, char **argv) {
     build_map();
     if (!ds4_gpu_init() || !ds4_gpu_set_model_map(g_map, g_map_bytes)) {
@@ -284,11 +456,37 @@ int main(int argc, char **argv) {
             if (g_shapes[s].out > 8192u && rows > 2) continue;
             check_strided(s, rows);
         }
+        if (g_shapes[s].out <= 8192u) {
+            check(s, 9u, false);
+            check(s, 12u, false);
+            check(s, 16u, false);
+            check_strided(s, 9u);
+            check_strided(s, 12u);
+            check_strided(s, 16u);
+        }
     }
+    check(2u, 16u, false);
+    check_unaligned_kslice(N_SHAPES - 2u, 5u);
+    check_unaligned_kslice(N_SHAPES - 2u, 8u);
+    check_unaligned_kslice(N_SHAPES - 2u, 9u);
+    check_unaligned_kslice(N_SHAPES - 2u, 16u);
+    check_b16_fallbacks();
+    ds4_gpu_cleanup();
+    setenv("DS4_METAL_DISABLE_Q8_TOK_VEC", "1", 1);
+    if (!ds4_gpu_init() || !ds4_gpu_set_model_map(g_map, g_map_bytes)) {
+        fprintf(stderr, "FAIL vec rollback: GPU re-init failed\n");
+        g_failures++;
+    } else {
+        check(4u, 5u, false);
+        check(4u, 8u, false);
+        check_unaligned_kslice(N_SHAPES - 2u, 8u);
+    }
+    unsetenv("DS4_METAL_DISABLE_Q8_TOK_VEC");
+    ds4_gpu_cleanup();
     if (g_failures) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    printf("q8_0 matvec, 1..8 tokens: bit-equal to one-token calls, strided rows too, right against fp64, ok\n");
+    printf("q8_0 matvec, 1..16 tokens: bit-equal to one-token calls, strided/pair/swiglu/attn_low too, right against fp64, ok\n");
     return 0;
 }

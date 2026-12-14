@@ -67,6 +67,32 @@ int ds4_gpu_dsv41_engram_add(ds4_gpu_tensor *residual,
                            const ds4_gpu_tensor *mask,
                            const ds4_gpu_tensor *kv_rows, uint32_t kv_base, uint32_t kv_count,
                            uint32_t width, uint32_t rows, float eps);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+int ds4_gpu_dsv41_engram_gather(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *bad, const ds4_gpu_tensor *ids,
+        const void *table_map, uint64_t table_map_bytes, uint64_t table_offset,
+        uint64_t table_rows, uint32_t n_cols, uint32_t n_rows);
+int ds4_gpu_dsv41_moe_tiled(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, ds4_gpu_tensor *part,
+        const void *model_map, uint64_t model_size,
+        uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,
+        uint32_t in_dim, uint32_t mid_dim, uint32_t out_dim,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights,
+        uint32_t n_total_expert, uint32_t n_slots, float swiglu_clamp, uint32_t layer_index,
+        const ds4_gpu_tensor *x, uint32_t n_tokens,
+        uint64_t shared_down_offset, const ds4_gpu_tensor *shared_mid,
+        ds4_gpu_tensor *shared, const ds4_gpu_tensor *after_attn,
+        const ds4_gpu_tensor *split, ds4_gpu_tensor *residual);
+int ds4_gpu_dsv41_attention_nax_sessions(
+        ds4_gpu_tensor *heads, const void *model_map, uint64_t model_size, uint64_t sinks_offset,
+        const ds4_gpu_tensor *q,
+        ds4_gpu_tensor *const *raw_kv, const uint32_t *n_raw, uint32_t raw_cap, const uint32_t *raw_start,
+        ds4_gpu_tensor *const *comp_kv, uint32_t comp_format, const uint32_t *comp_rows,
+        ds4_gpu_tensor *const *comp_ids, const uint32_t *n_comp,
+        const ds4_gpu_tensor *new_kv, const uint32_t *new_kv_count,
+        const uint32_t *batch_row, const uint32_t *pos,
+        uint32_t n_head, uint32_t rows, bool compressed, bool do_back);
+#endif
 int ds4_gpu_dsv41_pool2(ds4_gpu_tensor *out,
                       const ds4_gpu_tensor *kv, const ds4_gpu_tensor *scores,
                       ds4_gpu_tensor *previous_kv, ds4_gpu_tensor *previous_scores,

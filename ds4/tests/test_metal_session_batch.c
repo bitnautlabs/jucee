@@ -1,12 +1,12 @@
 #include "ds4_internal.h"
 
-#define MAX_SESSION_COUNT 16
+#define MAX_SESSION_COUNT (2 * DS4_TP_BATCH_MAX_ROWS)
 #define MAX_DECODE_STEPS 64
 #define DEFAULT_DECODE_STEPS 6
 #define MIXED_SUFFIX_TOKENS 8
 #define TEST_CTX 512
 
-static const char *prompts[MAX_SESSION_COUNT] = {
+static const char *prompts[] = {
     "Write the integers from 1 to 80, separated by commas.",
     "Explain a binary search using one compact worked example.",
     "Give three concise reasons to test concurrent model sessions.",
@@ -23,7 +23,89 @@ static const char *prompts[MAX_SESSION_COUNT] = {
     "Describe how to fold a square piece of paper into eight equal triangles.",
     "Give a simple example of conservation of momentum without using a car.",
     "Explain how to find the median of an even number of measurements.",
+    "Explain how a hash table resolves collisions with linear probing.",
+    "List the planets of the solar system in order from the Sun.",
+    "Describe the water cycle in three concise sentences.",
+    "Give a short example of dynamic programming using Fibonacci numbers.",
+    "Explain the difference between a process and a thread in two sentences.",
+    "Convert the binary number 101101 to decimal and show each step.",
+    "Describe why ships made of steel are able to float on water.",
+    "Write a two-sentence summary of how photosynthesis works.",
+    "Explain what a deadlock is using a brief everyday analogy.",
+    "List four common musical time signatures and explain 3/4 time.",
+    "Describe the difference between latitude and longitude in two sentences.",
+    "Give a brief worked example of finding the greatest common divisor.",
+    "Explain why the sky looks blue during the day and red at sunset.",
+    "Describe one use case for a priority queue in operating systems.",
+    "Explain how a compass needle aligns with the magnetic field of Earth.",
+    "Write a short checklist for verifying a backup before deleting old files.",
+    "Explain how Dijkstra's algorithm selects its next vertex.",
+    "List three properties of an equivalence relation in mathematics.",
+    "Describe the difference between TCP and UDP in two sentences.",
+    "Convert 255 from decimal to binary and hexadecimal.",
+    "Explain why ice floats on liquid water using molecular density.",
+    "Give a compact example of tail recursion using factorial.",
+    "Describe how a bloom filter trades false positives for space.",
+    "Name the four nucleotide bases found in DNA.",
+    "Explain the difference between latency and throughput with an example.",
+    "Write a three-line summary of how a compiler lexer works.",
+    "Describe one advantage of B-trees for disk-backed indexes.",
+    "Convert 90 degrees into radians as a simplified fraction of pi.",
+    "Explain why seasons reverse between the northern and southern hemispheres.",
+    "Give two reasons why version control commits should stay atomic.",
+    "Describe how binary addition handles a carry bit.",
+    "Explain the role of a mutex when two threads share a counter.",
+    "List the first six powers of two starting from two to the zero.",
+    "Describe how Newton's third law applies to a swimmer pushing off a wall.",
+    "Explain what idempotence means for an HTTP PUT request.",
+    "Give a short example of memoization on a grid path count.",
+    "Describe the difference between compilation and interpretation.",
+    "Explain how parity bits detect single-bit transmission errors.",
+    "Name three layers of Earth's interior from surface to center.",
+    "Describe why hash functions for tables differ from cryptographic hashes.",
+    "Convert three quarters and two fifths to a common denominator.",
+    "Explain how a ring buffer tracks empty versus full states.",
+    "Describe the purpose of an operating system page table.",
+    "Give one worked example of matrix multiplication on two-by-two matrices.",
+    "Explain why sound travels faster in water than in air.",
+    "Describe how topological sort orders a directed acyclic graph.",
+    "List three HTTP status code classes and what each class indicates.",
+    "Explain the difference between big-endian and little-endian byte order.",
+    "Give a compact example of De Morgan's laws in boolean logic.",
+    "Describe how red-black trees bound worst-case search depth.",
+    "Explain why tides occur twice a day on most coastlines.",
+    "Convert 1.5 kilometers into meters and centimeters.",
+    "Describe how copy-on-write avoids duplicating unchanged memory pages.",
+    "Explain the difference between precision and recall in classification.",
+    "Give a brief example of Euler's formula on a cube's vertices and faces.",
+    "Describe how sliding window protocols control network flow.",
+    "Explain why catalysts speed up chemical reactions without being consumed.",
+    "List the five stages of a classic RISC instruction pipeline.",
+    "Describe how Huffman coding assigns shorter bit strings to frequent symbols.",
+    "Explain what associative cache mapping solves compared to direct mapping.",
+    "Convert the octal number 755 into binary permission bits.",
+    "Describe how two's complement represents negative integers.",
+    "Explain why geostationary satellites orbit above the equator.",
+    "Give one example of an amortized constant-time data structure operation.",
+    "Describe the difference between synchronous and asynchronous I/O.",
+    "Explain how checksums and CRCs differ in error detection strength.",
+    "Name four noble gases in order of atomic number.",
+    "Describe how an LRU cache evicts entries in constant time.",
+    "Explain why transformers scale quadratically with sequence length in full attention.",
+    "Give a short worked example of modular arithmetic mod 7.",
+    "Describe how DNS resolves a domain name through authoritative servers.",
+    "Explain the difference between stack allocation and heap allocation.",
+    "Convert 45 minutes into seconds and into a fraction of an hour.",
+    "Describe how double buffering prevents visual tearing in graphics.",
+    "Explain why prime moduli help reduce clustering in modular hashing.",
+    "Give a two-sentence overview of how TLS establishes a shared session key.",
+    "Describe how union-find uses path compression to flatten trees.",
+    "Explain the difference between cold cache misses and capacity misses.",
+    "List three standard metric prefixes larger than kilo in ascending order.",
+    "Describe how monotonic clocks differ from wall-clock time.",
 };
+_Static_assert(sizeof(prompts) / sizeof(prompts[0]) >= MAX_SESSION_COUNT,
+               "prompts must cover MAX_SESSION_COUNT");
 
 static float observed_max_abs;
 static bool compare_argmax_only;
@@ -581,9 +663,10 @@ int main(void) {
     const bool tp_staged_width = tp_v41_gate || tp_staging_veto;
     const int session_count = tp_qwen_narrow_veto ? 2 : tp_staged_width ?
         (getenv("DS4_TEST_SESSION_COUNT") ? session_count_from_env() : DS4_TP_BATCH_MAX_ROWS + 1) :
+        tp_qwen_wide ? (int)DS4_SESSION_BATCH_ROWS :
         tp_groups ? MAX_SESSION_COUNT : session_count_from_env();
     if (tp_staged_width && session_count <= DS4_TP_BATCH_MAX_ROWS)
-        fail("TP test requires a staged width (9–16)", -1, -1);
+        fail("TP test requires a staged width (> DS4_TP_BATCH_MAX_ROWS)", -1, -1);
     const char *strict = getenv("DS4_TEST_REQUIRE_ROWS");
     require_rows = strict && strcmp(strict, "1") == 0;
     const int decode_steps = decode_steps_from_env();
@@ -679,7 +762,7 @@ int main(void) {
         .backend = DS4_BACKEND_METAL,
         .n_threads = 1,
         .context_size = context_size,
-        .prefill_chunk = tp_worker && tp_wide_scratch_veto ? MAX_SESSION_COUNT / 2 : 0,
+        .prefill_chunk = tp_worker && tp_wide_scratch_veto ? (uint32_t)(DS4_SESSION_BATCH_ROWS / 2u) : 0,
         .expert_profile_path = tp_glm_members || (tp_worker && tp_glm_profile_veto) ? "/dev/null" : NULL,
         .placement_session_count_hint = session_count,
         .share_session_prefill_workspace = true,
@@ -853,8 +936,10 @@ int main(void) {
             items[i] = (ds4_decode_item){batched[i], i};
         if (setenv("DS4_METAL_SESSION_BATCH_GROUPS", "0", 1) != 0)
             fail("disable staged TP batches for whole-width control", -1, -1);
+        const uint32_t wide_rows_exec = ds4_tp_rows_take_flag_gate((uint32_t)session_count) ?
+            DS4_TP_BATCH_EXEC_FLAG_ROWS : DS4_TP_BATCH_EXEC_BIG_ROWS;
         const uint32_t expected = tp_qwen_narrow_veto ? DS4_TP_BATCH_EXEC_FLAG_ROWS :
-            !tp_wide ? 0u : tp_glm_members ? DS4_TP_BATCH_EXEC_MEMBERS : DS4_TP_BATCH_EXEC_BIG_ROWS;
+            !tp_wide ? 0u : tp_glm_members ? DS4_TP_BATCH_EXEC_MEMBERS : wide_rows_exec;
         const uint32_t whole_exec = ds4_sessions_eval_batch_native_descriptor(items, session_count, engine);
         const uint32_t compared = tp_glm_wide && !tp_glm_members && !tp_glm_shared ?
             whole_exec & DS4_TP_BATCH_EXEC_FORM_MASK : whole_exec;

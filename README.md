@@ -124,14 +124,16 @@ prefer Terminal, [Install](#install) also has a one-line installer.
   below.
 - **A different model on each Mac.** Run several models at the same time across
   your cluster, each on its own Macs.
-- **Download once.** Download a model on one Mac. When you launch it across
-  several Macs, each Mac that helps receives only its share of the model over
-  your network and keeps it for next time; **Models → Cached slices** lists
-  these shares and can delete them. A Mac that streams the model from its SSD
-  gets the whole file instead. Each Mac also gets the drafter and vision
-  encoder it needs, and no file is sent twice. For example, with Amazon Ergo's
-  Squeezed tier on a 256 GB Mac Studio and a 128 GB MacBook Pro, the MacBook
-  receives about 115 GiB, not the whole 343 GiB file.
+- **Download once (or split across Macs).** Download a model on one Mac, or let
+  Jucee split a download across your Macs when no single Mac has enough free
+  disk for the whole file. When you launch across several Macs, each Mac that
+  helps receives only its share of the model over your network and keeps it for
+  next time; **Models → Model parts kept here** lists these parts and can delete
+  them. Pipeline SSD streaming also uses only each Mac's share (Single and
+  Tensor SSD streaming still need the whole file). Each Mac also gets the
+  drafter and vision encoder it needs, and no file is sent twice. For example,
+  with Amazon Ergo's Squeezed tier on a 256 GB Mac Studio and a 128 GB MacBook
+  Pro, the MacBook receives about 109 GiB, not the whole 327 GiB file.
 - **One-click Blends.** Save a model, the Macs it runs on, the run mode and your
   settings as a **Blend**, and relaunch the same setup in one click.
 
@@ -297,11 +299,20 @@ See [Benchmarks](#benchmarks) for the numbers.
 
 - **Your data stays on your Macs.** The models run on your hardware, and your
   prompts and answers never leave it.
-- **No tracking.** Jucee has no analytics, telemetry or crash reporting.
+- **No tracking.** Jucee has no analytics or crash reporting, and nothing it
+  sends names you or your Macs.
 - **It only goes online to:** download models from Hugging Face, check GitHub
   for new versions, and, on a Mac signed in to iCloud, keep your encrypted
-  cluster key in your private iCloud database. Macs in a cluster talk to each
-  other over your local network.
+  cluster key in your private iCloud database. When a benchmark of a model
+  from Jucee's catalog finishes, a released Jucee sends the result to Community
+  Benchmarks: each Mac's product, chip and memory, the model and the measured
+  numbers, without machine names, addresses, file names or prompts, plus a
+  random id this Mac made for Community Benchmarks so the board counts each Mac
+  once and compares the same Macs across releases. That upload is on by
+  default; turn off Upload finished benchmarks in Engine settings to stop it.
+  A Jucee you build yourself never sends one by itself, and any Jucee sends one
+  when you press Share, after showing you exactly what goes. Macs in a cluster talk to
+  each other over your local network.
 
 ## Install
 
@@ -444,8 +455,8 @@ built in, so there is nothing extra to download.
 | **GLM-5.3 Flash** | 313B (17.4B active) | **Fresh** (`Q4_K` + `Q8_0` attention, 173 GiB RAM · 173.2 GiB dl)<br>**Squeezed** (`Q2`, 90 GiB RAM · 90 GiB dl) | 256 GB, or 128 GB + SSD streaming<br>128 GB | DFly2 (5.5 GiB) + built-in MTP | Yes (1.1 GiB) |
 | **HY4-Flash** | 219B (11.6B active) | **Pure** (`Q8_0`, 154 GiB RAM · 213.1 GiB dl)<br>**Fresh** (`Q4_K_M`, 98 GiB RAM · 157 GiB dl) | 256 GB, or two 128 GB Macs<br>128 GB | DFly2 (0.8 GiB) | Yes (1.0 GiB) |
 | **Qwen3.8 Flash Next** | 177B (7.3B active) | **Fresh** (`Q4`, 70 GiB RAM · 165.1 GiB dl)<br>**Squeezed** (`Q2`, 42 GiB RAM · 137.1 GiB dl) | 128 GB<br>64 GB (8K context) | Built-in MTP | Yes (0.6 GiB) |
-| **Muse Spark Open** | 816B (42B active) | **Squeezed** (`UD-IQ2_XXS`, 210 GiB RAM · 210 GiB dl) | 256 GB, or 128 GB + SSD streaming | DFlash 2 (4.4 GiB) | Yes (2.0 GiB) |
-| **Amazon Ergo** | 1.1T (55B active) | **Pure** (`MXFP4`, 575 GiB RAM · 583 GiB dl)<br>**Squeezed** (`Q2`, 335 GiB RAM · 343 GiB dl) | 768 GB+ across Macs, or 128 GB+ with SSD streaming<br>512 GB, 384 GB+ across Macs (for example 256 GB + 128 GB, Tensor), or 64 GB+ with SSD streaming | DSpark (3.3 GiB) | No |
+| **Muse Spark Open** | 816B (42B active) | **Fresh** (`MXFP4`, 429 GiB RAM · 429.3 GiB dl)<br>**Squeezed** (`UD-IQ2_XXS`, 210 GiB RAM · 210 GiB dl) | 512 GB, or 128 GB+ with SSD streaming<br>256 GB, or 128 GB + SSD streaming | DFlash 2 (4.4 GiB) | Yes (2.0 GiB) |
+| **Amazon Ergo** | 1.1T (55B active) | **Pure** (`MXFP4`, 575 GiB RAM · 583 GiB dl)<br>**Fresh** (`IQ2_XXS / MXFP4`, 421 GiB RAM · 429 GiB dl)<br>**Squeezed** (`Q2`, 319 GiB RAM · 327 GiB dl) | 768 GB+ across Macs, or 128 GB+ with SSD streaming<br>512 GB, 512 GB+ across Macs (for example two 256 GB Macs, Tensor), or 128 GB+ with SSD streaming<br>512 GB, 384 GB+ across Macs (for example 256 GB + 128 GB, Tensor), or 64 GB+ with SSD streaming | DSpark (3.3 GiB) | No |
 
 DeepSeek V4.1 Flash, HY4-Flash, Qwen3.8 Flash Next and Amazon Ergo download more
 than they load into memory because their lookup or token-embedding tables stay
@@ -453,14 +464,14 @@ on the SSD. For exact file formats and sizes, see [`SUPPORT_MATRIX.md`](SUPPORT_
 
 Free disk needed is the "dl" size, plus the extra space for joining a split
 download: 95 GiB for DeepSeek V4.1 Flash Pure, 155 GiB for HY4-Flash Pure,
-98 GiB for HY4-Flash Fresh, 47 GiB for Muse Spark Open and 43 GiB for Amazon
-Ergo Pure.
+98 GiB for HY4-Flash Fresh, 45 GiB for Muse Spark Open Fresh, 47 GiB for Muse
+Spark Open Squeezed, 45 GiB for Amazon Ergo Fresh, 43 GiB for Amazon Ergo
+Squeezed and 43 GiB for Amazon Ergo Pure.
 
 A 256 GB Mac Studio and a 128 GB MacBook Pro together hold Amazon Ergo's
-Squeezed tier (335 GiB) in Tensor mode. The longest context measured on this
+Squeezed tier (319 GiB) in Tensor mode. The longest context measured on this
 pair is 131,072 tokens (128K), with **Batched sessions** set to 1, and it
-leaves less than 1 GiB of memory free on each Mac. Choose 32K to 64K to leave
-room for the KV cache.
+leaves room for the KV cache. Choose 32K to 64K for extra headroom.
 
 <details>
 <summary>More screenshots: Chat with the built-in omp coding agent</summary>

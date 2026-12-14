@@ -20,6 +20,7 @@ static const ds4_gpu_tensor *g_pair_x, *g_pair_sel, *g_pair_wts, *g_router_sel, 
 static const ds4_tensor *g_latent_down, *g_latent_up, *g_shared_down;
 static const ds4_gpu_tensor *g_up_in, *g_shared_down_in;
 static uint32_t g_up_projections, g_exact_to_f32, g_expert_entry, g_joins, g_joined, g_mids, g_swiglus;
+static uint32_t g_join_rows_max = 8u;
 static ds4_gpu_tensor g_tensor_pool[POOL];
 static const ds4_gpu_tensor *g_tensor_base[POOL];
 static uint64_t g_tensor_off[POOL];
@@ -83,6 +84,11 @@ int ds4_gpu_matmul_q6_K_batch_rows_tensor(ds4_gpu_tensor *out, const void *model
     return ds4_gpu_matmul_q8_0_tensor(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_rows);
 }
 void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor) { (void)tensor; }
+int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes) {
+    (void)tensor; (void)offset;
+    if (data && bytes) memset(data, 0, (size_t)bytes);
+    return 1;
+}
 void ds4_draft_head_free(ds4_draft_head *h) { (void)h; }
 bool ds4_draft_head_load(ds4_draft_head *h, const ds4_model *m, const ds4_tensor *w, const ds4_vocab *vocab,
                          const char *gather_path, const char *who, bool (*fits)(uint64_t)) {
@@ -201,6 +207,24 @@ int ds4_gpu_wait_committed(void) {
     g_waits++;
     return 1;
 }
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+bool ds4_batch_gpu_argmax_wanted(const ds4_decode_item *items, int count, const ds4_engine *e) {
+    (void)items; (void)count; (void)e;
+    return false;
+}
+bool ds4_session_publish_batch_argmax(ds4_session *s, int token) {
+    (void)s; (void)token;
+    return false;
+}
+void ds4_session_publish_batch_host_logits(ds4_session *s) {
+    if (s) s->logits_behind = false;
+}
+#endif
+int ds4_gpu_core_argmax_rows_tensor(ds4_gpu_tensor *out_idx, const ds4_gpu_tensor *logits,
+                                    uint32_t n_vocab, uint32_t n_rows) {
+    (void)out_idx; (void)logits; (void)n_vocab; (void)n_rows;
+    return 1;
+}
 int ds4_gpu_tp_agree_min_u32(uint32_t *rows) {
     assert(g_commands_active && g_n_fired == 0u);
     g_agreements++;
@@ -210,6 +234,23 @@ int ds4_gpu_tp_agree_min_u32(uint32_t *rows) {
     return 1;
 }
 int ds4_gpu_synchronize(void) { return 1; }
+int ds4_gpu_tp_failed(void) { return 0; }
+bool ds4_session_is_cpu(const ds4_session *s) { (void)s; return false; }
+bool ds4_tp_failed(const ds4_tp *tp) { (void)tp; return false; }
+void ds4_tp_mark_failed(ds4_tp *tp) { (void)tp; }
+int ds4_tp_send_rewind(ds4_tp *tp, uint64_t session_id, int pos) {
+    (void)tp; (void)session_id; (void)pos;
+    return 1;
+}
+int ds4_tp_send_eval_batch(ds4_tp *tp, const ds4_tp_batch_item *items, uint32_t count) {
+    (void)tp; (void)items; (void)count;
+    return 1;
+}
+int ds4_tp_leader_wait_command_ack(ds4_tp *tp, uint64_t session_id, const char *operation,
+                                   char *err, size_t errlen) {
+    (void)tp; (void)session_id; (void)operation; (void)err; (void)errlen;
+    return 1;
+}
 
 int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate) {
     fire(layer, gate, 0, 1, 0, 0, NULL, DS4_TP_ROLE_BOTH, 0);
@@ -265,9 +306,9 @@ int ds4_gpu_matmul_f16_tensor(ds4_gpu_tensor *out, const void *model_map, uint64
 int ds4_gpu_matmul_quant_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
                                 uint64_t weight_offset, uint32_t weight_type, uint64_t in_dim, uint64_t out_dim,
                                 const ds4_gpu_tensor *x, uint64_t n_tok) {
-    (void)out; (void)model_map; (void)model_size; (void)weight_offset; (void)weight_type; (void)in_dim;
+    (void)out; (void)model_map; (void)model_size; (void)weight_offset; (void)in_dim;
     (void)out_dim; (void)x; (void)n_tok;
-    return 0;
+    return weight_type == DS4_TENSOR_Q4_K ? 1 : 0;
 }
 int ds4_gpu_matmul_q8_0_exact_nax_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
                                          uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
@@ -367,7 +408,7 @@ int ds4_gpu_matmul_join_decode_tensor(const ds4_gpu_matvec_join_item *items, int
 bool ds4_gpu_matmul_join_rows_takes(const ds4_gpu_matvec_join_item *items, int count, uint64_t in_dim,
                                     uint32_t n_rows) {
     (void)items; (void)in_dim;
-    return count >= 2 && count <= 4 && n_rows >= 2u && n_rows <= 8u;
+    return count >= 2 && count <= 4 && n_rows >= 2u && n_rows <= g_join_rows_max;
 }
 int ds4_gpu_matmul_join_rows_tensor(const ds4_gpu_matvec_join_item *items, int count, const void *model_map,
                                     uint64_t model_size, uint64_t in_dim, const ds4_gpu_tensor *x, uint32_t n_rows) {
@@ -1074,58 +1115,111 @@ static void check_dead_world(void) {
     puts("HY4 after the world is lost: a new session binds no tensor world, holds its KV and hashes its residual: ok");
 }
 
+static void check_tp_b16_select_layout(void) {
+    const uint64_t vec = (uint64_t)EMBD * sizeof(float);
+    assert(hy4_xin_bytes(1u, 0u) <= vec - DS4_TP_SELECT_FOOTER_BYTES);
+    assert(2u * hy4_xin_wts_off(16u) <= vec - DS4_TP_SELECT_FOOTER_BYTES);
+    assert(hy4_xin_bytes(16u, vec) <= 16u * vec);
+    assert(hy4_tp_xin_rows(16u) == 9u);
+    assert(2u * hy4_xin_wts_off(DS4_TP_BATCH_MAX_ROWS) <= vec - DS4_TP_SELECT_FOOTER_BYTES);
+    assert(hy4_xin_bytes(DS4_TP_BATCH_MAX_ROWS, vec) <= (uint64_t)DS4_TP_BATCH_MAX_ROWS * vec);
+    assert(hy4_tp_xin_rows(48u) == 25u);
+    for (uint32_t T = 2u; T <= DS4_TP_BATCH_MAX_ROWS; T++) {
+        assert(hy4_tp_xin_batch_fits(T, vec));
+        assert(2u * hy4_xin_wts_off(T) <= vec - DS4_TP_SELECT_FOOTER_BYTES);
+        assert(hy4_xin_bytes(T, vec) <= (uint64_t)T * vec);
+        assert(hy4_tp_xin_rows(T) <= T);
+    }
+    assert(!hy4_tp_xin_batch_fits(48u, 256u));
+    puts("HY4 TP select slot layout at B=2..48: ids+wts fit row 0 before footer (6144 <= 12272 B) and T=48 packs into "
+         "25 of 48 rows (307200 <= 589824 B): ok");
+}
+
 static void check_decode_fusion(void) {
     enum { WINDOW = 2u, SPARSE = 3u, IN = 3072u, FF = 1536u };
-    g_hy4_sparse[SPARSE] = true;
-    engine_setup(3, 0, HY4_TP_EXPERTS);
-    struct ds4_hy4_graph *g = hy4_graph_alloc(4096, 0, TRUNK - 1u, &g_engine, NULL);
-    assert(g && !g->tp_experts_only);
-    ds4_layer_weights *lw = &g_engine.weights.layer[WINDOW];
-    lw->ffn_gate_shexp->dim[0] = lw->ffn_up_shexp->dim[0] = IN;
-    lw->ffn_gate_shexp->dim[1] = lw->ffn_up_shexp->dim[1] = FF;
-    const uint32_t row_cases[] = {1u, 2u, 8u, 9u};
-    for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ri++) {
-        const uint32_t rows = row_cases[ri];
-        const bool joins_rows = rows <= 8u;
-        g_joins = g_joined = g_mids = 0;
-        assert(hy4_attn_in(g, &g_engine.model, lw, WINDOW, rows, false, 0u));
-        assert(joins_rows ? g_joins == 1u && g_joined == 3u : g_joins == 0u);
-        g_joins = g_joined = 0;
-        assert(hy4_attn_in(g, &g_engine.model, &g_engine.weights.layer[SPARSE], SPARSE, rows, false, 0u));
-        assert(joins_rows ? g_joins == 3u && g_joined == 8u : g_joins == 0u);
-        g_n_fired = 0;
+    const uint32_t caps[] = {8u, 16u};
+    const uint32_t row_cases[] = {1u, 2u, 8u, 9u, 16u, 17u};
+    for (size_t ci = 0; ci < sizeof(caps) / sizeof(caps[0]); ci++) {
+        g_join_rows_max = caps[ci];
+        g_hy4_sparse[SPARSE] = true;
+        engine_setup(3, 0, HY4_TP_EXPERTS);
+        struct ds4_hy4_graph *g = hy4_graph_alloc(4096, 0, TRUNK - 1u, &g_engine, NULL);
+        assert(g && !g->tp_experts_only);
+        g->rows_exact = true;
+        ds4_layer_weights *lw = &g_engine.weights.layer[WINDOW];
+        lw->ffn_gate_shexp->dim[0] = lw->ffn_up_shexp->dim[0] = IN;
+        lw->ffn_gate_shexp->dim[1] = lw->ffn_up_shexp->dim[1] = FF;
+        for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ri++) {
+            const uint32_t rows = row_cases[ri];
+            const bool joins_rows = rows <= g_join_rows_max;
+            g_joins = g_joined = g_mids = 0;
+            assert(hy4_attn_in(g, &g_engine.model, lw, WINDOW, rows, false, 0u));
+            assert(joins_rows ? g_joins == 1u && g_joined == 3u : g_joins == 0u);
+            g_joins = g_joined = 0;
+            assert(hy4_attn_in(g, &g_engine.model, &g_engine.weights.layer[SPARSE], SPARSE, rows, false, 0u));
+            assert(joins_rows ? g_joins == 3u && g_joined == 8u : g_joins == 0u);
+            g_n_fired = 0;
+            g_joins = g_joined = g_mids = g_swiglus = 0;
+            assert(hy4_layer_ffn_body(g, &g_engine.model, lw, WINDOW, rows, NULL));
+            assert(g_mids == (rows == 1u ? 1u : 0u) &&
+                   g_joins == (rows >= 2u && rows <= g_join_rows_max ? 1u : 0u) &&
+                   g_joined == (rows >= 2u && rows <= g_join_rows_max ? 2u : 0u) &&
+                   g_swiglus == (rows == 1u ? 0u : 1u));
+        }
+        g_hy4_sparse[SPARSE] = false;
+        engine_setup(3, 0, HY4_TP_HEADS);
+        g = hy4_graph_alloc(4096, 0, TRUNK - 1u, &g_engine, NULL);
+        assert(g && g->tp_attn);
+        g->rows_exact = true;
+        lw = &g_engine.weights.layer[WINDOW];
+        lw->ffn_latent_down->dim[0] = lw->ffn_gate_shexp->dim[0] = lw->ffn_up_shexp->dim[0] = IN;
+        lw->ffn_latent_down->dim[1] = lw->ffn_gate_shexp->dim[1] = lw->ffn_up_shexp->dim[1] = FF;
+        for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ri++) {
+            const uint32_t rows = row_cases[ri];
+            const bool joins_rows = rows <= g_join_rows_max;
+            g_n_fired = 0;
+            g_joins = g_joined = g_mids = g_swiglus = 0;
+            g_latent_out = NULL;
+            assert(hy4_layer_ffn_body(g, &g_engine.model, lw, WINDOW, rows, NULL));
+            assert(joins_rows ? g_joins == 2u && g_joined == 5u && g_mids == 0u && g_swiglus == 1u
+                              : g_joins == 0u && g_mids == 0u && g_swiglus == 1u);
+            assert(g_latent_out == g->latent);
+        }
+        g->rows_exact = false;
         g_joins = g_joined = g_mids = g_swiglus = 0;
-        assert(hy4_layer_ffn_body(g, &g_engine.model, lw, WINDOW, rows, NULL));
-        assert(g_mids == (rows == 1u ? 1u : 0u) &&
-               g_joins == (rows >= 2u && rows <= 8u ? 1u : 0u) &&
-               g_joined == (rows >= 2u && rows <= 8u ? 2u : 0u) &&
-               g_swiglus == (rows == 1u ? 0u : 1u));
+        assert(hy4_layer_ffn_body(g, &g_engine.model, lw, WINDOW, 9u, NULL));
+        assert(g_joins == 0u && g_mids == 0u && g_swiglus == 1u);
+        g->rows_exact = true;
+        lw->ffn_latent_down->dim[0] = lw->ffn_gate_shexp->dim[0] = lw->ffn_up_shexp->dim[0] = 0;
+        lw->ffn_latent_down->dim[1] = lw->ffn_gate_shexp->dim[1] = lw->ffn_up_shexp->dim[1] = 0;
+        {
+            ds4_tensor q4_up = *lw->ffn_latent_up, q4_down = *lw->ffn_down_shexp;
+            ds4_tensor *saved_up = lw->ffn_latent_up, *saved_down = lw->ffn_down_shexp;
+            q4_up.type = q4_down.type = DS4_TENSOR_Q4_K;
+            lw->ffn_latent_up = &q4_up;
+            lw->ffn_down_shexp = &q4_down;
+            ds4_gpu_tensor *const outs[2] = {g->ffn_out, g->shared_down};
+            const ds4_tensor *const ws[2] = {lw->ffn_latent_up, lw->ffn_down_shexp};
+            const ds4_gpu_tensor *const xs[2] = {g->moe, g->shared_mid};
+            for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ri++) {
+                const uint32_t rows = row_cases[ri];
+                g_joins = g_joined = 0;
+                assert(hy4_dense_join_each(g, &g_engine.model, 2u, outs, ws, xs, rows));
+                const uint32_t want_joins = rows < 2u || rows > 16u ? 0u : rows <= g_join_rows_max ? 1u : 2u;
+                assert(g_joins == want_joins && g_joined == 2u * want_joins);
+            }
+            g->rows_exact = false;
+            g_joins = g_joined = 0;
+            assert(hy4_dense_join_each(g, &g_engine.model, 2u, outs, ws, xs, 9u));
+            assert(g_joins == 0u && g_joined == 0u);
+            g->rows_exact = true;
+            lw->ffn_latent_up = saved_up;
+            lw->ffn_down_shexp = saved_down;
+        }
     }
-    g_hy4_sparse[SPARSE] = false;
-    engine_setup(3, 0, HY4_TP_HEADS);
-    g = hy4_graph_alloc(4096, 0, TRUNK - 1u, &g_engine, NULL);
-    assert(g && g->tp_attn);
-    lw = &g_engine.weights.layer[WINDOW];
-    lw->ffn_latent_down->dim[0] = lw->ffn_gate_shexp->dim[0] = lw->ffn_up_shexp->dim[0] = IN;
-    lw->ffn_latent_down->dim[1] = lw->ffn_gate_shexp->dim[1] = lw->ffn_up_shexp->dim[1] = FF;
-    for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ri++) {
-        const uint32_t rows = row_cases[ri];
-        const bool joins_rows = rows <= 8u;
-        g_n_fired = 0;
-        g_joins = g_joined = g_mids = g_swiglus = 0;
-        g_latent_out = NULL;
-        assert(hy4_layer_ffn_body(g, &g_engine.model, lw, WINDOW, rows, NULL));
-        assert(joins_rows ? g_joins == 2u && g_joined == 5u && g_mids == 0u && g_swiglus == 1u
-                          : g_joins == 0u && g_mids == 0u && g_swiglus == 1u);
-        assert(g_latent_out == g->latent);
-    }
-    lw->ffn_latent_down->dim[0] = lw->ffn_gate_shexp->dim[0] = lw->ffn_up_shexp->dim[0] = 0;
-    lw->ffn_latent_down->dim[1] = lw->ffn_gate_shexp->dim[1] = lw->ffn_up_shexp->dim[1] = 0;
-    puts("HY4 decode fusion: one to eight rows join q_a, kv_a and the gate (and the indexer key, then q_b with the "
-         "indexer query and the compressor pair on a sparse layer); with no expert servers they join the latent down "
-         "with the shared gate and up before one SwiGLU, then the expert up projection with the shared down, each from "
-         "its own input; with expert servers one row keeps the fused shared gate, up and SwiGLU while 2..8 join gate "
-         "and up; nine rows take neither: ok");
+    g_join_rows_max = 8u;
+    puts("HY4 decode fusion: rows 1..16 join Q8_0 whenever core join_rows takes them (leaving 9..16 on single-pass "
+         "batch_rows when core caps at 8), and rows 2..16 join Q4_K (direct or 8+rem chunks); 17 rows take neither: ok");
 }
 
 static void check_kv_record_type(void) {
@@ -1204,9 +1298,10 @@ static void check_hello_chunk_normalization(void) {
 }
 
 static void check_verify_window(void) {
-    const uint32_t verify_rows[3] = { 2u, 4u, 8u };
-    for (size_t i = 0; i < 3; i++) {
+    const uint32_t verify_rows[] = { 2u, 4u, 8u, 16u, 32u, 48u };
+    for (size_t i = 0; i < sizeof(verify_rows) / sizeof(verify_rows[0]); i++) {
         const uint32_t rows = verify_rows[i];
+        if (rows > DS4_TP_BATCH_MAX_ROWS) continue;
         engine_setup(2, 0, HY4_TP_EXPERTS);
         g_tp_block_ctx = g_engine.tp.ctx;
         struct ds4_hy4_graph *g = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
@@ -1260,14 +1355,15 @@ static void check_verify_window(void) {
     g_tp_block_ctx = g_engine.tp.ctx;
     struct ds4_hy4_graph *gh = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
     assert(gh);
+    const uint32_t heads_rows = DS4_TP_BATCH_MAX_ROWS;
     g_n_fired = g_win_begins = g_win_ends = 0;
     g_win_open = g_win_fail_begin = g_win_commands_active_at_end = false;
-    assert(hy4_tp_window_wanted(gh, 4u, 0, TRUNK - 1u));
-    assert(hy4_tp_window_begin(gh, 4u, 0, TRUNK - 1u));
+    assert(hy4_tp_window_wanted(gh, heads_rows, 0, TRUNK - 1u));
+    assert(hy4_tp_window_begin(gh, heads_rows, 0, TRUNK - 1u));
     assert(ds4_gpu_begin_commands());
     for (uint32_t il = 0; il < TRUNK; il++) {
-        assert(hy4_tp_attn_gate(gh, il, 4u));
-        assert(hy4_layer_ffn_body(gh, &g_engine.model, &g_engine.weights.layer[il], il, 4u, NULL));
+        assert(hy4_tp_attn_gate(gh, il, heads_rows));
+        assert(hy4_layer_ffn_body(gh, &g_engine.model, &g_engine.weights.layer[il], il, heads_rows, NULL));
     }
     assert(ds4_gpu_end_commands());
     assert(hy4_tp_window_end());
@@ -1275,7 +1371,7 @@ static void check_verify_window(void) {
     assert(g_win_n_slots == g_n_fired && g_n_fired == TRUNK + (TRUNK - DENSE));
     for (uint32_t k = 0; k < g_n_fired; k++) {
         assert(ds4_tp_batch_slot(g_fired[k].layer, g_fired[k].gate) == g_win_slots[k]);
-        assert(g_fired[k].rows == 4u && g_win_slot_rows[k] == 4u);
+        assert(g_fired[k].rows == heads_rows && g_win_slot_rows[k] == heads_rows);
     }
     hy4_graph_free(gh);
 
@@ -1299,14 +1395,44 @@ static void check_verify_window(void) {
     assert(g_commands_active && !g_win_open && g_win_begins == 2u && g_win_ends == 2u && !g_win_commands_active_at_end);
     assert(ds4_gpu_end_commands());
     for (uint32_t r = 0; r < 10u; r++) hy4_graph_free(sessions[r].hy4_graph);
+
+    {
+        ds4_session ws[2];
+        for (uint32_t r = 0; r < 2u; r++) {
+            struct ds4_hy4_graph *wg = hy4_graph_alloc(64, 0, TRUNK - 1u, &g_engine, NULL);
+            assert(wg && wg->tp_experts_only);
+            wg->pos = 10u + r * 5u;
+            wg->valid = true;
+            ws[r] = (ds4_session){.engine = &g_engine, .hy4_graph = wg,
+                                  .checkpoint = {.len = (int)wg->pos}, .checkpoint_valid = true};
+        }
+        ds4_decode_item rep[5] = {
+            {&ws[0], 1}, {&ws[0], 2}, {&ws[0], 3}, {&ws[1], 4}, {&ws[1], 5},
+        };
+        ds4_decode_item bad_rep[3] = {
+            {&ws[0], 1}, {&ws[1], 4}, {&ws[0], 2},
+        };
+        assert(hy4_family_batch_supported(rep, 5, &g_engine));
+        assert(!hy4_family_batch_supported(bad_rep, 3, &g_engine));
+        g_win_begins = g_win_ends = 0;
+        assert(ds4_gpu_begin_commands());
+        assert(hy4_batch_encode_groups(rep, 5, &g_engine, hy4_rows_experts));
+        assert(ds4_gpu_end_commands());
+        assert(g_win_begins == 1u && g_win_ends == 1u && g_win_rows == 5u);
+        hy4_graph_free(ws[0].hy4_graph);
+        hy4_graph_free(ws[1].hy4_graph);
+    }
+
     g_tp_block_ctx = NULL;
-    puts("HY4 TP verify windows (EXPERTS leader/worker, HEADS, rows 2/4/8, 1-row bypass, begin failure, native batch): ok");
+    printf("HY4 TP verify windows (EXPERTS leader/worker, HEADS, rows up to %u, 1-row bypass, begin failure, native batch): ok\n",
+           (unsigned)DS4_TP_BATCH_MAX_ROWS);
 }
 
 int main(void) {
     check_kv_record_type();
     check_layer_gates();
-    const uint32_t rows[] = {1, 4, 64};
+    check_tp_b16_select_layout();
+    const uint32_t rows[] = {1, 4, 16, 48, 64};
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         for (hy4_tp_arm arm = HY4_TP_EXPERTS; arm <= HY4_TP_HEADS; arm++) check_leader(3, arm, rows[i]);
         check_worker(rows[i]);
@@ -1314,6 +1440,7 @@ int main(void) {
     g_native_leader = g_nax_available = true;
     check_leader(2, HY4_TP_EXPERTS, 1);
     check_leader(2, HY4_TP_EXPERTS, 4);
+    check_leader(2, HY4_TP_EXPERTS, 16);
     check_leader(2, HY4_TP_EXPERTS, 128);
     check_leader(3, HY4_TP_EXPERTS, 128);
     check_leader(3, HY4_TP_EXPERTS, 4);
@@ -1322,6 +1449,7 @@ int main(void) {
     check_native_worker(3, 1, 128, 256, 132);
     check_native_worker(3, 2, 256, 128, 132);
     check_native_worker(2, 1, 128, 256, 4);
+    check_native_worker(2, 1, 128, 256, 16);
     check_expert_entry();
     check_heads_worker();
     check_worker_context(2, 262144);

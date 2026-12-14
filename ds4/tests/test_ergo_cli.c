@@ -92,7 +92,98 @@ int main(void) {
     ds4_tokens_free(&chat);
     ds4_tokens_free(&from_text);
     ds4_engine_close(e);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    {
+        ds4_engine *se = NULL;
+        ds4_engine_options single_sp = {
+            .model_path = model_path,
+            .backend = DS4_BACKEND_METAL,
+            .ssd_streaming = true,
+            .print_spans = true,
+        };
+        assert(ds4_engine_open(&se, &single_sp) != 0 && se == NULL);
+
+        ds4_engine_options tp_sp = {
+            .model_path = model_path,
+            .backend = DS4_BACKEND_METAL,
+            .ssd_streaming = true,
+            .print_spans = true,
+            .tp = { .role = DS4_TP_LEADER, .workers = 2 },
+        };
+        assert(ds4_engine_open(&se, &tp_sp) != 0 && se == NULL);
+
+        char spans_path[] = "/tmp/ds4-ergo-spans-XXXXXX";
+        int sfd = mkstemp(spans_path);
+        assert(sfd >= 0);
+        fflush(stdout);
+        int saved_out = dup(STDOUT_FILENO);
+        assert(saved_out >= 0);
+        assert(dup2(sfd, STDOUT_FILENO) >= 0);
+        ds4_engine_options pipe_sp = {
+            .model_path = model_path,
+            .backend = DS4_BACKEND_METAL,
+            .ssd_streaming = true,
+            .print_spans = true,
+            .distributed = {
+                .role = DS4_DISTRIBUTED_COORDINATOR,
+                .layers = { .set = true, .start = 0, .end = 1, .has_output = false },
+            },
+        };
+        const int sp_rc = ds4_engine_open(&se, &pipe_sp);
+        fflush(stdout);
+        assert(dup2(saved_out, STDOUT_FILENO) >= 0);
+        close(saved_out);
+        assert(sp_rc == 0 && se != NULL);
+        ds4_engine_close(se);
+        se = NULL;
+
+        char spans_buf[65536] = {0};
+        assert(lseek(sfd, 0, SEEK_SET) == 0);
+        const ssize_t spans_n = read(sfd, spans_buf, sizeof(spans_buf) - 1);
+        close(sfd);
+        unlink(spans_path);
+        assert(spans_n > 0);
+        assert(strstr(spans_buf, "\"map\":\"layers\"") != NULL);
+        assert(strstr(spans_buf, "\"0\"") != NULL && strstr(spans_buf, "\"1\"") != NULL);
+        assert(strstr(spans_buf, "\"2\"") == NULL);
+
+        char slice_path[512];
+        assert(snprintf(slice_path, sizeof(slice_path), "%s.slice", model_path) < (int)sizeof(slice_path));
+        FILE *sf = fopen(slice_path, "wb");
+        assert(sf != NULL);
+        assert(fwrite(spans_buf, 1, (size_t)spans_n, sf) == (size_t)spans_n);
+        assert(fclose(sf) == 0);
+
+        ds4_engine_options pipe_open = {
+            .model_path = model_path,
+            .backend = DS4_BACKEND_METAL,
+            .ssd_streaming = true,
+            .ssd_streaming_cache_experts = 2,
+            .distributed = {
+                .role = DS4_DISTRIBUTED_COORDINATOR,
+                .layers = { .set = true, .start = 0, .end = 1, .has_output = false },
+            },
+        };
+        assert(ds4_engine_open(&se, &pipe_open) == 0 && se != NULL);
+        ds4_engine_close(se);
+        se = NULL;
+
+        ds4_engine_options single_open = {
+            .model_path = model_path,
+            .backend = DS4_BACKEND_METAL,
+            .ssd_streaming = true,
+            .ssd_streaming_cache_experts = 2,
+        };
+        assert(ds4_engine_open(&se, &single_open) != 0 && se == NULL);
+
+        ds4_engine_options pipe_miss = pipe_open;
+        pipe_miss.distributed.layers.end = 2;
+        assert(ds4_engine_open(&se, &pipe_miss) != 0 && se == NULL);
+
+        assert(unlink(slice_path) == 0);
+    }
+#endif
     unlink(model_path);
-    puts("Ergo CLI tokenizer, rendered prompt, NUL rejection, and streamed reasoning passed");
+    puts("Ergo CLI tokenizer, rendered prompt, NUL rejection, pipeline slice streaming, and streamed reasoning passed");
     return 0;
 }

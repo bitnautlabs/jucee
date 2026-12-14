@@ -1050,7 +1050,12 @@ int ds4_gpu_core_moe_mm_exact_tensor(ds4_gpu_tensor *out, const void *model_map,
                                                 xs_rows * mid_dim * sizeof(uint16_t));
     if (!lists || !counts || !part || !xs || !offs || !mids) return 0;
     g_core_moe_nax_sorted_mid_for = NULL;
+    g_core_moe_nax16_mid_for = NULL;
     const bool tp = g_tp_split_world > 1;
+    if (tp) {
+        selected = ds4_gpu_tp_slot_mask(selected, n_tokens, n_slots, 0u);
+        if (!selected) return 0;
+    }
     int32_t own_first = 0, own_count = 0;
     ds4_gpu_tp_own_fill(n_total_expert, &own_first, &own_count);
     uint32_t win_first = 0, win_count = n_total_expert;
@@ -1064,10 +1069,10 @@ int ds4_gpu_core_moe_mm_exact_tensor(ds4_gpu_tensor *out, const void *model_map,
         if (mask_first < win_first || mask_first + mask_count > win_first + win_count) return 0;
     }
     const ds4_gpu_tensor *listed = selected;
-    if (tp) {
+    if (tp && mask_count < n_total_expert) {
         ds4_gpu_tensor *owned = core_moe_nax_scratch(&g_core_moe_mm_owned, &g_core_moe_mm_owned_bytes,
                                                      pairs * sizeof(int32_t));
-        if (!owned || !ds4_gpu_tensor_copy(owned, 0, selected, 0, pairs * sizeof(int32_t)) ||
+        if (!owned || !ds4_gpu_zero_or_copy_tensor_ordered(owned, selected, pairs * sizeof(int32_t), "moe_tp_owned_copy") ||
             !ds4_gpu_core_moe_tp_owner_mask_tensor(owned, (uint32_t)pairs, mask_first, mask_count)) return 0;
         listed = owned;
     }
@@ -1083,6 +1088,85 @@ int ds4_gpu_core_moe_mm_exact_tensor(ds4_gpu_tensor *out, const void *model_map,
                                          down_eb, n_total_expert, down_tiles, 0, major, first, 0 };
     const ds4_gpu_moe_exact_slots_args sum_args = { n_tokens, n_slots, out_dim, n_total_expert,
         g_tp_split_rank, g_tp_split_world, own_first, own_count, 1u, compact ? stride : 0u };
+    const bool exact_pinned = ds4_gpu_env_bool("DS4_CORE_MOE_NAX16") < 0 &&
+        (getenv("DS4_CORE_MOE_EXACT_NAX_ROUTED") != NULL || getenv("DS4_CORE_MOE_EXACT_NAXSG_DB") != NULL);
+    const int exact_mid16 = core_moe_nax16_mid_kernel(gate_type, false);
+    const int exact_down16 = core_moe_nax16_down_kernel(down_type);
+    if (!exact_pinned && exact_mid16 >= 0 && exact_down16 >= 0 &&
+        core_moe_use_nax16(n_tokens, n_slots, mask_count) &&
+        (ds4_gpu_tensor_offset(x) & 15u) == 0u &&
+        (ds4_gpu_tensor_offset(part) & 15u) == 0u) {
+        ds4_core_bind gw0, uw0, dw0;
+        if (core_moe_bind_experts(&gw0, model_map, model_size, gate_offset, gate_eb, n_total_expert, "exact moe gate") &&
+            core_moe_bind_experts(&uw0, model_map, model_size, up_offset, gate_eb, n_total_expert, "exact moe up") &&
+            core_moe_bind_experts(&dw0, model_map, model_size, down_offset, down_eb, n_total_expert, "exact moe down") &&
+            core_moe_nax16_type_ok(gate_type, in_dim, mid_dim, gw0.off, false) &&
+            core_moe_nax16_type_ok(gate_type, in_dim, mid_dim, uw0.off, false) &&
+            core_moe_nax16_type_ok(down_type, mid_dim, out_dim, dw0.off, true)) {
+            const uint32_t max_tiles = (uint32_t)(pairs / 16u) + mask_count + 1u;
+            ds4_gpu_tensor *tl = core_moe_nax_scratch(&g_core_moe_nax16_tiles, &g_core_moe_nax16_tiles_bytes,
+                                                      (uint64_t)max_tiles * 16u);
+            ds4_gpu_tensor *ind = core_moe_nax_scratch(&g_core_moe_nax16_indirect, &g_core_moe_nax16_indirect_bytes,
+                                                       64u);
+            const core_moe_nax16_tiles_args targs = {
+                n_total_expert, mask_first, mask_count, 1u,
+                (mid_dim + 31u) / 32u, (out_dim + 63u) / 64u, max_tiles, 0u
+            };
+            ds4_core_bind tb[4], gb16[4], mb16[8], db16[5], sb16[4];
+            const NSUInteger smem16 = 2u * 64u * 72u * sizeof(uint16_t);
+            bool ok16 = tl != NULL && ind != NULL &&
+                ds4_gpu_core_moe_build_lists_tensor(lists, counts, listed, n_tokens, n_slots, n_total_expert, n_tokens) &&
+                ds4_core_bind_tensor(&tb[0], counts, (uint64_t)n_total_expert * sizeof(int32_t), "exact moe counts") &&
+                ds4_core_bind_tensor(&tb[1], offs, (uint64_t)n_total_expert * sizeof(uint32_t), "exact moe offsets") &&
+                ds4_core_bind_tensor(&tb[2], tl, (uint64_t)max_tiles * 16u, "exact moe nax16 tiles") &&
+                ds4_core_bind_tensor(&tb[3], ind, 9u * sizeof(uint32_t), "exact moe nax16 indirect") &&
+                core_moe_dispatch(DS4_CORE_MOE_K_MOE_NAX16_TILES, &targs, sizeof(targs), tb, 4,
+                                  MTLSizeMake(1, 1, 1), MTLSizeMake(512, 1, 1), 0) &&
+                ds4_core_bind_tensor(&gb16[0], lists, list_bytes, "exact moe lists") &&
+                ds4_core_bind_tensor(&gb16[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "exact moe input") &&
+                ds4_core_bind_tensor(&gb16[2], xs, pairs * in_dim * sizeof(uint16_t), "exact moe sorted rows");
+            if (ok16) {
+                gb16[3] = tb[2];
+                ok16 = core_moe_dispatch_indirect_mem(DS4_CORE_MOE_K_MOE_NAX16_GATHER_F16, &mid_args, sizeof(mid_args),
+                                                      gb16, 4, tb[3].buf, tb[3].off, MTLSizeMake(128, 1, 1), 0) != 0;
+            }
+            if (ok16) {
+                mb16[0] = gw0;
+                mb16[1] = uw0;
+                mb16[2] = gb16[0];
+                mb16[3] = gb16[2];
+                ok16 = ds4_core_bind_tensor(&mb16[4], part, pairs * mid_dim * sizeof(float), "exact moe mid") &&
+                       ds4_core_bind_tensor(&mb16[6], mids, pairs * mid_dim * sizeof(uint16_t), "exact moe sorted mid");
+                mb16[5] = mb16[4];
+                mb16[7] = tb[2];
+                ok16 = ok16 && core_moe_dispatch_indirect_mem(exact_mid16, &mid_args, sizeof(mid_args), mb16, 8,
+                                                              tb[3].buf, tb[3].off + 3u * sizeof(uint32_t),
+                                                              MTLSizeMake(64, 1, 1), smem16) != 0;
+            }
+            if (ok16) {
+                db16[0] = dw0;
+                db16[1] = gb16[0];
+                db16[2] = mb16[6];
+                ok16 = ds4_core_bind_tensor(&db16[3], part, pairs * out_dim * sizeof(float), "exact moe partial");
+                db16[4] = tb[2];
+                ok16 = ok16 && core_moe_dispatch_indirect_mem(exact_down16, &down_args, sizeof(down_args), db16, 5,
+                                                              tb[3].buf, tb[3].off + 6u * sizeof(uint32_t),
+                                                              MTLSizeMake(64, 1, 1), smem16) != 0;
+            }
+            if (ok16) {
+                sb16[0] = db16[3];
+                ok16 = ds4_core_bind_tensor(&sb16[1], selected, pairs * sizeof(int32_t), "exact moe selected") &&
+                       ds4_core_bind_tensor(&sb16[2], out, n_tokens * stride, "exact moe sum") &&
+                       ds4_core_bind_tensor(&sb16[3], weights, pairs * sizeof(float), "exact moe weights") &&
+                       ds4_core_dispatch_pipe(ds4_gpu_get_pipeline("kernel_core_moe_exact_slot_sum"),
+                                              "exact moe slot sum", &sum_args, sizeof(sum_args), sb16, 4,
+                                              MTLSizeMake((out_dim + 255u) / 256u, n_tokens, 1),
+                                              MTLSizeMake(256, 1, 1));
+            }
+            if (tp) ds4_gpu_core_moe_set_expert_window(was_first, was_count);
+            return ok16 ? 1 : 0;
+        }
+    }
     ds4_core_bind gb[5], mb[9], db[6], sb[4];
     ds4_gpu_tensor *xh = NULL;
     bool ok = ds4_gpu_core_moe_build_lists_tensor(lists, counts, listed, n_tokens, n_slots, n_total_expert, n_tokens) &&
@@ -1274,11 +1358,11 @@ int ds4_gpu_core_moe_tiled_tensor(
                                                     0u, UINT32_MAX) != 0;
     if (ok && !partial_i64) {
         const ds4_gpu_tensor *owned = selected;
-        if (tp) {
+        if (tp && mask_count < n_total_expert) {
             ds4_gpu_tensor *masked = core_moe_nax_scratch(&g_core_moe_mm_owned, &g_core_moe_mm_owned_bytes,
                                                           pairs * sizeof(int32_t));
             ok = masked != NULL &&
-                 ds4_gpu_tensor_copy(masked, 0, selected, 0, pairs * sizeof(int32_t)) != 0 &&
+                 ds4_gpu_zero_or_copy_tensor_ordered(masked, selected, pairs * sizeof(int32_t), "moe_tp_owned_copy") != 0 &&
                  ds4_gpu_core_moe_tp_owner_mask_tensor(masked, (uint32_t)pairs, mask_first, mask_count) != 0;
             owned = masked;
         }
@@ -1360,7 +1444,7 @@ static int ds4_gpu_core_moe_pair_batch_grouped_tensor(
                                                          n_tokens)) {
         return 0;
     }
-    if (!partial_i64 && ds4_gpu_core_moe_mm_tensor(out, model_map, model_size,
+    if (!partial_i64 && n_expert <= 8u && ds4_gpu_core_moe_mm_tensor(out, model_map, model_size,
                                                 gate_offset, up_offset, down_offset,
                                                 gate_type, up_type, down_type,
                                                 gate_expert_bytes, gate_row_bytes,

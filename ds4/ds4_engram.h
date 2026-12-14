@@ -98,6 +98,7 @@ typedef struct {
 enum { DS4_DISK_ROWS_TABLES = 4 };
 typedef struct {
     ds4_disk_rows_table table[DS4_DISK_ROWS_TABLES];
+    const uint8_t *map[DS4_DISK_ROWS_TABLES];
     uint32_t count;
 } ds4_disk_rows_server;
 

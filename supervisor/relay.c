@@ -894,7 +894,7 @@ static void load_started_clear(const char *model, const char *run) {
     pthread_mutex_unlock(&g_loads_mu);
 }
 
-static char *strip_top_keys(const char *json, const char *const *keys, size_t nkeys) {
+char *strip_top_keys(const char *json, const char *const *keys, size_t nkeys) {
     char *cur = strdup(json ? json : "");
     for (size_t i = 0; cur && i < nkeys; i++) {
         while (cur && json_top_value(cur, keys[i], NULL)) {
@@ -1494,7 +1494,8 @@ void relay_or_reload(int cfd, const char *method, const char *path,
             bool can_slice = false;
             if (pl) {
                 placement_read(replay, pl);
-                can_slice = placement_can_slice(pl) && !(pl->stream_set && pl->stream);
+                can_slice = placement_can_slice(pl) &&
+                    (!(pl->stream_set && pl->stream) || placement_can_stream_slice(pl));
                 free(pl);
             }
             if (can_slice) {
@@ -1517,7 +1518,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
                     }
                 }
                 jv_free(pa);
-                static const char *const drop[] = { "host", "port", "viaHost", "viaPort", "viaRelayed" };
+                static const char *const drop[] = { "host", "port", "viaHost", "viaPort", "viaRelayed", "allowTopup" };
                 char *clean = via_host[0] && via_port > 0 ? strip_top_keys(replay, drop, sizeof(drop) / sizeof(drop[0])) : NULL;
                 const char *rest = clean;
                 while (rest && isspace((unsigned char)*rest)) rest++;
@@ -1661,7 +1662,7 @@ void relay(int cfd, const char *method, const char *path,
         return;
     }
     if (port <= 0) {
-        respond_error(cfd, 502, "engine_unreachable", "The model is not answering.");
+        respond_error(cfd, 502, "engine_unreachable", "The model stopped responding before it could answer.");
         close(cfd);
         return;
     }
@@ -1687,7 +1688,7 @@ void relay(int cfd, const char *method, const char *path,
         const int now_port = g_instance.port;
         pthread_mutex_unlock(&g_instance_mu);
         if (!starting || time(NULL) >= connect_until) {
-            respond_error(cfd, 502, "engine_unreachable", "The model is not answering.");
+            respond_error(cfd, 502, "engine_unreachable", "The model stopped responding before it could answer.");
             close(cfd);
             return;
         }

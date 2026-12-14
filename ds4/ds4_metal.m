@@ -833,6 +833,8 @@ static pthread_mutex_t g_model_residency_mu = PTHREAD_MUTEX_INITIALIZER;
 static id g_stream_residency_set;
 static int g_stream_residency_added_to_queue;
 static int g_residency_sets_off_queue;
+static uint64_t g_residency_renew_count;
+static uint64_t g_queue_keepwarm_commits;
 static pthread_mutex_t g_stream_residency_lock = PTHREAD_MUTEX_INITIALIZER;
 static void ds4_gpu_stream_residency_add(id<MTLBuffer> slab) {
 #if TARGET_OS_OSX
@@ -855,7 +857,8 @@ static void ds4_gpu_stream_residency_add(id<MTLBuffer> slab) {
         [g_stream_residency_set addAllocation:slab];
         [g_stream_residency_set commit];
         [g_stream_residency_set requestResidency];
-        if (!g_stream_residency_added_to_queue && g_queue && !g_residency_sets_off_queue &&
+        if (!g_stream_residency_added_to_queue && g_queue &&
+            !__atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE) &&
             getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") == NULL &&
             [g_queue respondsToSelector:@selector(addResidencySet:)]) {
             [g_queue addResidencySet:g_stream_residency_set];
@@ -893,6 +896,7 @@ static void ds4_gpu_stream_residency_release(void) {
             }
             [g_stream_residency_set endResidency];
             [g_stream_residency_set removeAllAllocations];
+            [g_stream_residency_set commit];
             g_stream_residency_set = nil;
             g_stream_residency_added_to_queue = 0;
         }
@@ -975,6 +979,7 @@ static id<MTLBuffer> g_moe_q4_down_slots_buffer;
 static id<MTLBuffer> g_attn_out_group_ids_buffer;
 static int g_model_fd = -1;
 static const void *g_model_map_ptr;
+static const void *g_model_primary_map_ptr;
 static uint64_t g_model_map_size;
 static uint64_t g_model_mapped_offset;
 static uint64_t g_model_mapped_size;
@@ -1090,6 +1095,8 @@ typedef struct {
 static ds4_gpu_stream_expert_timing_snapshot g_stream_expert_timing_last_report;
 static int g_stream_expert_addr_table_building;
 static uint64_t g_model_residency_count;
+static uint64_t g_model_residency_clear_count;
+static uint64_t g_model_residency_append_count;
 static int g_model_residency_added_to_queue;
 static int g_q4_selected_paths_off;
 static int g_ssd_streaming_mode;
@@ -1757,7 +1764,10 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
     return 1;
 }
 
+static void ds4_gpu_session_residency_commit(void);
+
 static id<MTLCommandBuffer> ds4_gpu_new_command_buffer(void) {
+    ds4_gpu_session_residency_commit();
     static int initialized;
     static int use_unretained;
     if (!initialized) {
@@ -1921,6 +1931,127 @@ static int ds4_gpu_stream_expert_cache_mark_entries_inflight(
 
 static int ds4_gpu_stream_expert_cache_wait_inflight(const char *label);
 
+static uint64_t g_last_engine_batch_ns;
+static int g_engine_gpu_waiting;
+static int g_pending_cbs_inflight;
+
+#if TARGET_OS_OSX
+@interface NSObject (DS4MetalQueuePriority)
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (NSUInteger)getGPUPriority;
+- (NSUInteger)getBackgroundGPUPriority;
+@end
+
+static pthread_mutex_t g_gpu_activity_mu = PTHREAD_MUTEX_INITIALIZER;
+static id<NSObject> g_gpu_activity_token;
+static int g_gpu_activity_held;
+static int g_gpu_activity_disabled = -1;
+
+static void ds4_gpu_activity_assertion_begin(void) {
+    if (g_gpu_activity_disabled < 0) {
+        const char *e = getenv("DS4_METAL_DISABLE_ACTIVITY_ASSERTION");
+        g_gpu_activity_disabled = (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    if (g_gpu_activity_disabled) {
+        __atomic_store_n(&g_gpu_activity_held, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    pthread_mutex_lock(&g_gpu_activity_mu);
+    if (!g_gpu_activity_token) {
+        @autoreleasepool {
+            const NSActivityOptions opts =
+                NSActivityUserInitiated | NSActivityLatencyCritical;
+            g_gpu_activity_token =
+                [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                               reason:@"Jucee Metal GPU inference"];
+        }
+        if (g_gpu_activity_token) {
+            __atomic_store_n(&g_gpu_activity_held, 1, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&g_gpu_activity_mu);
+}
+
+static void ds4_gpu_activity_assertion_end(void) {
+    pthread_mutex_lock(&g_gpu_activity_mu);
+    id<NSObject> tok = g_gpu_activity_token;
+    g_gpu_activity_token = nil;
+    if (__atomic_load_n(&g_gpu_activity_held, __ATOMIC_RELAXED) > 0) {
+        __atomic_store_n(&g_gpu_activity_held, 0, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_gpu_activity_mu);
+    if (tok) {
+        @autoreleasepool {
+            [[NSProcessInfo processInfo] endActivity:tok];
+        }
+    }
+}
+
+static void ds4_gpu_activity_assertion_maybe_expire(void) {
+    if (__atomic_load_n(&g_gpu_activity_held, __ATOMIC_ACQUIRE) <= 0) return;
+    if (__atomic_load_n(&g_engine_gpu_waiting, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_pending_cbs_inflight, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const uint64_t last_ns = __atomic_load_n(&g_last_engine_batch_ns, __ATOMIC_ACQUIRE);
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t idle_limit_ns = 30ull * 1000000000ull;
+    if (last_ns > 0u && now_ns >= last_ns && (now_ns - last_ns) >= idle_limit_ns) {
+        ds4_gpu_activity_assertion_end();
+    }
+}
+
+static void ds4_gpu_configure_queue_priority(id<MTLCommandQueue> queue, int log_result) {
+    if (!queue) return;
+    const char *dis = getenv("DS4_METAL_DISABLE_HIGH_PRIORITY_QUEUE");
+    if (dis && dis[0] && strcmp(dis, "0") != 0) return;
+    NSUInteger target = 0u;
+    const char *prio_env = getenv("DS4_METAL_GPU_PRIORITY");
+    if (prio_env && prio_env[0]) {
+        if (strcmp(prio_env, "default") == 0 || strcmp(prio_env, "off") == 0) return;
+        char *end = NULL;
+        unsigned long v = strtoul(prio_env, &end, 10);
+        if (end != prio_env && *end == '\0' && v <= 2ul) {
+            target = (NSUInteger)v;
+        }
+    }
+    NSObject *obj = (NSObject *)queue;
+    if (![obj respondsToSelector:@selector(setGPUPriority:)]) return;
+    const BOOL has_get = [obj respondsToSelector:@selector(getGPUPriority)];
+    const BOOL has_bg = [obj respondsToSelector:@selector(getBackgroundGPUPriority)];
+    const NSUInteger before = has_get ? [obj getGPUPriority] : 1u;
+    const BOOL ok = [obj setGPUPriority:target];
+    const NSUInteger after = has_get ? [obj getGPUPriority] : (ok ? target : before);
+    const NSUInteger bg = has_bg ? [obj getBackgroundGPUPriority] : 2u;
+    if (log_result) {
+        fprintf(stderr, "ds4: Metal command queue GPU priority: %lu -> %lu (bg %lu)%s\n",
+                (unsigned long)before, (unsigned long)after, (unsigned long)bg,
+                ok ? "" : " [unchanged]");
+    }
+}
+#else
+static inline void ds4_gpu_activity_assertion_begin(void) {}
+static inline void ds4_gpu_activity_assertion_end(void) {}
+static inline void ds4_gpu_activity_assertion_maybe_expire(void) {}
+static inline void ds4_gpu_configure_queue_priority(id<MTLCommandQueue> queue, int log_result) {
+    (void)queue;
+    (void)log_result;
+}
+#endif
+
+static inline void ds4_gpu_note_engine_activity(void) {
+    __atomic_store_n(&g_last_engine_batch_ns,
+                     clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+                     __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_gpu_activity_held, __ATOMIC_ACQUIRE) == 0) {
+        ds4_gpu_activity_assertion_begin();
+    }
+}
+static inline void ds4_gpu_track_pending_cb(id<MTLCommandBuffer> cb) {
+    [g_pending_cbs addObject:cb];
+    __atomic_store_n(&g_pending_cbs_inflight, 1, __ATOMIC_RELEASE);
+}
+
 static int ds4_gpu_wait_pending_command_buffers(const char *label) {
     if (!ds4_gpu_tp_pending_block()) return 0;
     g_batch_nowait_outstanding = NO;
@@ -1929,6 +2060,8 @@ static int ds4_gpu_wait_pending_command_buffers(const char *label) {
         if (!ds4_gpu_wait_command_buffer(pending, label)) ok = 0;
     }
     [g_pending_cbs removeAllObjects];
+    __atomic_store_n(&g_pending_cbs_inflight, 0, __ATOMIC_RELEASE);
+    ds4_gpu_note_engine_activity();
     [g_inflight_transient_buffers removeAllObjects];
     ds4_gpu_stream_expert_cache_note_pending_completed();
     if (!ok) ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
@@ -1946,6 +2079,8 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     ds4_gpu_tp_release_note();
 
     const double t_commit = ds4_gpu_now_ms();
+    __atomic_store_n(&g_engine_gpu_waiting, 1, __ATOMIC_RELEASE);
+    ds4_gpu_note_engine_activity();
     static mach_timebase_info_data_t tb_cb;
     if (tb_cb.denom == 0) mach_timebase_info(&tb_cb);
     const double t_commit_host = (double)mach_absolute_time() * (double)tb_cb.numer / (double)tb_cb.denom * 1e-9;
@@ -1958,6 +2093,8 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
         ok = 0;
         ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
     }
+    ds4_gpu_note_engine_activity();
+    __atomic_store_n(&g_engine_gpu_waiting, 0, __ATOMIC_RELEASE);
     if (cb.GPUEndTime > cb.GPUStartTime) {
         g_prev_cb_end_host = cb.GPUEndTime;
         g_prev_cb_span_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
@@ -2111,7 +2248,7 @@ static uint64_t ds4_gpu_effective_model_max_tensor_bytes(uint64_t map_size, uint
 }
 
 static id<MTLComputePipelineState> ds4_gpu_get_pipeline(const char *function_name);
-static int ds4_gpu_warm_model_views(void);
+static int ds4_gpu_warm_model_views_from(uint32_t first_view);
 static double ds4_gpu_gib(uint64_t bytes);
 
 static double ds4_gpu_now_ms(void) {
@@ -2589,6 +2726,7 @@ static void ds4_gpu_model_residency_clear(void) {
     if (@available(macOS 15.0, *)) {
         pthread_mutex_lock(&g_model_residency_mu);
         if (g_model_residency_set) {
+            g_model_residency_clear_count++;
             if (g_model_residency_added_to_queue &&
                 g_queue &&
                 [g_queue respondsToSelector:@selector(removeResidencySet:)]) {
@@ -2600,6 +2738,7 @@ static void ds4_gpu_model_residency_clear(void) {
             }
             [g_model_residency_set endResidency];
             [g_model_residency_set removeAllAllocations];
+            [g_model_residency_set commit];
             g_model_residency_set = nil;
         }
         pthread_mutex_unlock(&g_model_residency_mu);
@@ -2609,7 +2748,6 @@ static void ds4_gpu_model_residency_clear(void) {
     g_model_residency_added_to_queue = 0;
 }
 
-static volatile double g_last_engine_batch_ms;
 static id g_session_residency_set;
 static pthread_mutex_t g_session_residency_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_session_residency_bytes;
@@ -2633,26 +2771,22 @@ static void ds4_gpu_session_residency_add(id<MTLBuffer> buffer, uint64_t bytes) 
         pthread_mutex_lock(&g_session_residency_mu);
         uint64_t views = 0;
         ds4_gpu_model_views_bytes(nil, NULL, &views);
-        const uint64_t working = (uint64_t)[g_device recommendedMaxWorkingSetSize];
-        const uint64_t margin = (uint64_t)2u << 30;
-        g_session_residency_budget = working > views + margin ? working - views - margin : 0;
-        if (!g_session_residency_set) {
-            MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
-            desc.label = @"ds4_session";
-            NSError *error = nil;
-            g_session_residency_set = [g_device newResidencySetWithDescriptor:desc error:&error];
-            if (g_session_residency_set && g_queue && !g_residency_sets_off_queue &&
-                [g_queue respondsToSelector:@selector(addResidencySet:)]) {
-                [g_queue addResidencySet:g_session_residency_set];
-                g_session_residency_added_to_queue = 1;
+        const uint64_t limit = ds4_gpu_resident_limit();
+        g_session_residency_budget = limit > views ? limit - views : 0;
+        if (bytes <= g_session_residency_budget &&
+            g_session_residency_bytes <= g_session_residency_budget - bytes) {
+            if (!g_session_residency_set) {
+                MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+                desc.label = @"ds4_session";
+                NSError *error = nil;
+                g_session_residency_set = [g_device newResidencySetWithDescriptor:desc error:&error];
+                fprintf(stderr, "ds4: Metal session residency set: %s\n", g_session_residency_set ? "on" : "not made");
             }
-            fprintf(stderr, "ds4: Metal session residency set: %s\n", g_session_residency_set ? "on" : "not made");
-        }
-        if (g_session_residency_set && g_session_residency_bytes + bytes <= g_session_residency_budget &&
-            ![g_session_residency_set containsAllocation:buffer]) {
-            [g_session_residency_set addAllocation:buffer];
-            g_session_residency_bytes += bytes;
-            g_session_residency_dirty = 1;
+            if (g_session_residency_set && ![g_session_residency_set containsAllocation:buffer]) {
+                [g_session_residency_set addAllocation:buffer];
+                g_session_residency_bytes += bytes;
+                __atomic_store_n(&g_session_residency_dirty, 1, __ATOMIC_RELEASE);
+            }
         }
         pthread_mutex_unlock(&g_session_residency_mu);
     }
@@ -2669,7 +2803,7 @@ static void ds4_gpu_session_residency_remove(id<MTLBuffer> buffer, uint64_t byte
         if (g_session_residency_set && [g_session_residency_set containsAllocation:buffer]) {
             [g_session_residency_set removeAllocation:buffer];
             g_session_residency_bytes -= bytes <= g_session_residency_bytes ? bytes : g_session_residency_bytes;
-            g_session_residency_dirty = 1;
+            __atomic_store_n(&g_session_residency_dirty, 1, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&g_session_residency_mu);
     }
@@ -2678,16 +2812,36 @@ static void ds4_gpu_session_residency_remove(id<MTLBuffer> buffer, uint64_t byte
 #endif
 }
 
+static void ds4_gpu_session_residency_commit_locked(void) {
+    if (!__atomic_load_n(&g_session_residency_dirty, __ATOMIC_ACQUIRE)) return;
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        if (g_session_residency_set) {
+            [g_session_residency_set commit];
+            if (g_session_residency_bytes == 0) {
+                [g_session_residency_set endResidency];
+            } else {
+                [g_session_residency_set requestResidency];
+                if (!g_session_residency_added_to_queue && g_queue &&
+                    !__atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE) &&
+                    getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") == NULL &&
+                    [g_queue respondsToSelector:@selector(addResidencySet:)]) {
+                    [g_queue addResidencySet:g_session_residency_set];
+                    g_session_residency_added_to_queue = 1;
+                }
+            }
+        }
+        __atomic_store_n(&g_session_residency_dirty, 0, __ATOMIC_RELEASE);
+    }
+#endif
+}
+
 static void ds4_gpu_session_residency_commit(void) {
-    if (!g_session_residency_dirty) return;
+    if (!__atomic_load_n(&g_session_residency_dirty, __ATOMIC_ACQUIRE)) return;
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
         pthread_mutex_lock(&g_session_residency_mu);
-        if (g_session_residency_set && g_session_residency_dirty) {
-            [g_session_residency_set commit];
-            [g_session_residency_set requestResidency];
-        }
-        g_session_residency_dirty = 0;
+        ds4_gpu_session_residency_commit_locked();
         pthread_mutex_unlock(&g_session_residency_mu);
     }
 #endif
@@ -2707,10 +2861,11 @@ static void ds4_gpu_session_residency_clear(void) {
             }
             [g_session_residency_set endResidency];
             [g_session_residency_set removeAllAllocations];
+            [g_session_residency_set commit];
             g_session_residency_set = nil;
         }
         g_session_residency_bytes = 0;
-        g_session_residency_dirty = 0;
+        __atomic_store_n(&g_session_residency_dirty, 0, __ATOMIC_RELEASE);
         g_session_residency_added_to_queue = 0;
         pthread_mutex_unlock(&g_session_residency_mu);
     }
@@ -2730,8 +2885,55 @@ int ds4_gpu_model_residency_planned(void) {
     return 0;
 }
 
-static int ds4_gpu_model_residency_request_views(void) {
+static int ds4_gpu_incremental_model_residency_enabled(void) {
+    const char *env = getenv("DS4_METAL_INCREMENTAL_MODEL_RESIDENCY");
+    return !(env && strcmp(env, "0") == 0);
+}
+
+int ds4_gpu_model_residency_can_append(
+        int         incremental_enabled,
+        int         has_residency_set,
+        uint32_t    existing_view_count,
+        const void *primary_map,
+        const void *incoming_map,
+        int         incoming_map_already_viewed) {
+    if (!incremental_enabled) return 0;
+    if (!has_residency_set || existing_view_count == 0u) return 0;
+    if (primary_map && incoming_map == primary_map) return 0;
+    if (incoming_map_already_viewed) return 0;
+    return 1;
+}
+
+static void ds4_gpu_model_views_rollback_tail(uint32_t prev_count) {
+    if (prev_count >= g_model_view_count) return;
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        pthread_mutex_lock(&g_model_residency_mu);
+        if (g_model_residency_set) {
+            bool removed = false;
+            for (uint32_t i = prev_count; i < g_model_view_count; i++) {
+                id<MTLBuffer> b = g_model_views[i].buffer;
+                if (b && [g_model_residency_set containsAllocation:b]) {
+                    [g_model_residency_set removeAllocation:b];
+                    removed = true;
+                }
+            }
+            if (removed) [g_model_residency_set commit];
+            if (g_model_residency_count > prev_count) g_model_residency_count = prev_count;
+        }
+        pthread_mutex_unlock(&g_model_residency_mu);
+    }
+#endif
+    for (uint32_t i = prev_count; i < g_model_view_count; i++) {
+        g_model_views[i] = (ds4_gpu_model_view){0};
+    }
+    g_model_view_count = prev_count;
+    ds4_gpu_model_views_invalidate_index();
+}
+
+static int ds4_gpu_model_residency_request_views_from(uint32_t first_view) {
     if (g_model_view_count == 0 ||
+        first_view >= g_model_view_count ||
         g_model_residency_skipped ||
         getenv("DS4_METAL_NO_RESIDENCY") != NULL) {
         return 1;
@@ -2739,12 +2941,36 @@ static int ds4_gpu_model_residency_request_views(void) {
 
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
+        pthread_mutex_lock(&g_model_residency_mu);
+        if (first_view > 0u && g_model_residency_set) {
+            for (uint32_t i = first_view; i < g_model_view_count; i++) {
+                id<MTLBuffer> b = g_model_views[i].buffer;
+                if (b && ![g_model_residency_set containsAllocation:b]) {
+                    [g_model_residency_set addAllocation:b];
+                }
+            }
+            [g_model_residency_set commit];
+            [g_model_residency_set requestResidency];
+            g_model_residency_append_count++;
+            g_model_residency_count = g_model_view_count;
+            id set_to_attach = g_model_residency_set;
+            pthread_mutex_unlock(&g_model_residency_mu);
+            if (!g_model_residency_added_to_queue &&
+                getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") == NULL &&
+                !__atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE) &&
+                g_queue &&
+                [g_queue respondsToSelector:@selector(addResidencySet:)]) {
+                [g_queue addResidencySet:set_to_attach];
+                g_model_residency_added_to_queue = 1;
+            }
+            return 1;
+        }
+
         MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
         desc.label = @"ds4_model";
         desc.initialCapacity = g_model_view_count;
 
         NSError *error = nil;
-        pthread_mutex_lock(&g_model_residency_mu);
         g_model_residency_set = [g_device newResidencySetWithDescriptor:desc error:&error];
         if (!g_model_residency_set) {
             pthread_mutex_unlock(&g_model_residency_mu);
@@ -2759,7 +2985,8 @@ static int ds4_gpu_model_residency_request_views(void) {
         [g_model_residency_set commit];
         [g_model_residency_set requestResidency];
         pthread_mutex_unlock(&g_model_residency_mu);
-        if (getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") == NULL && !g_residency_sets_off_queue &&
+        if (getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") == NULL &&
+            !__atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE) &&
             g_queue &&
             [g_queue respondsToSelector:@selector(addResidencySet:)]) {
             [g_queue addResidencySet:g_model_residency_set];
@@ -2772,25 +2999,86 @@ static int ds4_gpu_model_residency_request_views(void) {
     return 1;
 }
 
-static void ds4_gpu_residency_sets_request_again(void) {
+uint64_t ds4_gpu_residency_renew_ms_from_str(const char *env_val) {
+    const uint64_t fallback = 1000u;
+    const uint64_t min_nz = 50u;
+    const uint64_t max_val = 60000u;
+    if (!env_val) return fallback;
+    while (isspace((unsigned char)*env_val)) env_val++;
+    if (!*env_val || *env_val == '-' || *env_val == '+') return fallback;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(env_val, &end, 10);
+    if (end == env_val || errno == ERANGE) return fallback;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) return fallback;
+    if (parsed == 0ull) return 0u;
+    uint64_t value = (uint64_t)parsed;
+    if (value < min_nz) value = min_nz;
+    if (value > max_val) value = max_val;
+    return value;
+}
+
+int ds4_gpu_residency_should_renew(
+        int      off_queue,
+        uint64_t period_ms,
+        uint64_t renew_ms,
+        uint64_t now_ns,
+        uint64_t last_renew_ns,
+        int      engine_active,
+        uint64_t idle_ns,
+        uint64_t keep_warm_ns) {
+    if (off_queue) {
+        if (period_ms == 0u) return 0;
+        const uint64_t interval_ns = period_ms * 1000000ull;
+        return last_renew_ns == 0u || now_ns < last_renew_ns ||
+               (now_ns - last_renew_ns) >= interval_ns;
+    }
+    if (renew_ms == 0u) return 0;
+    if (!engine_active && keep_warm_ns > 0u && idle_ns > keep_warm_ns) return 0;
+    const uint64_t interval_ns = renew_ms * 1000000ull;
+    return last_renew_ns == 0u || now_ns < last_renew_ns ||
+           (now_ns - last_renew_ns) >= interval_ns;
+}
+
+static int ds4_gpu_residency_sets_request_again(void) {
+    int renewed = 0;
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
         pthread_mutex_lock(&g_model_residency_mu);
-        [g_model_residency_set requestResidency];
+        if (g_model_residency_set &&
+            [(id<MTLResidencySet>)g_model_residency_set allocationCount] > 0u) {
+            [g_model_residency_set requestResidency];
+            renewed = 1;
+        }
         pthread_mutex_unlock(&g_model_residency_mu);
         pthread_mutex_lock(&g_stream_residency_lock);
-        [g_stream_residency_set requestResidency];
+        if (g_stream_residency_set &&
+            [(id<MTLResidencySet>)g_stream_residency_set allocationCount] > 0u) {
+            [g_stream_residency_set requestResidency];
+            renewed = 1;
+        }
         pthread_mutex_unlock(&g_stream_residency_lock);
         pthread_mutex_lock(&g_session_residency_mu);
-        [g_session_residency_set requestResidency];
+        if (__atomic_load_n(&g_session_residency_dirty, __ATOMIC_ACQUIRE)) {
+            ds4_gpu_session_residency_commit_locked();
+            if (g_session_residency_set && g_session_residency_bytes > 0u) renewed = 1;
+        } else if (g_session_residency_set && g_session_residency_bytes > 0u) {
+            [g_session_residency_set requestResidency];
+            renewed = 1;
+        }
         pthread_mutex_unlock(&g_session_residency_mu);
+        if (renewed) {
+            __atomic_fetch_add(&g_residency_renew_count, 1u, __ATOMIC_RELEASE);
+        }
+        ds4_gpu_activity_assertion_maybe_expire();
     }
 #endif
+    return renewed;
 }
 
 void ds4_gpu_residency_sets_leave_queues(void) {
-    if (g_residency_sets_off_queue) return;
-    g_residency_sets_off_queue = 1;
+    if (__atomic_exchange_n(&g_residency_sets_off_queue, 1, __ATOMIC_ACQ_REL)) return;
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
         if (!g_queue || ![g_queue respondsToSelector:@selector(removeResidencySet:)]) return;
@@ -2949,16 +3237,17 @@ static int ds4_gpu_add_model_view_range(
     return 1;
 }
 
-static int ds4_gpu_finish_model_views(
-        double t0,
+static int ds4_gpu_finish_model_views_from(
+        double   t0,
         uint64_t mapped_model_size,
-        uint64_t display_offset) {
+        uint64_t display_offset,
+        uint32_t first_view) {
     const double t_mapped = ds4_gpu_now_ms();
     const int request_residency =
         !g_ssd_streaming_mode &&
         getenv("DS4_METAL_NO_RESIDENCY") == NULL;
     if (request_residency) ds4_gpu_progress_begin("requesting Metal residency (may take tens of seconds)");
-    if (!ds4_gpu_model_residency_request_views()) {
+    if (!ds4_gpu_model_residency_request_views_from(first_view)) {
         if (request_residency) ds4_gpu_progress_failed();
         return 0;
     }
@@ -2974,7 +3263,7 @@ static int ds4_gpu_finish_model_views(
             warmed = 1;
         } else {
             ds4_gpu_progress_begin("warming Metal model views");
-            warmed = ds4_gpu_warm_model_views();
+            warmed = ds4_gpu_warm_model_views_from(first_view);
             if (warmed) ds4_gpu_progress_done();
             else ds4_gpu_progress_failed();
         }
@@ -2999,7 +3288,8 @@ static int ds4_gpu_map_model_views(
         uint64_t    model_size,
         uint64_t    map_offset,
         uint64_t    map_size,
-        uint64_t    max_tensor_bytes) {
+        uint64_t    max_tensor_bytes,
+        uint32_t    first_view) {
     const double t0 = ds4_gpu_now_ms();
     uint64_t mapped_model_size = 0;
     if (!ds4_gpu_add_model_view_range(model_map,
@@ -3011,7 +3301,7 @@ static int ds4_gpu_map_model_views(
                                       &mapped_model_size)) {
         return 0;
     }
-    return ds4_gpu_finish_model_views(t0, mapped_model_size, map_offset);
+    return ds4_gpu_finish_model_views_from(t0, mapped_model_size, map_offset, first_view);
 }
 
 static id<MTLBuffer> ds4_gpu_new_transient_buffer(NSUInteger bytes, const char *label) {
@@ -3821,8 +4111,8 @@ static void ds4_gpu_detect_metal4_features(void) {
 #endif
 }
 
-static int ds4_gpu_warm_model_views(void) {
-    if (g_model_view_count == 0) return 1;
+static int ds4_gpu_warm_model_views_from(uint32_t first_view) {
+    if (g_model_view_count == 0 || first_view >= g_model_view_count) return 1;
 
     id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_touch_u8_stride");
     if (!pipeline) return 0;
@@ -3848,7 +4138,7 @@ static int ds4_gpu_warm_model_views(void) {
     }
 
     uint64_t total_touches = 0;
-    for (uint32_t i = 0; i < g_model_view_count; i++) {
+    for (uint32_t i = first_view; i < g_model_view_count; i++) {
         total_touches += (g_model_views[i].bytes + stride - 1) / stride;
     }
     if (total_touches == 0 || total_touches > (uint64_t)NSUIntegerMax) return 0;
@@ -3871,7 +4161,7 @@ static int ds4_gpu_warm_model_views(void) {
     id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
     [enc setComputePipelineState:pipeline];
     uint64_t dst_offset = 0;
-    for (uint32_t i = 0; i < g_model_view_count; i++) {
+    for (uint32_t i = first_view; i < g_model_view_count; i++) {
         const uint64_t bytes = g_model_views[i].bytes;
         const uint64_t n = (bytes + stride - 1) / stride;
         [enc setBuffer:g_model_views[i].buffer offset:0 atIndex:0];
@@ -5091,6 +5381,104 @@ uint64_t ds4_gpu_resident_limit(void) {
     return g_memory_ceiling && g_memory_ceiling < room ? g_memory_ceiling : room;
 }
 
+static uint64_t ds4_gpu_sysctl_u64(const char *name) {
+    uint64_t value = 0;
+    size_t len = sizeof(value);
+    if (sysctlbyname(name, &value, &len, NULL, 0) != 0) return 0;
+    return value;
+}
+
+static uint64_t ds4_gpu_system_wired_bytes(void) {
+    const uint64_t page = ds4_gpu_sysctl_u64("hw.pagesize");
+    if (!page) return 0;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    uint64_t wired = 0;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
+        wired = (uint64_t)vm.wire_count * page;
+    }
+    mach_port_deallocate(mach_task_self(), host);
+    return wired;
+}
+
+uint64_t ds4_gpu_streaming_budget_compute(
+        uint64_t working_set,
+        uint64_t memory_ceiling,
+        uint64_t physical,
+        uint64_t usable,
+        bool     has_mte,
+        uint64_t user_wire_limit,
+        uint64_t global_user_wire_limit,
+        uint64_t global_no_user_wire,
+        uint64_t system_wired) {
+    const uint64_t gib = 1024ull * 1024ull * 1024ull;
+    uint64_t cap = working_set;
+    if (memory_ceiling != 0 && (cap == 0 || memory_ceiling < cap)) {
+        cap = memory_ceiling;
+    }
+    const uint64_t eff_usable = usable != 0 && (physical == 0 || usable <= physical) ? usable : physical;
+    const uint64_t mte = (has_mte && physical != 0) ? physical / 32ull : 0;
+    const uint64_t mte_usable = eff_usable > mte ? eff_usable - mte : 0;
+
+    if (has_mte && mte_usable != 0) {
+        const uint64_t base_reserve = system_wired != 0 ?
+            (system_wired > UINT64_MAX - 4ull * gib ? UINT64_MAX : system_wired + 4ull * gib) :
+            8ull * gib;
+        const uint64_t mte_cap = mte_usable > base_reserve ? mte_usable - base_reserve : 0;
+        if (cap == 0 || mte_cap < cap) cap = mte_cap;
+    }
+
+    const uint64_t mlock_slack = 2ull * gib;
+    uint64_t wire_cap = 0;
+    if (user_wire_limit != 0) {
+        wire_cap = user_wire_limit > mlock_slack ? user_wire_limit - mlock_slack : 0;
+    }
+    if (global_user_wire_limit != 0) {
+        const uint64_t g = global_user_wire_limit > mlock_slack ? global_user_wire_limit - mlock_slack : 0;
+        if (wire_cap == 0 || g < wire_cap) wire_cap = g;
+    }
+    if (global_no_user_wire != 0 && mte_usable != 0) {
+        uint64_t overhead = global_no_user_wire;
+        overhead = overhead > UINT64_MAX - system_wired ? UINT64_MAX : overhead + system_wired;
+        overhead = overhead > UINT64_MAX - mlock_slack ? UINT64_MAX : overhead + mlock_slack;
+        const uint64_t gcap = mte_usable > overhead ? mte_usable - overhead : 0;
+        if (wire_cap == 0 || gcap < wire_cap) wire_cap = gcap;
+    }
+    if (wire_cap != 0 && (cap == 0 || wire_cap < cap)) {
+        cap = wire_cap;
+    }
+    return cap;
+}
+
+uint64_t ds4_gpu_streaming_memory_limit(void) {
+    const char *env = getenv("DS4_METAL_STREAMING_MLOCK_CEILING");
+    if (env && strcmp(env, "0") == 0) {
+        return ds4_gpu_memory_limit();
+    }
+    const uint64_t working = ds4_gpu_recommended_working_set_size();
+    const uint64_t physical = ds4_gpu_sysctl_u64("hw.memsize");
+    const uint64_t usable = ds4_gpu_sysctl_u64("hw.memsize_usable");
+    int mte_flag = 0;
+    size_t mte_len = sizeof(mte_flag);
+    const bool has_mte =
+        sysctlbyname("hw.optional.arm.FEAT_MTE", &mte_flag, &mte_len, NULL, 0) == 0 && mte_flag == 1;
+    const uint64_t user_wire = ds4_gpu_sysctl_u64("vm.user_wire_limit");
+    const uint64_t global_user_wire = ds4_gpu_sysctl_u64("vm.global_user_wire_limit");
+    const uint64_t global_no_user_wire = ds4_gpu_sysctl_u64("vm.global_no_user_wire_amount");
+    const uint64_t system_wired = ds4_gpu_system_wired_bytes();
+    return ds4_gpu_streaming_budget_compute(
+            working,
+            g_memory_ceiling,
+            physical,
+            usable,
+            has_mte,
+            user_wire,
+            global_user_wire,
+            global_no_user_wire,
+            system_wired);
+}
+
 static int ds4_gpu_model_map_log_enabled(void) {
     if (!g_ssd_streaming_mode) return 1;
     const char *trace = getenv("DS4_METAL_STREAMING_MAP_TRACE");
@@ -6255,6 +6643,7 @@ int ds4_gpu_init(void) {
             g_device = nil;
             return 0;
         }
+        ds4_gpu_configure_queue_priority(g_queue, 1);
         g_model_buffer_cache = [NSMutableDictionary dictionary];
         g_model_buffer_cache_bytes = 0;
         g_model_buffer_cache_evictions = 0;
@@ -6304,6 +6693,7 @@ int ds4_gpu_init(void) {
         const int drift_math_safe        = ds4_gpu_env_bool("DS4_METAL_MATH_SAFE")          >  0;
         const int disable_f32_unroll     = ds4_gpu_env_bool("DS4_METAL_DISABLE_F32_ROW_DOT_UNROLL") > 0;
         const int disable_hc_preload     = ds4_gpu_env_bool("DS4_METAL_DISABLE_HC_PRELOAD") > 0;
+        const int disable_q8_tok_vec     = ds4_gpu_env_bool("DS4_METAL_DISABLE_Q8_TOK_VEC") > 0;
 
         if (drift_math_safe) {
             if (@available(macOS 15.0, *)) {
@@ -6324,6 +6714,7 @@ int ds4_gpu_init(void) {
         if (drift_rope_exp2_log2) macros[@"DS4_METAL_ROPE_EXP2_LOG2"]     = @"1";
         if (disable_f32_unroll)   macros[@"DS4_METAL_DISABLE_F32_ROW_DOT_UNROLL"] = @"1";
         if (disable_hc_preload)   macros[@"DS4_METAL_DISABLE_HC_PRELOAD"] = @"1";
+        if (disable_q8_tok_vec)   macros[@"DS4_METAL_DISABLE_Q8_TOK_VEC"] = @"1";
         fprintf(stderr,
                 "ds4: drift-patch flags hc_stable=%s norm_unify=%s kv_raw_f32=%s rope_exp2_log2=%s math_safe=%s tensor_matmul=%s\n",
                 drift_hc_stable      ? "on"  : "off",
@@ -6714,8 +7105,7 @@ int ds4_gpu_begin_commands(void) {
     }
     ds4_gpu_parallel_ffn_reset_state(YES);
     if (g_batch_cb) return 0;
-    g_last_engine_batch_ms = ds4_gpu_now_ms();
-    ds4_gpu_session_residency_commit();
+    ds4_gpu_note_engine_activity();
     g_use_core_head_rms_norm_rope_tail_pipeline =
         !g_ssd_streaming_mode &&
         ds4_gpu_device_is_pre_m5_apple_silicon() &&
@@ -6748,6 +7138,7 @@ int ds4_gpu_flush_commands(void) {
     if (!ds4_gpu_tp_pending_block()) return 0;
     ds4_gpu_tp_release_note();
     g_last_commit_ms = ds4_gpu_now_ms();
+    ds4_gpu_note_engine_activity();
 
     ds4_gpu_close_batch_encoder();
     id<MTLCommandBuffer> cb = g_batch_cb;
@@ -6756,10 +7147,77 @@ int ds4_gpu_flush_commands(void) {
     [cb commit];
     g_engine_commits++;
     ds4_gpu_tp_commit_note();
-    [g_pending_cbs addObject:cb];
+    ds4_gpu_track_pending_cb(cb);
     ds4_gpu_note_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
 
+    g_batch_cb_created_ms = ds4_gpu_now_ms();
+    g_batch_cb = ds4_gpu_new_command_buffer();
+    g_batch_has_work = NO;
+    if (g_batch_cb) ds4_gpu_stream_expert_cache_note_batch_created();
+    ds4_gpu_timeline_attach(g_batch_cb);
+    if (!g_batch_cb) {
+        (void)ds4_gpu_wait_pending_command_buffers("command batch");
+        [g_transient_buffers removeAllObjects];
+        return 0;
+    }
+    return 1;
+}
+
+int ds4_gpu_flush_commands_drain_prior(void) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (g_tape_rec) g_tape_rec->failed = YES;
+    if (ds4_gpu_held_refuses("a commit")) return 0;
+    ds4_gpu_parallel_ffn_reset_state(YES);
+    if (!g_batch_cb) return 0;
+    if (!ds4_gpu_tp_pending_block()) return 0;
+    ds4_gpu_tp_release_note();
+    g_last_commit_ms = ds4_gpu_now_ms();
+    ds4_gpu_note_engine_activity();
+
+    const NSUInteger prior_count = [g_pending_cbs count];
+    const uint64_t prior_max_seq = g_stream_expert_cache_pending_max_seq;
+
+    ds4_gpu_close_batch_encoder();
+    id<MTLCommandBuffer> cb = g_batch_cb;
+    g_batch_cb = nil;
+    g_batch_has_work = NO;
+    [cb commit];
+    g_engine_commits++;
+    ds4_gpu_tp_commit_note();
+    ds4_gpu_track_pending_cb(cb);
+    ds4_gpu_note_commit(cb, "batch");
+    ds4_gpu_stream_expert_cache_note_batch_committed();
+
+    int ok = 1;
+    if (prior_count > 0) {
+        __atomic_store_n(&g_engine_gpu_waiting, 1, __ATOMIC_RELEASE);
+        for (NSUInteger i = 0; i < prior_count; i++) {
+            id<MTLCommandBuffer> pending = [g_pending_cbs objectAtIndex:i];
+            if (!ds4_gpu_wait_command_buffer(pending, "command batch")) ok = 0;
+        }
+        [g_pending_cbs removeObjectsInRange:NSMakeRange(0, prior_count)];
+        __atomic_store_n(&g_engine_gpu_waiting, 0, __ATOMIC_RELEASE);
+        ds4_gpu_note_engine_activity();
+        if (prior_max_seq > g_stream_expert_cache_done_seq) {
+            g_stream_expert_cache_done_seq = prior_max_seq;
+        }
+        if (!ok) ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
+    }
+    [g_inflight_transient_buffers removeAllObjects];
+    if ([g_transient_buffers count] > 0) {
+        if (!g_inflight_transient_buffers) g_inflight_transient_buffers = [NSMutableArray array];
+        [g_inflight_transient_buffers addObjectsFromArray:g_transient_buffers];
+        [g_transient_buffers removeAllObjects];
+    }
+    g_batch_nowait_outstanding = YES;
+
+    if (!ok) {
+        (void)ds4_gpu_wait_pending_command_buffers("command batch");
+        return 0;
+    }
+
+    g_batch_cb_created_ms = ds4_gpu_now_ms();
     g_batch_cb = ds4_gpu_new_command_buffer();
     g_batch_has_work = NO;
     if (g_batch_cb) ds4_gpu_stream_expert_cache_note_batch_created();
@@ -6784,8 +7242,9 @@ int ds4_gpu_end_commands_overlapped(void) {
     g_batch_has_work = NO;
     ds4_gpu_tp_release_note();
     g_last_commit_ms = ds4_gpu_now_ms();
+    ds4_gpu_note_engine_activity();
     [cb commit];
-    [g_pending_cbs addObject:cb];
+    ds4_gpu_track_pending_cb(cb);
     ds4_gpu_tp_commit_note();
     ds4_gpu_note_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
@@ -6988,6 +7447,7 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         id<MTLCommandBuffer> cb = g_batch_cb;
         g_batch_cb = nil;
         g_batch_has_work = NO;
+        ds4_gpu_note_engine_activity();
         [cb commit];
         g_engine_commits++;
         ds4_gpu_tp_commit_note();
@@ -6996,7 +7456,7 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         const char *what = label ? label : "selected-id overlap";
         const BOOL signaled =
             [g_selected_readback_event waitUntilSignaledValue:event_value timeoutMS:60000];
-        [g_pending_cbs addObject:cb];
+        ds4_gpu_track_pending_cb(cb);
         ds4_gpu_note_commit(cb, "selected-id overlap");
         if (!signaled) {
             fprintf(stderr, "ds4: timeout waiting for Metal shared event in %s\n", what);
@@ -7853,13 +8313,13 @@ int ds4_gpu_tp_pending_release_block(void) {
 
 static pthread_t g_queue_keepalive_thread;
 static volatile int g_queue_keepalive_running;
-static volatile int g_queue_keepalive_stop;
+static int g_queue_keepalive_stop;
 
 static void ds4_gpu_queue_keepalive_start(void);
 
 static void ds4_gpu_queue_keepalive_stop_thread(void) {
     if (!g_queue_keepalive_running) return;
-    g_queue_keepalive_stop = 1;
+    __atomic_store_n(&g_queue_keepalive_stop, 1, __ATOMIC_RELEASE);
     pthread_join(g_queue_keepalive_thread, NULL);
     g_queue_keepalive_running = 0;
 }
@@ -7922,19 +8382,25 @@ static uint32_t g_seg_n, g_seg_cur;
 #define DS4_GPU_SEGMENT_END_STEP (1u << 20)
 
 static id<MTLCommandBuffer> ds4_gpu_segment_new_cb(uint32_t k) {
-    return k == 0 ? ds4_gpu_new_command_buffer() : [g_seg_queue[k] commandBuffer];
+    if (k == 0) return ds4_gpu_new_command_buffer();
+    ds4_gpu_session_residency_commit();
+    return [g_seg_queue[k] commandBuffer];
 }
 
 static void ds4_gpu_segment_queue_sets(uint32_t k) {
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
         if (![g_seg_queue[k] respondsToSelector:@selector(addResidencySet:)]) return;
-        if (g_model_residency_set && g_model_residency_added_to_queue && !g_seg_queue_model_set[k]) {
+        pthread_mutex_lock(&g_model_residency_mu);
+        if (g_model_residency_set && g_model_residency_added_to_queue &&
+            !__atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE) && !g_seg_queue_model_set[k]) {
             [g_seg_queue[k] addResidencySet:g_model_residency_set];
             g_seg_queue_model_set[k] = 1;
         }
+        pthread_mutex_unlock(&g_model_residency_mu);
         pthread_mutex_lock(&g_session_residency_mu);
-        if (g_session_residency_set && !g_residency_sets_off_queue && !g_seg_queue_session_set[k]) {
+        if (g_session_residency_set && g_session_residency_added_to_queue &&
+            !__atomic_load_n(&g_residency_sets_off_queue, __ATOMIC_ACQUIRE) && !g_seg_queue_session_set[k]) {
             [g_seg_queue[k] addResidencySet:g_session_residency_set];
             g_seg_queue_session_set[k] = 1;
         }
@@ -7950,8 +8416,13 @@ int ds4_gpu_segments_begin(uint32_t n) {
     if (n < 2u || n > DS4_GPU_SEGMENTS_MAX || g_seg_n || !g_batch_cb || g_tape_rec || g_timeline_enabled ||
         g_held_encoding ||
         g_batch_hold || g_ssd_streaming_mode || g_verify_conc || g_batch_encoder_concurrent) return 0;
+    ds4_gpu_session_residency_commit();
     for (uint32_t k = 0; k < n; k++) {
-        if (k > 0 && !g_seg_queue[k] && !(g_seg_queue[k] = [g_device newCommandQueue])) return 0;
+        if (k > 0 && !g_seg_queue[k]) {
+            g_seg_queue[k] = [g_device newCommandQueue];
+            if (!g_seg_queue[k]) return 0;
+            ds4_gpu_configure_queue_priority(g_seg_queue[k], 0);
+        }
         if (k > 0) ds4_gpu_segment_queue_sets(k);
         if (!g_seg_event[k] && !(g_seg_event[k] = [g_device newEvent])) return 0;
     }
@@ -8007,11 +8478,12 @@ int ds4_gpu_segments_flush(void) {
     if (!ds4_gpu_tp_pending_block()) return 0;
     ds4_gpu_tp_release_note();
     g_last_commit_ms = ds4_gpu_now_ms();
+    ds4_gpu_note_engine_activity();
     int ok = 1;
     for (uint32_t k = 0; k < g_seg_n; k++) {
         [g_seg_cb[k] commit];
         g_engine_commits++;
-        [g_pending_cbs addObject:g_seg_cb[k]];
+        ds4_gpu_track_pending_cb(g_seg_cb[k]);
         ds4_gpu_note_commit(g_seg_cb[k], "segment");
         g_seg_cb[k] = ds4_gpu_segment_new_cb(k);
         g_seg_has_work[k] = NO;
@@ -8039,11 +8511,12 @@ int ds4_gpu_segments_end(void) {
     if (!ds4_gpu_tp_pending_block()) return 0;
     ds4_gpu_tp_release_note();
     g_last_commit_ms = ds4_gpu_now_ms();
+    ds4_gpu_note_engine_activity();
     for (uint32_t k = 0; k < g_seg_n; k++) {
         if (!g_seg_cb[k]) { ok = 0; continue; }
         [g_seg_cb[k] commit];
         g_engine_commits++;
-        [g_pending_cbs addObject:g_seg_cb[k]];
+        ds4_gpu_track_pending_cb(g_seg_cb[k]);
         ds4_gpu_note_commit(g_seg_cb[k], "segment");
         g_seg_cb[k] = nil;
     }
@@ -8095,9 +8568,10 @@ int ds4_gpu_batch_hold_end(int wait) {
     id<MTLCommandBuffer> cb = g_batch_cb;
     g_batch_cb = nil;
     g_batch_has_work = NO;
+    ds4_gpu_note_engine_activity();
     [cb commit];
     g_engine_commits++;
-    [g_pending_cbs addObject:cb];
+    ds4_gpu_track_pending_cb(cb);
     ds4_gpu_tp_commit_note();
     ds4_gpu_note_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
@@ -8135,10 +8609,18 @@ static void core_dflash_release_scratch(void);
 static void qwen4_batch_release_scratch(void);
 static void ergo_metal_release_scratch(void);
 
+static void (*g_gpu_cleanup_test_hook)(void);
+
+void ds4_gpu_set_cleanup_test_hook(void (*fn)(void)) {
+    g_gpu_cleanup_test_hook = fn;
+}
+
 void ds4_gpu_cleanup(void) {
+    if (g_gpu_cleanup_test_hook) g_gpu_cleanup_test_hook();
     ds4_gpu_narrow_forget(NULL);
     if (!g_initialized) return;
     ds4_gpu_queue_keepalive_stop_thread();
+    ds4_gpu_activity_assertion_end();
 
     @autoreleasepool {
         ds4_gpu_pipeline_fast_caches_reset();
@@ -8236,6 +8718,7 @@ void ds4_gpu_cleanup(void) {
         g_attn_out_group_ids_buffer = nil;
         g_model_fd = -1;
         g_model_map_ptr = NULL;
+        g_model_primary_map_ptr = NULL;
         g_model_map_size = 0;
         g_model_mapped_offset = 0;
         g_model_mapped_size = 0;
@@ -8289,8 +8772,26 @@ void ds4_gpu_cleanup(void) {
         g_model_buffer_cache_evictions = 0;
         g_model_buffer_cache_over_limit = 0;
         ds4_gpu_model_residency_clear();
+        g_model_residency_clear_count = 0;
+        g_model_residency_append_count = 0;
         ds4_gpu_session_residency_clear();
         ds4_gpu_model_views_clear();
+        for (uint32_t k = 0; k < DS4_GPU_SEGMENTS_MAX; k++) {
+            g_seg_cb[k] = nil;
+            g_seg_has_work[k] = NO;
+            g_seg_event[k] = nil;
+            g_seg_queue[k] = nil;
+            g_seg_queue_model_set[k] = 0;
+            g_seg_queue_session_set[k] = 0;
+        }
+        g_seg_n = 0;
+        g_seg_cur = 0;
+        __atomic_store_n(&g_residency_sets_off_queue, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_residency_renew_count, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_queue_keepwarm_commits, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_last_engine_batch_ns, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_engine_gpu_waiting, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_pending_cbs_inflight, 0, __ATOMIC_RELEASE);
         pthread_mutex_lock(&g_pipeline_cache_mu);
         [g_pipeline_cache removeAllObjects];
         g_pipeline_cache = nil;
@@ -8429,6 +8930,7 @@ int ds4_gpu_keep_weight_map_resident(const void *map, uint64_t size, uint64_t re
                 if (kept_view == DS4_GPU_KEEP_RESIDENT) {
                     [set commit];
                     [set requestResidency];
+                    g_model_residency_count = g_model_view_count;
                 }
             }
             pthread_mutex_unlock(&g_model_residency_mu);
@@ -8455,19 +8957,49 @@ int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint
             return 1;
         }
 
+        int incoming_map_already_viewed = 0;
         for (uint32_t i = 0; i < g_model_view_count; i++) {
-            if (g_model_views[i].model_map == model_map &&
-                g_model_views[i].model_size == model_size &&
-                map_offset >= g_model_views[i].model_offset &&
-                map_offset + map_size <= g_model_views[i].model_offset + g_model_views[i].bytes) {
-                return 1;
+            if (g_model_views[i].model_map == model_map) {
+                incoming_map_already_viewed = 1;
+                if (g_model_views[i].model_size == model_size &&
+                    map_offset >= g_model_views[i].model_offset &&
+                    map_offset + map_size <= g_model_views[i].model_offset + g_model_views[i].bytes) {
+                    return 1;
+                }
             }
         }
 
-        ds4_gpu_model_residency_clear();
-        if (!ds4_gpu_map_model_views(model_map, model_size, map_offset, map_size, max_tensor_bytes)) {
+        const uint32_t prev_count = g_model_view_count;
+        int has_residency_set = 0;
+#if TARGET_OS_OSX
+        if (@available(macOS 15.0, *)) {
+            pthread_mutex_lock(&g_model_residency_mu);
+            has_residency_set = g_model_residency_set != nil;
+            pthread_mutex_unlock(&g_model_residency_mu);
+        }
+#endif
+        const int incremental = ds4_gpu_model_residency_can_append(
+                ds4_gpu_incremental_model_residency_enabled(),
+                has_residency_set,
+                prev_count,
+                g_model_primary_map_ptr,
+                model_map,
+                incoming_map_already_viewed);
+        if (!incremental) {
             ds4_gpu_model_residency_clear();
+        }
+        const uint32_t first_view = incremental ? prev_count : 0u;
+        if (!ds4_gpu_map_model_views(model_map, model_size, map_offset, map_size, max_tensor_bytes, first_view)) {
+            if (incremental) {
+                ds4_gpu_model_views_rollback_tail(prev_count);
+            } else {
+                ds4_gpu_model_residency_clear();
+                ds4_gpu_model_views_rollback_tail(prev_count);
+            }
             return 0;
+        }
+        if (prev_count == 0u) {
+            g_model_primary_map_ptr = model_map;
         }
         g_model_map_ptr = model_map;
         g_model_map_size = model_size;
@@ -8542,11 +9074,12 @@ int ds4_gpu_set_model_map_spans(
                 return 0;
             }
         }
-        if (!ds4_gpu_finish_model_views(t0, mapped_total, first_offset)) {
+        if (!ds4_gpu_finish_model_views_from(t0, mapped_total, first_offset, 0u)) {
             ds4_gpu_model_residency_clear();
             ds4_gpu_model_views_clear();
             return 0;
         }
+        g_model_primary_map_ptr = model_map;
         g_model_map_ptr = model_map;
         g_model_map_size = model_size;
         g_model_mapped_offset = first_offset == UINT64_MAX ? 0 : first_offset;
@@ -8846,6 +9379,324 @@ int ds4_gpu_test_metal_encode_caches(void) {
     ds4_gpu_cleanup();
     if (map2 != MAP_FAILED) munmap(map2, (size_t)map2_size);
     if (map1 != MAP_FAILED) munmap(map1, (size_t)map1_size);
+    return ok;
+}
+
+static char *ds4_gpu_dup_env(const char *name) {
+    const char *v = getenv(name);
+    return v ? strdup(v) : NULL;
+}
+
+static void ds4_gpu_restore_env(const char *name, char *saved) {
+    if (saved) {
+        setenv(name, saved, 1);
+        free(saved);
+    } else {
+        unsetenv(name);
+    }
+}
+
+int ds4_gpu_test_session_residency_ceiling(void) {
+    int ok = 0;
+    ds4_gpu_tensor *t1 = NULL, *t2 = NULL, *t3 = NULL;
+    void *view_map = MAP_FAILED;
+    const uint64_t gib = (uint64_t)1u << 30;
+    const uint64_t mib = (uint64_t)1u << 20;
+    const uint64_t view_bytes = 4u * mib;
+    const uint64_t prev_ceiling = ds4_gpu_memory_ceiling();
+    char *saved_no_res = ds4_gpu_dup_env("DS4_METAL_NO_RESIDENCY");
+    char *saved_no_warm = ds4_gpu_dup_env("DS4_METAL_NO_MODEL_WARMUP");
+    @autoreleasepool {
+        do {
+            unsetenv("DS4_METAL_NO_RESIDENCY");
+            setenv("DS4_METAL_NO_MODEL_WARMUP", "1", 1);
+            ds4_gpu_cleanup();
+            if (!ds4_gpu_init()) break;
+            const uint64_t working = ds4_gpu_recommended_working_set_size();
+            if (working <= 4u * gib) break;
+
+            const uint64_t cap = 6u * mib;
+            ds4_gpu_set_memory_ceiling(cap);
+            t1 = ds4_gpu_tensor_alloc(4u * mib);
+            if (!t1) break;
+            const uint64_t budget1 = g_session_residency_budget;
+            const uint64_t bytes1 = g_session_residency_bytes;
+            t2 = ds4_gpu_tensor_alloc(4u * mib);
+            if (!t2) break;
+            const uint64_t budget2 = g_session_residency_budget;
+            const uint64_t bytes2 = g_session_residency_bytes;
+            if (budget1 != cap || bytes1 != 4u * mib) {
+                fprintf(stderr, "session residency ceiling check 1 failed: budget=%llu bytes=%llu want_budget=%llu want_bytes=%llu\n",
+                        (unsigned long long)budget1, (unsigned long long)bytes1,
+                        (unsigned long long)cap, (unsigned long long)(4u * mib));
+                break;
+            }
+            if (budget2 != cap || bytes2 != 4u * mib) {
+                fprintf(stderr, "session residency ceiling check 2 failed: budget=%llu bytes=%llu want_budget=%llu want_bytes=%llu\n",
+                        (unsigned long long)budget2, (unsigned long long)bytes2,
+                        (unsigned long long)cap, (unsigned long long)(4u * mib));
+                break;
+            }
+            ds4_gpu_tensor_free(t2);
+            t2 = NULL;
+            ds4_gpu_tensor_free(t1);
+            t1 = NULL;
+
+            view_map = mmap(NULL, (size_t)view_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (view_map == MAP_FAILED) break;
+            if (!ds4_gpu_set_model_map_range(view_map, view_bytes, 0, view_bytes, view_bytes)) break;
+            uint64_t views = 0;
+            ds4_gpu_model_views_bytes(nil, NULL, &views);
+            if (views != view_bytes) {
+                fprintf(stderr, "session residency views check failed: views=%llu want=%llu\n",
+                        (unsigned long long)views, (unsigned long long)view_bytes);
+                break;
+            }
+
+            ds4_gpu_set_memory_ceiling(cap);
+            t1 = ds4_gpu_tensor_alloc(2u * mib);
+            if (!t1) break;
+            if (g_session_residency_budget != cap - views || g_session_residency_bytes != 2u * mib) {
+                fprintf(stderr, "session residency ceiling+views check failed: budget=%llu bytes=%llu want_budget=%llu\n",
+                        (unsigned long long)g_session_residency_budget,
+                        (unsigned long long)g_session_residency_bytes,
+                        (unsigned long long)(cap - views));
+                break;
+            }
+            ds4_gpu_tensor_free(t1);
+            t1 = NULL;
+
+            ds4_gpu_set_memory_ceiling(3u * mib);
+            t3 = ds4_gpu_tensor_alloc(2u * mib);
+            if (!t3) break;
+            if (g_session_residency_budget != 0u || g_session_residency_bytes != 0u) {
+                fprintf(stderr, "session residency clamp check failed: budget=%llu bytes=%llu\n",
+                        (unsigned long long)g_session_residency_budget,
+                        (unsigned long long)g_session_residency_bytes);
+                break;
+            }
+            ds4_gpu_tensor_free(t3);
+            t3 = NULL;
+
+            ds4_gpu_set_memory_ceiling(0u);
+            t3 = ds4_gpu_tensor_alloc(2u * mib);
+            if (!t3) break;
+            const uint64_t want_default = working - 2u * gib - views;
+            if (g_session_residency_budget != want_default || g_session_residency_bytes != 2u * mib) {
+                fprintf(stderr, "session residency default check failed: budget=%llu bytes=%llu want_budget=%llu\n",
+                        (unsigned long long)g_session_residency_budget,
+                        (unsigned long long)g_session_residency_bytes,
+                        (unsigned long long)want_default);
+                break;
+            }
+            ok = 1;
+        } while (0);
+    }
+    if (t3) ds4_gpu_tensor_free(t3);
+    if (t2) ds4_gpu_tensor_free(t2);
+    if (t1) ds4_gpu_tensor_free(t1);
+    ds4_gpu_set_memory_ceiling(prev_ceiling);
+    ds4_gpu_cleanup();
+    ds4_gpu_restore_env("DS4_METAL_NO_RESIDENCY", saved_no_res);
+    ds4_gpu_restore_env("DS4_METAL_NO_MODEL_WARMUP", saved_no_warm);
+    if (view_map != MAP_FAILED) munmap(view_map, (size_t)view_bytes);
+    return ok;
+}
+
+int ds4_gpu_test_companion_residency_incremental(void) {
+    int ok = 0;
+    const uint64_t mib = 1024ull * 1024ull;
+    const uint64_t primary_bytes = 2ull * mib;
+    const uint64_t comp_bytes = 1ull * mib;
+    void *primary = MAP_FAILED, *comp1 = MAP_FAILED, *comp2 = MAP_FAILED, *comp3 = MAP_FAILED;
+    char *saved_no_res = ds4_gpu_dup_env("DS4_METAL_NO_RESIDENCY");
+    char *saved_no_warm = ds4_gpu_dup_env("DS4_METAL_NO_MODEL_WARMUP");
+    char *saved_inc = ds4_gpu_dup_env("DS4_METAL_INCREMENTAL_MODEL_RESIDENCY");
+    @autoreleasepool {
+        do {
+            unsetenv("DS4_METAL_NO_RESIDENCY");
+            unsetenv("DS4_METAL_NO_MODEL_WARMUP");
+            unsetenv("DS4_METAL_INCREMENTAL_MODEL_RESIDENCY");
+            ds4_gpu_cleanup();
+            if (!ds4_gpu_init()) break;
+
+            primary = mmap(NULL, (size_t)primary_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            comp1 = mmap(NULL, (size_t)comp_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            comp2 = mmap(NULL, (size_t)comp_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            comp3 = mmap(NULL, (size_t)comp_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (primary == MAP_FAILED || comp1 == MAP_FAILED || comp2 == MAP_FAILED || comp3 == MAP_FAILED) break;
+
+            if (!ds4_gpu_set_model_map_range(primary, primary_bytes, 0, mib, mib)) break;
+#if TARGET_OS_OSX
+            if (@available(macOS 15.0, *)) {
+                id set0 = g_model_residency_set;
+                id<MTLBuffer> primary_buf = g_model_view_count > 0 ? g_model_views[0].buffer : nil;
+                const uint64_t clears0 = g_model_residency_clear_count;
+                const uint64_t appends0 = g_model_residency_append_count;
+                if (!set0 || !primary_buf || g_model_primary_map_ptr != primary) {
+                    fprintf(stderr, "companion residency check 0 failed: set=%p buf=%p primary=%p\n",
+                            (__bridge void *)set0, (__bridge void *)primary_buf, g_model_primary_map_ptr);
+                    break;
+                }
+
+                if (!ds4_gpu_set_model_map_range(comp1, comp_bytes, 0, comp_bytes, comp_bytes)) break;
+                id<MTLBuffer> comp1_buf = g_model_view_count > 1 ? g_model_views[1].buffer : nil;
+                if (g_model_residency_set != set0 ||
+                    g_model_residency_clear_count != clears0 ||
+                    g_model_residency_append_count != appends0 + 1u ||
+                    !comp1_buf ||
+                    ![g_model_residency_set containsAllocation:primary_buf] ||
+                    ![g_model_residency_set containsAllocation:comp1_buf] ||
+                    g_model_residency_count != g_model_view_count) {
+                    fprintf(stderr,
+                            "companion residency check 1 failed: same_set=%d clears=%llu/%llu appends=%llu/%llu has_p=%d has_c1=%d\n",
+                            g_model_residency_set == set0,
+                            (unsigned long long)g_model_residency_clear_count, (unsigned long long)clears0,
+                            (unsigned long long)g_model_residency_append_count, (unsigned long long)(appends0 + 1u),
+                            [g_model_residency_set containsAllocation:primary_buf],
+                            comp1_buf ? [g_model_residency_set containsAllocation:comp1_buf] : 0);
+                    break;
+                }
+
+                if (!ds4_gpu_set_model_map_range(comp2, comp_bytes, 0, comp_bytes, comp_bytes)) break;
+                id<MTLBuffer> comp2_buf = g_model_view_count > 2 ? g_model_views[2].buffer : nil;
+                if (g_model_residency_set != set0 ||
+                    g_model_residency_clear_count != clears0 ||
+                    g_model_residency_append_count != appends0 + 2u ||
+                    !comp2_buf ||
+                    ![g_model_residency_set containsAllocation:primary_buf] ||
+                    ![g_model_residency_set containsAllocation:comp1_buf] ||
+                    ![g_model_residency_set containsAllocation:comp2_buf]) {
+                    fprintf(stderr, "companion residency check 2 failed: same_set=%d clears=%llu appends=%llu\n",
+                            g_model_residency_set == set0,
+                            (unsigned long long)g_model_residency_clear_count,
+                            (unsigned long long)g_model_residency_append_count);
+                    break;
+                }
+
+                setenv("DS4_METAL_INCREMENTAL_MODEL_RESIDENCY", "0", 1);
+                if (!ds4_gpu_set_model_map_range(comp3, comp_bytes, 0, comp_bytes, comp_bytes)) break;
+                unsetenv("DS4_METAL_INCREMENTAL_MODEL_RESIDENCY");
+                if (g_model_residency_clear_count != clears0 + 1u ||
+                    g_model_residency_append_count != appends0 + 2u) {
+                    fprintf(stderr, "companion residency rollback check failed: clears=%llu appends=%llu\n",
+                            (unsigned long long)g_model_residency_clear_count,
+                            (unsigned long long)g_model_residency_append_count);
+                    break;
+                }
+
+                const uint64_t offs[2] = { 0, mib };
+                const uint64_t sizes[2] = { mib, mib };
+                const uint64_t clears_before_spans = g_model_residency_clear_count;
+                if (!ds4_gpu_set_model_map_spans(primary, primary_bytes, offs, sizes, 2u, mib)) break;
+                if (g_model_residency_clear_count != clears_before_spans + 1u) {
+                    fprintf(stderr, "companion residency spans full-clear check failed: clears=%llu\n",
+                            (unsigned long long)g_model_residency_clear_count);
+                    break;
+                }
+            }
+#endif
+            ok = 1;
+        } while (0);
+    }
+    ds4_gpu_cleanup();
+    ds4_gpu_restore_env("DS4_METAL_NO_RESIDENCY", saved_no_res);
+    ds4_gpu_restore_env("DS4_METAL_NO_MODEL_WARMUP", saved_no_warm);
+    ds4_gpu_restore_env("DS4_METAL_INCREMENTAL_MODEL_RESIDENCY", saved_inc);
+    if (comp3 != MAP_FAILED) munmap(comp3, (size_t)comp_bytes);
+    if (comp2 != MAP_FAILED) munmap(comp2, (size_t)comp_bytes);
+    if (comp1 != MAP_FAILED) munmap(comp1, (size_t)comp_bytes);
+    if (primary != MAP_FAILED) munmap(primary, (size_t)primary_bytes);
+    return ok;
+}
+
+int ds4_gpu_test_solo_residency_renewal(void) {
+    int ok = 0;
+    const uint64_t mib = 1024ull * 1024ull;
+    void *map = MAP_FAILED;
+    ds4_gpu_tensor *t = NULL;
+    char *saved_renew = ds4_gpu_dup_env("DS4_METAL_RESIDENCY_RENEW_MS");
+    char *saved_ka = ds4_gpu_dup_env("DS4_METAL_QUEUE_KEEPALIVE_MS");
+    char *saved_disable = ds4_gpu_dup_env("DS4_METAL_DISABLE_QUEUE_KEEPALIVE");
+    char *saved_no_res = ds4_gpu_dup_env("DS4_METAL_NO_RESIDENCY");
+    char *saved_no_warm = ds4_gpu_dup_env("DS4_METAL_NO_MODEL_WARMUP");
+    char *saved_keep_warm = ds4_gpu_dup_env("DS4_METAL_KEEP_WARM_S");
+    @autoreleasepool {
+        do {
+            unsetenv("DS4_METAL_DISABLE_QUEUE_KEEPALIVE");
+            unsetenv("DS4_METAL_NO_RESIDENCY");
+            unsetenv("DS4_METAL_KEEP_WARM_S");
+            setenv("DS4_METAL_NO_MODEL_WARMUP", "1", 1);
+            setenv("DS4_METAL_QUEUE_KEEPALIVE_MS", "500", 1);
+            setenv("DS4_METAL_RESIDENCY_RENEW_MS", "50", 1);
+            map = mmap(NULL, (size_t)mib, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (map == MAP_FAILED) break;
+
+            ds4_gpu_cleanup();
+            if (!ds4_gpu_init()) break;
+            __atomic_store_n(&g_engine_gpu_waiting, 1, __ATOMIC_RELEASE);
+            if (!ds4_gpu_set_model_map_range(map, mib, 0, mib, mib)) break;
+            t = ds4_gpu_tensor_alloc(2u * mib);
+            if (!t) break;
+            ds4_gpu_session_residency_commit();
+
+#if TARGET_OS_OSX
+            if (@available(macOS 15.0, *)) {
+                const uint64_t kw0 = __atomic_load_n(&g_queue_keepwarm_commits, __ATOMIC_ACQUIRE);
+                const uint64_t ren0 = __atomic_load_n(&g_residency_renew_count, __ATOMIC_ACQUIRE);
+                uint64_t ren1 = ren0;
+                for (int i = 0; i < 20; i++) {
+                    usleep(50000);
+                    ren1 = __atomic_load_n(&g_residency_renew_count, __ATOMIC_ACQUIRE);
+                    if (ren1 >= ren0 + 2u) break;
+                }
+                const uint64_t kw1 = __atomic_load_n(&g_queue_keepwarm_commits, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&g_engine_gpu_waiting, 0, __ATOMIC_RELEASE);
+                if (ren1 < ren0 + 2u || kw1 != kw0) {
+                    fprintf(stderr, "solo residency renewal check failed: renews=%llu->%llu keepwarm=%llu->%llu\n",
+                            (unsigned long long)ren0, (unsigned long long)ren1,
+                            (unsigned long long)kw0, (unsigned long long)kw1);
+                    break;
+                }
+
+                ds4_gpu_tensor_free(t);
+                t = NULL;
+                ds4_gpu_cleanup();
+
+                setenv("DS4_METAL_QUEUE_KEEPALIVE_MS", "50", 1);
+                setenv("DS4_METAL_RESIDENCY_RENEW_MS", "0", 1);
+                if (!ds4_gpu_init()) break;
+                __atomic_store_n(&g_engine_gpu_waiting, 1, __ATOMIC_RELEASE);
+                if (!ds4_gpu_set_model_map_range(map, mib, 0, mib, mib)) break;
+                t = ds4_gpu_tensor_alloc(2u * mib);
+                if (!t) break;
+                ds4_gpu_session_residency_commit();
+                const uint64_t off_kw0 = __atomic_load_n(&g_queue_keepwarm_commits, __ATOMIC_ACQUIRE);
+                const uint64_t off_ren0 = __atomic_load_n(&g_residency_renew_count, __ATOMIC_ACQUIRE);
+                usleep(250000);
+                const uint64_t off_ren1 = __atomic_load_n(&g_residency_renew_count, __ATOMIC_ACQUIRE);
+                const uint64_t off_kw1 = __atomic_load_n(&g_queue_keepwarm_commits, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&g_engine_gpu_waiting, 0, __ATOMIC_RELEASE);
+                if (off_ren1 != off_ren0 || off_kw1 != off_kw0) {
+                    fprintf(stderr, "solo residency rollback check failed: renews=%llu->%llu keepwarm=%llu->%llu\n",
+                            (unsigned long long)off_ren0, (unsigned long long)off_ren1,
+                            (unsigned long long)off_kw0, (unsigned long long)off_kw1);
+                    break;
+                }
+            }
+#endif
+            ok = 1;
+        } while (0);
+    }
+    if (t) ds4_gpu_tensor_free(t);
+    ds4_gpu_cleanup();
+    ds4_gpu_restore_env("DS4_METAL_RESIDENCY_RENEW_MS", saved_renew);
+    ds4_gpu_restore_env("DS4_METAL_QUEUE_KEEPALIVE_MS", saved_ka);
+    ds4_gpu_restore_env("DS4_METAL_DISABLE_QUEUE_KEEPALIVE", saved_disable);
+    ds4_gpu_restore_env("DS4_METAL_NO_RESIDENCY", saved_no_res);
+    ds4_gpu_restore_env("DS4_METAL_NO_MODEL_WARMUP", saved_no_warm);
+    ds4_gpu_restore_env("DS4_METAL_KEEP_WARM_S", saved_keep_warm);
+    if (map != MAP_FAILED) munmap(map, (size_t)mib);
     return ok;
 }
 

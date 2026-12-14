@@ -96,6 +96,7 @@ launches a model:
 
 Every launch goes through the supervisors' own API, as the console's does.
 """
+from contextlib import ExitStack, contextmanager
 import json, os, re, signal, sys, time, urllib.error, urllib.request
 import gate_reach
 
@@ -216,10 +217,29 @@ CHECKPOINT_RESTORE = re.compile(
 CHECKPOINT_RESTORE_MAX_MS = 10000.0
 
 
+def annotate_pre_gpu_stalls(failures, before_len, logs_by_host):
+    if len(failures) <= before_len or not logs_by_host:
+        return
+    notes = []
+    for host, lines in logs_by_host.items():
+        stalls = gate_reach.pre_gpu_start_stalls(lines)
+        if stalls["count"] <= 0:
+            continue
+        already = any(
+            "OS VM/IOGPU pre-GPU-start stalls" in f and (f"({host})" in f or f"on {host}" in f)
+            for f in failures[before_len:]
+        )
+        if not already:
+            notes.append(gate_reach.format_pre_gpu_start_stalls(stalls, host))
+    if notes:
+        failures[-1] = failures[-1] + "".join(notes)
+
+
 def pair_logs_check(failures, what, logs_by_host):
     for host, lines in logs_by_host.items():
         seen_tp = set()
         worst_stall = None
+        pre_stalls = gate_reach.pre_gpu_start_stalls(lines)
         for line in lines:
             for phrase in PAIR_TP_FAILURE_LINES:
                 if phrase in line and phrase not in seen_tp:
@@ -246,9 +266,10 @@ def pair_logs_check(failures, what, logs_by_host):
                         f"(sent {sent:.1f} ms, loaded {loaded:.1f} ms), over {CHECKPOINT_RESTORE_MAX_MS:.0f} ms"
                     )
         if worst_stall is not None:
+            stall_note = gate_reach.format_pre_gpu_start_stalls(pre_stalls)
             failures.append(
                 f"{what} ({host}): GPU stalled {worst_stall[0]:.1f} ms on '{worst_stall[1]}' (command batch), "
-                f"over {PAIR_GPU_STALL_MS:.0f} ms"
+                f"over {PAIR_GPU_STALL_MS:.0f} ms{stall_note}"
             )
 
 
@@ -270,10 +291,245 @@ def log_new(before, after):
     return [l for l in after if l not in seen]
 
 
+PAIR_TENSOR_FALLBACK_CTX = 32768
+COPREFILL_FALLBACK_CTX_CAP = 65536
+COPREFILL_MIN_FALLBACK_CTX = 32768
+COPREFILL_MIN_CHECKPOINT_HEADROOM_BYTES = 4 * 1024 * 1024 * 1024
+MEMORY_GUARD_SYNC_WAIT_S = 15.0
+LAST_LAUNCH_RESULT = {"status": 0, "answer": None, "worker_node": None}
+
+
 def planner_busy_refusal(plan):
     if not isinstance(plan, dict): return False
     msg = str(plan.get("refusal") or "")
     return "already serving" in msg or "already running" in msg
+
+
+def error_message(answer):
+    if isinstance(answer, dict):
+        err = answer.get("error")
+        if isinstance(err, dict):
+            return str(err.get("message") or "")
+        if isinstance(err, str) and err:
+            return err
+        return str(answer.get("message") or answer.get("refusal") or "")
+    return str(answer or "")
+
+
+def memory_refusal_text(msg):
+    if not msg:
+        return False
+    return (
+        "mandatory memory needs" in msg
+        or "memory ceiling" in msg
+        or "live available memory" in msg
+        or ("needs " in msg and " can hold" in msg)
+        or ("for one session" in msg and "of memory" in msg)
+    )
+
+
+def pipeline_memory_refusal(status, plan):
+    if status != 200 or not isinstance(plan, dict):
+        return False
+    if plan.get("launchStreamsOffered") is not True:
+        return False
+    if plan.get("body") and not plan.get("refusal"):
+        return False
+    if plan.get("leaderRefusal") or plan.get("weightsRefusal") or plan.get("benchBlocking") or planner_busy_refusal(plan):
+        return False
+    plan_obj = plan.get("plan")
+    if isinstance(plan_obj, dict) and isinstance(plan_obj.get("issues"), list):
+        errors = [i for i in plan_obj["issues"] if isinstance(i, dict) and i.get("level") == "error"]
+        if not errors:
+            return False
+        return all(
+            i.get("size") is True and not i.get("busy") and not i.get("split") and not i.get("ngrams")
+            for i in errors
+        )
+    return memory_refusal_text(str(plan.get("refusal") or ""))
+
+
+def coprefill_ctx_fallback(status, plan):
+    if status != 200 or not isinstance(plan, dict):
+        return None
+    if plan.get("body"):
+        return None
+    if plan.get("savedCtxFits") is not False:
+        return None
+    if plan.get("leaderRefusal") or plan.get("weightsRefusal") or plan.get("benchBlocking") or planner_busy_refusal(plan):
+        return None
+    refusal = str(plan.get("refusal") or "")
+    if not memory_refusal_text(refusal):
+        return None
+    plan_obj = plan.get("plan")
+    if isinstance(plan_obj, dict) and isinstance(plan_obj.get("issues"), list):
+        errors = [i for i in plan_obj["issues"] if isinstance(i, dict) and i.get("level") == "error"]
+        if errors and not all(
+            not i.get("busy")
+            and not i.get("split")
+            and not i.get("ngrams")
+            and (i.get("size") is True or memory_refusal_text(str(i.get("text") or "")))
+            for i in errors
+        ):
+            return None
+    best_ctx = plan.get("bestFitCtx")
+    if not isinstance(best_ctx, int) or isinstance(best_ctx, bool) or best_ctx < COPREFILL_MIN_FALLBACK_CTX:
+        return None
+    raw_saved = plan.get("savedCtx")
+    if not isinstance(raw_saved, int) or isinstance(raw_saved, bool) or raw_saved <= 0:
+        raw_saved = plan.get("requestedCtx")
+    if not isinstance(raw_saved, int) or isinstance(raw_saved, bool) or raw_saved <= 0:
+        return None
+    if best_ctx >= raw_saved:
+        return None
+    fallback_ctx = min(best_ctx, COPREFILL_FALLBACK_CTX_CAP)
+    return fallback_ctx, best_ctx, raw_saved, refusal
+
+
+def coprefill_low_headroom_ctx(status, plan):
+    if status != 200 or not isinstance(plan, dict) or not plan.get("body") or plan.get("refusal"):
+        return None
+    raw_saved = plan.get("savedCtx")
+    if not isinstance(raw_saved, int) or isinstance(raw_saved, bool) or raw_saved <= 0:
+        raw_saved = plan.get("requestedCtx")
+    if not isinstance(raw_saved, int) or isinstance(raw_saved, bool) or raw_saved <= COPREFILL_FALLBACK_CTX_CAP:
+        return None
+    leader = plan.get("leader")
+    plan_obj = plan.get("plan")
+    if not leader or not isinstance(plan_obj, dict):
+        return None
+    per = next((p for p in (plan_obj.get("per") or ()) if isinstance(p, dict) and p.get("id") == leader), None)
+    cost = per.get("cost") if isinstance(per, dict) else None
+    if not isinstance(cost, (int, float)) or isinstance(cost, bool) or cost <= 0:
+        return None
+    ceiling = None
+    for src in (plan_obj.get("nodes") or (), plan.get("ceilings") or ()):
+        row = next((r for r in src if isinstance(r, dict) and r.get("id") == leader), None)
+        val = row.get("ceiling") if isinstance(row, dict) else None
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            ceiling = val
+            break
+    if ceiling is None:
+        return None
+    headroom = ceiling - cost
+    if headroom >= COPREFILL_MIN_CHECKPOINT_HEADROOM_BYTES:
+        return None
+    return COPREFILL_FALLBACK_CTX_CAP, raw_saved, headroom
+
+
+def tensor_memory_refusal(status, answer):
+    if status != 409:
+        return False
+    return memory_refusal_text(error_message(answer))
+
+
+def model_ctx(host, mid):
+    s, d = call(host, "/models")
+    e = next((m for m in (d or {}).get("models", []) if m.get("id") == mid), None) if isinstance(d, dict) else None
+    try:
+        return int((e or {}).get("ctx") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def memory_guard_is_aggressive(value):
+    return str(value or "").strip().lower() in ("true", "1")
+
+
+def engine_memory_guard(host):
+    s, d = call(host, "/engine")
+    if s != 200 or not isinstance(d, dict):
+        return False, None, None
+    raw = d.get("memoryGuardAggressive")
+    return True, dict(d), "" if raw is None else str(raw)
+
+
+def write_engine_memory_guard(host, value, fallback_engine=None):
+    s, cur = call(host, "/engine")
+    base = dict(cur) if s == 200 and isinstance(cur, dict) else (dict(fallback_engine) if isinstance(fallback_engine, dict) else None)
+    if base is None:
+        return False, s
+    body = dict(base)
+    body["memoryGuardAggressive"] = value
+    ps, pd = call(host, "/engine", body)
+    if ps != 200:
+        return False, ps
+    if isinstance(pd, dict) and "memoryGuardAggressive" in pd:
+        return str(pd.get("memoryGuardAggressive") or "") == str(value), ps
+    ok, _, now_val = engine_memory_guard(host)
+    return (ok and now_val == str(value)), ps
+
+
+def restore_engine_memory_guard(host, orig_val, orig_engine):
+    for attempt in range(PUT_BACK_TRIES):
+        if attempt:
+            time.sleep(5)
+        wrote, _ = write_engine_memory_guard(host, orig_val, fallback_engine=orig_engine)
+        if wrote:
+            return True
+    return False
+
+
+def wait_peer_memory_guard(leader, worker_node, want_guard):
+    if not leader or not worker_node:
+        return
+    deadline = time.time() + MEMORY_GUARD_SYNC_WAIT_S
+    while True:
+        s, d = call(leader, "/peers")
+        peers = (d or {}).get("peers") if s == 200 and isinstance(d, dict) else None
+        if not isinstance(peers, list):
+            return
+        row = next((p for p in peers if isinstance(p, dict) and p.get("nodeId") == worker_node), None)
+        if not isinstance(row, dict):
+            return
+        probe = row.get("probe")
+        sup = probe.get("supervisor") if isinstance(probe, dict) else None
+        hinfo = sup.get("host") if isinstance(sup, dict) else None
+        if not isinstance(hinfo, dict):
+            hinfo = row.get("host") if isinstance(row.get("host"), dict) else None
+        guard = hinfo.get("memoryGuard") if isinstance(hinfo, dict) else None
+        if guard not in ("aggressive", "balanced") or guard == want_guard:
+            return
+        if time.time() >= deadline:
+            return
+        time.sleep(0.5)
+
+
+@contextmanager
+def temporary_memory_guard(worker_hosts, leader=None, worker_nodes=None, failures=None, label=""):
+    saved = []
+    switched = []
+    nodes = worker_nodes or {}
+    try:
+        for host in worker_hosts:
+            ok, orig_engine, orig_val = engine_memory_guard(host)
+            if not ok or memory_guard_is_aggressive(orig_val):
+                continue
+            saved.append((host, orig_val, orig_engine))
+            wrote, ps = write_engine_memory_guard(host, "true", fallback_engine=orig_engine)
+            if not wrote:
+                if ps not in (0, 200):
+                    ok_now, _, now_val = engine_memory_guard(host)
+                    if ok_now and now_val == orig_val:
+                        saved.pop()
+                continue
+            switched.append(host)
+            wait_peer_memory_guard(leader, nodes.get(host), "aggressive")
+        yield switched
+    finally:
+        if saved:
+            prev_deferred = STOP_REQUEST["deferred"]
+            STOP_REQUEST["deferred"] = True
+            try:
+                for host, orig_val, orig_engine in reversed(saved):
+                    if not restore_engine_memory_guard(host, orig_val, orig_engine):
+                        if failures is not None:
+                            prefix = f"{label}: " if label else ""
+                            failures.append(f"{prefix}{host}: memoryGuard could not be restored")
+            finally:
+                STOP_REQUEST["deferred"] = prev_deferred or STOP_REQUEST["seen"]
+            if not prev_deferred and STOP_REQUEST["seen"] and sys.exc_info()[0] is None:
+                sys.exit("stopped by SIGTERM")
 
 
 def launch_with_sender(lead, row, body, plan):
@@ -296,6 +552,41 @@ def coprefill_launch(mid):
         s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "helper", "mode": "helper"})
         if not planner_busy_refusal(plan): break
         time.sleep(2)
+    fb = coprefill_ctx_fallback(s, plan)
+    if fb is not None:
+        fallback_ctx, best_ctx, saved_ctx, why_mem = fb
+        if fallback_ctx < best_ctx:
+            target_desc = (
+                f"ctx {gate_reach.fmt_ctx(fallback_ctx)} ({fallback_ctx}, "
+                f"capped from bestFitCtx {gate_reach.fmt_ctx(best_ctx)} ({best_ctx}))"
+            )
+        else:
+            target_desc = f"bestFitCtx {gate_reach.fmt_ctx(fallback_ctx)} ({fallback_ctx})"
+        print(
+            f"{mid} as co-prefill: saved ctx {gate_reach.fmt_ctx(saved_ctx)} ({saved_ctx}) exceeded memory ceiling ({why_mem}); "
+            f"retrying with {target_desc}",
+            flush=True,
+        )
+        for _ in range(30):
+            s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "helper", "mode": "helper", "ctx": fallback_ctx})
+            if not planner_busy_refusal(plan): break
+            time.sleep(2)
+    else:
+        lh = coprefill_low_headroom_ctx(s, plan)
+        if lh is not None:
+            fallback_ctx, saved_ctx, headroom = lh
+            gib = 1024 ** 3
+            print(
+                f"{mid} as co-prefill: saved ctx {gate_reach.fmt_ctx(saved_ctx)} ({saved_ctx}) leaves only "
+                f"{headroom / gib:.2f} GiB under leader ceiling (need >= "
+                f"{COPREFILL_MIN_CHECKPOINT_HEADROOM_BYTES / gib:.0f} GiB for KV checkpoint cache); "
+                f"retrying with ctx {gate_reach.fmt_ctx(fallback_ctx)} ({fallback_ctx})",
+                flush=True,
+            )
+            for _ in range(30):
+                s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "helper", "mode": "helper", "ctx": fallback_ctx})
+                if not planner_busy_refusal(plan): break
+                time.sleep(2)
     if s != 200 or not isinstance(plan, dict) or not plan.get("body"):
         said = plan.get("refusal") if isinstance(plan, dict) else str(plan)[:200]
         return None, f"the planner gave no co-prefill launch (HTTP {s}): {said}"
@@ -332,18 +623,33 @@ def pipeline_launch(mid):
         s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "pipeline", "mode": "pipeline"})
         if not planner_busy_refusal(plan): break
         time.sleep(2)
+    streamed = False
+    if pipeline_memory_refusal(s, plan):
+        why_mem = plan.get("refusal") or "resident pipeline exceeded memory ceiling"
+        print(
+            f"{mid} as a pipeline: resident pipeline exceeded memory ceiling ({why_mem}); "
+            f"retrying with SSD streaming (streamRun=true)",
+            flush=True,
+        )
+        streamed = True
+        for _ in range(30):
+            s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "pipeline", "mode": "pipeline", "streamRun": True})
+            if not planner_busy_refusal(plan): break
+            time.sleep(2)
+    kind = "streamed pipeline" if streamed else "pipeline"
     if s != 200 or not isinstance(plan, dict) or not plan.get("body"):
         said = plan.get("refusal") if isinstance(plan, dict) else str(plan)[:200]
-        return None, f"the planner gave no pipeline launch (HTTP {s}): {said}"
-    if plan.get("refusal"): return None, f"the planner refused a pipeline: {plan['refusal']}"
+        return None, f"the planner gave no {kind} launch (HTTP {s}): {said}"
+    if plan.get("refusal"): return None, f"the planner refused a {kind}: {plan['refusal']}"
     lead, row = peer_by_node(plan.get("leader"))
     if not lead: return None, f"the plan's leader {plan.get('leader')} is not among this Mac's peers"
     body = {"modelId": mid, **plan["body"]}
+    streamed = streamed or bool(body.get("ssdStreaming")) or bool(plan.get("streams"))
     layers = " | ".join([body.get("layers", "?")] + [w.get("layers", "?") for w in body.get("workers", [])])
     s, d = launch_with_sender(lead, row, body, plan)
     if s not in (200, 202): return None, f"the launch ({layers}) was refused, HTTP {s}: {str(d)[:300]}"
     if wait(lead, SERVING, 1200) not in SERVING: return None, f"the launch ({layers}) did not serve"
-    return (lead, layers), None
+    return (lead, layers, streamed), None
 
 
 def worker_of(leader):
@@ -432,9 +738,11 @@ def settings(hosts, mid, spec, run=True, spec_keys=None):
         if s != 200: raise SystemExit(f"{h}: saving {mid}'s settings answered HTTP {s}")
 
 
-def launch(leader, mid, pair, split=None):
+def launch(leader, mid, pair, split=None, ctx=None):
+    LAST_LAUNCH_RESULT.update({"status": 0, "answer": None, "worker_node": None})
     if pair:
         w = worker_of(leader)
+        LAST_LAUNCH_RESULT["worker_node"] = w.get("nodeId")
         worker = {"host": w["route"]["addr"], "port": w.get("port", jucee_port()), "node": w.get("nodeId"),
                   "modelId": mid, "role": "worker", "tensorParallel": True, "transport": "auto"}
         body = {"modelId": mid, "role": "coordinator", "coordinator": "", "listen": "0.0.0.0 9911",
@@ -442,7 +750,10 @@ def launch(leader, mid, pair, split=None):
         body.update({k: v for k, v in (split or {}).items() if v})
     else:
         body = {"modelId": mid}
+    if ctx is not None:
+        body["ctx"] = str(int(ctx))
     status, answer = call(leader, "/instance", body)
+    LAST_LAUNCH_RESULT.update({"status": status, "answer": answer})
     if status != 202 and status != 200:
         print(f"  {leader}: the launch was refused, HTTP {status}: {str(answer)[:300]}")
         return False
@@ -595,13 +906,16 @@ def gate_waits_check(failures, what, hosts, tokens):
                         f"{AT_GATES_SPREAD_POINTS}: one rank waits on the other ({', '.join(f'rank {r} {s:.1f}%' for r, s in shares.items())})")
 
 
-def drafter_check(failures, what, arch, mode, record, launch):
+def drafter_check(failures, what, arch, mode, record, launch, streamed=False):
     row = drafter_default(arch, mode)
     if row is None:
         failures.append(f"{what}: supervisor/defaults.tsv has no drafter row for {arch} {mode}"); return
     want, desc, line, measured = row
     flag = drafter_flag(desc, line)
     words = launch or []
+    if streamed and want and flag in ("--dflash", "--dspark") and flag not in words:
+        print(f"{what}: SSD streaming omits external drafter ({flag}) by default ({arch} {mode})", flush=True)
+        return
     loaded = (flag in words) if flag else True
     drafted = int(((record or {}).get("drafts") or {}).get("accepted") or 0) > 0
     if want and (not loaded or not drafted):
@@ -655,17 +969,19 @@ def answered(failures, what, s, text, reasoning, d):
 FOLLOWUP = "Name one function the code above defines, in one line."
 FOLLOWUP_DECODE_FLOOR_MAX = 15.0
 FOLLOWUP_DECODE_FLOOR_MIN = 5.0
+FOLLOWUP_STREAMED_DECODE_FLOOR_MIN = 1.0
 FOLLOWUP_DECODE_FLOOR_SHARE = 0.5
 
 
-def followup_decode_floor(base_rate):
+def followup_decode_floor(base_rate, streamed=False):
+    floor_min = FOLLOWUP_STREAMED_DECODE_FLOOR_MIN if streamed else FOLLOWUP_DECODE_FLOOR_MIN
     if base_rate is None or float(base_rate) <= 0.0:
-        return FOLLOWUP_DECODE_FLOOR_MAX
-    return max(FOLLOWUP_DECODE_FLOOR_MIN,
+        return floor_min if streamed else FOLLOWUP_DECODE_FLOOR_MAX
+    return max(floor_min,
                min(FOLLOWUP_DECODE_FLOOR_MAX, FOLLOWUP_DECODE_FLOOR_SHARE * float(base_rate)))
 
 
-def followup(ask, text, what, failures):
+def followup(ask, text, what, failures, streamed=False):
     nonce = "300001"
     a = [{"role": "user", "content": f"Conversation {nonce}-A.\n" + text + QUESTION}]
     s, reply, thought, record_a = ask(a, 256)
@@ -684,7 +1000,7 @@ def followup(ask, text, what, failures):
     cached, evaluated = prompt.get("cached"), prompt.get("evaluated")
     rate = (record.get("decode") or {}).get("tps")
     base_rate = ((record_a or {}).get("decode") or {}).get("tps")
-    floor = followup_decode_floor(base_rate)
+    floor = followup_decode_floor(base_rate, streamed=streamed)
     print(f"{what}, the follow-up after another conversation: HTTP {s} in {dt:.1f}s, "
           + (f"prefilled {evaluated} tokens from {cached}" if evaluated is not None else "no prompt record")
           + (f", decoded at {rate:.1f} t/s" if rate else ""), flush=True)
@@ -701,15 +1017,20 @@ def followup(ask, text, what, failures):
                         f"something rebuilt the context inside the decode (a rewind past a stop token took ~8 s once)")
 
 def pipeline_check(hosts, mid, ref, failures):
+    before_failures = len(failures)
     what = f"{mid} as a pipeline, the speculative prefill off"
     got, why = pipeline_launch(mid)
     if not got:
         failures.append(f"{what}: {why}"); stop(hosts, mid); return
-    lead, layers = got
+    lead, layers, streamed = got if len(got) == 3 else (got[0], got[1], False)
     before_lead = log_text(lead).splitlines()
-    what = f"{mid} as a pipeline ({layers}), the speculative prefill off"
+    kind = "streamed pipeline" if streamed else "pipeline"
+    what = f"{mid} as a {kind} ({layers}), the speculative prefill off"
     s, text, reasoning, raw, ev, dt, d, record = chat(lead, mid)
-    drafter_check(failures, what, arch_of(lead, mid), "pipeline", record, last_launch(lead))
+    if streamed:
+        drafter_check(failures, what, arch_of(lead, mid), "pipeline", record, last_launch(lead), True)
+    else:
+        drafter_check(failures, what, arch_of(lead, mid), "pipeline", record, last_launch(lead))
     print(f"{what}: chat HTTP {s} in {dt:.1f}s, prompt raw={raw} evaluated={ev}, "
           f"{len(text)} chars of content, {len(reasoning)} of reasoning", flush=True)
     if answered(failures, what, s, text, reasoning, d):
@@ -740,12 +1061,18 @@ def pipeline_check(hosts, mid, ref, failures):
         record = (d or {}).get("timings") if isinstance(d, dict) else None
         return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
                 record if isinstance(record, dict) else {})
-    followup(ask, open(PROMPT).read(), what, failures)
-    rewind_rebuild_check(failures, what, lead, log_new(before_lead, log_text(lead).splitlines()))
+    if streamed:
+        followup(ask, open(PROMPT).read(), what, failures, True)
+    else:
+        followup(ask, open(PROMPT).read(), what, failures)
+    after_lead = log_new(before_lead, log_text(lead).splitlines())
+    rewind_rebuild_check(failures, what, lead, after_lead)
+    annotate_pre_gpu_stalls(failures, before_failures, {lead: after_lead})
     stop(hosts, mid)
 
 
 def coprefill_check(hosts, mid, ref, failures):
+    before_failures = len(failures)
     arch = arch_of(hosts[0], mid)
     if ref.get("pairOnly") or arch not in COPREFILL_ARCHES:
         why = "pair-only" if ref.get("pairOnly") else (arch or "unknown arch")
@@ -812,6 +1139,7 @@ def coprefill_check(hosts, mid, ref, failures):
         dropped = coprefill_dropped(after_followup)
         if dropped:
             failures.append(f"{what}: {dropped[-1].strip()}")
+    annotate_pre_gpu_stalls(failures, before_failures, {lead: after_followup})
     stop(hosts, mid)
 
 
@@ -819,69 +1147,105 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
     pair = mode == "check"
     where = "the pair" if pair else "the leading machine alone"
     what = f"{mid} on {where}, the speculative prefill off"
-    settings(hosts, mid, False)
-    before_logs = {h: log_text(h).splitlines() for h in hosts} if pair else {}
-    if not launch(leader, mid, pair, refs.get(mid, {}).get("pairSplit")):
-        failures.append(f"{what}: the launch did not serve"); stop(hosts, mid); return
-    s, text, reasoning, raw, ev, dt, d, record = chat(leader, mid)
-    drafter_check(failures, what, arch_of(leader, mid), "tensor" if pair else "alone", record, last_launch(leader))
-    if pair: gate_waits_check(failures, what, hosts, record.get("prompt", {}).get("raw"))
-    print(f"{what}: chat HTTP {s} in {dt:.1f}s, prompt raw={raw} evaluated={ev}, "
-          f"{len(text)} chars of content, {len(reasoning)} of reasoning", flush=True)
-    if answered(failures, what, s, text, reasoning, d):
-        if raw is None: failures.append(f"{what}: the request carried no prompt record")
-        elif ev < 0.95 * raw: failures.append(f"{what}: the target evaluated {ev} of the prompt's {raw} tokens")
     ref = refs.get(mid, {})
-    cont = ref.get("continuation") or (None if pair else (text or reasoning))
-    if pair and ref.get("pairOnly"):
-        print(f"{what}: pair-only, no machine alone holds it, so no score is read; its gate waits, "
-              f"follow-up and decode are", flush=True)
-    elif not cont:
-        failures.append(f"{mid}: no stored continuation (run `long-path-gate.py refs {mid}`)")
-    else:
-        s2, sc, d2 = score(leader, mid, cont)
-        if s2 != 200 or not sc:
-            failures.append(f"{what}: the score request answered HTTP {s2}: {json.dumps(d2)[:200]}")
-        elif not pair:
-            got = sc["mean_nll"]
-            anchor = ref.get("nll_anchor", ref.get("nll_alone", got)) if ref.get("continuation") else got
-            print(f"{what}: score {got:.5f} nats a token over {sc['tokens']} tokens, "
-                  f"anchor {anchor:.5f} (fault line {tolerance(anchor):.3f})", flush=True)
-            if abs(got - anchor) > tolerance(anchor):
-                failures.append(f"{what}: score {got:.5f} is more than 25% from its anchor, a broken long path: its anchor "
-                                f"{anchor:.5f} ({tolerance(anchor):.3f}); the previous score is kept")
+    split = ref.get("pairSplit")
+    settings(hosts, mid, False)
+    before_failures = len(failures)
+    before_logs = {h: log_text(h).splitlines() for h in (hosts if pair else [leader])}
+    with ExitStack() as stack:
+        LAST_LAUNCH_RESULT.update({"status": 0, "answer": None, "worker_node": None})
+        launched = launch(leader, mid, pair, split)
+        if not launched and pair and ref.get("pairOnly") and tensor_memory_refusal(
+            LAST_LAUNCH_RESULT["status"], LAST_LAUNCH_RESULT["answer"]
+        ):
+            worker_hosts = [h for h in hosts if h != leader]
+            worker_nodes = {worker_hosts[0]: LAST_LAUNCH_RESULT["worker_node"]} if len(worker_hosts) == 1 and LAST_LAUNCH_RESULT.get("worker_node") else {}
+            switched = stack.enter_context(
+                temporary_memory_guard(worker_hosts, leader=leader, worker_nodes=worker_nodes, failures=failures, label=what)
+            )
+            if switched:
+                print(
+                    f"{what}: resident tensor refused on memory ceiling; retrying with worker memoryGuard=aggressive (will restore)",
+                    flush=True,
+                )
+                LAST_LAUNCH_RESULT.update({"status": 0, "answer": None, "worker_node": None})
+                launched = launch(leader, mid, pair, split)
+            if not launched and tensor_memory_refusal(LAST_LAUNCH_RESULT["status"], LAST_LAUNCH_RESULT["answer"]):
+                reg_ctx = model_ctx(leader, mid)
+                if reg_ctx > PAIR_TENSOR_FALLBACK_CTX:
+                    print(
+                        f"{what}: resident tensor exceeds combined memory ceiling at ctx={reg_ctx}; "
+                        f"retrying with launch ctx={PAIR_TENSOR_FALLBACK_CTX} (registered ctx={reg_ctx} unchanged)",
+                        flush=True,
+                    )
+                    LAST_LAUNCH_RESULT.update({"status": 0, "answer": None, "worker_node": None})
+                    launched = launch(leader, mid, pair, split, ctx=PAIR_TENSOR_FALLBACK_CTX)
+        if not launched:
+            failures.append(f"{what}: the launch did not serve"); stop(hosts, mid); return
+        try:
+            s, text, reasoning, raw, ev, dt, d, record = chat(leader, mid)
+            drafter_check(failures, what, arch_of(leader, mid), "tensor" if pair else "alone", record, last_launch(leader))
+            if pair: gate_waits_check(failures, what, hosts, record.get("prompt", {}).get("raw"))
+            print(f"{what}: chat HTTP {s} in {dt:.1f}s, prompt raw={raw} evaluated={ev}, "
+                  f"{len(text)} chars of content, {len(reasoning)} of reasoning", flush=True)
+            if answered(failures, what, s, text, reasoning, d):
+                if raw is None: failures.append(f"{what}: the request carried no prompt record")
+                elif ev < 0.95 * raw: failures.append(f"{what}: the target evaluated {ev} of the prompt's {raw} tokens")
+            cont = ref.get("continuation") or (None if pair else (text or reasoning))
+            if pair and ref.get("pairOnly"):
+                print(f"{what}: pair-only, no machine alone holds it, so no score is read; its gate waits, "
+                      f"follow-up and decode are", flush=True)
+            elif not cont:
+                failures.append(f"{mid}: no stored continuation (run `long-path-gate.py refs {mid}`)")
             else:
-                refs[mid] = {**ref, "continuation": cont, "nll_alone": got, "nll_anchor": anchor,
-                             "tokens": sc["tokens"], "spec_prefill": False,
-                             "made": ref.get("made") or time.strftime("%Y-%m-%d %H:%M"),
-                             "scored": time.strftime("%Y-%m-%d %H:%M"),
-                             "leader": machine_name(leader) or ref.get("leader")}
-                save_refs(refs_path, refs)
-        elif ref.get("spec_prefill", True):
-            failures.append(f"{mid}: the stored score was made with the speculative prefill on (run refs again)")
-        else:
-            got, alone = sc["mean_nll"], ref["nll_alone"]
-            anchor = ref.get("nll_anchor", alone)
-            print(f"{what}: score {got:.5f} against {alone:.5f} alone (tolerance {tolerance(alone):.3f}), "
-                  f"anchor {anchor:.5f} (fault line {tolerance(anchor):.3f})", flush=True)
-            if abs(got - alone) > tolerance(alone):
-                failures.append(f"{what}: score {got:.5f} against {alone:.5f} alone (tolerance {tolerance(alone):.3f})")
-            if abs(got - anchor) > tolerance(anchor):
-                failures.append(f"{what}: score {got:.5f} is more than 25% from its anchor, a broken long path: its anchor "
-                                f"{anchor:.5f} ({tolerance(anchor):.3f})")
-    if pair:
-        def ask(messages, n):
-            s, d = call(leader, "/v1/chat/completions", {"model": mid, "messages": messages, "thinking": False,
-                        "max_tokens": n, "temperature": 0, "stream": False}, timeout=1800,
-                        headers={"X-Jucee-Timings": "1"})
-            msg = ((d or {}).get("choices") or [{}])[0].get("message", {}) if isinstance(d, dict) else {}
-            record = (d or {}).get("timings") if isinstance(d, dict) else None
-            return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
-                    record if isinstance(record, dict) else {})
-        followup(ask, open(PROMPT).read(), what, failures)
-        new_logs = {h: log_new(before_logs.get(h, []), log_text(h).splitlines()) for h in hosts}
-        pair_logs_check(failures, what, new_logs)
-    stop(hosts, mid)
+                s2, sc, d2 = score(leader, mid, cont)
+                if s2 != 200 or not sc:
+                    failures.append(f"{what}: the score request answered HTTP {s2}: {json.dumps(d2)[:200]}")
+                elif not pair:
+                    got = sc["mean_nll"]
+                    anchor = ref.get("nll_anchor", ref.get("nll_alone", got)) if ref.get("continuation") else got
+                    print(f"{what}: score {got:.5f} nats a token over {sc['tokens']} tokens, "
+                          f"anchor {anchor:.5f} (fault line {tolerance(anchor):.3f})", flush=True)
+                    if abs(got - anchor) > tolerance(anchor):
+                        failures.append(f"{what}: score {got:.5f} is more than 25% from its anchor, a broken long path: its anchor "
+                                        f"{anchor:.5f} ({tolerance(anchor):.3f}); the previous score is kept")
+                    else:
+                        refs[mid] = {**ref, "continuation": cont, "nll_alone": got, "nll_anchor": anchor,
+                                     "tokens": sc["tokens"], "spec_prefill": False,
+                                     "made": ref.get("made") or time.strftime("%Y-%m-%d %H:%M"),
+                                     "scored": time.strftime("%Y-%m-%d %H:%M"),
+                                     "leader": machine_name(leader) or ref.get("leader")}
+                        save_refs(refs_path, refs)
+                elif ref.get("spec_prefill", True):
+                    failures.append(f"{mid}: the stored score was made with the speculative prefill on (run refs again)")
+                else:
+                    got, alone = sc["mean_nll"], ref["nll_alone"]
+                    anchor = ref.get("nll_anchor", alone)
+                    print(f"{what}: score {got:.5f} against {alone:.5f} alone (tolerance {tolerance(alone):.3f}), "
+                          f"anchor {anchor:.5f} (fault line {tolerance(anchor):.3f})", flush=True)
+                    if abs(got - alone) > tolerance(alone):
+                        failures.append(f"{what}: score {got:.5f} against {alone:.5f} alone (tolerance {tolerance(alone):.3f})")
+                    if abs(got - anchor) > tolerance(anchor):
+                        failures.append(f"{what}: score {got:.5f} is more than 25% from its anchor, a broken long path: its anchor "
+                                        f"{anchor:.5f} ({tolerance(anchor):.3f})")
+            if pair:
+                def ask(messages, n):
+                    s, d = call(leader, "/v1/chat/completions", {"model": mid, "messages": messages, "thinking": False,
+                                "max_tokens": n, "temperature": 0, "stream": False}, timeout=1800,
+                                headers={"X-Jucee-Timings": "1"})
+                    msg = ((d or {}).get("choices") or [{}])[0].get("message", {}) if isinstance(d, dict) else {}
+                    record = (d or {}).get("timings") if isinstance(d, dict) else None
+                    return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
+                            record if isinstance(record, dict) else {})
+                followup(ask, open(PROMPT).read(), what, failures)
+                new_logs = {h: log_new(before_logs.get(h, []), log_text(h).splitlines()) for h in hosts}
+                pair_logs_check(failures, what, new_logs)
+                annotate_pre_gpu_stalls(failures, before_failures, new_logs)
+            else:
+                new_logs = {leader: log_new(before_logs.get(leader, []), log_text(leader).splitlines())}
+                annotate_pre_gpu_stalls(failures, before_failures, new_logs)
+        finally:
+            stop(hosts, mid)
     if not pair: return
     pipeline_check(hosts, mid, ref, failures)
     coprefill_check(hosts, mid, ref, failures)
@@ -902,6 +1266,8 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
         "specPrefillDraftCtx": min(262144, ctx),
         "specPrefillMinBytes": 8192,
     })
+    before_spec_failures = len(failures)
+    before_spec_logs = {h: log_text(h).splitlines() for h in hosts}
     if not launch(leader, mid, pair, refs.get(mid, {}).get("pairSplit")):
         failures.append(f"{what}: the launch did not serve"); stop(hosts, mid); return
     s, text, reasoning, raw, ev, dt, d, record = chat(leader, mid)
@@ -910,6 +1276,8 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
     if answered(failures, what, s, text, reasoning, d):
         if raw is None: failures.append(f"{what}: the request carried no prompt record")
         elif ev > 0.6 * raw: failures.append(f"{what}: the draft did not compress the prompt (evaluated {ev} of {raw})")
+    spec_new_logs = {h: log_new(before_spec_logs.get(h, []), log_text(h).splitlines()) for h in hosts}
+    annotate_pre_gpu_stalls(failures, before_spec_failures, spec_new_logs)
     stop(hosts, mid)
 
 

@@ -33,6 +33,8 @@
 #include "ds4.h"
 #include "ds4_model_access.h"
 #include "ds4_qwen_config.h"
+
+#define DS4_SESSION_BATCH_ROWS 16u
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_image.h"
@@ -1052,6 +1054,7 @@ typedef enum {
 
 typedef struct ds4_batch_paths {
     bool ds41, glm53, qwen4, v4_rows, muse_rows, hy4_rows, ergo_rows;
+    bool decode_gpu_argmax;
     ds4_batch_logits decode_logits, prefill_logits;
     uint8_t tp_exec;
     uint32_t indexed_rows;
@@ -1372,6 +1375,7 @@ typedef struct ds4_family_ops {
         int (*bind)(ds4_engine *e, struct ds4_tp *tp, char *splits, size_t splits_cap,
                     char *err, size_t errlen);
         bool (*disk_tables)(ds4_engine *e, ds4_disk_rows_server *server);
+        bool (*auto_leader_tables)(const ds4_engine *e, bool is_worker);
         void (*unbind)(void);
         void (*gate_schedule)(ds4_engine *e, uint32_t *start, uint32_t *step,
                               uint32_t *per_token, uint64_t mask[DS4_TP_GATE_MASK_WORDS]);
@@ -2406,7 +2410,7 @@ typedef struct {
     uint32_t vrow_carry_n_selected;
     bool vrow_carry_kv_norm_store_fused;
     ds4_gpu_tensor *vrow_buf[48];
-    ds4_gpu_tensor *vrow_view[48][8];
+    ds4_gpu_tensor *vrow_view[48][16];
     uint32_t vrow_rows;
 } ds4_gpu_graph;
 
@@ -2792,7 +2796,7 @@ enum {
 #undef DS4_VROW_ENUM
     DS4_VROW_COUNT
 };
-#define DS4_VROW_MAX 8u
+#define DS4_VROW_MAX 16u
 
 typedef struct {
 #define DS4_VROW_SAVED(name) ds4_gpu_tensor *name;
@@ -3069,6 +3073,39 @@ typedef struct {
 } ds4_qwen4_draft_choice;
 #endif
 
+enum {
+    DS4_TP_LEADER_BATCH_CAP = 33,
+    DS4_TP_LEADER_BATCH_WARMUP = 2,
+    DS4_TP_LEADER_BATCH_SAMPLES = 4,
+};
+
+typedef enum {
+    DS4_TP_LEADER_BATCH_AUTO = 0,
+    DS4_TP_LEADER_BATCH_ALONE = 1,
+    DS4_TP_LEADER_BATCH_RANKS = 2,
+} ds4_tp_leader_batch_mode;
+
+typedef enum {
+    DS4_TP_LB_PROBE_INIT = 0,
+    DS4_TP_LB_PROBE_RANKS_WARM = 1,
+    DS4_TP_LB_PROBE_RANKS_TIME = 2,
+    DS4_TP_LB_PROBE_ALONE_WARM = 3,
+    DS4_TP_LB_PROBE_ALONE_TIME = 4,
+    DS4_TP_LB_DECIDED_RANKS = 5,
+    DS4_TP_LB_DECIDED_ALONE = 6,
+} ds4_tp_leader_batch_phase;
+
+typedef struct {
+    uint8_t phase;
+    uint8_t steps;
+    uint16_t since_spec_ranks;
+    bool spec_ranks_ok;
+    double ranks_samples_ns[DS4_TP_LEADER_BATCH_SAMPLES];
+    double alone_samples_ns[DS4_TP_LEADER_BATCH_SAMPLES];
+    double ranks_ns;
+    double alone_ns;
+} ds4_tp_leader_batch_probe;
+
 typedef struct {
     struct ds4_tp *ctx;
     ds4_disk_rows_client *disk_rows_leader;
@@ -3111,6 +3148,7 @@ typedef struct {
     uint64_t alone_row_ns;
     uint32_t alone_rows;
     uint64_t prefill_drop_rest_until_ms;
+    ds4_tp_leader_batch_probe leader_batch[DS4_TP_LEADER_BATCH_CAP];
 } ds4_engine_tp_state;
 
 typedef enum {
@@ -3770,6 +3808,11 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *sample_ids, *sample_values;
     uint32_t snap_logit_rows;
     bool snap_logits_valid;
+    struct ds4_qwen4_gpu_graph *wide_logit_arena;
+    uint64_t wide_logits_epoch;
+    uint32_t wide_logit_span;
+    uint32_t wide_logit_owner_count;
+    struct ds4_session *wide_logit_owners[DS4_SESSION_BATCH_ROWS];
     ds4_engine *draft_engine;
     ds4_gpu_tensor *snap_lin_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *snap_lin_hist[DS4_MAX_LAYER];
@@ -3838,6 +3881,7 @@ typedef struct ds4_qwen4_gpu_graph {
     bool mtp_wide_memory_refused;
     bool mtp_prefix_unverified;
     bool mtp_tp_restore_pending;
+    bool mtp_tp_workers_unverified;
     ds4_gpu_tensor *mtp_rewind_R[DS4_QWEN4_MTP_REWIND_ROWS];
     uint32_t mtp_rewind_pos[DS4_QWEN4_MTP_REWIND_ROWS];
     uint64_t mtp_prime_rows;
@@ -4157,11 +4201,17 @@ struct ds4_session {
     bool dspark_draft_valid;
     bool dspark_stochastic_draft;
     bool dspark_sampling;
-    const struct ds4_spec_sampling *spec_sampling;
 #endif
+    const struct ds4_spec_sampling *spec_sampling;
     ds4_block_limit_fn block_limit;
     void *block_limit_ud;
     bool spec_greedy_request;
+    bool batch_gpu_argmax_allow;
+    bool batch_gpu_argmax_exclude_stop;
+    ds4_think_mode batch_gpu_argmax_think_mode;
+    bool batch_argmax_valid;
+    bool batch_argmax_prev;
+    int batch_argmax_token;
     bool spec_exclude_stop;
     ds4_think_mode spec_think_mode;
     bool spec_next_held;
@@ -4615,13 +4665,25 @@ typedef enum {
 } ds4_rows_taped_result;
 typedef bool (*ds4_rows_tape_row_fn)(void *ctx, uint32_t row);
 ds4_rows_taped_result ds4_rows_taped(uint32_t n, ds4_rows_tape_row_fn encode_row, void *ctx);
-#define DS4_SESSION_BATCH_ROWS 16u
 ds4_gpu_tensor *metal_graph_tensor_row_view(const ds4_gpu_tensor *base, uint32_t row, uint64_t row_values);
 void ds4_rows_views_free(ds4_gpu_tensor **const *slots, size_t n);
 bool ds4_rows_views_make(ds4_gpu_tensor **const *slots, ds4_gpu_tensor *const *bases, const uint64_t *row_values,
                          size_t n, uint32_t row);
 bool ds4_rows_logits_copy(ds4_gpu_tensor *const *logits, const ds4_gpu_tensor *batch_logits, uint32_t n);
 bool ds4_session_batch_read_logits(ds4_decode_item *items, int count, ds4_gpu_tensor *(*logits)(const ds4_session *s));
+#define DS4_HAS_BATCH_GPU_ARGMAX 1
+bool ds4_batch_gpu_argmax_env_enabled(void);
+bool ds4_session_batch_gpu_argmax_wanted(const ds4_session *s);
+bool ds4_batch_gpu_argmax_wanted(const ds4_decode_item *items, int count, const ds4_engine *e);
+bool ds4_session_publish_batch_argmax(ds4_session *s, int token);
+void ds4_session_publish_batch_host_logits(ds4_session *s);
+void ds4_session_finish_batch_logits(ds4_session *s, const ds4_batch_paths *paths);
+void ds4_session_release_batch_argmax_behind(ds4_session *s, bool had_batch_argmax,
+                                             const ds4_batch_paths *paths);
+void ds4_session_apply_restored_logits(ds4_session *s, const float *logits, int pos);
+bool ds4_tp_batch_coherent_gates_wanted(ds4_decode_item *items, int count,
+                                        const ds4_engine *e, const ds4_session *prefill,
+                                        uint32_t exec);
 void ds4_session_batch_say_once(bool *said, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #define DS4_ROWS_DROP_REST_MS 600000u
 typedef struct {
@@ -6470,14 +6532,6 @@ int speculative_point_replacement(
         int draft_token,
         uint64_t *rng);
 float ds4_sample_uniform(uint64_t *rng);
-
-typedef struct ds4_spec_sampling {
-    float temperature;
-    int top_k;
-    float top_p;
-    float min_p;
-    uint64_t *rng;
-} ds4_spec_sampling;
 
 #define DS4_SPEC_KEEP_MAX 32u
 

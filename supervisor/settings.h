@@ -5,7 +5,7 @@
 #include "shared.h"
 
 extern const setting_def g_settings[47];
-extern const engine_setting g_engine_settings[17];
+extern const engine_setting g_engine_settings[18];
 extern char g_engine_values[ENGINE_SETTING_COUNT][256];
 extern pthread_mutex_t g_engine_mu;
 
@@ -21,6 +21,7 @@ void payload_engine_settings(buf *b);
 bool setting_travels(const setting_def *d);
 bool register_model(const char *id, const char *path, const char *settings);
 bool setting_is_off(const char *v);
+bool community_upload_off(const char *v);
 void setting_value(const char *body, const setting_def *d, char *out, size_t cap);
 char *support_beside(const char *model_path);
 char *dspark_beside(const char *model_path, const char *arch);
@@ -32,6 +33,7 @@ int entry_files(const registry *reg, const reg_entry *e, entry_file *out,
                        int cap);
 bool package_memory_for(const char *id, int *macs, int *gb);
 const package_meta *package_for(const char *id);
+const package_meta *package_at(size_t i);
 const catalog_item *catalog_find(const catalog_item *items, int count, const char *id);
 const catalog_item *catalog_lock(int *count);
 const catalog_item *catalog_lock_with_parked(int *count);

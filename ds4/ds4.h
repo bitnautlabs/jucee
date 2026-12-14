@@ -770,6 +770,13 @@ typedef struct {
     int eos_token;
     ds4_think_mode think_mode;
 } ds4_decode_mask;
+typedef struct ds4_spec_sampling {
+    float temperature;
+    int top_k;
+    float top_p;
+    float min_p;
+    uint64_t *rng;
+} ds4_spec_sampling;
 int ds4_sessions_eval_batch_speculative_argmax_wide_masked(
         ds4_decode_item *items, const ds4_decode_mask *masks, int count,
         int (*accepted)[DS4_BATCH_SPEC_MAX_TOKENS], int *n_accepted,
@@ -837,6 +844,8 @@ bool ds4_session_rewinds_in_place(const ds4_session *s);
 typedef int (*ds4_block_limit_fn)(void *ud, const int *toks, int n);
 void ds4_session_set_block_limit(ds4_session *s, ds4_block_limit_fn fn, void *ud);
 void ds4_session_set_greedy_request(ds4_session *s, bool greedy);
+void ds4_session_set_spec_sampling(ds4_session *s, const ds4_spec_sampling *sp);
+void ds4_session_set_batch_gpu_argmax(ds4_session *s, bool allow, const ds4_decode_mask *mask);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_resume_pos(ds4_session *s);
 int ds4_session_sync_start(const ds4_session *s);

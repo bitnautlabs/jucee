@@ -15,7 +15,7 @@ enum {
     DS4_TP_GATE_FFN = 1,
     DS4_TP_GATE_SELECT = 2,
     DS4_TP_GATES_PER_LAYER = 3,
-    DS4_TP_BATCH_MAX_ROWS = 8,
+    DS4_TP_BATCH_MAX_ROWS = 48,
 };
 
 typedef struct {
@@ -104,6 +104,11 @@ int ds4_tp_prefill_rows_shares(uint32_t shares[DS4_TP_SHARE_SLOTS]);
 void ds4_tp_dense_range(const uint32_t shares[DS4_TP_SHARE_SLOTS], uint32_t rank,
                         uint32_t world, uint32_t units, uint32_t align,
                         uint32_t *first, uint32_t *count);
+void ds4_tp_set_active_shares(const uint32_t *shares, uint32_t world);
+bool ds4_tp_decode_unit_range(uint32_t rank, uint32_t world, uint32_t total_units,
+                              uint32_t align, uint32_t *first_out, uint32_t *count_out);
+bool ds4_tp_proportional_split(uint32_t rank, uint32_t world, uint32_t total_units,
+                               uint32_t *first_out, uint32_t *count_out);
 uint32_t ds4_tp_world(const ds4_tp *tp);
 uint32_t ds4_tp_peer_ctx(const ds4_tp *tp);
 bool ds4_tp_failed(const ds4_tp *tp);
@@ -380,6 +385,8 @@ typedef enum {
     DS4_TP_FRAME_STATE_TARGET_ONLY = 40,
     DS4_TP_FRAME_LINK_RECONF = 41,
     DS4_TP_FRAME_RECONNECT = 42,
+    DS4_TP_FRAME_EVAL_BATCH_ROWS_DIRECT = 43,
+    DS4_TP_FRAME_VOCAB_TOPS_BATCH = 44,
 } ds4_tp_frame_type;
 
 #define DS4_TP_DFLASH_DRAFTS_MAX 16
@@ -510,6 +517,8 @@ typedef struct {
 } ds4_tp_vocab_top;
 int ds4_tp_send_vocab_top(ds4_tp *tp, const ds4_tp_vocab_top *top);
 int ds4_tp_leader_recv_vocab_tops(ds4_tp *tp, ds4_tp_vocab_top *tops);
+int ds4_tp_send_vocab_tops_batch(ds4_tp *tp, const ds4_tp_vocab_top *tops, uint32_t count);
+int ds4_tp_leader_recv_vocab_tops_batch(ds4_tp *tp, ds4_tp_vocab_top *tops, uint32_t count);
 int ds4_tp_send_state_push(ds4_tp *tp, uint64_t session_id, const void *payload, uint64_t bytes);
 enum { DS4_TP_STATE_TARGET_ONLY = -1 };
 int ds4_tp_finish_state_push(ds4_tp *tp, uint64_t session_id, int local_status, bool *target_only,

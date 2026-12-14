@@ -643,6 +643,12 @@ int main(int argc, char **argv) {
             }
             if (g_shapes[s].out <= 4096u) {
                 check_shape(s, 9u, tok != 0, true);
+                if (tok) {
+                    check_shape(s, 12u, true, true);
+                    check_shape(s, 16u, true, true);
+                    check_shape(s, 12u, true, false);
+                    check_shape(s, 16u, true, false);
+                }
             }
         }
     }
@@ -652,21 +658,28 @@ int main(int argc, char **argv) {
             check_kslice(s, rows);
         }
         check_kslice(s, 3u);
+        check_kslice(s, 12u);
+        check_kslice(s, 16u);
     }
     {
         for (uint32_t rows = 1u; rows <= 6u; rows++) {
             check_rows_exact_dispatch(0u, rows);
             check_rows_exact_dispatch(8u, rows);
         }
+        check_rows_exact_dispatch(0u, 16u);
+        check_rows_exact_dispatch(8u, 16u);
         const uint32_t qkv_outs[2] = {1536u, 512u};
         const uint64_t qkv_offs[2] = {g_off[0], g_off[2]};
         for (uint32_t rows = 1u; rows <= 8u; rows++) {
             check_join_q4_k(4096u, qkv_outs, qkv_offs, 2, rows, false, true, "dfly q_a+kv_a");
         }
+        check_join_q4_k(4096u, qkv_outs, qkv_offs, 2, 9u, false, true, "dfly q_a+kv_a");
+        check_join_q4_k(4096u, qkv_outs, qkv_offs, 2, 12u, false, true, "dfly q_a+kv_a");
+        check_join_q4_k(4096u, qkv_outs, qkv_offs, 2, 16u, false, true, "dfly q_a+kv_a");
         check_join_q4_k(4096u, qkv_outs, qkv_offs, 2, 3u, false, false, "dfly q_a+kv_a tok=0");
         const uint32_t ac_outs[3] = {1536u, 512u, 64u};
         const uint64_t ac_offs[3] = {g_off[6], g_off2[6], g_off[7]};
-        const uint32_t ac_rows[] = {1u, 2u, 3u, 6u};
+        const uint32_t ac_rows[] = {1u, 2u, 3u, 6u, 12u, 16u};
         for (size_t i = 0; i < sizeof(ac_rows) / sizeof(ac_rows[0]); i++) {
             check_join_q4_k(8192u, ac_outs, ac_offs, 3, ac_rows[i], false, true, "dfly acorr 3-join");
         }
@@ -674,10 +687,41 @@ int main(int argc, char **argv) {
         const uint64_t four_offs[4] = {g_off[8], g_off2[8], g_off[8], g_off2[8]};
         check_join_q4_k(256u, four_outs, four_offs, 4, 1u, true, true, "per-item-x 4-join r1");
         check_join_q4_k(256u, four_outs, four_offs, 4, 4u, true, false, "per-item-x 4-join r4 tok=0");
+        check_join_q4_k(256u, four_outs, four_offs, 4, 16u, true, true, "per-item-x 4-join r16");
         const uint32_t odd_outs[2] = {5u, 5u};
         const uint64_t odd_offs[2] = {g_off[8], g_off2[8]};
         for (uint32_t rows = 1u; rows <= 6u; rows++) {
             check_join_q4_k(256u, odd_outs, odd_offs, 2, rows, false, true, "odd 2-join");
+        }
+        check_join_q4_k(256u, odd_outs, odd_offs, 2, 16u, false, true, "odd 2-join");
+        {
+            const uint32_t s = 3u, rows = 16u, iters = 20u;
+            const shape *sh = &g_shapes[s];
+            ds4_gpu_tensor *tx = ds4_gpu_tensor_alloc((uint64_t)rows * sh->in * sizeof(float));
+            ds4_gpu_tensor *to = ds4_gpu_tensor_alloc((uint64_t)rows * sh->out * sizeof(float));
+            if (tx && to) {
+                double t_off = 0.0, t_on = 0.0;
+                for (int mode = 0; mode < 2; mode++) {
+                    setenv("DS4_METAL_Q4_MV_TOK", mode == 0 ? "0" : "1", 1);
+                    for (int w = 0; w < 3; w++)
+                        ds4_gpu_matmul_q4_K_decode_rows_exact_tensor(to, g_map, g_map_bytes, g_off[s],
+                                                                     sh->in, sh->out, tx, rows);
+                    ds4_gpu_begin_commands();
+                    const double t0 = now_s();
+                    for (uint32_t i = 0; i < iters; i++)
+                        ds4_gpu_matmul_q4_K_decode_rows_exact_tensor(to, g_map, g_map_bytes, g_off[s],
+                                                                     sh->in, sh->out, tx, rows);
+                    ds4_gpu_end_commands();
+                    const double us = (now_s() - t0) * 1e6 / iters;
+                    if (mode == 0) t_off = us; else t_on = us;
+                }
+                setenv("DS4_METAL_Q4_MV_TOK", "1", 1);
+                const double wbytes = (double)sh->out * (sh->in / QK_K) * BLOCK_Q4_K_BYTES;
+                printf("b16 timing q4_K %s (%u->%u) rows=16: grid=%.1f us, tok8x2=%.1f us (%.2fx, %.1f GB/s)\n",
+                       sh->name, sh->in, sh->out, t_off, t_on, t_off / t_on, wbytes / (t_on * 1e-6) / 1e9);
+                ds4_gpu_tensor_free(tx);
+                ds4_gpu_tensor_free(to);
+            }
         }
     }
     {
@@ -696,6 +740,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
     }
-    printf("q4_K matvec + join4 + causal_keys, 1..9 tokens: bit-equal, kslice too, right against fp64, ok\n");
+    printf("q4_K matvec + join4 + causal_keys, 1..16 tokens: bit-equal, kslice too, right against fp64, ok\n");
     return 0;
 }

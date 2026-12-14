@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 import gate_reach
 from quality_score import compare, config_diff, official_suite, read_score
@@ -463,7 +464,7 @@ def baseline_pair(repo, studio, model, target, suite, state, accepted, *, allow_
         if model_reached(kernel_paths(repo, release, target), arch):
             break
         previous = anchor if bid == anchor_id else accepted_score(repo, studio, model, bid, suite, releases, accepted, allow_pair=allow_pair)
-        if previous.config != anchor.config or (bid != anchor_id and previous.started_at < anchor.ended_at):
+        if config_diff(anchor.config, previous.config, arch=arch, min_ctx=suite.context) or (bid != anchor_id and previous.started_at < anchor.ended_at):
             raise ValueError(f"{mid}: previous score {bid} does not match the immutable anchor's configuration or time order")
         return anchor, previous
     raise ValueError(f"{mid}: no accepted unchanged baseline reaches build {target[:9]} for {suite.id}; the stored score predates a relevant change or uses a different tree")
@@ -488,7 +489,21 @@ def baseline(model_id, build=None, *, repo=REPO, store=STORE, refs=REFS, hosts=N
     print(f"PASS {model_id} {suite.id} at {target[:9]}: verified previous Benchmark {previous.id} ({previous.build[:9]}), immutable anchor {anchor.id}")
 
 
-def record(model_id, benchmark_id, *, repo=REPO, store=STORE, refs=REFS, hosts=None, call=None):
+def person_accepts_reanchor(model_id, old_anchor, new_anchor, suite_id, build, reason):
+    if os.environ.get("QD2_JOB") or not sys.stdin.isatty():
+        return False
+    print(
+        f"Re-anchor {model_id} ({suite_id}): {old_anchor} -> {new_anchor} "
+        f"from clean main {build[:9]}\n  reason: {reason}",
+        flush=True,
+    )
+    try:
+        return input(f"Type {model_id} to replace its quality anchor: ").strip() == model_id
+    except EOFError:
+        return False
+
+
+def _verify_record_target(model_id, benchmark_id, *, repo, refs, hosts, call, allow_bootstrap=True):
     main = commit(repo, MAIN)
     studio = Studio(hosts, call)
     model = studio.model(model_id)
@@ -499,6 +514,8 @@ def record(model_id, benchmark_id, *, repo=REPO, store=STORE, refs=REFS, hosts=N
     arch = arch_of(model)
     bootstrap = None
     if release is None:
+        if not allow_bootstrap:
+            raise ValueError(f"{benchmark_id}: build {build[:9]} is not a clean tree on accepted main")
         try:
             release = pinned_control(repo, model_id, arch, main)
         except ValueError as error:
@@ -510,6 +527,13 @@ def record(model_id, benchmark_id, *, repo=REPO, store=STORE, refs=REFS, hosts=N
         raise ValueError(f"{benchmark_id}: {model_id} changed between accepted {release[:9]} and main {main[:9]}; record the unchanged released build")
     suite = suite_at(repo, release if bootstrap else main, arch)
     score = matched_score(repo, studio, model, benchmark_id, suite, allow_pair=allow_pair)
+    return main, build, release, bootstrap, suite, score
+
+
+def record(model_id, benchmark_id, *, repo=REPO, store=STORE, refs=REFS, hosts=None, call=None):
+    main, build, release, bootstrap, suite, score = _verify_record_target(
+        model_id, benchmark_id, repo=repo, refs=refs, hosts=hosts, call=call, allow_bootstrap=True,
+    )
     with locked(store):
         if commit(repo, MAIN) != main:
             raise ValueError("main moved during quality baseline verification; start again")
@@ -532,6 +556,59 @@ def record(model_id, benchmark_id, *, repo=REPO, store=STORE, refs=REFS, hosts=N
             write_state(store, state)
     source = f"pinned control {release[:9]} on main {main[:9]}" if bootstrap else f"main {release[:9]}"
     print(f"PASS {model_id} {suite.id}: accepted immutable anchor {score.id} from {build[:9]} ({source})")
+
+
+def reanchor(model_id, benchmark_id, reason, *, repo=REPO, store=STORE, refs=REFS, hosts=None, call=None, confirm=None):
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("--reason must explain why the model's quality anchor is being replaced")
+    if os.environ.get("QD2_JOB"):
+        raise ValueError("reanchor is interactive-only and cannot run inside a queue job")
+    main, build, release, _, suite, score = _verify_record_target(
+        model_id, benchmark_id, repo=repo, refs=refs, hosts=hosts, call=call, allow_bootstrap=False,
+    )
+    key = suite.baseline_id
+    state = read_state(store)
+    suites = state["models"].get(model_id)
+    if not isinstance(suites, dict) or key not in suites:
+        raise ValueError(f"{model_id}: {key} has no stored anchor yet; use `quality-gate.py record {model_id} {benchmark_id}`")
+    old_anchor = suites[key]["anchor"]
+    if old_anchor == score.id:
+        print(f"PASS {model_id} {suite.id}: already anchored at {score.id}")
+        return
+    if score.id in state["releases"]:
+        raise ValueError(f"Benchmark {score.id} is already bound to a baseline")
+    accepter = confirm if confirm is not None else person_accepts_reanchor
+    if not accepter(model_id, old_anchor, score.id, suite.id, build, reason):
+        raise ValueError(f"{model_id}: operator approval requires a person at a terminal typing {model_id}")
+    with locked(store):
+        if commit(repo, MAIN) != main:
+            raise ValueError("main moved during quality baseline verification; start again")
+        state = read_state(store)
+        suites = state["models"].get(model_id)
+        if not isinstance(suites, dict) or key not in suites or suites[key]["anchor"] != old_anchor:
+            raise ValueError(f"{model_id}: stored anchor changed during confirmation; start again")
+        if score.id in state["releases"]:
+            raise ValueError(f"Benchmark {score.id} is already bound to a baseline")
+        prior = suites[key].setdefault("priorAnchors", [])
+        if not isinstance(prior, list):
+            prior = []
+            suites[key]["priorAnchors"] = prior
+        prior.append({
+            "anchor": old_anchor,
+            "records": list(suites[key]["records"]),
+            "replacedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "reason": reason,
+        })
+        suites[key]["anchor"] = score.id
+        suites[key]["records"] = [score.id]
+        suites[key].pop("bootstrap", None)
+        state["releases"][score.id] = release
+        for tip in list(state["pending"]):
+            if model_id in obj(obj(state["pending"][tip]).get("models")):
+                del state["pending"][tip]
+        write_state(store, state)
+    print(f"PASS {model_id} {suite.id}: re-anchored {old_anchor} -> {score.id} from {build[:9]} (main {release[:9]}; reason: {reason})")
 
 
 def reference_ids(refs):
@@ -687,10 +764,11 @@ def candidate_score(repo, studio, model, revision, suite, since, explicit, ancho
             score = matched_score(repo, studio, model, bid, suite, allow_pair=allow_pair)
             if score.started_at < since:
                 continue
-            if anchor_config is not None and score.config != anchor_config:
-                diff = config_diff(anchor_config, score.config)
-                rejected.append(f"{bid}: anchor and candidate model or configuration differ ({diff})")
-                continue
+            if anchor_config is not None:
+                diff = config_diff(anchor_config, score.config, arch=arch, min_ctx=suite.context)
+                if diff:
+                    rejected.append(f"{bid}: anchor and candidate model or configuration differ ({diff})")
+                    continue
             return score
         except ValueError as error:
             rejected.append(f"{bid}: {error}")
@@ -829,6 +907,9 @@ INI_SKIP_KEYS = frozenset({
     "rev", "name", "title", "model", "vision", "spec_prefill_model",
     "mtp", "mtp_model", "mtp_draft", "dflash", "dspark",
 })
+SCORE_DISABLE_DRAFTER = {"ergo": "dspark", "deepseek4": "dspark", "muse-spark": "dflash"}
+PAIR_SCORE_LAUNCH_CTX = {"ergo": "65536"}
+PAIR_SCORE_WORKER_GUARD = {"ergo": "aggressive"}
 INI_TRANSIENT_KEYS = frozenset({"extra_env", "extra_args"})
 INI_TO_MODEL_KEY = {
     "spec_prefill": "specPrefill",
@@ -939,6 +1020,10 @@ def anchor_tp_pins(anchor_detail):
     return pins, transport, listen
 
 
+def pos_int_str(value):
+    return int(value) if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value) else None
+
+
 def check_arm_matches_anchor(anchor_detail, model, body, arm_settings=None):
     diffs = []
     mid = model["id"]
@@ -950,7 +1035,21 @@ def check_arm_matches_anchor(anchor_detail, model, body, arm_settings=None):
     arm_launch = obj(body.get("launch"))
     anchor_ctx = str(anchor_launch.get("ctx", ""))
     arm_ctx = str(arm_launch.get("ctx", ""))
-    if anchor_ctx and arm_ctx != anchor_ctx:
+    allowed_pair_ctx = PAIR_SCORE_LAUNCH_CTX.get(arch_of(model)) if anchor_strategy == "tensor" else None
+    anchor_ctx_n = pos_int_str(anchor_ctx)
+    arm_ctx_n = pos_int_str(arm_ctx)
+    ctx_ok = (
+        not anchor_ctx
+        or arm_ctx == anchor_ctx
+        or (
+            allowed_pair_ctx is not None
+            and arm_ctx == allowed_pair_ctx
+            and anchor_ctx_n is not None
+            and arm_ctx_n is not None
+            and arm_ctx_n <= anchor_ctx_n
+        )
+    )
+    if not ctx_ok:
         diffs.append(f"ctx: arm={arm_ctx!r} != anchor={anchor_ctx!r}")
     if arm_launch.get("batchedSessions") != 1:
         diffs.append(f"batchedSessions: arm={arm_launch.get('batchedSessions')!r} != anchor=1")
@@ -1058,6 +1157,13 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
         anchor_strategy = obj(anchor_detail.get("summary")).get("strategy") or "single"
         anchor_launch = obj(anchor_detail.get("launch"))
         anchor_ctx = str(anchor_launch.get("ctx") or suite.context)
+        launch_ctx = anchor_ctx
+        if anchor_strategy == "tensor":
+            pair_ctx = PAIR_SCORE_LAUNCH_CTX.get(arch)
+            pair_ctx_n = pos_int_str(pair_ctx)
+            anchor_ctx_n = pos_int_str(anchor_ctx)
+            if pair_ctx_n is not None and anchor_ctx_n is not None and suite.context <= pair_ctx_n <= anchor_ctx_n:
+                launch_ctx = pair_ctx
         anchor_entry = parse_entry_ini(anchor_detail.get("entry"))
         ssd_streaming = anchor_entry.get("ssd_streaming", "false") in ("true", "1")
         if anchor_strategy == "tensor":
@@ -1083,7 +1189,7 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
                     }
                     for wm in machines[1:]
                 ],
-                "ctx": anchor_ctx,
+                "ctx": launch_ctx,
                 "batchedSessions": 1,
                 "ssdStreaming": ssd_streaming,
             }
@@ -1107,7 +1213,7 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
                 "blend": None,
                 "launch": {
                     "modelId": mid,
-                    "ctx": anchor_ctx,
+                    "ctx": launch_ctx,
                     "batchedSessions": 1,
                     "ssdStreaming": ssd_streaming,
                 },
@@ -1124,6 +1230,9 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
             have = norm_setting(model.get(model_k))
             if have != want:
                 overrides[model_k] = typed_setting(want)
+        drafter_key = SCORE_DISABLE_DRAFTER.get(arch)
+        if drafter_key:
+            overrides[drafter_key] = False
         body_name = f"{mid}-official.json"
         with open(out_path / body_name, "w") as stream:
             json.dump(body, stream, indent=2)
@@ -1131,10 +1240,15 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
         arm = {"label": f"{mid}-{suite.id}", "body": body_name, "timeout": 36000}
         if overrides:
             arm["settings"] = {mid: overrides}
+        worker_guard = PAIR_SCORE_WORKER_GUARD.get(arch) if anchor_strategy == "tensor" else None
+        if worker_guard:
+            arm["workerMemoryGuard"] = worker_guard
         arms.append(arm)
         extra = f" settings={overrides}" if overrides else ""
+        guard_note = f" workerMemoryGuard={worker_guard}" if worker_guard else ""
         mode_note = " strategy=tensor" if anchor_strategy == "tensor" else ""
-        print(f"ARM {mid} ({suite.id}, anchor {anchor_id}):{mode_note} ctx={anchor_ctx}{extra}", flush=True)
+        ctx_note = f"ctx={launch_ctx} (anchor {anchor_ctx})" if launch_ctx != anchor_ctx else f"ctx={launch_ctx}"
+        print(f"ARM {mid} ({suite.id}, anchor {anchor_id}):{mode_note} {ctx_note}{extra}{guard_note}", flush=True)
     arms_file = out_path / "arms-quality.json"
     with open(arms_file, "w") as stream:
         json.dump({"arms": arms}, stream, indent=2)
@@ -1152,6 +1266,10 @@ def main(argv=None):
     p = commands.add_parser("record", help="register the immutable anchor of an unchanged main or pinned new-family control build")
     p.add_argument("model")
     p.add_argument("benchmark_id")
+    p = commands.add_parser("reanchor", help="interactive operator-only anchor replacement when a model's weights file changes")
+    p.add_argument("model")
+    p.add_argument("benchmark_id")
+    p.add_argument("--reason", required=True, help="why the model's immutable anchor is being replaced")
     p = commands.add_parser("arms", help="generate jw.py arms JSON files matching each affected model's immutable anchor")
     p.add_argument("branch")
     p.add_argument("out_dir")
@@ -1172,6 +1290,8 @@ def main(argv=None):
             baseline(args.model, args.build)
         elif args.command == "record":
             record(args.model, args.benchmark_id)
+        elif args.command == "reanchor":
+            reanchor(args.model, args.benchmark_id, args.reason)
         elif args.command == "arms":
             write_arms(args.branch, args.out_dir, models=args.model, changed_since=args.changed_since)
         elif args.command == "check":

@@ -16,6 +16,7 @@
 !/core/
 /core.*
 /tests/test_engine_mgpu_placement
+/tests/test_engine_teardown
 /tests/test_layer_pack
 /tests/test_metal_session_batch
 /tests/test_metal_tp_spec
@@ -167,3 +168,4 @@ __pycache__/
 /tests/test_tp_mtl_reg
 /tests/test_hy4_batch
 /tests/test_family_contract
+/tests/test_glm53_stream_pipeline

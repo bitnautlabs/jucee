@@ -12,6 +12,10 @@ TAKER_PORT=$((PORT + 1))
 FEED_PORT=$((PORT + 2))
 REL_PORT=$((PORT + 3))
 STRANGER_PORT=$((PORT + 4))
+FALLBACK_PORT=$((PORT + 5))
+DEAD_PORT=$((PORT + 6))
+ZIP_FALLBACK_PORT=$((PORT + 7))
+MANIFEST_ONLY_PORT=$((PORT + 8))
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/app-update.XXXXXX") || exit 1
 export DS4_LOCK_FILE="$WORK/ds4.lock"
 export HOME="$WORK/home"
@@ -25,6 +29,9 @@ cleanup() {
   [ -n "${FEEDER:-}" ] && kill "$FEEDER" 2>/dev/null
   [ -n "${REL:-}" ] && kill "$REL" 2>/dev/null
   [ -n "${STRANGER:-}" ] && kill "$STRANGER" 2>/dev/null
+  [ -n "${FALLBACK_SUP:-}" ] && kill "$FALLBACK_SUP" 2>/dev/null
+  [ -n "${ZIP_FALLBACK_SUP:-}" ] && kill "$ZIP_FALLBACK_SUP" 2>/dev/null
+  [ -n "${MANIFEST_ONLY_FEEDER:-}" ] && kill "$MANIFEST_ONLY_FEEDER" 2>/dev/null
   rm -rf "$WORK"
   exit "$status"
 }
@@ -35,7 +42,7 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  %-60s ok\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  %-60s FAILED: %s\n' "$1" "$2"; }
 
-for p in "$GIVER_PORT" "$TAKER_PORT" "$FEED_PORT" "$REL_PORT" "$STRANGER_PORT"; do
+for p in "$GIVER_PORT" "$TAKER_PORT" "$FEED_PORT" "$REL_PORT" "$STRANGER_PORT" "$FALLBACK_PORT" "$DEAD_PORT" "$ZIP_FALLBACK_PORT" "$MANIFEST_ONLY_PORT"; do
   if curl -s --noproxy '*' -o /dev/null --max-time 2 "http://127.0.0.1:$p/health"; then
     echo "app_update_e2e: something is already answering on port $p." >&2
     echo "Stop it, or run this with APP_UPDATE_PORT=<a free port>." >&2
@@ -313,7 +320,7 @@ evil_rc=$?
 echo "== an update from the latest release, checked before it is offered =="
 
 FEED="$WORK/feed"
-mkdir -p "$FEED/releases/latest/download" "$FEED/releases/download/v9.9.9" "$WORK/rel-home" "$WORK/stranger-home"
+mkdir -p "$FEED/releases/latest/download" "$FEED/releases/download/v9.9.9" "$WORK/rel-home" "$WORK/stranger-home" "$WORK/fallback-home" "$WORK/zip-fallback-home"
 cp "$WORK/Jucee.app.zip" "$FEED/releases/download/v9.9.9/Jucee.app.zip"
 SUM=$(/usr/bin/shasum -a 256 "$WORK/Jucee.app.zip" | awk '{print $1}')
 SIZE=$(/usr/bin/stat -f %z "$WORK/Jucee.app.zip")
@@ -321,22 +328,62 @@ release_manifest() {
   printf '{"tag":"v9.9.9","git":"fixture","epoch":%s,"sha256":"%s","bytes":%s}\n' "$1" "$2" "$SIZE" \
     > "$FEED/releases/latest/download/Jucee.app.json"
 }
-python3 -m http.server --bind 127.0.0.1 --directory "$FEED" "$FEED_PORT" > "$WORK/feed.out" 2>&1 &
+python3 - "$FEED" "$FEED_PORT" "$WORK/feed-ua.log" > "$WORK/feed.out" 2>&1 <<'PYEOF' &
+import functools, http.server, socketserver, sys
+root, port, ua_log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+class FastServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        with open(ua_log, "a", encoding="utf-8") as f:
+            f.write(f"{self.path}\t{self.headers.get('User-Agent', '')}\n")
+        super().do_GET()
+FastServer(("127.0.0.1", port), functools.partial(Handler, directory=root)).serve_forever()
+PYEOF
 FEEDER=$!
+python3 - "$FEED" "$MANIFEST_ONLY_PORT" > "$WORK/manifest-only.out" 2>&1 <<'PYEOF' &
+import functools, http.server, socketserver, sys
+root, port = sys.argv[1], int(sys.argv[2])
+class FastServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.endswith(".zip"):
+            self.send_error(404, "zip unavailable on primary")
+            return
+        super().do_GET()
+FastServer(("127.0.0.1", port), functools.partial(Handler, directory=root)).serve_forever()
+PYEOF
+MANIFEST_ONLY_FEEDER=$!
 start_release_supervisor() {
   HOME="$2" "$BIN" --port "$1" --host 127.0.0.1 --no-peers --allow-control \
     --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --registry "$WORK/models.ini" \
     --self "$WORK/child.sh" --install-root "$WORK/rel-install" --log "$2/supervisor.log" \
-    --release-base "http://127.0.0.1:$FEED_PORT/releases" --release-requirement "$3" > "$2/out" 2>&1 &
+    --release-base "${4:-http://127.0.0.1:$FEED_PORT/releases}" --release-requirement "$3" > "$2/out" 2>&1 &
 }
 start_release_supervisor "$REL_PORT" "$WORK/rel-home" 'identifier "com.jucee.fixture"'
 REL=$!
 start_release_supervisor "$STRANGER_PORT" "$WORK/stranger-home" 'identifier "com.jucee.someone-else"'
 STRANGER=$!
+start_release_supervisor "$FALLBACK_PORT" "$WORK/fallback-home" 'identifier "com.jucee.fixture"' \
+  "http://127.0.0.1:$DEAD_PORT/releases,http://127.0.0.1:$FEED_PORT/releases"
+FALLBACK_SUP=$!
+start_release_supervisor "$ZIP_FALLBACK_PORT" "$WORK/zip-fallback-home" 'identifier "com.jucee.fixture"' \
+  "http://127.0.0.1:$MANIFEST_ONLY_PORT/releases,http://127.0.0.1:$FEED_PORT/releases"
+ZIP_FALLBACK_SUP=$!
 for _ in $(seq 1 50); do
   curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$REL_PORT/health" \
     && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$STRANGER_PORT/health" \
-    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$FEED_PORT/" && break
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$FALLBACK_PORT/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$ZIP_FALLBACK_PORT/health" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$FEED_PORT/" \
+    && curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$MANIFEST_ONLY_PORT/" && break
   sleep 0.1
 done
 EPOCH=$(curl -s --noproxy '*' "http://127.0.0.1:$REL_PORT/supervisor" \
@@ -381,6 +428,20 @@ release_check "$REL_PORT"
   && ok "a newer release, checked, is offered" \
   || bad "a newer release, checked, is offered" "$(release_state "$REL_PORT") | $(tail -n 2 "$WORK/rel-home/supervisor.log" | tr '\n' ' ')"
 
+grep -q '^/releases/latest/download/Jucee\.app\.json	Jucee/' "$WORK/feed-ua.log" 2>/dev/null \
+  && ok "release checks identify themselves with a Jucee User-Agent" \
+  || bad "release checks identify themselves with a Jucee User-Agent" "$(cat "$WORK/feed-ua.log" 2>/dev/null | head -n 5 | tr '\n' ' ')"
+
+release_check "$FALLBACK_PORT"
+[ "$(release_state "$FALLBACK_PORT")" = "ready v9.9.9" ] \
+  && ok "an unreachable primary release server falls back to GitHub" \
+  || bad "an unreachable primary release server falls back to GitHub" "$(release_state "$FALLBACK_PORT") | $(tail -n 3 "$WORK/fallback-home/supervisor.log" | tr '\n' ' ')"
+
+release_check "$ZIP_FALLBACK_PORT"
+[ "$(release_state "$ZIP_FALLBACK_PORT")" = "ready v9.9.9" ] \
+  && ok "a primary missing the release zip falls back to GitHub" \
+  || bad "a primary missing the release zip falls back to GitHub" "$(release_state "$ZIP_FALLBACK_PORT") | $(tail -n 3 "$WORK/zip-fallback-home/supervisor.log" | tr '\n' ' ')"
+
 staged=$(curl -s --noproxy '*' -w '\n%{http_code}' -X POST "http://127.0.0.1:$REL_PORT/app/release/install")
 REL_MANIFEST="$WORK/rel-home/.jucee/updates/Jucee.app.json"
 [ "$(printf '%s' "$staged" | tail -n 1)" = "202" ] && [ "$(release_state "$REL_PORT")" = "staged v9.9.9" ] \
@@ -389,9 +450,9 @@ REL_MANIFEST="$WORK/rel-home/.jucee/updates/Jucee.app.json"
   && ok "a press stages it for the installer, with the developer it must be signed by" \
   || bad "a press stages it for the installer, with the developer it must be signed by" "$(printf '%s' "$staged" | tr '\n' ' ' | head -c 200) | $(release_state "$REL_PORT")"
 
-kill "$REL" "$STRANGER" "$FEEDER" 2>/dev/null
-wait "$REL" "$STRANGER" "$FEEDER" 2>/dev/null
-REL=; STRANGER=; FEEDER=
+kill "$REL" "$STRANGER" "$FALLBACK_SUP" "$ZIP_FALLBACK_SUP" "$FEEDER" "$MANIFEST_ONLY_FEEDER" 2>/dev/null
+wait "$REL" "$STRANGER" "$FALLBACK_SUP" "$ZIP_FALLBACK_SUP" "$FEEDER" "$MANIFEST_ONLY_FEEDER" 2>/dev/null
+REL=; STRANGER=; FALLBACK_SUP=; ZIP_FALLBACK_SUP=; FEEDER=; MANIFEST_ONLY_FEEDER=
 REL_REOPEN="$WORK/rel-home/.jucee/updates/Jucee.app.reopen"
 printf 'v9.9.9' > "$REL_REOPEN"
 printf '#!/bin/sh\nprintf "%%s %%s\\n" "$1" "$2" >> "%s"\n' "$WORK/rel-opened" > "$WORK/record-rel-open"

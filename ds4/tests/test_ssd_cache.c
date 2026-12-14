@@ -27,6 +27,33 @@ int main(void) {
     assert(!ds4_ssd_auto_cache_plan(gib, 86, 0, 0, 0, 0, &p));
     assert(!ds4_ssd_auto_cache_plan(gib, 100, 0, 0, gib, 0, &p));
     unsetenv("DS4_SSD_AUTO_CACHE_PCT");
+
+    uint32_t experts = 0;
+    uint64_t bytes = 0;
+    assert(ds4_parse_streaming_cache_experts_arg("256", &experts, &bytes) && experts == 256 && bytes == 0);
+    assert(ds4_parse_streaming_cache_experts_arg("8GB", &experts, &bytes) && experts == 0 && bytes == 8 * gib);
+    assert(ds4_parse_streaming_cache_experts_arg("8G", &experts, &bytes) && experts == 0 && bytes == 8 * gib);
+    assert(ds4_parse_streaming_cache_experts_arg("8GiB", &experts, &bytes) && experts == 0 && bytes == 8 * gib);
+    assert(ds4_parse_streaming_cache_experts_arg("8gib", &experts, &bytes) && experts == 0 && bytes == 8 * gib);
+    assert(ds4_parse_streaming_cache_experts_arg("512M", &experts, &bytes) && experts == 0 && bytes == (512ull << 20));
+    assert(ds4_parse_streaming_cache_experts_arg("512MiB", &experts, &bytes) && experts == 0 && bytes == (512ull << 20));
+    assert(ds4_parse_streaming_cache_experts_arg("512MB", &experts, &bytes) && experts == 0 && bytes == (512ull << 20));
+    assert(ds4_parse_streaming_cache_experts_arg("1T", &experts, &bytes) && experts == 0 && bytes == (1ull << 40));
+    assert(ds4_parse_streaming_cache_experts_arg("1024KiB", &experts, &bytes) && experts == 0 && bytes == (1024ull << 10));
+    assert(!ds4_parse_streaming_cache_experts_arg("", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("0", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("0G", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("0GiB", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("-8G", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("8B", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("8GBB", &experts, &bytes));
+    assert(!ds4_parse_streaming_cache_experts_arg("8G ", &experts, &bytes));
+    assert(ds4_parse_gib_arg("64", &bytes) && bytes == 64 * gib);
+    assert(ds4_parse_gib_arg("64G", &bytes) && bytes == 64 * gib);
+    assert(ds4_parse_gib_arg("64GB", &bytes) && bytes == 64 * gib);
+    assert(ds4_parse_gib_arg("64GiB", &bytes) && bytes == 64 * gib);
+    assert(!ds4_parse_gib_arg("0GiB", &bytes));
+    assert(!ds4_parse_gib_arg("64MB", &bytes));
     puts("SSD cache sizing: PASS");
     return 0;
 }

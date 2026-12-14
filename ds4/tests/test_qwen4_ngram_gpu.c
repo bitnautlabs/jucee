@@ -1,7 +1,7 @@
 #include "../ds4_unity.c"
 #include <assert.h>
 
-enum { ROWS = 1000, WIDTH = 160, HEADS = 16, PER = 8, NGRAM = 3, EOS = 7, MAX_T = 8, CASES = 640, VOCAB = 248320 };
+enum { ROWS = 1000, WIDTH = 160, HEADS = 16, PER = 8, NGRAM = 3, EOS = 7, MAX_T = 8, MAX_BATCH_T = 32, CASES = 640, VOCAB = 248320 };
 
 static const uint32_t head_vocab[HEADS] = {5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 565};
 static const uint64_t multipliers[NGRAM] = {0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull, 0x94d049bb133111ebull};
@@ -202,10 +202,159 @@ int main(void) {
     ds4_gpu_tensor_free(b.tok);
     ds4_gpu_tensor_free(b.out);
     ds4_gpu_tensor_free(b.bad);
+
+    static float batch_gpu_got[MAX_BATCH_T * HEADS * WIDTH], batch_host_want[MAX_BATCH_T * HEADS * WIDTH];
+    static uint32_t batch_poison[MAX_BATCH_T * HEADS * WIDTH];
+    memset(batch_poison, 0xff, sizeof(batch_poison));
+    ds4_qwen4_gpu_graph bg = {0};
+    bg.tok_ids = ds4_gpu_tensor_alloc(MAX_BATCH_T * sizeof(uint32_t));
+    bg.ple_key = ds4_gpu_tensor_alloc((uint64_t)MAX_BATCH_T * HEADS * WIDTH * 4u * sizeof(float));
+    bg.ple_emb = ds4_gpu_tensor_alloc(sizeof(batch_gpu_got));
+    assert(bg.tok_ids && bg.ple_key && bg.ple_emb);
+    uint32_t bids[MAX_BATCH_T * HEADS];
+    uint32_t batch_cases = 0;
+    const uint32_t batch_sizes[] = {1u, 2u, 4u, 8u, 15u, 16u, 17u, 32u};
+    for (size_t s = 0; s < sizeof(batch_sizes) / sizeof(batch_sizes[0]); s++) {
+        const uint32_t R = batch_sizes[s];
+        for (uint32_t c = 0; c < 16u; c++, batch_cases++) {
+            for (uint32_t r = 0; r < R; r++) {
+                int p[DS4_MAX_PLE_NGRAM], tok[1];
+                pick_case(p, tok, 1u);
+                host_ids(p, tok, 1u, bids + (size_t)r * HEADS);
+            }
+            assert(qwen4_ngram_read(&m, bids, (size_t)R * HEADS, batch_host_want));
+            const uint32_t zero = 0u;
+            assert(ds4_gpu_tensor_write(bg.tok_ids, 0, &zero, sizeof(zero)));
+            assert(ds4_gpu_tensor_write(bg.ple_emb, 0, batch_poison, sizeof(batch_poison)));
+            const uint64_t before = g_qwen4_batch_ngram_gpu_calls;
+            assert(qwen4_batch_stage_ngrams_gpu(&m, &bg, bids, R));
+            assert(g_qwen4_batch_ngram_gpu_calls == before + 1u);
+            assert(qwen4_batch_ngram_gpu_ok(&bg));
+            assert(ds4_gpu_tensor_read(bg.ple_emb, 0, batch_gpu_got, sizeof(batch_gpu_got)));
+            const size_t n = (size_t)R * HEADS * WIDTH;
+            assert(!memcmp(batch_host_want, batch_gpu_got, n * sizeof(float)));
+            assert(!memcmp(batch_gpu_got + n, batch_poison, sizeof(batch_gpu_got) - n * sizeof(float)));
+        }
+    }
+    for (uint32_t i = 0; i < MAX_BATCH_T * HEADS; i++) bids[i] = i % ROWS;
+    bids[0] = 0u;
+    bids[MAX_BATCH_T * HEADS - 1u] = ROWS - 1u;
+    {
+        const uint32_t zero = 0u;
+        assert(qwen4_ngram_read(&m, bids, (size_t)MAX_BATCH_T * HEADS, batch_host_want));
+        assert(ds4_gpu_tensor_write(bg.tok_ids, 0, &zero, sizeof(zero)));
+        assert(qwen4_batch_stage_ngrams_gpu(&m, &bg, bids, MAX_BATCH_T));
+        assert(qwen4_batch_ngram_gpu_ok(&bg));
+        assert(ds4_gpu_tensor_read(bg.ple_emb, 0, batch_gpu_got, sizeof(batch_gpu_got)));
+        assert(!memcmp(batch_host_want, batch_gpu_got, sizeof(batch_gpu_got)));
+    }
+    {
+        const uint32_t oob[] = {ROWS, UINT32_MAX};
+        for (size_t k = 0; k < 2; k++) {
+            const uint32_t zero = 0u;
+            bids[5u * HEADS + 11u] = oob[k];
+            assert(ds4_gpu_tensor_write(bg.tok_ids, 0, &zero, sizeof(zero)));
+            assert(qwen4_batch_stage_ngrams_gpu(&m, &bg, bids, 8u));
+            assert(!qwen4_batch_ngram_gpu_ok(&bg));
+        }
+        bids[5u * HEADS + 11u] = 0u;
+    }
+    {
+        fd = open(path, O_WRONLY);
+        assert(fd >= 0);
+        const uint32_t bvictim = 123u;
+        bids[2u * HEADS + 7u] = bvictim;
+        const off_t bat = (off_t)(65536 + (uint64_t)bvictim * WIDTH * 2u + 14u);
+        const uint8_t bad_vals[2][2] = {{0xc0, 0x7f}, {0x80, 0x7f}};
+        for (size_t k = 0; k < 2; k++) {
+            const uint32_t zero = 0u;
+            assert(pwrite(fd, bad_vals[k], 2, bat) == 2);
+            assert(ds4_gpu_tensor_write(bg.tok_ids, 0, &zero, sizeof(zero)));
+            assert(qwen4_batch_stage_ngrams_gpu(&m, &bg, bids, 4u));
+            assert(!qwen4_batch_ngram_gpu_ok(&bg));
+        }
+        const uint16_t bkeep = value(bvictim, 7);
+        const uint8_t bback[2] = {bkeep & 255, bkeep >> 8};
+        assert(pwrite(fd, bback, 2, bat) == 2);
+        close(fd);
+        const uint32_t zero = 0u;
+        assert(ds4_gpu_tensor_write(bg.tok_ids, 0, &zero, sizeof(zero)));
+        assert(qwen4_batch_stage_ngrams_gpu(&m, &bg, bids, 4u));
+        assert(qwen4_batch_ngram_gpu_ok(&bg));
+    }
+    {
+        const uint32_t saved_n_layer = g_ds4_shape.n_layer;
+        const uint32_t saved_n_nextn = g_ds4_shape.n_nextn_predict;
+        const uint32_t saved_ple_layer = g_ds4_shape.n_ple_layer;
+        const uint8_t *saved_kept = g_qwen4_ngram_kept_map;
+        const uint8_t *saved_refused = g_qwen4_ngram_refused_map;
+        g_ds4_shape.n_layer = 49u;
+        g_ds4_shape.n_nextn_predict = 1u;
+        g_ds4_shape.n_ple_layer = 1u;
+        ds4_engine eng;
+        memset(&eng, 0, sizeof(eng));
+        eng.backend = DS4_BACKEND_METAL;
+        eng.model = m;
+        eng.glm_mtp = false;
+        eng.share_session_prefill_workspace = true;
+        eng.weights.bound_layer_start = 0u;
+        eng.weights.bound_layer_end = ds4_model_normal_layer_count() - 1u;
+        unsetenv("DS4_QWEN4_BATCH_NGRAM_GPU");
+        g_qwen4_batch_ngram_gpu = -1;
+        if (ds4_gpu_model_residency_planned()) {
+            assert(qwen4_batch_ngram_gpu_engine_ok(&eng));
+            assert(qwen4_family_gpu_table_bytes(&eng) == qwen4_ngram_map_bytes(m.ngram_tensor));
+            eng.tp.active = true;
+            assert(qwen4_family_gpu_table_bytes(&eng) == qwen4_ngram_map_bytes(m.ngram_tensor));
+            g_qwen4_ngram_kept_map = NULL;
+            g_qwen4_ngram_refused_map = NULL;
+            assert(!qwen4_batch_ngram_gpu_wanted(&eng, &bg));
+            assert(g_qwen4_ngram_kept_map == NULL && g_qwen4_ngram_refused_map == NULL);
+            eng.gpu_table_refused = true;
+            qwen4_ngram_gpu_table_prewarm(&eng);
+            assert(g_qwen4_ngram_kept_map == NULL && g_qwen4_ngram_refused_map == NULL);
+            eng.gpu_table_refused = false;
+            qwen4_ngram_gpu_table_prewarm(&eng);
+            assert(g_qwen4_ngram_kept_map == m.ngram_map || g_qwen4_ngram_refused_map == m.ngram_map);
+            g_qwen4_ngram_refused_map = NULL;
+            g_qwen4_ngram_kept_map = m.ngram_map;
+            assert(qwen4_batch_ngram_gpu_wanted(&eng, &bg));
+            eng.gpu_table_refused = true;
+            assert(!qwen4_batch_ngram_gpu_wanted(&eng, &bg));
+            eng.gpu_table_refused = false;
+            eng.tp.active = false;
+            eng.model.ngram_map_delta = 16u;
+            assert(!qwen4_batch_ngram_gpu_engine_ok(&eng));
+            eng.model.ngram_map_delta = 0u;
+            eng.weights.bound_layer_start = 2u;
+            assert(!qwen4_batch_ngram_gpu_engine_ok(&eng));
+            eng.weights.bound_layer_start = 0u;
+            eng.share_session_prefill_workspace = false;
+            assert(!qwen4_batch_ngram_gpu_engine_ok(&eng));
+            assert(qwen4_family_gpu_table_bytes(&eng) == 0u);
+            eng.share_session_prefill_workspace = true;
+            setenv("DS4_QWEN4_BATCH_NGRAM_GPU", "0", 1);
+            g_qwen4_batch_ngram_gpu = -1;
+            assert(!qwen4_batch_ngram_gpu_engine_ok(&eng));
+            assert(!qwen4_batch_ngram_gpu_wanted(&eng, &bg));
+            assert(qwen4_family_gpu_table_bytes(&eng) == 0u);
+            unsetenv("DS4_QWEN4_BATCH_NGRAM_GPU");
+            g_qwen4_batch_ngram_gpu = -1;
+        }
+        g_qwen4_ngram_kept_map = saved_kept;
+        g_qwen4_ngram_refused_map = saved_refused;
+        g_ds4_shape.n_layer = saved_n_layer;
+        g_ds4_shape.n_nextn_predict = saved_n_nextn;
+        g_ds4_shape.n_ple_layer = saved_ple_layer;
+    }
+    ds4_gpu_tensor_free(bg.tok_ids);
+    ds4_gpu_tensor_free(bg.ple_key);
+    ds4_gpu_tensor_free(bg.ple_emb);
+
     model_close(&m);
     unlink(path);
-    printf("Qwen3.8 GPU n-gram rows: %u cases at 1 to %u rows equal the host's hash and read word for word, every "
-           "head's first and last row and the table's first and last row reached, a non-finite row flagged OK\n",
-           cases, (unsigned)MAX_T);
+    printf("Qwen3.8 GPU n-gram rows: %u round cases (1..%u) + %u batch gather cases (1..%u) equal host hash/read "
+           "word for word, edge/OOB/non-finite rows flagged, policy checks OK\n",
+           cases, (unsigned)MAX_T, batch_cases, (unsigned)MAX_BATCH_T);
     return 0;
 }

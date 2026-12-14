@@ -127,6 +127,7 @@ static bool state_copy_one(const char *from, const char *to);
 void state_dir_ensure(void);
 bool role_is_slice(const char *role);
 bool placement_can_slice(const placement *pl);
+bool placement_can_stream_slice(const placement *pl);
 double now_sec(void);
 int json_bool(const char *body, const char *key);
 const char *json_next_true(const char *from, const char *key);
@@ -476,8 +477,19 @@ bool role_is_slice(const char *role) {
 bool placement_can_slice(const placement *pl) {
     if (!pl) return false;
     if (role_is_slice(pl->role)) return true;
-    return strcmp(pl->role, "coordinator") == 0 && !pl->tensor &&
-        pl->layers[0] && strcmp(pl->layers, "0:output") != 0;
+    if (strcmp(pl->role, "coordinator") != 0) return false;
+    if (pl->tensor) return pl->worker_count > 0 || atoi(pl->tp_workers) >= 2;
+    return pl->layers[0] && strcmp(pl->layers, "0:output") != 0;
+}
+
+bool placement_can_stream_slice(const placement *pl) {
+    if (!pl || pl->tensor || pl->helper[0]) return false;
+    if (!pl->layers[0] || strcmp(pl->layers, "0:output") == 0) return false;
+    if (strcmp(pl->role, "worker") == 0) return true;
+    if (strcmp(pl->role, "coordinator") != 0) return false;
+    for (int i = 0; i < pl->worker_count; i++)
+        if (pl->workers[i].helper) return false;
+    return true;
 }
 
 double now_sec(void) {

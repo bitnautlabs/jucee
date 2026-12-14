@@ -1,4 +1,7 @@
 #include "ds4_internal.h"
+#ifdef DS4_HAS_QWEN4_METAL
+#include "ds4_qwen4_gpu.h"
+#endif
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <pthread.h>
@@ -94,6 +97,7 @@ static bool qwen4_gemv(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor
 static bool qwen4_session_wide_requested(void);
 static bool qwen4_batch_arena_fits(const ds4_qwen4_gpu_graph *arena, uint32_t members, bool speculative);
 static __thread bool g_qwen4_batch_q8_exact;
+static __thread bool g_qwen4_fast_batch_moe;
 #endif
 static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T);
 static uint32_t qwen4_mtp_draft_rows(void);
@@ -138,6 +142,7 @@ static bool qwen4_graph_tp_ffn_gate_kick(ds4_qwen4_gpu_graph *g, uint32_t il, ui
 static bool qwen4_graph_tp_ffn_gate_finish(ds4_qwen4_gpu_graph *g, uint64_t seq, uint32_t T);
 static uint32_t qwen4_graph_tp_prefill_half_min(void);
 static void qwen4_graph_tp_world_alone(ds4_qwen4_gpu_graph *g, bool on);
+static bool qwen4_mtp_prime_enabled(void);
 static bool qwen4_tp_prefill_halves_env(void);
 static ds4_gpu_tensor *qwen4_half_rows_view(ds4_gpu_tensor *whole, uint32_t row0, uint32_t rows,
                                        uint64_t row_elems);
@@ -442,6 +447,7 @@ static bool qwen4_family_tp_open(ds4_engine *e, const ds4_engine_options *opt, b
 static bool qwen4_family_tp_vocab_split_now(const ds4_session *s);
 #endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+static bool qwen4_family_tp_auto_leader_tables(const ds4_engine *e, bool is_worker);
 static int qwen4_family_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *splits, size_t splits_cap,
                                 char *err, size_t errlen);
 #endif
@@ -450,6 +456,19 @@ static void qwen4_family_tp_gate_schedule(ds4_engine *e, uint32_t *start, uint32
                                           uint64_t mask[DS4_TP_GATE_MASK_WORDS]);
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_METAL
+enum { QWEN4_SESSION_MEMBERS = 16, QWEN4_SESSION_EXACT_ROWS = 8,
+       QWEN4_SESSION_MAX_SPAN = 3,
+       QWEN4_SESSION_ROWS = DS4_TP_BATCH_MAX_ROWS,
+       QWEN4_SESSION_PAIRS = (QWEN4_SESSION_ROWS + 1) / 2,
+       QWEN4_SESSION_TILES = (QWEN4_SESSION_ROWS + QWEN4_SESSION_EXACT_ROWS - 1) / QWEN4_SESSION_EXACT_ROWS };
+
+typedef struct {
+    ds4_session *session;
+    int tokens[QWEN4_SESSION_MAX_SPAN];
+    uint32_t n;
+    uint32_t row0;
+} qwen4_wide_member;
+
 static void qwen4_batch_rows_free(qwen4_batch_row *rows, int count);
 static bool qwen4_batch_stage_embeddings(ds4_decode_item *items, int count,
                                          const ds4_model *m, const ds4_weights *w,
@@ -464,16 +483,18 @@ static bool qwen4_batch_attention_entries(ds4_gpu_qwen4_attn_row *rows, uint32_t
                                           const ds4_layer_weights *l, uint32_t il);
 static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int count,
                                                     ds4_qwen4_gpu_graph *g,
-                                                    const ds4_model *m, const ds4_weights *w);
+                                                    const ds4_model *m, const ds4_weights *w,
+                                                    bool gpu_argmax);
 static ds4_gpu_tensor *qwen4_rows_view(ds4_gpu_tensor *base, uint32_t row0, uint32_t n, uint64_t values);
-static bool qwen4_batch_rows_build_ragged(qwen4_batch_row *rows, const qwen4_batch_member *mem, int count,
+static bool qwen4_batch_rows_build_ragged(qwen4_batch_row *rows, const qwen4_wide_member *mem, int count,
                                           const ds4_qwen4_gpu_graph *g, bool ple, bool linear, bool attn);
-static bool qwen4_batch_stage_embeddings_ragged(const qwen4_batch_member *mem, int count, uint32_t N,
+static bool qwen4_batch_stage_embeddings_ragged(const qwen4_wide_member *mem, int count, uint32_t N,
                                                 const ds4_model *m, const ds4_weights *w,
                                                 ds4_qwen4_gpu_graph *g, uint32_t *ids);
-static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_member *mem, int count, uint32_t N,
+static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_wide_member *mem, int count, uint32_t N,
                                                            ds4_qwen4_gpu_graph *g, const ds4_model *m,
-                                                           const ds4_weights *w);
+                                                           const ds4_weights *w,
+                                                           bool want_output, bool gpu_argmax);
 static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int count,
                                                    const ds4_engine *e, bool speculative);
 static bool qwen4_graph_native_session_batch_supported(ds4_decode_item *items, int count,
@@ -507,6 +528,16 @@ static int qwen4_family_verify(ds4_session *s, int first_token,
 #ifdef DS4_HAS_QWEN4_GPU
 static bool qwen4_family_rewind_state(ds4_session *s, int pos);
 #endif
+#endif
+#ifdef DS4_HAS_QWEN4_GPU
+static bool g_qwen4_tp_leader_alone_bound = false;
+static bool g_qwen4_tp_leader_alone_agreed = false;
+static const char *qwen4_tp_leader_alone_refused(const ds4_qwen4_gpu_graph *g);
+static bool qwen4_graph_tp_leader_alone_ok(const ds4_qwen4_gpu_graph *g) {
+    if (g_qwen4_tp_leader_alone_bound && g && (g->tp_bound_world ? g->tp_bound_world : g->tp_world) >= 2u)
+        return g_qwen4_tp_leader_alone_agreed;
+    return ds4_tp_decode_leader() && qwen4_tp_leader_alone_refused(g) == NULL;
+}
 #endif
 #if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
 static bool qwen4_family_checkpoint_current(const ds4_session *s);
@@ -1883,6 +1914,7 @@ static void qwen4_graph_reset_impl(ds4_qwen4_gpu_graph *g, bool keep_prefill_sna
     g->mtp_prime_last_valid = false;
     g->mtp_prefix_unverified = false;
     g->mtp_tp_restore_pending = false;
+    g->mtp_tp_workers_unverified = false;
     memset(g->mtp_rewind_pos, 0, sizeof(g->mtp_rewind_pos));
     g->mrope_delta = 0;
     g->snap_valid = false;
@@ -2035,7 +2067,10 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
                                            (uint32_t)in_dim, (uint32_t)out_dim);
         if (rc) return true;
     }
-    if (!legacy && !window_rows && w->type == DS4_TENSOR_Q8_0 && n_tok >= 5u && n_tok <= 32u &&
+    const bool fast_q8_nax = g_qwen4_fast_batch_moe && exact_cap == 0u && !g_qwen4_batch_q8_exact &&
+        (ds4_gpu_kernel_class() & DS4_GPU_CLASS_TENSOR_UNITS) != 0u;
+    if (!legacy && !window_rows && !(fast_q8_nax && n_tok >= 8u) &&
+        w->type == DS4_TENSOR_Q8_0 && n_tok >= 5u && n_tok <= 32u &&
         (in_dim % 32) == 0 && (out_dim % 32) == 0 && getenv("DS4_QWEN4_NO_BATCH_MM") == NULL &&
         ds4_gpu_tensor_bytes(x) >= 32u * in_dim * sizeof(float) &&
         ds4_gpu_tensor_bytes(out) >= 32u * out_dim * sizeof(float)) {
@@ -2060,7 +2095,7 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
                                                              in_dim, out_dim, x, n_tok);
             break;
         }
-        if (n_tok > 8u && n_tok <= 16u) {
+        if (!fast_q8_nax && n_tok > 8u && n_tok <= 16u) {
             rc = ds4_gpu_matmul_q8_0_batch_rows_tensor(out, m->map, m->size, w->abs_offset,
                                                        in_dim, out_dim, x, n_tok);
             break;
@@ -2665,11 +2700,73 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
     return ok && qwen4_graph_gated_out(g, m, l, T);
 }
 
+static void qwen4_tp_proportional_split_impl(uint32_t rank, uint32_t world, uint32_t units, uint32_t align,
+                                             bool live_follow, uint32_t *first, uint32_t *count) {
+    *first = *count = 0u;
+    if (world == 0u || rank >= world || align == 0u || (units % align) != 0u) return;
+    const uint32_t blocks = units / align;
+    if (blocks < world) {
+        ds4_tp_dense_split_by_shares(rank, world, units, align, first, count);
+        return;
+    }
+    uint32_t weights[DS4_TP_SHARE_SLOTS] = {0};
+    uint64_t total = 0;
+    bool valid = world <= DS4_TP_SHARE_SLOTS;
+    for (uint32_t r = 0; valid && r < world; r++) {
+        uint32_t ef = 0, ec = 0;
+        if (!live_follow || !ds4_tp_decode_experts(r, world, &ef, &ec) || ec == 0u)
+            qwen4_tp_expert_range(r, world, DS4_N_EXPERT, &ef, &ec);
+        if (ec == 0u) ec = 1u;
+        weights[r] = ec;
+        total += ec;
+    }
+    if (!valid || total == 0u) {
+        ds4_tp_dense_split_by_shares(rank, world, units, align, first, count);
+        return;
+    }
+    uint32_t b_first[DS4_TP_SHARE_SLOTS] = {0}, b_count[DS4_TP_SHARE_SLOTS] = {0};
+    uint64_t cum = 0;
+    uint32_t prev = 0;
+    for (uint32_t r = 0; r < world; r++) {
+        cum += weights[r];
+        uint32_t end = r + 1u == world ? blocks
+            : (uint32_t)((cum * blocks + total / 2u) / total);
+        if (end <= prev) end = prev + 1u;
+        const uint32_t max_end = blocks - (world - 1u - r);
+        if (end > max_end) end = max_end;
+        b_first[r] = prev;
+        b_count[r] = end - prev;
+        prev = end;
+    }
+    *first = b_first[rank] * align;
+    *count = b_count[rank] * align;
+}
+
+static void qwen4_tp_proportional_split(uint32_t rank, uint32_t world, uint32_t units, uint32_t align,
+                                        uint32_t *first, uint32_t *count) {
+    qwen4_tp_proportional_split_impl(rank, world, units, align, true, first, count);
+}
+
+static void qwen4_tp_launch_proportional_split(uint32_t rank, uint32_t world, uint32_t units, uint32_t align,
+                                               uint32_t *first, uint32_t *count) {
+    qwen4_tp_proportional_split_impl(rank, world, units, align, false, first, count);
+}
+
 static bool qwen4_tp_attn_split_ok(const ds4_weights *w, uint32_t world) {
     const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV;
-    if (world < 2u || Hkv == 0 || H % Hkv || H % world) return false;
-    const uint32_t group = H / Hkv, heads = H / world;
-    if (group % heads) return false;
+    if (world < 2u || Hkv == 0 || H % Hkv) return false;
+    const uint32_t group = H / Hkv;
+    if (Hkv >= world) {
+        for (uint32_t r = 0; r < world; r++) {
+            uint32_t h0 = 0, nh = 0;
+            qwen4_tp_launch_proportional_split(r, world, H, group, &h0, &nh);
+            if (nh == 0u || (h0 % group) != 0u || (nh % group) != 0u) return false;
+        }
+    } else {
+        if (H % world) return false;
+        const uint32_t heads = H / world;
+        if (group % heads) return false;
+    }
     for (uint32_t il = 0; il + DS4_N_NEXTN_PREDICT < DS4_N_LAYER; il++) {
         if (ds4_qwen4_layer_is_linear(il)) continue;
         const ds4_layer_weights *l = &w->layer[il];
@@ -2684,7 +2781,9 @@ static uint32_t qwen4_attn_heads(const ds4_qwen4_gpu_graph *g) {
 }
 
 static uint32_t qwen4_attn_core_kv(const ds4_qwen4_gpu_graph *g) {
-    return g->tp_attn_split ? 1u : DS4_N_HEAD_KV;
+    if (!g->tp_attn_split) return DS4_N_HEAD_KV;
+    const uint32_t group = DS4_N_HEAD / DS4_N_HEAD_KV;
+    return g->tp_heads >= group ? g->tp_heads / group : 1u;
 }
 
 static ds4_tensor qwen4_tensor_rows(const ds4_tensor *t, uint64_t row0, uint64_t rows) {
@@ -2925,7 +3024,7 @@ static bool qwen4_graph_shared_dense(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
     }
     uint32_t f0 = 0, nf = 0;
-    ds4_tp_dense_split(g->tp_rank, g->tp_world, DS4_N_FF_EXP, 32u, &f0, &nf);
+    qwen4_tp_proportional_split(g->tp_rank, g->tp_world, DS4_N_FF_EXP, 32u, &f0, &nf);
     if (nf == 0) {
         return ds4_gpu_tensor_fill_f32(g->sh_out, 0.0f, (uint64_t)T * DS4_N_EMBD) != 0;
     }
@@ -2947,11 +3046,41 @@ static bool qwen4_graph_shared_dense(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                    DS4_N_FF_EXP, DS4_N_EMBD, f0, nf, g->sh_mid, T) != 0;
 }
 
+static uint32_t qwen4_moe_mm_min(void) {
+#ifdef DS4_HAS_QWEN4_METAL
+    static int env_val = -2;
+    if (env_val == -2) {
+        const char *e = getenv("DS4_QWEN4_MOE_MM_MIN");
+        if (e && e[0]) {
+            char *end = NULL;
+            const unsigned long v = strtoul(e, &end, 10);
+            env_val = (end != e && *end == '\0' && v <= 65536ul) ? (int)v : -1;
+        } else {
+            env_val = -1;
+        }
+    }
+    if (env_val >= 0) return (uint32_t)env_val;
+    return g_qwen4_fast_batch_moe ? 16u : 64u;
+#else
+    return 8u;
+#endif
+}
+
+static bool qwen4_moe_takes_mm(const ds4_layer_weights *l, uint32_t T) {
+    return T > qwen4_moe_mm_min() &&
+           (DS4_N_EMBD % 64u) == 0 && (DS4_N_FF_EXP % 64u) == 0 &&
+           qwen4_expert_type_has_mm(l->ffn_gate_exps->type) &&
+           l->ffn_up_exps->type == l->ffn_gate_exps->type &&
+           qwen4_expert_type_has_mm(l->ffn_down_exps->type) &&
+           qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
+           qwen4_graph_dense_ok(l->ffn_down_shexp);
+}
+
 static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                             uint32_t il, uint32_t T) {
     const bool profile = getenv("DS4_QWEN4_MOE_PROFILE") != NULL;
     const bool tp = g->tp_world > 1u;
-    const bool shared_split = tp && g_qwen4_tp_split_shared;
+    const bool shared_split = tp && g_qwen4_tp_split_shared && !g->tp_rows_experts;
     const bool rows_home = tp && g->tp_rows_experts && ds4_tp_prefill_rows_home();
     const bool shared_here = !tp || g->tp_rank == 0u || shared_split || rows_home;
     double elapsed[7] = {0}, last = 0;
@@ -2973,22 +3102,17 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
         if (g->tp_rows_experts) ds4_rows_follow_experts(g->tp_rank, g->tp_world, DS4_N_EXPERT, &own_first, &own_count);
         else if (!g->tp_prefill_chunk) (void)ds4_tp_decode_experts(g->tp_rank, g->tp_world, &own_first, &own_count);
         ok = ds4_gpu_core_moe_tp_owner_mask_tensor(g->selected, T * DS4_N_EXPERT_USED, own_first, own_count) != 0;
+    } else if (ok && !tp && g->draft_engine && g->draft_engine->tp.qwen4_shard_world > 1u &&
+               ds4_qwen4_layer_is_nextn(il)) {
+        ds4_tp_expert_map_range(g->draft_engine->tp.qwen4_shard_rank,
+                                g->draft_engine->tp.qwen4_shard_world, DS4_N_EXPERT, &own_first, &own_count);
+        if (own_first != 0u || own_count != DS4_N_EXPERT)
+            ok = ds4_gpu_core_moe_tp_owner_mask_tensor(g->selected, T * DS4_N_EXPERT_USED, own_first, own_count) != 0;
     }
 #else
     if (tp) return false;
 #endif
-#ifdef DS4_HAS_QWEN4_METAL
-    const uint32_t mm_min = 64u;
-#else
-    const uint32_t mm_min = 8u;
-#endif
-    const bool mm = T > mm_min &&
-        (DS4_N_EMBD % 64u) == 0 && (DS4_N_FF_EXP % 64u) == 0 &&
-        qwen4_expert_type_has_mm(l->ffn_gate_exps->type) &&
-        l->ffn_up_exps->type == l->ffn_gate_exps->type &&
-        qwen4_expert_type_has_mm(l->ffn_down_exps->type) &&
-        qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
-        qwen4_graph_dense_ok(l->ffn_down_shexp);
+    const bool mm = qwen4_moe_takes_mm(l, T);
     if (mm) {
         if (ok) {
             ok = ds4_gpu_core_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
@@ -3048,7 +3172,9 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
         ds4_gpu_core_moe_mv_tiled_enabled() &&
         ds4_gpu_core_moe_mv_tiled_supported(l->ffn_gate_exps->type, l->ffn_down_exps->type,
                                             DS4_N_EXPERT, T, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP);
-    const bool shared_dense = shared_split || (((T > 8u && !tiled) || grouped_verify) &&
+    const bool shared_nax = g_qwen4_fast_batch_moe && T >= 8u && ds4_gpu_verify_rows_exact() == 0u &&
+        !g_qwen4_batch_q8_exact && (ds4_gpu_kernel_class() & DS4_GPU_CLASS_TENSOR_UNITS) != 0u;
+    const bool shared_dense = shared_split || (((T > 8u && !tiled) || shared_nax || grouped_verify) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp));
 #else
@@ -3230,7 +3356,7 @@ static void qwen4_session_moe_views_free(qwen4_session_moe_views *v) {
 static bool qwen4_session_moe_views_init(qwen4_session_moe_views *v, ds4_qwen4_gpu_graph *g, uint32_t T) {
     *v = (qwen4_session_moe_views){0};
     if (T <= 16u) return true;
-    if (T > 32u || T > g->cap_tokens) return false;
+    if (T > DS4_TP_BATCH_MAX_ROWS || T > g->cap_tokens) return false;
 
     v->n_tiles = (T + 15u) / 16u;
     const uint32_t width = T / v->n_tiles, extra = T % v->n_tiles;
@@ -3266,7 +3392,8 @@ static bool qwen4_session_moe_views_init(qwen4_session_moe_views *v, ds4_qwen4_g
 
 static bool qwen4_session_moe(qwen4_session_moe_views *v, ds4_qwen4_gpu_graph *g, const ds4_model *m,
                               const ds4_layer_weights *l, uint32_t il, uint32_t T) {
-    if (T <= 16u) return qwen4_graph_moe(g, m, l, il, T);
+    if (T <= 16u || !v || (T <= g->cap_tokens && qwen4_moe_takes_mm(l, T)))
+        return qwen4_graph_moe(g, m, l, il, T);
     const qwen4_session_moe_tile *base = &v->tile[0];
     ds4_gpu_tensor *R = g->R, *inj = g->inj;
     const uint32_t ri = R != base->R[0], ii = inj != base->inj[0];
@@ -4342,10 +4469,16 @@ static bool qwen4_graph_tp_bind(ds4_qwen4_gpu_graph *g, const ds4_engine *e) {
     qwen4_tp_expert_range(rank, world, DS4_N_EXPERT, &g->tp_expert_first, &g->tp_expert_count);
     g->tp_attn_split = g_qwen4_tp_split_attn;
     if (g->tp_attn_split) {
-        g->tp_heads = DS4_N_HEAD / world;
-        g->tp_head0 = rank * g->tp_heads;
+        const uint32_t group = DS4_N_HEAD / DS4_N_HEAD_KV;
+        if (DS4_N_HEAD_KV >= world) {
+            qwen4_tp_launch_proportional_split(rank, world, DS4_N_HEAD, group, &g->tp_head0, &g->tp_heads);
+            if (g->tp_heads == 0u || (g->tp_head0 % group) != 0u) return false;
+        } else {
+            g->tp_heads = DS4_N_HEAD / world;
+            g->tp_head0 = rank * g->tp_heads;
+        }
 #ifdef DS4_HAS_QWEN4_METAL
-        ds4_gpu_qwen4_set_attn_kv_window(g->tp_head0 / (DS4_N_HEAD / DS4_N_HEAD_KV), DS4_N_HEAD_KV);
+        ds4_gpu_qwen4_set_attn_kv_window(g->tp_head0 / group, DS4_N_HEAD_KV);
 #endif
     }
     if (e->tp.vocab_reduced) {
@@ -4354,8 +4487,8 @@ static bool qwen4_graph_tp_bind(ds4_qwen4_gpu_graph *g, const ds4_engine *e) {
     }
     g->tp_delta_split = g_qwen4_tp_split_delta;
     if (g->tp_delta_split) {
-        ds4_tp_dense_split(rank, world, DS4_N_LIN_V_HEAD, DS4_N_LIN_K_HEAD,
-                           &g->tp_vh0, &g->tp_vheads);
+        qwen4_tp_launch_proportional_split(rank, world, DS4_N_LIN_V_HEAD, DS4_N_LIN_K_HEAD,
+                                           &g->tp_vh0, &g->tp_vheads);
         if (g->tp_vheads == 0 || g->tp_vh0 % DS4_N_LIN_K_HEAD != 0) return false;
     }
     g->tp_out = e->tp.out_views;
@@ -4524,17 +4657,23 @@ static uint64_t qwen4_ngram_map_bytes(const ds4_tensor *t) {
 
 static bool qwen4_ngram_table_readable(const ds4_model *m) {
     const ds4_tensor *t = m->ngram_tensor;
-    return t && m->ngram_map && !ds4_disk_rows_leader() && t->type == DS4_TENSOR_BF16 &&
+    return t && m->ngram_map && m->ngram_map_delta == 0u && !ds4_disk_rows_leader() && t->type == DS4_TENSOR_BF16 &&
         t->dim[0] * DS4_N_PLE_HEADS == DS4_N_EMBD && g_ds4_qwen4_ple.n_rows <= t->dim[1];
+}
+
+static const uint8_t *g_qwen4_ngram_kept_map, *g_qwen4_ngram_refused_map;
+
+static bool qwen4_ngram_gpu_table_ready(const ds4_engine *e) {
+    const ds4_model *m = &e->model;
+    return !e->gpu_table_refused && qwen4_ngram_table_readable(m) && g_qwen4_ngram_kept_map == m->ngram_map;
 }
 
 static bool qwen4_ngram_gpu_table(const ds4_engine *e) {
     const ds4_model *m = &e->model;
     const ds4_tensor *t = m->ngram_tensor;
     if (e->gpu_table_refused || !qwen4_ngram_table_readable(m)) return false;
-    static const uint8_t *kept_map, *refused;
-    if (kept_map == m->ngram_map) return true;
-    if (refused == m->ngram_map) return false;
+    if (g_qwen4_ngram_kept_map == m->ngram_map) return true;
+    if (g_qwen4_ngram_refused_map == m->ngram_map) return false;
     const double t0 = now_sec();
     uint64_t resident = 0, limit = 0;
     const int kept = ds4_gpu_keep_weight_map_resident(m->ngram_map, qwen4_ngram_map_bytes(t),
@@ -4548,10 +4687,35 @@ static bool qwen4_ngram_gpu_table(const ds4_engine *e) {
             : kept == DS4_GPU_KEEP_NO_SET ? "not mapped for the GPU: this process keeps no weights residency set"
                                           : "not mapped for the GPU: Metal made no view of it",
             (double)resident / gib, (double)limit / gib, 1e3 * (now_sec() - t0));
-    if (kept == DS4_GPU_KEEP_RESIDENT) kept_map = m->ngram_map;
-    else refused = m->ngram_map;
+    if (kept == DS4_GPU_KEEP_RESIDENT) g_qwen4_ngram_kept_map = m->ngram_map;
+    else g_qwen4_ngram_refused_map = m->ngram_map;
     return kept == DS4_GPU_KEEP_RESIDENT;
 }
+
+static int g_qwen4_batch_ngram_gpu = -1;
+
+static bool qwen4_batch_ngram_gpu_on(void) {
+    if (g_qwen4_batch_ngram_gpu < 0) {
+        const char *e = getenv("DS4_QWEN4_BATCH_NGRAM_GPU");
+        g_qwen4_batch_ngram_gpu = !(e && strcmp(e, "0") == 0);
+    }
+    return g_qwen4_batch_ngram_gpu != 0;
+}
+
+#ifdef DS4_HAS_QWEN4_METAL
+int ds4_gpu_qwen4_ple_gather_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *bad, const ds4_gpu_tensor *ids,
+        const void *table_map, uint64_t table_map_bytes, uint64_t table_rows, uint32_t row_width,
+        uint32_t n_heads, uint32_t n_rows);
+
+static bool qwen4_graph_ngram_gather_gpu(const ds4_model *m, const ds4_gpu_tensor *ids, uint32_t n_rows,
+                                         ds4_gpu_tensor *out, ds4_gpu_tensor *bad) {
+    const ds4_tensor *t = m ? m->ngram_tensor : NULL;
+    if (!t || !m->ngram_map || m->ngram_map_delta != 0u) return false;
+    return ds4_gpu_qwen4_ple_gather_tensor(out, bad, ids, m->ngram_map, qwen4_ngram_map_bytes(t), t->dim[1],
+                                           (uint32_t)t->dim[0], DS4_N_PLE_HEADS, n_rows) != 0;
+}
+#endif
 
 static void qwen4_ple_hash_args(ds4_gpu_qwen4_ple_hash *h, const int *prev) {
     memset(h, 0, sizeof(*h));
@@ -4928,7 +5092,7 @@ static bool qwen4_graph_forward_tokens_select(ds4_qwen4_gpu_graph *g, const ds4_
             return false;
         }
     }
-    if (g->tp_world > 1u && ds4_tp_decode_leader()) g->tp_stream_whole = false;
+    if (g->tp_world > 1u) g->tp_stream_whole = false;
     g->tp_rows_home_chunk = false;
     const uint32_t pos0 = g->pos;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
@@ -5229,11 +5393,14 @@ static bool qwen4_graph_forward_tokens_select(ds4_qwen4_gpu_graph *g, const ds4_
     if (ok && halves) ok = qwen4_graph_halves_finish(g, g->layer_end, half_row0, half_n, ffn_seq);
     if (ok && rows_skew) ok = qwen4_graph_rows_skew_finish(g, m, w, g->layer_end, rows_row0, rows_n, rows_seq);
     if (ok && rows_split) ok = qwen4_graph_rows_finish(g, g->layer_end, pos0, T, rows_row0, rows_n, rows_seq);
-    if (ok && rows_split && !rows_skew && g->tp_world > 1u && ds4_tp_decode_leader()) {
-        ok = ds4_rows_gather(g->layer_end, g->tp_world, g->tp_rank, 0u, rows_row0, rows_n, g->R,
+    const bool leader_alone_ok = qwen4_graph_tp_leader_alone_ok(g);
+    if (ok && rows_split && g->tp_world > 1u &&
+        (leader_alone_ok || (g->mtp_R && qwen4_mtp_prime_enabled() && !all_rows && !input_hc && !output_hc))) {
+        const uint32_t gather_to = leader_alone_ok ? 0u : g->tp_world;
+        ok = ds4_rows_gather(g->layer_end, g->tp_world, g->tp_rank, gather_to, rows_row0, rows_n, g->R,
                              (uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float));
-        if (ok && g->tp_rank == 0u) g->tp_stream_whole = true;
-    } else if (ok && g->tp_world > 1u && ds4_tp_decode_leader() && !rows_split && !halves && g->tp_rank == 0u) {
+        if (ok && (gather_to == g->tp_world || g->tp_rank == 0u)) g->tp_stream_whole = true;
+    } else if (ok && g->tp_world > 1u && !rows_split && (!leader_alone_ok || g->tp_rank == 0u)) {
         g->tp_stream_whole = true;
     }
     if (prof_on) {
@@ -5371,13 +5538,109 @@ static bool qwen4_graph_held_stage(ds4_qwen4_gpu_graph *g, const ds4_model *m, c
     return qwen4_graph_forward_done(g, T, ok);
 }
 
+#define QWEN4_WIDE_BATCH_LOGIT_TAG 0x80000000u
+
+static bool qwen4_session_has_live_wide_logits(const ds4_qwen4_gpu_graph *g,
+                                               const ds4_qwen4_gpu_graph *arena) {
+    return g && arena && arena->batch_logits && !g->snap_logits_valid &&
+           (g->snap_logit_rows & QWEN4_WIDE_BATCH_LOGIT_TAG) != 0u &&
+           g->wide_logit_arena == arena && g->wide_logits_epoch == arena->wide_logits_epoch;
+}
+
+static void qwen4_arena_remove_wide_logit_owner(ds4_qwen4_gpu_graph *arena, const ds4_session *s) {
+    if (!arena || !s) return;
+    uint32_t out = 0u;
+    for (uint32_t i = 0u; i < arena->wide_logit_owner_count; i++) {
+        if (arena->wide_logit_owners[i] != s) arena->wide_logit_owners[out++] = arena->wide_logit_owners[i];
+    }
+    arena->wide_logit_owner_count = out;
+}
+
+static bool qwen4_arena_evict_wide_logits(ds4_qwen4_gpu_graph *arena,
+                                          ds4_session *const *keep, uint32_t keep_n) {
+    if (!arena) return true;
+    const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    bool ok = true;
+    for (uint32_t idx = 0u; idx < arena->wide_logit_owner_count; idx++) {
+        ds4_session *s = arena->wide_logit_owners[idx];
+        if (!s) continue;
+        bool kept = false;
+        for (uint32_t k = 0u; k < keep_n; k++) {
+            if (keep[k] == s) { kept = true; break; }
+        }
+        ds4_qwen4_gpu_graph *sg = &s->qwen4_graph;
+        if (!qwen4_session_has_live_wide_logits(sg, arena)) continue;
+        if (kept) {
+            sg->snap_logit_rows = 0u;
+            sg->wide_logit_arena = NULL;
+            sg->wide_logit_span = 0u;
+            continue;
+        }
+        const uint32_t row0 = sg->snap_logit_rows & ~QWEN4_WIDE_BATCH_LOGIT_TAG;
+        const uint32_t span = sg->wide_logit_span;
+        const uint64_t src_off = (uint64_t)row0 * row_bytes;
+        const uint64_t copy_bytes = (uint64_t)span * row_bytes;
+        if (span > 0u && sg->snap_logits && span <= sg->snap_logit_cap &&
+            ds4_gpu_tensor_bytes(arena->batch_logits) >= src_off + copy_bytes) {
+            const bool active = ds4_gpu_commands_active() != 0;
+            if (!active && !ds4_gpu_begin_commands()) { ok = false; break; }
+            const bool copied = ds4_gpu_tensor_copy(sg->snap_logits, 0,
+                                                    arena->batch_logits, src_off, copy_bytes) != 0;
+            if (!active && !ds4_gpu_end_commands()) { ok = false; break; }
+            if (!copied) { ok = false; break; }
+            if (s->qwen4_device_logits_valid &&
+                s->qwen4_device_logits_row >= row0 &&
+                s->qwen4_device_logits_row < row0 + span) {
+                s->qwen4_device_logits_row -= row0;
+            } else {
+                s->qwen4_device_logits_valid = false;
+            }
+            sg->snap_logits_valid = true;
+            sg->snap_logit_rows = span;
+        } else {
+            if (ds4_gpu_commands_active() && !ds4_gpu_flush_commands()) { ok = false; break; }
+            if (s->qwen4_device_logits_valid) {
+                const uint64_t doff = (uint64_t)s->qwen4_device_logits_row * row_bytes;
+                if (ds4_gpu_tensor_bytes(arena->batch_logits) >= doff + row_bytes &&
+                    ds4_gpu_tensor_read(arena->batch_logits, doff, s->logits, row_bytes)) {
+                    s->qwen4_device_logits_materialized++;
+                } else {
+                    ok = false;
+                }
+                s->qwen4_device_logits_valid = false;
+            }
+            if (ok && span > 0u && (sg->snap_valid || sg->snap2_valid) &&
+                ds4_gpu_tensor_bytes(arena->batch_logits) >= src_off + copy_bytes) {
+                if (!s->qwen4_verify_logits)
+                    s->qwen4_verify_logits = xmalloc(5u * (size_t)DS4_N_VOCAB * sizeof(float));
+                if (!ds4_gpu_tensor_read(arena->batch_logits, src_off,
+                                         s->qwen4_verify_logits, copy_bytes)) {
+                    ok = false;
+                }
+            }
+            sg->snap_logits_valid = false;
+            sg->snap_logit_rows = 0u;
+        }
+        sg->wide_logit_arena = NULL;
+        sg->wide_logit_span = 0u;
+    }
+    arena->wide_logit_owner_count = 0u;
+    arena->wide_logits_epoch++;
+    return ok;
+}
+
 bool qwen4_graph_read_saved_logit_row(ds4_qwen4_gpu_graph *g,
                                              uint32_t row, float *logits_out) {
-    if (!g || !logits_out || !g->snap_logits_valid ||
-        row >= g->snap_logit_rows || !g->snap_logits) {
+    if (!g || !logits_out) return false;
+    const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    if (qwen4_session_has_live_wide_logits(g, g->wide_logit_arena)) {
+        const uint64_t src = (uint64_t)row * row_bytes;
+        if (ds4_gpu_tensor_bytes(g->wide_logit_arena->batch_logits) < src + row_bytes) return false;
+        return ds4_gpu_tensor_read(g->wide_logit_arena->batch_logits, src, logits_out, row_bytes) != 0;
+    }
+    if (!g->snap_logits_valid || row >= g->snap_logit_rows || !g->snap_logits) {
         return false;
     }
-    const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
     return ds4_gpu_tensor_read(g->snap_logits, (uint64_t)row * row_bytes,
                                logits_out, row_bytes) != 0;
 }
@@ -5388,15 +5651,24 @@ bool qwen4_graph_read_saved_topk(ds4_qwen4_gpu_graph *g,
                                         int32_t *ids,
                                         float *values) {
 #ifdef DS4_HAS_QWEN4_METAL
-    if (!g || !ids || !values || !g->snap_logits_valid ||
-        row >= g->snap_logit_rows || !g->snap_logits ||
+    if (!g || !ids || !values ||
         !g->sample_ids || !g->sample_values || k == 0u ||
         k > DS4_COMPACT_SAMPLE_CAP || k > DS4_N_VOCAB) {
         return false;
     }
     const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    ds4_gpu_tensor *backing = NULL;
+    if (qwen4_session_has_live_wide_logits(g, g->wide_logit_arena)) {
+        if (ds4_gpu_tensor_bytes(g->wide_logit_arena->batch_logits) < (uint64_t)(row + 1u) * row_bytes)
+            return false;
+        backing = g->wide_logit_arena->batch_logits;
+    } else if (g->snap_logits_valid && row < g->snap_logit_rows && g->snap_logits) {
+        backing = g->snap_logits;
+    } else {
+        return false;
+    }
     ds4_gpu_tensor *src = ds4_gpu_tensor_view(
-        g->snap_logits, (uint64_t)row * row_bytes, row_bytes);
+        backing, (uint64_t)row * row_bytes, row_bytes);
     const bool began = src && ds4_gpu_begin_commands() != 0;
     bool ok = began;
     if (ok) {
@@ -5424,26 +5696,49 @@ static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m
     return qwen4_graph_forward_tokens(g, m, w, &token, 1, logits_out, false);
 }
 
+static bool qwen4_graph_has_snapshot_set(const ds4_qwen4_gpu_graph *g,
+                                         ds4_gpu_tensor *const *snap_state,
+                                         const ds4_gpu_tensor *snap_ple) {
+    if (g->ple_hist && !snap_ple) return false;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        if (g->layer_lin_state[il] && !snap_state[il]) return false;
+    }
+    return true;
+}
+
+static bool qwen4_graph_has_snap(const ds4_qwen4_gpu_graph *g) {
+    return qwen4_graph_has_snapshot_set(g, g->snap_lin_state, g->snap_ple_hist);
+}
+
+static bool qwen4_graph_has_snap2(const ds4_qwen4_gpu_graph *g) {
+    return qwen4_graph_has_snapshot_set(g, g->snap2_lin_state, g->snap2_ple_hist);
+}
+
 static bool qwen4_graph_state_copy_set_ex(ds4_qwen4_gpu_graph *g, bool save,
                                           ds4_gpu_tensor **snap_state, ds4_gpu_tensor **snap_hist,
                                           ds4_gpu_tensor **snap_ple, int *snap_prev,
                                           uint32_t *snap_pos, int32_t *snap_mrope, bool wait) {
-    if (!*snap_ple) return false;
-    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
-    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+    if (g->ple_hist && !*snap_ple) return false;
+    const uint64_t v_heads = g->tp_delta_split ? g->tp_vheads : DS4_N_LIN_V_HEAD;
+    const uint64_t conv_dim = g->tp_delta_split
+        ? (2ull * DS4_N_LIN_K_HEAD + v_heads) * DS4_N_LIN_HEAD_DIM
+        : DS4_N_LIN_CONV_DIM;
+    const uint64_t v_dim = v_heads * DS4_N_LIN_HEAD_DIM;
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
     const uint64_t hist_bytes = (uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim * sizeof(float);
-    const uint64_t ple_bytes = (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC * sizeof(float);
     if (!glm_graph_begin_commands_if_needed()) return false;
-    bool ok = true;
+    bool ok = true, any = g->ple_hist != NULL;
     for (uint32_t il = 0; il < DS4_N_LAYER && ok; il++) {
-        if (!snap_state[il]) continue;
+        if (!snap_state[il] || !g->layer_lin_state[il]) continue;
+        any = true;
         ds4_gpu_tensor *st = g->layer_lin_state[il], *ss = snap_state[il];
         ds4_gpu_tensor *ht = g->layer_lin_hist[il], *hs = snap_hist[il];
         ok = ds4_gpu_tensor_copy(save ? ss : st, 0, save ? st : ss, 0, state_bytes) != 0 &&
              ds4_gpu_tensor_copy(save ? hs : ht, 0, save ? ht : hs, 0, hist_bytes) != 0;
     }
-    if (ok) {
+    if (!any) ok = false;
+    if (ok && g->ple_hist) {
+        const uint64_t ple_bytes = ds4_gpu_tensor_bytes(g->ple_hist);
         ok = ds4_gpu_tensor_copy(save ? *snap_ple : g->ple_hist, 0,
                                  save ? g->ple_hist : *snap_ple, 0, ple_bytes) != 0;
     }
@@ -5508,8 +5803,17 @@ static bool qwen4_session_snap0_logits_stream(ds4_session *s) {
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint64_t row_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
     if (s->qwen4_device_logits_valid) {
-        if (!g->snap_logits_valid || s->qwen4_device_logits_row >= g->snap_logit_rows || !g->snap_logits) return false;
         if (!g->snap0_logits) return false;
+        const ds4_qwen4_gpu_graph *arena = s->engine ? s->engine->qwen4_shared_workspace : NULL;
+        if (qwen4_session_has_live_wide_logits(g, arena)) {
+            const uint64_t src = (uint64_t)s->qwen4_device_logits_row * row_bytes;
+            if (ds4_gpu_tensor_bytes(arena->batch_logits) < src + row_bytes) return false;
+            if (!glm_graph_begin_commands_if_needed() ||
+                !ds4_gpu_tensor_copy(g->snap0_logits, 0, arena->batch_logits, src, row_bytes)) return false;
+            g->snap0_logits_gpu = true;
+            return true;
+        }
+        if (!g->snap_logits_valid || s->qwen4_device_logits_row >= g->snap_logit_rows || !g->snap_logits) return false;
         if (!glm_graph_begin_commands_if_needed() ||
             !ds4_gpu_tensor_copy(g->snap0_logits, 0, g->snap_logits, (uint64_t)s->qwen4_device_logits_row * row_bytes,
                                  row_bytes)) return false;
@@ -5662,6 +5966,7 @@ bool qwen4_graph_prefill_snap_restore(ds4_session *s, qwen4_prefill_snap_entry *
         if (e->mtp_frontier) {
             g->mtp_pos = e->pos - 1u;
             g->mtp_prefix_unverified = false;
+            if (!s->engine || !s->engine->tp.active) g->mtp_tp_workers_unverified = false;
         } else {
 #ifdef DS4_HAS_QWEN4_METAL
             const bool wide = qwen4_session_wide_requested();
@@ -5685,7 +5990,7 @@ qwen4_prefill_snap_entry *qwen4_graph_prefill_snap_entry_at(
 }
 
 static bool qwen4_graph_state_swap(ds4_qwen4_gpu_graph *g) {
-    if (!g->snap_ple_hist) return false;
+    if (!qwen4_graph_has_snap(g)) return false;
     if (g->tp_whole_ready) {
         if (!qwen4_graph_state_copy(g, false)) return false;
         g->snap_valid = false;
@@ -5702,9 +6007,11 @@ static bool qwen4_graph_state_swap(ds4_qwen4_gpu_graph *g) {
         g->layer_lin_hist[il] = g->snap_lin_hist[il];
         g->snap_lin_hist[il] = t;
     }
-    ds4_gpu_tensor *t = g->ple_hist;
-    g->ple_hist = g->snap_ple_hist;
-    g->snap_ple_hist = t;
+    if (g->ple_hist) {
+        ds4_gpu_tensor *t = g->ple_hist;
+        g->ple_hist = g->snap_ple_hist;
+        g->snap_ple_hist = t;
+    }
     memcpy(g->ple_prev, g->snap_ple_prev, sizeof(g->ple_prev));
     g->pos = g->snap_pos;
     g->mrope_delta = g->snap_mrope_delta;
@@ -5715,19 +6022,16 @@ static bool qwen4_graph_state_swap(ds4_qwen4_gpu_graph *g) {
 static bool qwen4_graph_ensure_snapshot(ds4_qwen4_gpu_graph *g,
                                         ds4_gpu_tensor **state, ds4_gpu_tensor **hist,
                                         ds4_gpu_tensor **ple) {
-    if (*ple) return true;
-    if (!g->snap_ple_hist) return false;
-    const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
-    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
-    const uint64_t state_n = v_dim * DS4_N_LIN_HEAD_DIM;
-    const uint64_t hist_n = (uint64_t)(DS4_N_LIN_CONV - 1u) * conv_dim;
-    *ple = qwen4_graph_alloc_f32((uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM *
-                                              (uint64_t)DS4_N_EMBD * DS4_N_HC);
-    if (!*ple) return false;
+    if (qwen4_graph_has_snapshot_set(g, state, *ple)) return true;
+    if (!qwen4_graph_has_snap(g)) return false;
+    if (g->ple_hist && !*ple) {
+        *ple = ds4_gpu_tensor_alloc(ds4_gpu_tensor_bytes(g->snap_ple_hist));
+        if (!*ple) return false;
+    }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        if (!g->snap_lin_state[il]) continue;
-        state[il] = qwen4_graph_alloc_f32(state_n);
-        hist[il] = qwen4_graph_alloc_f32(hist_n);
+        if (!g->snap_lin_state[il] || state[il]) continue;
+        state[il] = ds4_gpu_tensor_alloc(ds4_gpu_tensor_bytes(g->snap_lin_state[il]));
+        hist[il] = ds4_gpu_tensor_alloc(ds4_gpu_tensor_bytes(g->snap_lin_hist[il]));
         if (!state[il] || !hist[il]) {
             for (uint32_t j = 0; j <= il; j++) {
                 ds4_gpu_tensor_free(state[j]);
@@ -5774,12 +6078,14 @@ static bool qwen4_graph_ensure_snap0(ds4_qwen4_gpu_graph *g) {
 }
 
 static bool qwen4_graph_state_swap2(ds4_qwen4_gpu_graph *g) {
-    if (!g->snap2_ple_hist) return false;
+    if (!qwen4_graph_has_snap2(g)) return false;
     if (g->tp_whole_ready) {
         if (!qwen4_graph_state_copy2(g, false)) return false;
         g->snap2_valid = false;
         return true;
     }
+    const char *env = getenv("DS4_QWEN4_MTP_SWAP_RESTORE");
+    if (env && env[0] && strcmp(env, "0") == 0) return qwen4_graph_state_copy2(g, false);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         if (!g->snap2_lin_state[il]) continue;
         ds4_gpu_tensor *t = g->layer_lin_state[il];
@@ -5789,9 +6095,11 @@ static bool qwen4_graph_state_swap2(ds4_qwen4_gpu_graph *g) {
         g->layer_lin_hist[il] = g->snap2_lin_hist[il];
         g->snap2_lin_hist[il] = t;
     }
-    ds4_gpu_tensor *t = g->ple_hist;
-    g->ple_hist = g->snap2_ple_hist;
-    g->snap2_ple_hist = t;
+    if (g->ple_hist) {
+        ds4_gpu_tensor *t = g->ple_hist;
+        g->ple_hist = g->snap2_ple_hist;
+        g->snap2_ple_hist = t;
+    }
     memcpy(g->ple_prev, g->snap2_ple_prev, sizeof(g->ple_prev));
     g->pos = g->snap2_pos;
     g->mrope_delta = g->snap2_mrope_delta;
@@ -6292,8 +6600,13 @@ static bool qwen4_graph_mtp_keep_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m
     return ok;
 }
 
+static bool qwen4_mtp_embed_gpu_type_ok(uint32_t type) {
+    return type == DS4_TENSOR_BF16 || type == DS4_TENSOR_Q8_0 ||
+           type == DS4_TENSOR_Q4_0 || type == DS4_TENSOR_Q4_K;
+}
+
 static bool qwen4_mtp_embed_gpu_ok(const ds4_weights *w) {
-    return w->token_embd->type == DS4_TENSOR_BF16 || w->token_embd->type == DS4_TENSOR_Q8_0;
+    return w && w->token_embd && qwen4_mtp_embed_gpu_type_ok(w->token_embd->type);
 }
 
 static bool qwen4_graph_mtp_embed_gpu(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -6302,7 +6615,7 @@ static bool qwen4_graph_mtp_embed_gpu(ds4_qwen4_gpu_graph *g, const ds4_model *m
     if (t->type == DS4_TENSOR_BF16)
         return ds4_gpu_embed_tokens_hc_bf16_tensor(g->mtp_e, tok, m->map, m->size, t->abs_offset,
                                                    (uint32_t)t->dim[1], 1u, DS4_N_EMBD, 1u) != 0;
-    if (t->type == DS4_TENSOR_Q8_0)
+    if (qwen4_mtp_embed_gpu_type_ok(t->type))
         return ds4_gpu_embed_tokens_quant_tensor(g->mtp_e, tok, m->map, m->size, t->abs_offset, t->type,
                                                  (uint32_t)t->dim[1], 1u, DS4_N_EMBD) != 0;
     return false;
@@ -6559,26 +6872,71 @@ static bool qwen4_graph_steering_active(const ds4_qwen4_gpu_graph *g) {
 }
 #endif
 
-static bool qwen4_mtp_wide_configured(const ds4_session *s) {
+static bool qwen4_mtp_wide_configured_ex(const ds4_session *s, bool allow_tp_active, bool ignore_tp_restore) {
 #ifdef DS4_HAS_QWEN4_METAL
+    if (!s || !s->engine) return false;
     const char *batch = getenv("DS4_QWEN4_SESSION_BATCH");
+    const bool tp_ok = !s->engine->tp.bound ||
+                       (s->engine->tp.rank == 0 &&
+                        (allow_tp_active ? (s->engine->tp.active || ds4_tp_decode_leader())
+                                         : (!s->engine->tp.active && ds4_tp_decode_leader())));
     return (!batch || strcmp(batch, "0") != 0) &&
            s->engine->glm_mtp && s->engine->backend == DS4_BACKEND_METAL &&
-           !s->engine->tp.bound && s->engine->distributed.role == DS4_DISTRIBUTED_NONE &&
+           tp_ok && s->engine->distributed.role == DS4_DISTRIBUTED_NONE &&
            s->qwen4_graph.mtp_R && !s->qwen4_graph.owns_scratch &&
            !s->qwen4_graph.mtp_wide_memory_refused &&
+           (ignore_tp_restore || !s->qwen4_graph.mtp_tp_restore_pending) &&
            !s->qwen4_graph.mtp_prefix_unverified && !qwen4_graph_steering_active(&s->qwen4_graph) &&
            qwen4_session_wide_requested() && qwen4_mtp_prime_enabled() &&
            qwen4_batch_arena_fits(s->engine->qwen4_shared_workspace, 5u, true);
 #else
     (void)s;
+    (void)allow_tp_active;
+    (void)ignore_tp_restore;
     return false;
 #endif
 }
 
-static bool qwen4_mtp_wide_local(const ds4_session *s) {
-    return qwen4_mtp_wide_configured(s) && !s->engine->tp.active;
+static bool qwen4_mtp_wide_configured(const ds4_session *s) {
+    return qwen4_mtp_wide_configured_ex(s, false, false);
 }
+
+static bool qwen4_mtp_prefix_contiguous(const ds4_qwen4_gpu_graph *g, uint32_t pos) {
+    return g->mtp_pos >= pos || qwen4_graph_mtp_has_frontier(g, pos);
+}
+
+static bool qwen4_mtp_wide_local_at(const ds4_session *s, uint32_t pos) {
+    return qwen4_mtp_wide_configured(s) &&
+           (!s->engine->tp.bound || qwen4_mtp_prefix_contiguous(&s->qwen4_graph, pos));
+}
+
+static bool qwen4_mtp_wide_local(const ds4_session *s) {
+    return qwen4_mtp_wide_local_at(s, s->qwen4_graph.pos);
+}
+
+static bool qwen4_mtp_wide_batch_at(const ds4_session *s, uint32_t pos) {
+    return qwen4_mtp_wide_configured_ex(s, true, false) &&
+           (!s->engine->tp.bound || qwen4_mtp_prefix_contiguous(&s->qwen4_graph, pos));
+}
+
+static bool qwen4_mtp_wide_batch(const ds4_session *s) {
+    return qwen4_mtp_wide_batch_at(s, s->qwen4_graph.pos);
+}
+
+#ifdef DS4_HAS_QWEN4_METAL
+static bool qwen4_mtp_wide_can_consume_tp_restore(const ds4_session *s, uint32_t pos) {
+    if (!qwen4_mtp_wide_configured_ex(s, true, true)) return false;
+    const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    return g->mtp_tp_restore_pending && g->mtp_prime_last_R && qwen4_graph_mtp_has_frontier(g, pos);
+}
+
+static bool qwen4_mtp_wide_consume_tp_restore(ds4_session *s, uint32_t pos) {
+    if (!qwen4_mtp_wide_can_consume_tp_restore(s, pos)) return false;
+    s->qwen4_graph.mtp_tp_restore_pending = false;
+    if (s->engine->tp.active) s->qwen4_graph.mtp_tp_workers_unverified = true;
+    return true;
+}
+#endif
 
 static bool qwen4_mtp_wide_prepare(ds4_session *s, uint32_t rewind_rows) {
     if (!qwen4_mtp_wide_local(s)) return false;
@@ -6642,8 +7000,9 @@ static qwen4_prime_status qwen4_prepare_pending_prime(ds4_qwen4_gpu_graph *g) {
 int ds4_qwen4_tp_prepare_restore(ds4_session *s, char *err, size_t errlen) {
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     g->mtp_tp_restore_pending = false;
+    g->mtp_tp_workers_unverified = false;
     if (!g->mtp_R || !g->pos) return 0;
-    if (g->tp_attn_split || g->tp_bound_attn_split || !qwen4_mtp_payload_frontier(s, g->pos))
+    if (!qwen4_mtp_payload_frontier(s, g->pos))
         return DS4_TP_STATE_TARGET_ONLY;
     const qwen4_prime_status status = qwen4_prepare_pending_prime(g);
     if (status == QWEN4_PRIME_REFUSED) return DS4_TP_STATE_TARGET_ONLY;
@@ -7047,6 +7406,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     g->mtp_last_rows = 0;
     g->mtp_prime_last_valid = false;
     g->mtp_tp_restore_pending = false;
+    g->mtp_tp_workers_unverified = false;
     int rc = 0;
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     for (uint32_t il = 0; rc == 0 && il < DS4_N_LAYER; il++) {
@@ -8557,6 +8917,14 @@ static int qwen4_family_device_logits(ds4_session *s, float *row) {
 #endif
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_GPU
+static uint64_t qwen4_family_gpu_table_bytes(const ds4_engine *e);
+
+static void qwen4_ngram_gpu_table_prewarm(const ds4_engine *e) {
+    if (!e || e->backend != DS4_BACKEND_METAL || e->gpu_table_refused) return;
+    if (qwen4_family_gpu_table_bytes(e) == 0u) return;
+    (void)qwen4_ngram_gpu_table(e);
+}
+
 static int qwen4_family_session_create(ds4_session **out, ds4_session *s, ds4_engine *e, int ctx_size) {
     if (e->backend != DS4_BACKEND_METAL && e->backend != DS4_BACKEND_CUDA) {
         fprintf(stderr, "ds4: Qwen3.8 sessions require Metal\n");
@@ -8579,7 +8947,8 @@ static int qwen4_family_session_create(ds4_session **out, ds4_session *s, ds4_en
     const bool share = qwen4_engine_shares_workspace(e);
     const bool head_slice = distributed_slice && e->distributed.layers.has_output;
     const bool mtp = e->glm_mtp && (!distributed_slice || head_slice) && !helper_slice;
-    const bool verify_snaps = e->glm_mtp && distributed_slice && !head_slice;
+    const bool verify_snaps = e->glm_mtp && (e->tp.active ? e->tp.rank > 0 : (distributed_slice && !head_slice));
+    qwen4_ngram_gpu_table_prewarm(e);
     const bool arena_fits = e->qwen4_shared_workspace &&
         e->qwen4_shared_workspace->cap_tokens >= cap_tokens &&
         e->qwen4_shared_workspace->n_block_cap >= block_cap;
@@ -8764,6 +9133,9 @@ static void qwen4_family_release(ds4_session *s) {
         ds4_spec_held_print(&s->spec_held, "Qwen3.8");
         free(s->qwen4_verify_logits);
         ds4_spec_held_free(&s->spec_held);
+        if (s->engine && s->engine->qwen4_shared_workspace) {
+            qwen4_arena_remove_wide_logit_owner(s->engine->qwen4_shared_workspace, s);
+        }
         if (s->qwen4_slot >= 0 && s->engine) {
             s->engine->qwen4_pool_used &= ~(UINT64_C(1) << s->qwen4_slot);
         }
@@ -8915,6 +9287,12 @@ static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
     if (accepted_first) s->qwen4_depth_accepted++;
 }
 
+static void qwen4_spec_note_second_draft(ds4_session *s, bool accepted_second) {
+    if (accepted_second) s->qwen4_depth3_accept2++;
+    s->qwen4_second_window = (s->qwen4_second_window << 1u) | (accepted_second ? 1u : 0u);
+    if (s->qwen4_second_samples < 8u) s->qwen4_second_samples++;
+}
+
 static bool qwen4_cycle_start_snapshot(const ds4_session *s) {
     const ds4_engine *e = s->engine;
     if (e->tp.active && e->tp.rank != 0) return s->tp_start_snapshot;
@@ -9052,8 +9430,25 @@ static const char *qwen4_round_engine_declines(const ds4_engine *e) {
     return NULL;
 }
 
+static bool qwen4_batch_ngram_gpu_engine_ok(const ds4_engine *e) {
+#ifdef DS4_HAS_QWEN4_METAL
+    const char *sb = getenv("DS4_QWEN4_SESSION_BATCH");
+    if (!e || !qwen4_batch_ngram_gpu_on() || (sb && sb[0] && strcmp(sb, "0") == 0)) return false;
+    if (e->backend != DS4_BACKEND_METAL || !qwen4_engine_shares_workspace(e)) return false;
+    if ((e->distributed.role != DS4_DISTRIBUTED_NONE && e->distributed.layers.set) ||
+        e->weights.bound_layer_start != 0u ||
+        e->weights.bound_layer_end + 1u < ds4_model_normal_layer_count())
+        return false;
+    return qwen4_ngram_table_readable(&e->model) && ds4_gpu_model_residency_planned();
+#else
+    (void)e;
+    return false;
+#endif
+}
+
 static uint64_t qwen4_family_gpu_table_bytes(const ds4_engine *e) {
-    return qwen4_round_engine_declines(e) ? 0 : qwen4_ngram_map_bytes(e->model.ngram_tensor);
+    return (qwen4_round_engine_declines(e) && !qwen4_batch_ngram_gpu_engine_ok(e))
+        ? 0 : qwen4_ngram_map_bytes(e->model.ngram_tensor);
 }
 
 static const char *qwen4_round_table_refusal(const ds4_engine *e) {
@@ -9085,7 +9480,7 @@ static const char *qwen4_round_declines(const ds4_session *s) {
     if (qwen4_spans_cover(spans, n_spans, g->pos, 2u * QWEN4_ROUND_ROWS)) return "an image row among the verify rows";
     if (!g->mtp_R || !g->round_tok || !g->round_pos3) return "no drafter buffers";
     if (e->gpu_table_refused) return qwen4_round_table_refusal(e);
-    if (!qwen4_ngram_gpu_table(e)) return "the n-gram table is not kept resident for the GPU";
+    if (!qwen4_ngram_gpu_table_ready(e)) return "the n-gram table is not kept resident for the GPU";
     return NULL;
 }
 
@@ -9239,7 +9634,7 @@ static bool qwen4_cycle_draft(ds4_session *s, const int *next_tokens, uint32_t n
                               int parent, bool chain, uint32_t chain_idx, bool hold, bool round,
                               bool exact_sampling, int accepted_cap, char *err, size_t errlen) {
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-    const bool sync = qwen4_mtp_wide_local(s);
+    const bool sync = qwen4_mtp_wide_local_at(s, idx);
     if ((!sync || (qwen4_graph_mtp_save_rewind_rows(g, idx, g->R, 0u, n) &&
                    qwen4_graph_mtp_save_frontier(g, g->R, n - 1u, idx + n - 1u))) &&
         qwen4_cycle_draft_impl(s, next_tokens, n, idx, parent, chain, chain_idx, hold, round,
@@ -9308,7 +9703,7 @@ static int ds4_session_qwen4_spec_cycle_base(ds4_session *s, int first_token, fl
         s->glm_spec_inside = 0;
         if (rc != 0) return -1;
         if (accepted_cap < 2) {
-            if (qwen4_mtp_wide_local(s) && !qwen4_graph_mtp_keep_rows(g, m, w, g->R, pos, &first_token, 1u)) {
+            if (qwen4_mtp_wide_local_at(s, pos) && !qwen4_graph_mtp_keep_rows(g, m, w, g->R, pos, &first_token, 1u)) {
                 if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: predictor prefix sync failed");
                 s->checkpoint_valid = false;
                 return -1;
@@ -9322,8 +9717,11 @@ static int ds4_session_qwen4_spec_cycle_base(ds4_session *s, int first_token, fl
         const int parent = sample_argmax(s->logits, V);
         s->glm_mtp_have2 = false;
         s->glm_mtp_have3 = false;
-        if (!qwen4_mtp_wide_local(s) && qwen4_graph_mtp_has_frontier(g, pos)) {
+        if (!qwen4_mtp_wide_local_at(s, pos) && qwen4_graph_mtp_has_frontier(g, pos)) {
+            const bool alone = g->tp_world > 1u;
+            if (alone) qwen4_graph_tp_world_alone(g, true);
             const qwen4_prime_status prime = qwen4_consume_pending_prime(s, first_token, pos);
+            if (alone) qwen4_graph_tp_world_alone(g, false);
             if (prime != QWEN4_PRIME_READY) {
                 g->mtp_prime_last_valid = false;
                 g->mtp_prefix_unverified = true;
@@ -9656,6 +10054,7 @@ static bool qwen4_window_keep(void *vctx, uint32_t pos, uint32_t kept, uint32_t 
     ds4_session *s = c->s;
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     if (kept < ran && !qwen4_graph_win_keep_rows(g, pos, kept)) return false;
+    s->logits_behind = false;
     s->qwen4_device_logits_valid = true;
     s->qwen4_device_logits_row = kept - 1u - c->last_row0;
     s->qwen4_device_logits_argmax = next;
@@ -10000,7 +10399,7 @@ static int qwen4_spec_cycle_run(ds4_session *s, int first_token, float temperatu
     int next_tokens[4];
     for (uint32_t i = 0; i < n_drafts; i++) next_tokens[i] = drafts[i];
     next_tokens[n_drafts] = parent;
-    const bool keep_mtp = qwen4_mtp_wide_local(s);
+    const bool keep_mtp = qwen4_mtp_wide_local_at(s, pos);
     const uint32_t prior = qwen4_graph_mtp_prefix_for(g, pos, first_token);
     if (keep_mtp && prior < pos) {
         bool ok = qwen4_graph_mtp_sync_frontier(g, m, w, pos, toks);
@@ -10445,7 +10844,7 @@ static int qwen4_family_stage_eval(ds4_session *s, const int *tokens, uint32_t n
 #endif
     bool upper_prime = upper && !verify && !g->mtp_prefix_unverified && qwen4_mtp_prime_enabled() &&
         e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && g->mtp_R &&
-        (g->tp_world <= 1u || (g->tp_rank == 0u && ds4_tp_decode_leader())) &&
+        (g->tp_world <= 1u || (g->tp_rank == 0u && qwen4_graph_tp_leader_alone_ok(g))) &&
         g->layer_start == 0u;
     if (upper_prime && pos0 > 0u) {
         const uint32_t prior = qwen4_graph_mtp_prefix_for(g, pos0, tokens[0]);
@@ -10584,7 +10983,7 @@ static int qwen4_family_prefill(ds4_session *s, const ds4_tokens *prompt, char *
     }
     const bool leader_prime = !pg->mtp_prefix_unverified && qwen4_mtp_prime_enabled() &&
         e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && pg->mtp_R &&
-        (pg->tp_world <= 1u || (pg->tp_rank == 0u && ds4_tp_decode_leader())) &&
+        (pg->tp_world <= 1u || !qwen4_graph_tp_leader_alone_ok(pg) || pg->tp_rank == 0u) &&
         pg->layer_start == 0u;
     bool synced_frontier = false;
     if (keep_mtp && start > 0 && start < prompt->len) {
@@ -10686,7 +11085,7 @@ static int qwen4_family_prefill(ds4_session *s, const ds4_tokens *prompt, char *
         const uint32_t prime_rows = last ? chunk - 1u : chunk;
         bool prime = !cg->mtp_prefix_unverified && qwen4_mtp_prime_enabled() &&
             e->glm_mtp && DS4_N_NEXTN_PREDICT != 0 && cg->mtp_R &&
-            (cg->tp_world <= 1u || (cg->tp_rank == 0u && ds4_tp_decode_leader())) &&
+            (cg->tp_world <= 1u || !qwen4_graph_tp_leader_alone_ok(cg) || cg->tp_rank == 0u) &&
             cg->layer_start == 0u && cg->mtp_pos == (uint32_t)i;
         if (prime && prime_rows > cg->mtp_prime_rows_cap && cg->mtp_prime_rows_cap &&
             !ds4_gpu_wait_committed()) {
@@ -10776,7 +11175,8 @@ static int qwen4_family_prefill(ds4_session *s, const ds4_tokens *prompt, char *
             prefill_rc = 1;
             break;
         }
-        if (prime && (cg->tp_world <= 1u || cg->tp_stream_whole)) {
+        const bool primed = prime && (cg->tp_world <= 1u || cg->tp_stream_whole);
+        if (primed) {
             const bool alone = cg->tp_world > 1u;
             if (alone) qwen4_graph_tp_world_alone(cg, true);
             bool pok = qwen4_graph_mtp_prime_rows(cg, &e->model, &e->weights, cg->R, 0u,
@@ -10804,7 +11204,8 @@ static int qwen4_family_prefill(ds4_session *s, const ds4_tokens *prompt, char *
         s->logits_behind = false;
         s->qwen4_rewound = false;
         s->mtp_draft_valid = false;
-        qwen4_graph_prefill_snap_boundary(cg, s->logits, (uint32_t)i, keep_mtp ? cg->R : NULL, chunk - 1u);
+        qwen4_graph_prefill_snap_boundary(cg, s->logits, (uint32_t)i,
+                                          (primed && qwen4_mtp_wide_configured(s)) ? cg->R : NULL, chunk - 1u);
         if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
     }
 #if defined(__APPLE__) && defined(DS4_HAS_QWEN4_GPU)
@@ -10968,6 +11369,8 @@ static uint32_t qwen4_family_tp_own_shard(const ds4_engine *e, const ds4_engine_
 #ifdef DS4_HAS_QWEN4_GPU
 static bool qwen4_family_tp_open(ds4_engine *e, const ds4_engine_options *opt, bool tp_shard) {
     (void)tp_shard;
+    g_qwen4_tp_leader_alone_bound = false;
+    g_qwen4_tp_leader_alone_agreed = false;
     g_qwen4_tp_plan_world = 0;
     g_qwen4_tp_split_attn = false;
     if (opt->tp.role != DS4_TP_NONE) {
@@ -10975,14 +11378,16 @@ static bool qwen4_family_tp_open(ds4_engine *e, const ds4_engine_options *opt, b
             ? (opt->tp.workers ? opt->tp.workers : 2u)
             : ds4_tp_world_size(&opt->tp);
         const char *attn_env = getenv("DS4_QWEN4_TP_ATTN_SPLIT");
-        g_qwen4_tp_split_attn = qwen4_tp_attn_split_ok(&e->weights, g_qwen4_tp_plan_world) &&
-                                attn_env && attn_env[0] && strcmp(attn_env, "0") != 0;
+        g_qwen4_tp_split_attn = attn_env && attn_env[0] && strcmp(attn_env, "0") != 0 &&
+                                qwen4_tp_attn_split_ok(&e->weights, g_qwen4_tp_plan_world);
     }
     g_qwen4_tp_split_shared = false;
     {
         const char *v = getenv("DS4_QWEN4_TP_SHARED_SPLIT");
-        if (opt->tp.role != DS4_TP_NONE && v && v[0] &&
-            strcmp(v, "0") != 0) {
+        const bool asked = v && v[0] && strcmp(v, "0") != 0;
+        const bool off = v && strcmp(v, "0") == 0;
+        if (opt->tp.role != DS4_TP_NONE && !off &&
+            (asked || (!e->ssd_streaming && e->backend == DS4_BACKEND_METAL))) {
             bool ok = (DS4_N_FF_EXP % 32u) == 0 && (DS4_N_EMBD % 32u) == 0;
             for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
                 const ds4_layer_weights *lw = &e->weights.layer[il];
@@ -10991,30 +11396,30 @@ static bool qwen4_family_tp_open(ds4_engine *e, const ds4_engine_options *opt, b
                      lw->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
                      lw->ffn_down_shexp->type == DS4_TENSOR_Q8_0;
             }
-            if (!ok) {
+            if (!ok && asked) {
                 fprintf(stderr, "ds4: DS4_QWEN4_TP_SHARED_SPLIT needs Q8_0 shared experts\n");
                 return false;
             }
-            g_qwen4_tp_split_shared = true;
+            g_qwen4_tp_split_shared = ok;
         }
     }
     g_qwen4_tp_split_delta = false;
     {
         const char *v = getenv("DS4_QWEN4_TP_DELTA_SPLIT");
-        if (opt->tp.role != DS4_TP_NONE && v && v[0] &&
-            strcmp(v, "0") != 0) {
+        if (opt->tp.role != DS4_TP_NONE && v && v[0] && strcmp(v, "0") != 0) {
             const uint32_t V = DS4_N_LIN_V_HEAD, K = DS4_N_LIN_K_HEAD;
             const uint32_t world = g_qwen4_tp_plan_world;
             bool ok = K != 0 && V % K == 0 && world >= 2u && (DS4_N_EMBD % 32u) == 0;
             for (uint32_t r = 0; ok && r < world; r++) {
                 uint32_t h0 = 0, nh = 0;
-                ds4_tp_dense_split(r, world, V, K, &h0, &nh);
+                qwen4_tp_launch_proportional_split(r, world, V, K, &h0, &nh);
                 ok = nh != 0 && h0 % K == 0;
             }
             for (uint32_t il = 0; ok && il + DS4_N_NEXTN_PREDICT < DS4_N_LAYER; il++) {
                 if (!ds4_qwen4_layer_is_linear(il)) continue;
                 const ds4_layer_weights *lw = &e->weights.layer[il];
-                ok = lw->lin_qkv->type == DS4_TENSOR_Q8_0 && lw->lin_gate->type == DS4_TENSOR_Q8_0 &&
+                ok = lw->lin_qkv && lw->lin_gate && lw->lin_out && lw->lin_alpha && lw->lin_beta &&
+                     lw->lin_qkv->type == DS4_TENSOR_Q8_0 && lw->lin_gate->type == DS4_TENSOR_Q8_0 &&
                      lw->lin_out->type == DS4_TENSOR_Q8_0 && lw->lin_alpha->type == DS4_TENSOR_F32 &&
                      lw->lin_beta->type == DS4_TENSOR_F32;
             }
@@ -11051,6 +11456,21 @@ static bool qwen4_family_tp_vocab_split_now(const ds4_session *s) {
 }
 #endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+static bool qwen4_family_tp_auto_leader_tables(const ds4_engine *e, bool is_worker) {
+#ifdef DS4_HAS_QWEN4_GPU
+    if (!e || e->backend != DS4_BACKEND_METAL || e->ssd_streaming) return false;
+    const ds4_model *m = &e->model;
+    if (!m->ngram_tensor) return false;
+    qwen4_ngram_gpu_table_prewarm(e);
+    if (!is_worker) return qwen4_ngram_gpu_table_ready(e) || m->ngram_map != NULL;
+    return !qwen4_ngram_gpu_table_ready(e);
+#else
+    (void)e;
+    (void)is_worker;
+    return false;
+#endif
+}
+
 static int qwen4_family_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *splits, size_t splits_cap,
                                 char *err, size_t errlen) {
     (void)tp;
@@ -11064,6 +11484,28 @@ static int qwen4_family_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *splits, 
                 e->tp.vocab_first[e->tp.rank] + e->tp.vocab_count[e->tp.rank] - 1u,
                 (unsigned)DS4_N_VOCAB, e->tp.rank);
     }
+#ifdef DS4_HAS_QWEN4_GPU
+    {
+        const uint32_t world = (uint32_t)ds4_tp_world(tp);
+        g_qwen4_tp_leader_alone_bound = false;
+        g_qwen4_tp_leader_alone_agreed = false;
+        if (world >= 2u) {
+            uint32_t vote = 0u;
+            if (ds4_tp_decode_leader()) {
+                vote = ds4_tp_rank(tp) == 0 ?
+                    (ds4_tp_leader_expert_window_refused(world) == NULL ? 1u : 0u) : 1u;
+            }
+            if (!ds4_tp_agree_min_u32(tp, &vote)) {
+                if (err && errlen) snprintf(err, errlen, "Qwen3.8 ranks could not agree on leader-alone prefill");
+                return 0;
+            }
+            g_qwen4_tp_leader_alone_agreed = vote != 0u;
+            g_qwen4_tp_leader_alone_bound = true;
+        }
+    }
+    if (ds4_tp_rank(tp) == 0 || !ds4_disk_rows_tables_remote())
+        qwen4_ngram_gpu_table_prewarm(e);
+#endif
     if (g_qwen4_tp_split_attn) ds4_tp_splits_add(splits, splits_cap, "Qwen3.8 attention heads");
     if (g_qwen4_tp_split_shared) ds4_tp_splits_add(splits, splits_cap, "Qwen3.8 shared expert");
     if (g_qwen4_tp_split_delta) ds4_tp_splits_add(splits, splits_cap, "Qwen3.8 delta-net heads");
@@ -11081,10 +11523,6 @@ static void qwen4_family_tp_gate_schedule(ds4_engine *e, uint32_t *start, uint32
 }
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_METAL
-enum { QWEN4_SESSION_MEMBERS = 16, QWEN4_SESSION_EXACT_ROWS = 8,
-       QWEN4_SESSION_ROWS = 2 * QWEN4_SESSION_MEMBERS,
-       QWEN4_SESSION_TILES = QWEN4_SESSION_ROWS / QWEN4_SESSION_EXACT_ROWS };
-
 static bool qwen4_session_wide_requested(void) {
     const char *wide = getenv("DS4_QWEN4_BATCH_WIDE16");
     return !(wide && strcmp(wide, "0") == 0);
@@ -11098,7 +11536,7 @@ static bool qwen4_session_wide_requested(void) {
     X(ga, DS4_N_LIN_V_HEAD, !predictor && !front) X(gb, DS4_N_LIN_V_HEAD, !predictor && !front) \
     X(ple_emb, E, !predictor) X(ple_key, hc_dim, !predictor) X(ple_val, E, !predictor) \
     X(qg, 2u * q_dim, true) X(kp, kv_dim, !row_dot) X(vp, kv_dim, !row_dot) X(iq, iq_dim, !row_dot) \
-    X(ik, DS4_N_INDEXER_HEAD_DIM, !row_dot) X(attn_o, q_dim, true) X(batch_logits, vocab_dim, !predictor) \
+    X(ik, DS4_N_INDEXER_HEAD_DIM, !row_dot) X(attn_o, q_dim, true) X(batch_logits, vocab_dim, want_logits) \
     X(batch_head_x, E, predictor)
 
 typedef struct {
@@ -11106,8 +11544,8 @@ typedef struct {
     QWEN4_BATCH_TILE_FIELDS(QWEN4_BATCH_TILE_DECL)
 #undef QWEN4_BATCH_TILE_DECL
     ds4_gpu_tensor *R0, *inj0;
-    ds4_gpu_tensor *xn_pair[QWEN4_SESSION_MEMBERS], *lo_pair[QWEN4_SESSION_MEMBERS];
-    ds4_gpu_tensor *mixed_pair[QWEN4_SESSION_MEMBERS], *head_pair[QWEN4_SESSION_MEMBERS];
+    ds4_gpu_tensor *xn_pair[QWEN4_SESSION_PAIRS], *lo_pair[QWEN4_SESSION_PAIRS];
+    ds4_gpu_tensor *mixed_pair[QWEN4_SESSION_PAIRS], *head_pair[QWEN4_SESSION_PAIRS];
 } qwen4_batch_tiles;
 
 static uint32_t qwen4_batch_tile_rows(uint32_t T, uint32_t row0) {
@@ -11115,13 +11553,22 @@ static uint32_t qwen4_batch_tile_rows(uint32_t T, uint32_t row0) {
     return rows < QWEN4_SESSION_EXACT_ROWS ? rows : QWEN4_SESSION_EXACT_ROWS;
 }
 
+static bool qwen4_tp_batch_vocab_split_on(void) {
+    const char *e = getenv("DS4_QWEN4_TP_BATCH_VOCAB_SPLIT");
+    return !(e && e[0] && strcmp(e, "0") == 0);
+}
+
 static uint32_t qwen4_batch_vocab_rows(const ds4_qwen4_gpu_graph *g, uint32_t T) {
-    return T > QWEN4_SESSION_EXACT_ROWS && g->tp_world > 1u && g->tp_vocab_nv
+    if (!g || g->tp_world <= 1u || T < 2u || !g->tp_vocab_nv ||
+        g->tp_vocab_v0 > DS4_N_VOCAB || g->tp_vocab_nv > DS4_N_VOCAB - g->tp_vocab_v0)
+        return DS4_N_VOCAB;
+    return (T > QWEN4_SESSION_EXACT_ROWS || qwen4_tp_batch_vocab_split_on())
         ? g->tp_vocab_nv : DS4_N_VOCAB;
 }
 
-static bool qwen4_batch_tiles_init(qwen4_batch_tiles *v, const ds4_qwen4_gpu_graph *g, uint32_t T,
-                                   bool predictor, bool front, bool swaps, bool combine) {
+static bool qwen4_batch_tiles_init_ex(qwen4_batch_tiles *v, const ds4_qwen4_gpu_graph *g, uint32_t T,
+                                      bool predictor, bool front, bool swaps, bool combine,
+                                      bool full_vocab, bool want_logits) {
     if (T <= QWEN4_SESSION_EXACT_ROWS) return true;
     const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     const uint64_t inj_dim = hc * DS4_QWEN4_HC_CHUNKS * hc;
@@ -11129,7 +11576,7 @@ static bool qwen4_batch_tiles_init(qwen4_batch_tiles *v, const ds4_qwen4_gpu_gra
     const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
     const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
-    const uint64_t vocab_dim = qwen4_batch_vocab_rows(g, T);
+    const uint64_t vocab_dim = full_vocab ? DS4_N_VOCAB : qwen4_batch_vocab_rows(g, T);
     const bool row_dot = qwen4_graph_fused(g, 1u);
     v->R0 = g->R;
     v->inj0 = g->inj;
@@ -11143,13 +11590,18 @@ static bool qwen4_batch_tiles_init(qwen4_batch_tiles *v, const ds4_qwen4_gpu_gra
     return true;
 }
 
+static bool qwen4_batch_tiles_init(qwen4_batch_tiles *v, const ds4_qwen4_gpu_graph *g, uint32_t T,
+                                   bool predictor, bool front, bool swaps, bool combine) {
+    return qwen4_batch_tiles_init_ex(v, g, T, predictor, front, swaps, combine, false, !predictor);
+}
+
 static void qwen4_batch_tiles_free(qwen4_batch_tiles *v) {
     for (uint32_t i = 0; i < QWEN4_SESSION_TILES; i++) {
 #define QWEN4_BATCH_TILE_FREE(field, dim, use) ds4_gpu_tensor_free(v->field[i]);
         QWEN4_BATCH_TILE_FIELDS(QWEN4_BATCH_TILE_FREE)
 #undef QWEN4_BATCH_TILE_FREE
     }
-    for (uint32_t i = 0; i < QWEN4_SESSION_MEMBERS; i++) {
+    for (uint32_t i = 0; i < QWEN4_SESSION_PAIRS; i++) {
         ds4_gpu_tensor_free(v->xn_pair[i]);
         ds4_gpu_tensor_free(v->lo_pair[i]);
         ds4_gpu_tensor_free(v->mixed_pair[i]);
@@ -11162,6 +11614,12 @@ static bool qwen4_batch_project(ds4_gpu_tensor *out, const ds4_model *m, const d
                                const ds4_gpu_tensor *x, uint32_t T,
                                ds4_gpu_tensor *const *out_tiles, ds4_gpu_tensor *const *x_tiles) {
     if (T <= 16u) return qwen4_gemv(out, m, w, x, T);
+    if (g_qwen4_fast_batch_moe && !g_qwen4_batch_q8_exact && w->type == DS4_TENSOR_Q8_0 &&
+        !ds4_gpu_narrow_has(m->map, w->abs_offset) &&
+        ds4_env_flag("DS4_QWEN4_BATCH_PROJECT_MM", true)) {
+        return ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset,
+                                                w->dim[0], w->dim[1], x, T) != 0;
+    }
     for (uint32_t row0 = 0, i = 0; row0 < T; row0 += QWEN4_SESSION_EXACT_ROWS, i++) {
         if (!qwen4_gemv(out_tiles[i], m, w, x_tiles[i], qwen4_batch_tile_rows(T, row0))) return false;
     }
@@ -11171,6 +11629,37 @@ static bool qwen4_batch_project(ds4_gpu_tensor *out, const ds4_model *m, const d
 static bool qwen4_batch_hc_project(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_tensor *down,
                                   const ds4_tensor *up, uint32_t T, qwen4_batch_tiles *v, bool head,
                                   bool fused) {
+    const bool fast_rows = g_qwen4_fast_batch_moe && T >= 8u && !ds4_gpu_quality_mode() &&
+        ds4_gpu_verify_rows_exact() == 0u;
+    if (g_qwen4_fast_batch_moe && (T > 16u || fast_rows) && !head && g->R == v->R0 && g->hc_u &&
+        g->hc_u != g->R && g->hc_lo_act &&
+        ds4_gpu_tensor_bytes(g->hc_lo_act) >= (uint64_t)T * DS4_N_HC_LOWRANK * sizeof(float) &&
+        ds4_gpu_tensor_bytes(g->hc_u) >= (uint64_t)T * DS4_N_EMBD * DS4_N_HC * sizeof(float) &&
+        ds4_env_flag("DS4_QWEN4_BATCH_HC_MM", true)) {
+        const uint32_t exact_cap = ds4_gpu_verify_rows_exact();
+        ds4_gpu_set_verify_rows_exact(0u);
+        const bool mm_ok = qwen4_hc_down(g->lo, m, down, g->xn, T) &&
+                           ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
+                           qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
+                           ds4_gpu_qwen4_hc_mix_rows_tensor(g->mixed, g->hc_u, g->xn, T, DS4_N_EMBD, DS4_N_HC, NULL);
+        ds4_gpu_set_verify_rows_exact(exact_cap);
+        if (mm_ok) return true;
+    }
+    if (g_qwen4_fast_batch_moe && T > QWEN4_SESSION_EXACT_ROWS && T <= QWEN4_SESSION_ROWS &&
+        up->type == DS4_TENSOR_F16 && (DS4_N_HC_LOWRANK % 32u) == 0u &&
+        (uint64_t)DS4_N_HC_LOWRANK * 8u * sizeof(float) <= 32768u &&
+        ds4_env_flag("DS4_QWEN4_HC_MIX_VEC4", true) &&
+        ds4_env_flag("DS4_QWEN4_HC_MIX_ROWS", true) &&
+        !ds4_gpu_qwen4_rows_forms_disabled()) {
+        ds4_gpu_tensor *dst = head ? g->batch_head_x : g->mixed;
+        const uint32_t exact_cap = ds4_gpu_verify_rows_exact();
+        if (T > 16u) ds4_gpu_set_verify_rows_exact(0u);
+        const bool vec_ok = qwen4_hc_down(g->lo, m, down, g->xn, T) &&
+                            ds4_gpu_qwen4_hc_gate_mix_tensor(dst, g->xn, g->lo, m->map, m->size,
+                                up->abs_offset, up->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
+        if (T > 16u) ds4_gpu_set_verify_rows_exact(exact_cap);
+        if (vec_ok) return true;
+    }
     ds4_gpu_tensor *const *mixed = head ? v->batch_head_x : v->mixed;
     ds4_gpu_tensor **pairs = head ? v->head_pair : v->mixed_pair;
     for (uint32_t row0 = 0, i = 0; row0 < T; row0 += QWEN4_SESSION_EXACT_ROWS, i++) {
@@ -11216,6 +11705,13 @@ static bool qwen4_batch_proj_out(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     if (T <= 16u)
         return qwen4_gemv(g->blk, m, w, x, T) &&
                ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC) != 0;
+    if (g_qwen4_fast_batch_moe && !g_qwen4_batch_q8_exact && w->type == DS4_TENSOR_Q8_0 &&
+        !ds4_gpu_narrow_has(m->map, w->abs_offset) &&
+        ds4_env_flag("DS4_QWEN4_BATCH_PROJECT_MM", true)) {
+        return ds4_gpu_qwen4_matmul_q8_0_tensor(g->blk, m->map, m->size, w->abs_offset,
+                                                w->dim[0], w->dim[1], x, T) != 0 &&
+               ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, T, DS4_N_EMBD, DS4_N_HC) != 0;
+    }
     ds4_gpu_tensor *const *R = g->R == v->R0 ? v->R : v->hc_u;
     ds4_gpu_tensor *const *inj = g->inj == v->inj0 ? v->inj : v->inj_alt;
     for (uint32_t row0 = 0, i = 0; row0 < T; row0 += QWEN4_SESSION_EXACT_ROWS, i++) {
@@ -11229,8 +11725,14 @@ static bool qwen4_batch_proj_out(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
 static bool qwen4_batch_attn_projections(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                         const ds4_layer_weights *l, uint32_t T, const qwen4_batch_tiles *v) {
     const bool row_dot = qwen4_graph_fused(g, 1u);
-    if (T <= QWEN4_SESSION_EXACT_ROWS) return qwen4_attn_projections(g, m, l, T, row_dot);
-    if (!qwen4_batch_project(g->qg, m, l->attn_q, g->mixed, T, v->qg, v->mixed)) return false;
+    if (!g->tp_attn_split) {
+        if (T <= QWEN4_SESSION_EXACT_ROWS) return qwen4_attn_projections(g, m, l, T, row_dot);
+        if (!qwen4_batch_project(g->qg, m, l->attn_q, g->mixed, T, v->qg, v->mixed)) return false;
+    } else {
+        const ds4_tensor q_rows = qwen4_tensor_rows(l->attn_q, (uint64_t)g->tp_head0 * 2u * DS4_N_HEAD_DIM,
+                                                    (uint64_t)g->tp_heads * 2u * DS4_N_HEAD_DIM);
+        if (T > QWEN4_SESSION_ROWS || !qwen4_gemv(g->qg, m, &q_rows, g->mixed, T)) return false;
+    }
     if (!row_dot) {
         return qwen4_batch_project(g->kp, m, l->attn_k, g->mixed, T, v->kp, v->mixed) &&
                qwen4_batch_project(g->vp, m, l->attn_v, g->mixed, T, v->vp, v->mixed) &&
@@ -11275,10 +11777,12 @@ static bool qwen4_batch_scan_rows_on(bool new_width) {
 static bool qwen4_batch_row_build(qwen4_batch_row *a, const ds4_qwen4_gpu_graph *g,
                                  uint32_t row0, uint32_t n, bool ple, bool linear, bool attn) {
     const uint64_t hc_dim = (uint64_t)DS4_N_EMBD * DS4_N_HC;
-    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t q_dim = (uint64_t)qwen4_attn_heads(g) * DS4_N_HEAD_DIM;
     const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t iq_dim = (uint64_t)DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM;
-    const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+    const uint32_t nv = g->tp_delta_split ? g->tp_vheads : DS4_N_LIN_V_HEAD;
+    const uint64_t v_dim = (uint64_t)nv * DS4_N_LIN_HEAD_DIM;
+    const uint64_t conv_dim = 2u * (uint64_t)DS4_N_LIN_K_HEAD * DS4_N_LIN_HEAD_DIM + v_dim;
     if (ple) {
         a->R = qwen4_rows_view(g->R, row0, n, hc_dim);
         a->ple_gated = qwen4_rows_view(g->ple_gated, row0, n, hc_dim);
@@ -11286,9 +11790,9 @@ static bool qwen4_batch_row_build(qwen4_batch_row *a, const ds4_qwen4_gpu_graph 
         if (!a->R || !a->ple_gated || !a->ple_normed) return false;
     }
     if (linear) {
-        a->qkv = qwen4_rows_view(g->qkv, row0, n, DS4_N_LIN_CONV_DIM);
-        a->ga = qwen4_rows_view(g->ga, row0, n, DS4_N_LIN_V_HEAD);
-        a->gb = qwen4_rows_view(g->gb, row0, n, DS4_N_LIN_V_HEAD);
+        a->qkv = qwen4_rows_view(g->qkv, row0, n, conv_dim);
+        a->ga = qwen4_rows_view(g->ga, row0, n, nv);
+        a->gb = qwen4_rows_view(g->gb, row0, n, nv);
         a->lin_o = qwen4_rows_view(g->lin_o, row0, n, v_dim);
         if (!a->qkv || !a->ga || !a->gb || !a->lin_o) return false;
     }
@@ -11320,9 +11824,9 @@ enum { QWEN4_BATCH_SCRATCH_SLOTS = 5 };
 
 static void qwen4_batch_scratch_sizes(uint64_t bytes[QWEN4_BATCH_SCRATCH_SLOTS],
                                       bool gdn_rows, bool attn_rows) {
-    bytes[0] = (uint64_t)QWEN4_SESSION_ROWS * DS4_N_VOCAB * sizeof(float);
+    bytes[0] = (uint64_t)(QWEN4_SESSION_ROWS + QWEN4_SESSION_MEMBERS) * DS4_N_VOCAB * sizeof(float);
     bytes[1] = (uint64_t)QWEN4_SESSION_ROWS * DS4_N_EMBD * sizeof(float);
-    bytes[2] = gdn_rows ? (uint64_t)(DS4_N_LAYER + 1u) * QWEN4_BATCH_MAX_ROWS * DS4_GPU_QWEN4_GDN_ROW_BYTES : 0;
+    bytes[2] = gdn_rows ? (uint64_t)(DS4_N_LAYER + 1u) * QWEN4_BATCH_MAX_ROWS * DS4_GPU_QWEN4_GDN_ROW_SNAP2_BYTES : 0;
     bytes[3] = attn_rows ? (uint64_t)DS4_N_LAYER * QWEN4_BATCH_MAX_ROWS * DS4_GPU_QWEN4_ATTN_ROW_BYTES : 0;
     bytes[4] = attn_rows ? ds4_gpu_core_gqa_attn_part_floats(QWEN4_SESSION_ROWS, DS4_N_HEAD, DS4_N_HEAD_DIM) *
                           sizeof(float) : 0;
@@ -11376,6 +11880,52 @@ static bool qwen4_batch_stage_ngrams(int count,
                                 (uint64_t)count * DS4_N_EMBD * sizeof(float)) != 0;
 }
 
+static uint64_t g_qwen4_batch_ngram_gpu_calls;
+
+static bool qwen4_batch_ngram_gpu_wanted(const ds4_engine *e, const ds4_qwen4_gpu_graph *g) {
+    if (!e || !g || !g->tok_ids || !g->ple_key || !g->ple_emb) return false;
+    if (!qwen4_batch_ngram_gpu_on() || e->backend != DS4_BACKEND_METAL) return false;
+    return qwen4_ngram_gpu_table_ready(e);
+}
+
+static bool qwen4_batch_stage_ngrams_gpu(const ds4_model *m, ds4_qwen4_gpu_graph *g,
+                                         const uint32_t *ids, uint32_t n_rows) {
+    const ds4_tensor *t = m ? m->ngram_tensor : NULL;
+    if (!t || !m->ngram_map || !g || !g->ple_key || !g->ple_emb || !g->tok_ids || !ids || !n_rows ||
+        DS4_N_PLE_HEADS == 0u ||
+        (uint64_t)n_rows > UINT64_MAX / ((uint64_t)DS4_N_PLE_HEADS * sizeof(uint32_t))) {
+        return false;
+    }
+    const uint64_t ids_bytes = (uint64_t)n_rows * DS4_N_PLE_HEADS * sizeof(uint32_t);
+    if (ds4_gpu_tensor_bytes(g->ple_key) < ids_bytes) return false;
+    ds4_gpu_tensor *bad = ds4_gpu_tensor_view(g->tok_ids, 0, sizeof(uint32_t));
+    const bool ok = bad &&
+        ds4_gpu_tensor_write(g->ple_key, 0, ids, ids_bytes) != 0 &&
+        qwen4_graph_ngram_gather_gpu(m, g->ple_key, n_rows, g->ple_emb, bad);
+    ds4_gpu_tensor_free(bad);
+    if (ok) {
+        g_qwen4_batch_ngram_gpu_calls++;
+        static bool said;
+        if (!said) {
+            said = true;
+            fprintf(stderr, "ds4: Qwen3.8 session batches gather n-gram rows on the GPU from the resident table "
+                            "(DS4_QWEN4_BATCH_NGRAM_GPU=0 reads them on the host)\n");
+        }
+    }
+    return ok;
+}
+
+static bool qwen4_batch_ngram_gpu_ok(const ds4_qwen4_gpu_graph *g) {
+    if (!g || !g->tok_ids) return true;
+    uint32_t bad = 0u;
+    if (!ds4_gpu_tensor_read(g->tok_ids, 0, &bad, sizeof(bad))) return false;
+    if (bad != 0u) {
+        fprintf(stderr, "ds4: n-gram read failed: %s\n", strerror(EDOM));
+        return false;
+    }
+    return true;
+}
+
 static bool qwen4_batch_rows_pooled(ds4_decode_item *items, int count, uint32_t *slots) {
     for (int i = 0; i < count; i++) {
         const int slot = items[i].session->qwen4_slot;
@@ -11391,14 +11941,20 @@ static bool qwen4_ple_rows_on(void) {
     return on != 0 && !ds4_gpu_qwen4_rows_forms_disabled();
 }
 
-static bool qwen4_batch_ple_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
-                                 const ds4_gpu_qwen4_gdn_row *rows, int count, uint32_t T) {
+static bool qwen4_batch_ple_rows_snap2(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                       const ds4_gpu_qwen4_gdn_row *rows, const ds4_gpu_qwen4_gdn_snap2 *snap2,
+                                       int count, uint32_t T) {
     const uint64_t entry0 = (uint64_t)DS4_N_LAYER * QWEN4_BATCH_MAX_ROWS;
-    return ds4_gpu_qwen4_ple_rows_stage(g->batch_gdn_rows, entry0, rows, (uint32_t)count) &&
+    return ds4_gpu_qwen4_ple_rows_stage_snap2(g->batch_gdn_rows, entry0, rows, snap2, (uint32_t)count) &&
            ds4_gpu_qwen4_ple_conv_rows_tensor(g->R, g->ple_gated, g->ple_normed, m->map, m->size,
                                               l->ple_conv->abs_offset, l->ple_conv->type, g->batch_gdn_rows,
                                               entry0, rows, (uint32_t)count, T, DS4_N_EMBD * DS4_N_HC,
                                               DS4_N_PLE_CONV, DS4_N_PLE_NGRAM) != 0;
+}
+
+static bool qwen4_batch_ple_rows(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                                 const ds4_gpu_qwen4_gdn_row *rows, int count, uint32_t T) {
+    return qwen4_batch_ple_rows_snap2(g, m, l, rows, NULL, count, T);
 }
 
 static bool qwen4_batch_lin_front(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
@@ -11412,15 +11968,32 @@ static bool qwen4_batch_lin_front(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
                                                DS4_N_EMBD) != 0;
 }
 
-static bool qwen4_batch_lin_scan_member(const qwen4_batch_row *a, ds4_gpu_tensor *state,
-                                       ds4_gpu_tensor *snap_state, uint32_t n) {
+static bool qwen4_batch_lin_scan_member_heads_snap2(const qwen4_batch_row *a, ds4_gpu_tensor *state,
+                                                    ds4_gpu_tensor *snap_state, ds4_gpu_tensor *snap2_state,
+                                                    uint32_t n, uint32_t nv) {
     return ds4_gpu_qwen4_gdn_scan_tensor(a->lin_o, state, a->qkv, a->ga, a->gb, n,
-                                         DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM,
-                                         snap_state, 0u, NULL, 1u, NULL, 2u) != 0;
+                                         DS4_N_LIN_K_HEAD, nv, DS4_N_LIN_HEAD_DIM,
+                                         snap_state, 0u, snap2_state, 1u, NULL, 2u) != 0;
 }
 
-static bool qwen4_batch_qkv_gate(ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, const ds4_gpu_tensor *mixed,
-                                 const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
+static bool qwen4_batch_lin_scan_member_heads(const qwen4_batch_row *a, ds4_gpu_tensor *state,
+                                              ds4_gpu_tensor *snap_state, uint32_t n, uint32_t nv) {
+    return qwen4_batch_lin_scan_member_heads_snap2(a, state, snap_state, NULL, n, nv);
+}
+
+static bool qwen4_batch_lin_scan_member_snap2(const qwen4_batch_row *a, ds4_gpu_tensor *state,
+                                              ds4_gpu_tensor *snap_state, ds4_gpu_tensor *snap2_state,
+                                              uint32_t n) {
+    return qwen4_batch_lin_scan_member_heads_snap2(a, state, snap_state, snap2_state, n, DS4_N_LIN_V_HEAD);
+}
+
+static bool qwen4_batch_lin_scan_member(const qwen4_batch_row *a, ds4_gpu_tensor *state,
+                                       ds4_gpu_tensor *snap_state, uint32_t n) {
+    return qwen4_batch_lin_scan_member_heads(a, state, snap_state, n, DS4_N_LIN_V_HEAD);
+}
+
+static bool qwen4_batch_q8_pair(ds4_gpu_tensor *out0, ds4_gpu_tensor *out1, const ds4_gpu_tensor *mixed,
+                                const ds4_model *m, const ds4_tensor *w0, const ds4_tensor *w1, uint32_t T) {
     static int join = -1;
     if (join < 0) {
         const char *e = getenv("DS4_METAL_QWEN4_QKV_GATE_JOIN");
@@ -11430,11 +12003,201 @@ static bool qwen4_batch_qkv_gate(ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, const d
                             "in one Q8_0 dispatch, each the multi-token kernel's rows "
                             "(DS4_METAL_QWEN4_QKV_GATE_JOIN=0 makes two)\n");
     }
-    if (join && T >= 2u && T <= 8u && l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0 &&
-        ds4_gpu_qwen4_q8_pair_tensor(qkv, z, m->map, m->size, l->lin_qkv->abs_offset, l->lin_gate->abs_offset,
-                                     DS4_N_EMBD, l->lin_qkv->dim[1], l->lin_gate->dim[1], mixed, T))
+    if (join && T >= 2u && T <= 8u && w0->type == DS4_TENSOR_Q8_0 && w1->type == DS4_TENSOR_Q8_0 &&
+        ds4_gpu_qwen4_q8_pair_tensor(out0, out1, m->map, m->size, w0->abs_offset, w1->abs_offset,
+                                     DS4_N_EMBD, w0->dim[1], w1->dim[1], mixed, T))
         return true;
-    return qwen4_gemv(qkv, m, l->lin_qkv, mixed, T) && qwen4_gemv(z, m, l->lin_gate, mixed, T);
+    return qwen4_gemv(out0, m, w0, mixed, T) && qwen4_gemv(out1, m, w1, mixed, T);
+}
+
+static bool qwen4_batch_qkv_gate(ds4_gpu_tensor *qkv, ds4_gpu_tensor *z, const ds4_gpu_tensor *mixed,
+                                 const ds4_model *m, const ds4_layer_weights *l, uint32_t T) {
+    return qwen4_batch_q8_pair(qkv, z, mixed, m, l->lin_qkv, l->lin_gate, T);
+}
+
+static bool qwen4_batch_split_rows2_on(const ds4_qwen4_gpu_graph *g) {
+    return g->batch_gdn_rows != NULL && !ds4_gpu_qwen4_rows_forms_disabled();
+}
+
+static bool qwen4_batch_split_scan_rows_on(const ds4_qwen4_gpu_graph *g) {
+    return qwen4_batch_split_rows2_on(g) && DS4_N_LIN_HEAD_DIM == 128u &&
+           getenv("DS4_QWEN4_NO_BATCH_SCAN") == NULL && getenv("DS4_QWEN4_NO_GDN_R4") == NULL;
+}
+
+static bool qwen4_batch_linear_split_ragged(const qwen4_wide_member *mem, int count,
+                                            const qwen4_batch_row *views,
+                                            ds4_qwen4_gpu_graph *const *rowg,
+                                            ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                            const ds4_layer_weights *l, uint32_t il, uint32_t T,
+                                            bool *combined) {
+    const uint32_t K = DS4_N_LIN_K_HEAD, D = DS4_N_LIN_HEAD_DIM;
+    const uint32_t nv = g->tp_vheads, vh0 = g->tp_vh0;
+    const uint32_t qk = 2u * K * D, vloc = nv * D, conv_loc = qk + vloc;
+    const uint64_t hist_rows = DS4_N_LIN_CONV - 1u;
+    const uint64_t v_tap0 = (uint64_t)(qk + vh0 * D) * DS4_N_LIN_CONV * sizeof(float);
+    if (count <= 0 || count > QWEN4_SESSION_MEMBERS || T == 0u || T > QWEN4_SESSION_ROWS ||
+        (!mem && (uint32_t)count != T) ||
+        2u * QWEN4_SESSION_MEMBERS > QWEN4_BATCH_MAX_ROWS ||
+        K == 0u || nv == 0u || vh0 % K != 0u || nv % K != 0u ||
+        vh0 > DS4_N_LIN_V_HEAD || nv > DS4_N_LIN_V_HEAD - vh0 ||
+        ds4_gpu_tensor_bytes(g->qg) < (uint64_t)T * qk * sizeof(float))
+        return false;
+
+    const ds4_tensor w_qk = qwen4_tensor_rows(l->lin_qkv, 0u, qk);
+    const ds4_tensor w_v = qwen4_tensor_rows(l->lin_qkv, (uint64_t)qk + (uint64_t)vh0 * D, vloc);
+    const ds4_tensor w_z = qwen4_tensor_rows(l->lin_gate, (uint64_t)vh0 * D, vloc);
+    const ds4_tensor w_a = qwen4_tensor_rows(l->lin_alpha, vh0, nv);
+    const ds4_tensor w_b = qwen4_tensor_rows(l->lin_beta, vh0, nv);
+    ds4_gpu_tensor *qk_part = g->qg, *v_part = g->lin_o;
+    bool ok = qwen4_gemv(qk_part, m, &w_qk, g->mixed, T) &&
+              qwen4_batch_q8_pair(v_part, g->z, g->mixed, m, &w_v, &w_z, T) &&
+              qwen4_gemv(g->ga, m, &w_a, g->mixed, T) &&
+              qwen4_gemv(g->gb, m, &w_b, g->mixed, T);
+    if (!ok) return false;
+
+    const bool use_rows2 = qwen4_batch_split_rows2_on(g);
+    const bool scan_rows2 = qwen4_batch_split_scan_rows_on(g);
+    const uint64_t entry0 = (uint64_t)il * QWEN4_BATCH_MAX_ROWS;
+    ds4_gpu_qwen4_gdn_row grows_qk[QWEN4_SESSION_MEMBERS];
+    ds4_gpu_qwen4_gdn_snap2 gsnap2_qk[QWEN4_SESSION_MEMBERS] = {{0}};
+    if (use_rows2) {
+        ds4_gpu_qwen4_gdn_row grows_v[QWEN4_SESSION_MEMBERS];
+        ds4_gpu_qwen4_gdn_snap2 gsnap2_v[QWEN4_SESSION_MEMBERS] = {{0}};
+        ds4_gpu_tensor *hv_views[QWEN4_SESSION_MEMBERS] = {0};
+        ds4_gpu_tensor *shv_views[QWEN4_SESSION_MEMBERS] = {0};
+        ds4_gpu_tensor *shv2_views[QWEN4_SESSION_MEMBERS] = {0};
+        for (int i = 0; ok && i < count; i++) {
+            const ds4_qwen4_gpu_graph *r = mem ? &mem[i].session->qwen4_graph : rowg[i];
+            const uint32_t row0 = mem ? mem[i].row0 : (uint32_t)i;
+            const uint32_t n_tok = mem ? mem[i].n : 1u;
+            const bool snap1 = r->snap_after_first && r->snap_lin_state[il] && r->snap_lin_hist[il] && n_tok >= 2u;
+            const bool snap2 = r->snap_after_second && r->snap2_lin_state[il] && r->snap2_lin_hist[il] && n_tok >= 3u;
+            hv_views[i] = ds4_gpu_tensor_view(r->layer_lin_hist[il],
+                                              hist_rows * qk * sizeof(float),
+                                              hist_rows * vloc * sizeof(float));
+            ok = hv_views[i] != NULL;
+            if (ok && snap1) {
+                shv_views[i] = ds4_gpu_tensor_view(r->snap_lin_hist[il],
+                                                   hist_rows * qk * sizeof(float),
+                                                   hist_rows * vloc * sizeof(float));
+                ok = shv_views[i] != NULL;
+            }
+            if (ok && snap2) {
+                shv2_views[i] = ds4_gpu_tensor_view(r->snap2_lin_hist[il],
+                                                    hist_rows * qk * sizeof(float),
+                                                    hist_rows * vloc * sizeof(float));
+                ok = shv2_views[i] != NULL;
+            }
+            grows_qk[i] = (ds4_gpu_qwen4_gdn_row){ .state = r->layer_lin_state[il],
+                                                   .hist = r->layer_lin_hist[il],
+                                                   .snap_state = snap1 ? r->snap_lin_state[il] : NULL,
+                                                   .snap_hist = snap1 ? r->snap_lin_hist[il] : NULL,
+                                                   .row0 = row0, .n_tok = n_tok };
+            gsnap2_qk[i] = (ds4_gpu_qwen4_gdn_snap2){ .snap2_state = snap2 ? r->snap2_lin_state[il] : NULL,
+                                                      .snap2_hist = snap2 ? r->snap2_lin_hist[il] : NULL };
+            grows_v[i] = (ds4_gpu_qwen4_gdn_row){ .state = r->layer_lin_state[il],
+                                                  .hist = hv_views[i],
+                                                  .snap_state = NULL,
+                                                  .snap_hist = shv_views[i],
+                                                  .row0 = row0, .n_tok = n_tok };
+            gsnap2_v[i] = (ds4_gpu_qwen4_gdn_snap2){ .snap2_state = NULL,
+                                                     .snap2_hist = shv2_views[i] };
+        }
+        if (ok) {
+            ok = ds4_gpu_qwen4_gdn_rows_stage_snap2(g->batch_gdn_rows, entry0, grows_qk, gsnap2_qk, (uint32_t)count) &&
+                 ds4_gpu_qwen4_gdn_rows_stage_snap2(g->batch_gdn_rows, entry0 + QWEN4_SESSION_MEMBERS,
+                                                    grows_v, gsnap2_v, (uint32_t)count) &&
+                 ds4_gpu_qwen4_conv_stream_rows2_tensor(qk_part, m->map, m->size, l->lin_conv->abs_offset,
+                                                        g->batch_gdn_rows, entry0, grows_qk, (uint32_t)count,
+                                                        T, qk, DS4_N_LIN_CONV, qk, 1) &&
+                 ds4_gpu_qwen4_conv_stream_rows2_tensor(v_part, m->map, m->size, l->lin_conv->abs_offset + v_tap0,
+                                                        g->batch_gdn_rows, entry0 + QWEN4_SESSION_MEMBERS,
+                                                        grows_v, (uint32_t)count, T, vloc, DS4_N_LIN_CONV,
+                                                        vloc, 1);
+        }
+        for (int i = 0; i < count; i++) {
+            ds4_gpu_tensor_free(shv2_views[i]);
+            ds4_gpu_tensor_free(shv_views[i]);
+            ds4_gpu_tensor_free(hv_views[i]);
+        }
+    } else {
+        for (int i = 0; ok && i < count; i++) {
+            const ds4_qwen4_gpu_graph *r = mem ? &mem[i].session->qwen4_graph : rowg[i];
+            const uint32_t row0 = mem ? mem[i].row0 : (uint32_t)i;
+            const uint32_t n_tok = mem ? mem[i].n : 1u;
+            const bool snap1 = r->snap_after_first && r->snap_lin_hist[il] && n_tok >= 2u;
+            const bool snap2 = r->snap_after_second && r->snap2_lin_hist[il] && n_tok >= 3u;
+            ds4_gpu_tensor *hist = r->layer_lin_hist[il];
+            for (uint32_t tok = 0; ok && tok < n_tok; tok++) {
+                ds4_gpu_tensor *hqk = ds4_gpu_tensor_view(hist, 0, hist_rows * qk * sizeof(float));
+                ds4_gpu_tensor *hv = ds4_gpu_tensor_view(hist, hist_rows * qk * sizeof(float),
+                                                         hist_rows * vloc * sizeof(float));
+                ds4_gpu_tensor *xqk = ds4_gpu_tensor_view(qk_part, (uint64_t)(row0 + tok) * qk * sizeof(float),
+                                                          (uint64_t)qk * sizeof(float));
+                ds4_gpu_tensor *xv = ds4_gpu_tensor_view(v_part, (uint64_t)(row0 + tok) * vloc * sizeof(float),
+                                                         (uint64_t)vloc * sizeof(float));
+                ok = hqk && hv && xqk && xv &&
+                     ds4_gpu_qwen4_conv_stream_tensor(xqk, hqk, m->map, m->size, l->lin_conv->abs_offset,
+                                                      1u, qk, DS4_N_LIN_CONV, true) &&
+                     ds4_gpu_qwen4_conv_stream_tensor(xv, hv, m->map, m->size, l->lin_conv->abs_offset + v_tap0,
+                                                      1u, vloc, DS4_N_LIN_CONV, true);
+                ds4_gpu_tensor_free(xv);
+                ds4_gpu_tensor_free(xqk);
+                ds4_gpu_tensor_free(hv);
+                ds4_gpu_tensor_free(hqk);
+                if (ok && tok == 0u && snap1) {
+                    ok = ds4_gpu_tensor_copy(r->snap_lin_hist[il], 0, hist, 0,
+                                             hist_rows * conv_loc * sizeof(float)) != 0;
+                } else if (ok && tok == 1u && snap2) {
+                    ok = ds4_gpu_tensor_copy(r->snap2_lin_hist[il], 0, hist, 0,
+                                             hist_rows * conv_loc * sizeof(float)) != 0;
+                }
+            }
+        }
+    }
+    if (ok) ok = ds4_gpu_core_concat_rows_tensor(g->qkv, qk_part, v_part, T, qk, vloc) != 0;
+    if (ok) {
+        ok = ds4_gpu_qwen4_gdn_prep_tensor(g->qkv, g->ga, g->gb, m->map, m->size,
+                                           l->lin_a->abs_offset + (uint64_t)vh0 * sizeof(float),
+                                           l->lin_dt_bias->abs_offset + (uint64_t)vh0 * sizeof(float),
+                                           T, K, nv, D) != 0;
+    }
+    bool gdn_out_done = false;
+    if (ok && scan_rows2 && ds4_env_flag("DS4_QWEN4_GDN_SCAN_OUT", false)) {
+        ok = ds4_gpu_qwen4_gdn_scan_out_rows_tensor(g->lin_o, g->qkv, g->ga, g->gb, g->z, m->map, m->size,
+                                                    l->lin_norm->abs_offset, g->batch_gdn_rows, entry0,
+                                                    grows_qk, (uint32_t)count, T, K, nv, D, conv_loc, vloc,
+                                                    DS4_RMS_EPS) != 0;
+        gdn_out_done = ok;
+    } else if (ok && scan_rows2) {
+        ok = ds4_gpu_qwen4_gdn_scan_rows2_tensor(g->lin_o, g->qkv, g->ga, g->gb, g->batch_gdn_rows, entry0,
+                                                 grows_qk, (uint32_t)count, T, K, nv, D, conv_loc, vloc) != 0;
+    } else {
+        for (int i = 0; ok && i < count; i++) {
+            const ds4_qwen4_gpu_graph *r = mem ? &mem[i].session->qwen4_graph : rowg[i];
+            const uint32_t n_tok = mem ? mem[i].n : 1u;
+            ds4_gpu_tensor *s1 = (r->snap_after_first && n_tok >= 2u) ? r->snap_lin_state[il] : NULL;
+            ds4_gpu_tensor *s2 = (r->snap_after_second && n_tok >= 3u) ? r->snap2_lin_state[il] : NULL;
+            ok = qwen4_batch_lin_scan_member_heads_snap2(&views[i], r->layer_lin_state[il], s1, s2, n_tok, nv);
+        }
+    }
+    *combined = false;
+    return ok &&
+           (gdn_out_done ||
+            ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset,
+                                         T, nv, D, DS4_RMS_EPS, NULL, 0u) != 0) &&
+           ds4_gpu_qwen4_matmul_q8_0_cols_tensor(g->blk, m->map, m->size, l->lin_out->abs_offset,
+                                                 l->lin_out->dim[0], (uint64_t)vh0 * D, vloc,
+                                                 l->lin_out->dim[1], g->lin_o, T) != 0;
+}
+
+static bool qwen4_batch_linear_split(int count,
+                                     const qwen4_batch_row *views,
+                                     ds4_qwen4_gpu_graph *const *rowg,
+                                     ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                     const ds4_layer_weights *l, uint32_t il, uint32_t T,
+                                     bool *combined) {
+    return qwen4_batch_linear_split_ragged(NULL, count, views, rowg, g, m, l, il, T, combined);
 }
 
 static bool qwen4_batch_linear(ds4_decode_item *items, int count,
@@ -11443,7 +12206,9 @@ static bool qwen4_batch_linear(ds4_decode_item *items, int count,
                                ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                const ds4_layer_weights *l, uint32_t il, uint32_t T,
                                bool combine, bool *combined, const qwen4_batch_tiles *v) {
-    if (T <= QWEN4_SESSION_EXACT_ROWS) {
+    if (g->tp_delta_split)
+        return qwen4_batch_linear_split(count, views, rowg, g, m, l, il, T, combined);
+    if (T <= 16u) {
         if (!qwen4_batch_qkv_gate(g->qkv, g->z, g->mixed, m, l, T)) return false;
     } else {
         for (uint32_t row0 = 0, i = 0; row0 < T; row0 += QWEN4_SESSION_EXACT_ROWS, i++) {
@@ -11459,6 +12224,7 @@ static bool qwen4_batch_linear(ds4_decode_item *items, int count,
     const uint64_t hist_floats = (uint64_t)(DS4_N_LIN_CONV - 1u) * DS4_N_LIN_CONV_DIM;
     const bool front = qwen4_graph_fused(rowg[0], 1u) && !ds4_gpu_qwen4_rows_forms_disabled();
     const bool scan_rows = qwen4_batch_scan_rows_on(T > QWEN4_SESSION_EXACT_ROWS);
+    const bool scan_rows2 = front && qwen4_batch_scan_rows_on(true);
     ds4_gpu_qwen4_gdn_row grows[QWEN4_BATCH_MAX_ROWS];
     const uint64_t entry0 = (uint64_t)il * QWEN4_BATCH_MAX_ROWS;
     if (front) {
@@ -11496,8 +12262,20 @@ static bool qwen4_batch_linear(ds4_decode_item *items, int count,
             return false;
         }
     }
+    bool gdn_out_done = false;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
-    if (pooled && scan_rows) {
+    const bool scan_out_fused = front && scan_rows && (pooled || T >= 2u) &&
+        getenv("DS4_QWEN4_NO_BATCH_SCAN") == NULL && getenv("DS4_QWEN4_NO_GDN_R4") == NULL &&
+        ds4_env_flag("DS4_QWEN4_GDN_SCAN_OUT", false);
+    if (scan_out_fused) {
+        if (!ds4_gpu_qwen4_gdn_scan_out_rows_tensor(
+                g->lin_o, g->qkv, g->ga, g->gb, g->z, m->map, m->size, l->lin_norm->abs_offset,
+                g->batch_gdn_rows, entry0, grows, (uint32_t)count, T, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD,
+                DS4_N_LIN_HEAD_DIM, DS4_N_LIN_CONV_DIM, (uint32_t)v_dim, DS4_RMS_EPS)) {
+            return false;
+        }
+        gdn_out_done = true;
+    } else if (pooled && scan_rows) {
         if (ds4_gpu_qwen4_gdn_scan_rows_tensor(
                 g->lin_o, e->qwen4_lin_state_pool[il], g->qkv, g->ga, g->gb,
                 slots, (uint32_t)count, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD,
@@ -11505,7 +12283,7 @@ static bool qwen4_batch_linear(ds4_decode_item *items, int count,
                 DS4_N_LIN_CONV_DIM, (uint32_t)v_dim) == 0) {
             return false;
         }
-    } else if (scan_rows && T > QWEN4_SESSION_EXACT_ROWS && front) {
+    } else if (scan_rows2) {
         if (!ds4_gpu_qwen4_gdn_scan_rows2_tensor(g->lin_o, g->qkv, g->ga, g->gb, g->batch_gdn_rows, entry0,
                 grows, (uint32_t)count, T, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD,
                 DS4_N_LIN_HEAD_DIM, DS4_N_LIN_CONV_DIM, (uint32_t)v_dim)) return false;
@@ -11515,9 +12293,10 @@ static bool qwen4_batch_linear(ds4_decode_item *items, int count,
         }
     }
     *combined = combine;
-    return ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size,
-                                        l->lin_norm->abs_offset, T, DS4_N_LIN_V_HEAD,
-                                        DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS, NULL, 0u) != 0 &&
+    return (gdn_out_done ||
+            ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size,
+                                         l->lin_norm->abs_offset, T, DS4_N_LIN_V_HEAD,
+                                         DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS, NULL, 0u) != 0) &&
            qwen4_batch_proj_out(g, m, l->lin_out, g->lin_o, T, combine, v, v->lin_o);
 }
 
@@ -11525,28 +12304,48 @@ static bool qwen4_batch_attention_entries(ds4_gpu_qwen4_attn_row *rows, uint32_t
                                           ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                           const ds4_layer_weights *l, uint32_t il) {
     const uint32_t ratio = 4u;
+    const uint32_t n_head = qwen4_attn_heads(g);
+    const uint32_t n_core_kv = qwen4_attn_core_kv(g);
     const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
     uint32_t n_block_stride = 0;
-    bool any_sparse = false, any_block = false;
+    bool any_sparse = false, any_block = false, distinct_ik = true;
     for (uint32_t i = 0; i < n_rows; i++) {
         const uint32_t n_blocks = (rows[i].pos + 1u) / ratio;
         if (n_blocks > n_block_stride) n_block_stride = n_blocks;
         any_sparse |= rows[i].use_sel != 0;
-        any_block |= (rows[i].pos + 1u) % ratio == 0u;
+        if ((rows[i].pos + 1u) % ratio == 0u) {
+            any_block = true;
+            for (uint32_t j = 0; j < n_rows && distinct_ik; j++) {
+                if (j != i && rows[j].ik_cache == rows[i].ik_cache) distinct_ik = false;
+            }
+        }
     }
     const uint64_t entry0 = (uint64_t)il * QWEN4_BATCH_MAX_ROWS;
-    bool ok = ds4_gpu_qwen4_attn_rows_stage(g->batch_attn_rows, entry0, rows, n_rows, ratio) &&
-              ds4_gpu_qwen4_attn_prep_rows_tensor(g->q, g->gate, g->iqn, g->qg, g->kp, g->vp, g->iq, g->ik,
-                                                  g->batch_attn_rows, entry0, rows, n_rows, m->map, m->size,
-                                                  l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
-                                                  l->indexer_q_norm->abs_offset, DS4_N_HEAD, DS4_N_HEAD_KV,
-                                                  DS4_N_HEAD_DIM, DS4_N_ROT, DS4_N_INDEXER_HEAD,
-                                                  DS4_N_INDEXER_HEAD_DIM, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS);
-    if (ok && any_block) {
-        ok = ds4_gpu_qwen4_idx_block_key_rows_tensor(g->batch_attn_rows, entry0, rows, n_rows, m->map, m->size,
-                                                     l->indexer_k_norm->abs_offset, ratio,
-                                                     DS4_N_INDEXER_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE,
-                                                     DS4_RMS_EPS);
+    if (g->tp_attn_split)
+        ds4_gpu_qwen4_set_attn_kv_window(g->tp_head0 / (DS4_N_HEAD / DS4_N_HEAD_KV), DS4_N_HEAD_KV);
+    const bool fuse_block = any_block && distinct_ik && ds4_env_flag("DS4_QWEN4_ATTN_PREP_FAST", true);
+    bool ok = ds4_gpu_qwen4_attn_rows_stage(g->batch_attn_rows, entry0, rows, n_rows, ratio) != 0;
+    if (ok && fuse_block) {
+        ok = ds4_gpu_qwen4_attn_prep_block_rows_tensor(
+                g->q, g->gate, g->iqn, g->qg, g->kp, g->vp, g->iq, g->ik,
+                g->batch_attn_rows, entry0, rows, n_rows, m->map, m->size,
+                l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
+                l->indexer_q_norm->abs_offset, l->indexer_k_norm->abs_offset,
+                ratio, n_head, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
+                DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS) != 0;
+    } else if (ok) {
+        ok = ds4_gpu_qwen4_attn_prep_rows_tensor(g->q, g->gate, g->iqn, g->qg, g->kp, g->vp, g->iq, g->ik,
+                                                 g->batch_attn_rows, entry0, rows, n_rows, m->map, m->size,
+                                                 l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
+                                                 l->indexer_q_norm->abs_offset, n_head, DS4_N_HEAD_KV,
+                                                 DS4_N_HEAD_DIM, DS4_N_ROT, DS4_N_INDEXER_HEAD,
+                                                 DS4_N_INDEXER_HEAD_DIM, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS) != 0;
+        if (ok && any_block) {
+            ok = ds4_gpu_qwen4_idx_block_key_rows_tensor(g->batch_attn_rows, entry0, rows, n_rows, m->map, m->size,
+                                                         l->indexer_k_norm->abs_offset, ratio,
+                                                         DS4_N_INDEXER_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE,
+                                                         DS4_RMS_EPS) != 0;
+        }
     }
     if (ok && any_sparse) {
         ok = ds4_gpu_qwen4_idx_score_rows_tensor(g->score, g->tile_max, g->iqn, g->batch_attn_rows, entry0,
@@ -11559,7 +12358,7 @@ static bool qwen4_batch_attention_entries(ds4_gpu_qwen4_attn_row *rows, uint32_t
     }
     return ok && ds4_gpu_qwen4_attn_decode_rows_tensor(g->attn_o, g->q, g->gate, g->sel_tokens, g->n_sel,
                                                        g->batch_attn_part, g->batch_attn_rows, entry0, rows,
-                                                       n_rows, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM,
+                                                       n_rows, n_head, n_core_kv, DS4_N_HEAD_DIM,
                                                        g->sel_stride, scale);
 }
 
@@ -11575,32 +12374,41 @@ static ds4_gpu_qwen4_attn_row qwen4_batch_attention_row(const ds4_qwen4_gpu_grap
 static bool qwen4_batch_attention_member(ds4_qwen4_gpu_graph *r, const qwen4_batch_row *a,
                                          const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                                          uint32_t pos0, uint32_t n) {
+    const bool nextn_alone = DS4_N_NEXTN_PREDICT > 0u && il >= DS4_N_LAYER - DS4_N_NEXTN_PREDICT && r->tp_world >= 2u;
+    if (nextn_alone) qwen4_graph_tp_world_alone(r, true);
     const uint32_t ratio = 4u;
     if (!ds4_gpu_qwen4_attn_prep_tensor(a->q, a->gate, r->layer_k_cache[il],
                                          r->layer_v_cache[il], a->iqn, r->layer_ik_cache[il],
                                          a->qg, a->kp, a->vp, a->iq, a->ik, r->pos3,
                                          m->map, m->size, l->attn_q_norm->abs_offset,
                                          l->attn_k_norm->abs_offset, l->indexer_q_norm->abs_offset,
-                                         n, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
+                                         n, qwen4_attn_heads(r), DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
                                          DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM,
-                                         pos0, r->ctx_cap, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS))
+                                         pos0, r->ctx_cap, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS)) {
+        if (nextn_alone) qwen4_graph_tp_world_alone(r, false);
         return false;
+    }
     const uint32_t first_block = pos0 / ratio;
     const uint32_t n_blocks_after = (pos0 + n) / ratio;
     if (n_blocks_after > first_block &&
         !ds4_gpu_qwen4_idx_block_key_tensor(r->layer_block_key[il], r->layer_ik_cache[il],
                                              r->pos3, m->map, m->size, l->indexer_k_norm->abs_offset,
                                              first_block, n_blocks_after - first_block, ratio,
-                                             DS4_N_INDEXER_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS))
+                                             DS4_N_INDEXER_HEAD_DIM, DS4_N_ROT, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS)) {
+        if (nextn_alone) qwen4_graph_tp_world_alone(r, false);
         return false;
+    }
+    if (r->tp_attn_split)
+        ds4_gpu_qwen4_set_attn_kv_window(r->tp_head0 / (DS4_N_HEAD / DS4_N_HEAD_KV), DS4_N_HEAD_KV);
     const uint32_t sp0 = r->sel_dump_sp0, dump_rows = r->sel_dump_rows;
     const bool ok = qwen4_graph_attention_core(r, il, a->q, a->gate, a->iqn, a->attn_o, n_blocks_after, pos0, n);
     r->sel_dump_sp0 = sp0;
     r->sel_dump_rows = dump_rows;
+    if (nextn_alone) qwen4_graph_tp_world_alone(r, false);
     return ok;
 }
 
-static bool qwen4_batch_attention_ragged(const qwen4_batch_member *mem, int count, uint32_t T,
+static bool qwen4_batch_attention_ragged(const qwen4_wide_member *mem, int count, uint32_t T,
                                          const uint32_t *positions, const qwen4_batch_row *views,
                                          ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                          const ds4_layer_weights *l, uint32_t il) {
@@ -11612,7 +12420,8 @@ static bool qwen4_batch_attention_ragged(const qwen4_batch_member *mem, int coun
         }
         return true;
     }
-    ds4_gpu_qwen4_attn_row rows[2 * QWEN4_SESSION_MEMBERS];
+    if (T > QWEN4_BATCH_MAX_ROWS) return false;
+    ds4_gpu_qwen4_attn_row rows[QWEN4_BATCH_MAX_ROWS];
     const uint32_t sparse_pos = (g->k_blocks + 1u) * 4u - 1u;
     for (int i = 0; i < count; i++) {
         const ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
@@ -11637,18 +12446,33 @@ static bool qwen4_batch_attention_rows(int count, ds4_qwen4_gpu_graph *const *ro
     return qwen4_batch_attention_entries(rows, (uint32_t)count, g, m, l, il);
 }
 
+static bool qwen4_batch_attn_proj_out(ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                      const ds4_layer_weights *l, uint32_t T,
+                                      bool combine, const qwen4_batch_tiles *v) {
+    if (!g->tp_attn_split)
+        return qwen4_batch_proj_out(g, m, l->attn_output, g->attn_o, T, combine, v, v->attn_o);
+    return ds4_gpu_qwen4_matmul_q8_0_cols_tensor(g->blk, m->map, m->size, l->attn_output->abs_offset,
+                                                 l->attn_output->dim[0],
+                                                 (uint64_t)g->tp_head0 * DS4_N_HEAD_DIM,
+                                                 (uint64_t)g->tp_heads * DS4_N_HEAD_DIM,
+                                                 l->attn_output->dim[1], g->attn_o, T) != 0;
+}
+
 static bool qwen4_batch_attention(int count, ds4_qwen4_gpu_graph *const *rowg, const qwen4_batch_row *views,
                                   ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *l, uint32_t il, uint32_t T,
                                   bool combine, bool *combined, const qwen4_batch_tiles *v) {
+    *combined = false;
     bool ok = qwen4_batch_attn_projections(g, m, l, T, v);
-    if (ok && qwen4_batch_attn_rows_on(true, T > QWEN4_SESSION_EXACT_ROWS))
+    if (ok && qwen4_batch_attn_rows_on(true, T > QWEN4_SESSION_EXACT_ROWS)) {
+        *combined = combine && !g->tp_attn_split;
         return qwen4_batch_attention_rows(count, rowg, g, m, l, il) &&
-               qwen4_batch_proj_out(g, m, l->attn_output, g->attn_o, T, false, v, v->attn_o);
+               qwen4_batch_attn_proj_out(g, m, l, T, *combined, v);
+    }
     for (int i = 0; ok && i < count; i++)
         ok = qwen4_batch_attention_member(rowg[i], &views[i], m, l, il, rowg[i]->pos, 1u);
-    *combined = combine;
-    return ok && qwen4_batch_proj_out(g, m, l->attn_output, g->attn_o, T, combine, v, v->attn_o);
+    *combined = combine && !g->tp_attn_split;
+    return ok && qwen4_batch_attn_proj_out(g, m, l, T, *combined, v);
 }
 
 static bool qwen4_batch_ffn_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
@@ -11678,16 +12502,417 @@ static bool qwen4_batch_ffn_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                          T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK);
 }
 
+typedef struct {
+    bool active;
+    ds4_qwen4_gpu_graph *arena;
+    int count;
+    ds4_session *sessions[QWEN4_SESSION_MEMBERS];
+    bool qual[QWEN4_SESSION_MEMBERS];
+    bool primed[QWEN4_SESSION_MEMBERS];
+    uint32_t pos0[QWEN4_SESSION_MEMBERS];
+} qwen4_plain_mtp_sync_state;
+
+static __thread qwen4_plain_mtp_sync_state g_qwen4_plain_mtp_sync;
+static uint64_t g_qwen4_batch_mtp_sync_in_cb_calls;
+static uint64_t g_qwen4_batch_mtp_sync_batched_waves;
+
+static bool qwen4_batch_mtp_sync_fused_on(void) {
+    const char *e = getenv("DS4_QWEN4_BATCH_MTP_SYNC_FUSED");
+    return !(e && e[0] && strcmp(e, "0") == 0);
+}
+
+static bool qwen4_batch_mtp_proj(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *w,
+                                 const ds4_gpu_tensor *x, uint32_t n) {
+    if (w->type == DS4_TENSOR_Q8_0 && n <= QWEN4_SESSION_EXACT_ROWS && !ds4_gpu_narrow_has(m->map, w->abs_offset))
+        return ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, w->dim[0], w->dim[1], x, n) != 0;
+    return qwen4_gemv(out, m, w, x, n);
+}
+
+static uint32_t qwen4_batch_mtp_prime_wave_chunk(const ds4_qwen4_gpu_graph *g, uint32_t P) {
+    if (!g || P == 0u) return 0u;
+    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint32_t max_chunk = P < QWEN4_SESSION_MEMBERS ? P : QWEN4_SESSION_MEMBERS;
+    for (uint32_t pass = 0; pass < 2u; pass++) {
+        const uint32_t chunk = pass == 0u ? max_chunk
+            : (P < QWEN4_SESSION_EXACT_ROWS ? P : QWEN4_SESSION_EXACT_ROWS);
+        if (pass == 1u && chunk == max_chunk) break;
+        const uint64_t proj_bytes = (uint64_t)chunk * (hc + 1u) * E * sizeof(float);
+        if (ds4_gpu_tensor_bytes(g->mid) >= proj_bytes &&
+            ds4_gpu_tensor_bytes(g->part) >= 2u * proj_bytes &&
+            ds4_gpu_tensor_bytes(g->xn) >= (uint64_t)chunk * hc * E * sizeof(float) &&
+            ds4_gpu_tensor_bytes(g->lo) >= (uint64_t)chunk * DS4_N_HC_LOWRANK * sizeof(float) &&
+            ds4_gpu_tensor_bytes(g->mixed) >= (uint64_t)chunk * E * sizeof(float) &&
+            ds4_gpu_tensor_bytes(g->kp) >= (uint64_t)chunk * kv_dim * sizeof(float) &&
+            ds4_gpu_tensor_bytes(g->vp) >= (uint64_t)chunk * kv_dim * sizeof(float) &&
+            ds4_gpu_tensor_bytes(g->ik) >= (uint64_t)chunk * DS4_N_INDEXER_HEAD_DIM * sizeof(float))
+            return chunk;
+    }
+    return 0u;
+}
+
+static bool qwen4_batch_mtp_prime_wave_can(const ds4_qwen4_gpu_graph *g, const ds4_weights *w,
+                                           ds4_qwen4_gpu_graph *const *targets, const int *tokens,
+                                           const uint32_t *pos, uint32_t P) {
+    if (!g || !w || !targets || !tokens || !pos || P == 0u || P > QWEN4_SESSION_MEMBERS ||
+        DS4_N_LAYER < 2u || DS4_N_NEXTN_PREDICT == 0u || g->tp_attn_split ||
+        !g->hc_u || g->hc_u == g->R || !g->batch_head_x || !g->batch_attn_rows ||
+        !qwen4_batch_attn_rows_on(true, false))
+        return false;
+    const uint32_t il = DS4_N_LAYER - 1u;
+    const ds4_layer_weights *l = &w->layer[il];
+    if (!w->token_embd || !l->nextn_enorm || !l->nextn_hnorm || !l->nextn_eh_proj ||
+        !l->hc_attn_norm || !l->hc_attn_down || !l->hc_attn_up ||
+        !l->attn_k || !l->attn_v || !l->indexer_k_proj ||
+        !l->attn_q_norm || !l->attn_k_norm || !l->indexer_q_norm || !l->indexer_k_norm)
+        return false;
+    const uint64_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    const uint32_t chunk = qwen4_batch_mtp_prime_wave_chunk(g, P);
+    const uint64_t head_x_need = ((uint64_t)QWEN4_SESSION_MEMBERS * E + P) * sizeof(float);
+    if (!chunk ||
+        ds4_gpu_tensor_bytes(g->batch_head_x) < head_x_need ||
+        ds4_gpu_tensor_bytes(g->hc_u) < (uint64_t)P * hc * E * sizeof(float))
+        return false;
+    for (uint32_t k = 0; k < P; k++) {
+        const ds4_qwen4_gpu_graph *tg = targets[k];
+        if (!tg || tokens[k] < 0 || tokens[k] >= (int)DS4_N_VOCAB || pos[k] >= tg->ctx_cap ||
+            !tg->layer_k_cache[il] || !tg->layer_v_cache[il] ||
+            !tg->layer_ik_cache[il] || !tg->layer_block_key[il] || !tg->pos3)
+            return false;
+    }
+    return true;
+}
+
+static bool qwen4_batch_mtp_prime_wave(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                       ds4_qwen4_gpu_graph *const *targets, const int *tokens,
+                                       const uint32_t *pos, uint32_t P) {
+    const uint32_t il = DS4_N_LAYER - 1u;
+    const ds4_layer_weights *l = &w->layer[il];
+    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
+    const uint64_t emb_bytes = (uint64_t)E * sizeof(float);
+    const ds4_tensor *te = w->token_embd;
+    bool gathered = false;
+    if (qwen4_mtp_embed_gpu_type_ok(te->type)) {
+        int32_t ids[QWEN4_SESSION_MEMBERS];
+        for (uint32_t k = 0; k < P; k++) ids[k] = tokens[k];
+        ds4_gpu_tensor *tok_view = ds4_gpu_tensor_view(
+            g->batch_head_x, (uint64_t)QWEN4_SESSION_MEMBERS * emb_bytes, (uint64_t)P * sizeof(int32_t));
+        if (tok_view && ds4_gpu_tensor_write(tok_view, 0, ids, (uint64_t)P * sizeof(int32_t)) != 0) {
+            gathered = te->type == DS4_TENSOR_BF16
+                ? ds4_gpu_embed_tokens_hc_bf16_tensor(g->batch_head_x, tok_view, m->map, m->size,
+                                                      te->abs_offset, (uint32_t)te->dim[1], P, E, 1u) != 0
+                : ds4_gpu_embed_tokens_quant_tensor(g->batch_head_x, tok_view, m->map, m->size,
+                                                    te->abs_offset, te->type, (uint32_t)te->dim[1], P, E) != 0;
+        }
+        ds4_gpu_tensor_free(tok_view);
+    }
+    if (!gathered) {
+        for (uint32_t k = 0; k < P; k++)
+            qwen4_ref_row(m, te, (uint64_t)tokens[k], g->host_row + (uint64_t)k * E);
+        if (!ds4_gpu_tensor_write(g->batch_head_x, 0, g->host_row, (uint64_t)P * emb_bytes)) return false;
+    }
+
+    const uint32_t exact_cap = ds4_gpu_verify_rows_exact(), exact_own = g->verify_rows_exact;
+    const bool q8_exact = g_qwen4_batch_q8_exact;
+    g->verify_rows_exact = DS4_SPEC_WINDOW_MAX;
+    ds4_gpu_set_verify_rows_exact(DS4_SPEC_WINDOW_MAX);
+    g_qwen4_batch_q8_exact = false;
+    ds4_gpu_tensor_set_stream_bf16(g->hc_u, 0);
+
+    const uint32_t wave_chunk = qwen4_batch_mtp_prime_wave_chunk(g, P);
+    const bool use_mm = ds4_env_flag("DS4_QWEN4_MTP_PRIME_MM", true);
+    const bool k_multi = qwen4_graph_fused(g, 1u) &&
+        !ds4_gpu_narrow_has(m->map, l->attn_k->abs_offset) &&
+        !ds4_gpu_narrow_has(m->map, l->attn_v->abs_offset) &&
+        !ds4_gpu_narrow_has(m->map, l->indexer_k_proj->abs_offset);
+    bool ok = wave_chunk != 0u;
+    for (uint32_t off = 0; ok && off < P; off += wave_chunk) {
+        const uint32_t n = P - off < wave_chunk ? P - off : wave_chunk;
+        ds4_gpu_tensor *e_chunk = qwen4_rows_view(g->batch_head_x, off, n, E);
+        ds4_gpu_tensor *R_chunk = qwen4_rows_view(g->hc_u, off, n, hc_dim);
+        ok = e_chunk && R_chunk &&
+             ds4_gpu_qwen4_mtp_stage_rows_tensor(g->part, e_chunk, R_chunk, m->map, m->size,
+                                                 l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset,
+                                                 E, hc, DS4_RMS_EPS, n) != 0;
+        const uint32_t eh_rows = n * (hc + 1u);
+        if (ok && use_mm && eh_rows >= 32u &&
+            l->nextn_eh_proj->type == DS4_TENSOR_Q8_0 &&
+            !ds4_gpu_narrow_has(m->map, l->nextn_eh_proj->abs_offset)) {
+            ds4_gpu_set_verify_rows_exact(0u);
+            ok = qwen4_gemv(g->mid, m, l->nextn_eh_proj, g->part, eh_rows);
+            ds4_gpu_set_verify_rows_exact(DS4_SPEC_WINDOW_MAX);
+        } else {
+            for (uint32_t r0 = 0; ok && r0 < eh_rows; r0 += QWEN4_SESSION_EXACT_ROWS) {
+                const uint32_t rn = eh_rows - r0 < QWEN4_SESSION_EXACT_ROWS ? eh_rows - r0 : QWEN4_SESSION_EXACT_ROWS;
+                ds4_gpu_tensor *cat = qwen4_rows_view(g->part, r0, rn, 2u * E);
+                ds4_gpu_tensor *proj = qwen4_rows_view(g->mid, r0, rn, E);
+                ok = cat && proj && qwen4_batch_mtp_proj(proj, m, l->nextn_eh_proj, cat, rn);
+                ds4_gpu_tensor_free(proj);
+                ds4_gpu_tensor_free(cat);
+            }
+        }
+        if (ok) ok = ds4_gpu_qwen4_mtp_combine_rows_tensor(R_chunk, g->mid, E, hc, n) != 0;
+        if (ok) {
+            g->mixed_h_rows = 0;
+            g->mixed_h_for = NULL;
+            if (hc == 4u) {
+                ok = ds4_gpu_qwen4_hc_norm_tensor(g->xn, NULL, R_chunk, m->map, m->size,
+                                                  l->hc_attn_norm->abs_offset, 0u, DS4_TENSOR_F32,
+                                                  n, E, hc, 0u, DS4_RMS_EPS, NULL) != 0;
+                if (ok) {
+                    if (use_mm && n >= 32u) ds4_gpu_set_verify_rows_exact(0u);
+                    ok = qwen4_hc_down(g->lo, m, l->hc_attn_down, g->xn, n);
+                    if (use_mm && n >= 32u) ds4_gpu_set_verify_rows_exact(DS4_SPEC_WINDOW_MAX);
+                }
+                if (ok) {
+                    ok = ds4_gpu_qwen4_hc_gate_mix_tensor(g->mixed, g->xn, g->lo, m->map, m->size,
+                                                          l->hc_attn_up->abs_offset, l->hc_attn_up->type,
+                                                          n, E, hc, DS4_N_HC_LOWRANK) != 0;
+                }
+            } else {
+                ds4_gpu_tensor *R_save = g->R;
+                g->R = R_chunk;
+                ok = qwen4_graph_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, NULL, n);
+                g->R = R_save;
+            }
+        }
+        if (ok) {
+            ds4_gpu_tensor *kouts[3] = { g->kp, g->vp, g->ik };
+            const uint64_t koffs[3] = { l->attn_k->abs_offset, l->attn_v->abs_offset, l->indexer_k_proj->abs_offset };
+            const uint32_t ktypes[3] = { l->attn_k->type, l->attn_v->type, l->indexer_k_proj->type };
+            const uint32_t krows[3] = { (uint32_t)l->attn_k->dim[1], (uint32_t)l->attn_v->dim[1],
+                                        (uint32_t)l->indexer_k_proj->dim[1] };
+            ok = (k_multi &&
+                  ds4_gpu_qwen4_multi_gemv_tensor(g->mixed, n, E, 3u, kouts, m->map, m->size,
+                                                  koffs, ktypes, krows) != 0) ||
+                 (qwen4_batch_mtp_proj(g->kp, m, l->attn_k, g->mixed, n) &&
+                  qwen4_batch_mtp_proj(g->vp, m, l->attn_v, g->mixed, n) &&
+                  qwen4_batch_mtp_proj(g->ik, m, l->indexer_k_proj, g->mixed, n));
+        }
+        if (ok) {
+            ds4_gpu_qwen4_attn_row arows[QWEN4_SESSION_MEMBERS];
+            bool any_block = false;
+            for (uint32_t k = 0; k < n; k++) {
+                arows[k] = qwen4_batch_attention_row(targets[off + k], il, pos[off + k], UINT32_MAX);
+                any_block |= (pos[off + k] + 1u) % 4u == 0u;
+            }
+            const uint64_t entry = (uint64_t)il * QWEN4_BATCH_MAX_ROWS + off;
+            const bool fuse_block = any_block && ds4_env_flag("DS4_QWEN4_ATTN_PREP_FAST", true);
+            ok = ds4_gpu_qwen4_attn_rows_stage(g->batch_attn_rows, entry, arows, n, 4u) != 0;
+            if (ok && fuse_block) {
+                ok = ds4_gpu_qwen4_attn_prep_block_rows_tensor(
+                        g->q, g->gate, g->iqn, g->qg, g->kp, g->vp, g->iq, g->ik,
+                        g->batch_attn_rows, entry, arows, n, m->map, m->size,
+                        l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
+                        l->indexer_q_norm->abs_offset, l->indexer_k_norm->abs_offset,
+                        4u, 0u, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
+                        0u, DS4_N_INDEXER_HEAD_DIM, DS4_ROPE_FREQ_BASE, DS4_RMS_EPS) != 0;
+            } else if (ok) {
+                ok = ds4_gpu_qwen4_attn_prep_rows_tensor(g->q, g->gate, g->iqn, g->qg, g->kp, g->vp, g->iq, g->ik,
+                                                         g->batch_attn_rows, entry, arows, n, m->map, m->size,
+                                                         l->attn_q_norm->abs_offset, l->attn_k_norm->abs_offset,
+                                                         l->indexer_q_norm->abs_offset, 0u,
+                                                         DS4_N_HEAD_KV, DS4_N_HEAD_DIM, DS4_N_ROT,
+                                                         0u, DS4_N_INDEXER_HEAD_DIM,
+                                                         DS4_ROPE_FREQ_BASE, DS4_RMS_EPS) != 0;
+                if (ok && any_block) {
+                    ok = ds4_gpu_qwen4_idx_block_key_rows_tensor(g->batch_attn_rows, entry, arows, n,
+                                                                 m->map, m->size, l->indexer_k_norm->abs_offset,
+                                                                 4u, DS4_N_INDEXER_HEAD_DIM, DS4_N_ROT,
+                                                                 DS4_ROPE_FREQ_BASE, DS4_RMS_EPS) != 0;
+                }
+            }
+        }
+        ds4_gpu_tensor_free(R_chunk);
+        ds4_gpu_tensor_free(e_chunk);
+    }
+
+    g_qwen4_batch_q8_exact = q8_exact;
+    ds4_gpu_set_verify_rows_exact(exact_cap);
+    g->verify_rows_exact = exact_own;
+    if (ok) g_qwen4_batch_mtp_sync_batched_waves++;
+    return ok;
+}
+
+static bool qwen4_batch_encode_plain_mtp_sync(ds4_decode_item *items, int count,
+                                              ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                              const ds4_weights *w) {
+    g_qwen4_plain_mtp_sync.active = false;
+    if (!qwen4_batch_mtp_sync_fused_on() || count <= 0 || count > QWEN4_SESSION_MEMBERS) return true;
+    const ds4_engine *e = items[0].session->engine;
+    if (!e || !e->glm_mtp || !qwen4_session_wide_requested() || !g || !g->hc_u || g->hc_u == g->R ||
+        ds4_gpu_tensor_is_stream_bf16(g->R))
+        return true;
+
+    qwen4_plain_mtp_sync_state st = {0};
+    st.arena = g;
+    st.count = count;
+    ds4_qwen4_gpu_graph *p_targets[QWEN4_SESSION_MEMBERS];
+    int p_tokens[QWEN4_SESSION_MEMBERS];
+    uint32_t p_pos[QWEN4_SESSION_MEMBERS];
+    ds4_gpu_qwen4_mtp_frontier_row frows[QWEN4_SESSION_MEMBERS];
+    uint32_t P = 0, n_qual = 0;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        st.sessions[i] = s;
+        for (int j = 0; j < i; j++) {
+            if (items[j].session == s) return true;
+        }
+        ds4_qwen4_gpu_graph *sg = &s->qwen4_graph;
+        if (!qwen4_mtp_wide_can_consume_tp_restore(s, sg->pos) &&
+            !qwen4_mtp_wide_batch_at(s, sg->pos))
+            continue;
+        const uint32_t pos = sg->pos;
+        if (pos >= sg->ctx_cap || !sg->mtp_prime_last_R) return true;
+        const uint32_t prior = qwen4_graph_mtp_prefix_for(sg, pos, items[i].token);
+        uint32_t prime_slot = UINT32_MAX;
+        if (prior < pos) {
+            if (pos - prior != 1u || !sg->mtp_prime_last_valid || sg->mtp_prime_last_pos != prior) return true;
+            prime_slot = P;
+            p_targets[P] = sg;
+            p_tokens[P] = items[i].token;
+            p_pos[P] = prior;
+            P++;
+            st.primed[i] = true;
+        }
+        frows[n_qual] = (ds4_gpu_qwen4_mtp_frontier_row){
+            .frontier = sg->mtp_prime_last_R, .r_row = (uint32_t)i, .prime_slot = prime_slot,
+        };
+        st.qual[i] = true;
+        st.pos0[i] = pos;
+        n_qual++;
+    }
+    if (n_qual == 0u) return true;
+    const bool alone = g->tp_world >= 2u;
+    if (alone) qwen4_graph_tp_world_alone(g, true);
+    if (P > 0u && !qwen4_batch_mtp_prime_wave_can(g, w, p_targets, p_tokens, p_pos, P)) {
+        if (alone) qwen4_graph_tp_world_alone(g, false);
+        return true;
+    }
+
+    const uint64_t row_bytes = qwen4_mtp_frontier_bytes();
+    const uint64_t swap_off = (((uint64_t)QWEN4_SESSION_MEMBERS * DS4_N_EMBD * sizeof(float) +
+                                (uint64_t)QWEN4_SESSION_MEMBERS * sizeof(int32_t) + 15u) & ~UINT64_C(15));
+    bool swapped = false;
+    if (g->batch_head_x && ds4_env_flag("DS4_QWEN4_MTP_FRONTIER_SWAP", true)) {
+        swapped = ds4_gpu_qwen4_mtp_frontier_swap_tensor(g->hc_u, g->R, g->batch_head_x, swap_off,
+                                                         frows, n_qual, P, (uint32_t)count,
+                                                         DS4_N_EMBD * DS4_N_HC) != 0;
+    }
+    bool ok = true;
+    if (!swapped) {
+        for (uint32_t k = 0; ok && k < P; k++) {
+            ok = ds4_gpu_tensor_copy(g->hc_u, (uint64_t)k * row_bytes,
+                                     p_targets[k]->mtp_prime_last_R, 0, row_bytes) != 0;
+        }
+        for (int i = 0; ok && i < count; i++) {
+            if (!st.qual[i]) continue;
+            ok = ds4_gpu_tensor_copy(items[i].session->qwen4_graph.mtp_prime_last_R, 0,
+                                     g->R, (uint64_t)i * row_bytes, row_bytes) != 0;
+        }
+    }
+    if (ok && P > 0u) ok = qwen4_batch_mtp_prime_wave(g, m, w, p_targets, p_tokens, p_pos, P);
+    if (alone) qwen4_graph_tp_world_alone(g, false);
+    if (ok) {
+        for (int i = 0; i < count; i++) {
+            if (!st.qual[i]) continue;
+            ds4_session *s = items[i].session;
+            (void)qwen4_mtp_wide_consume_tp_restore(s, st.pos0[i]);
+            if (e->tp.active) s->qwen4_graph.mtp_tp_workers_unverified = true;
+        }
+        st.active = true;
+        g_qwen4_plain_mtp_sync = st;
+        g_qwen4_batch_mtp_sync_in_cb_calls++;
+    }
+    return ok;
+}
+
+static bool g_qwen4_tp_batch_window_armed;
+
+static bool qwen4_tp_session_batch_window_begin(const ds4_qwen4_gpu_graph *g, uint32_t rows) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    const char *env = getenv("DS4_TP_BATCH_COHERENT_GATES");
+    if (env && strcmp(env, "0") == 0) return false;
+    if (!g || g->tp_world < 2u || !g_tp_block_ctx || !g->tp_batch_out || !g->tp_batch_in ||
+        g_qwen4_tp_batch_window_armed || rows < 2u || !ds4_tp_rows_take_flag_gate(rows)) {
+        return false;
+    }
+    const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
+    uint32_t slots[DS4_TP_GATES_PER_LAYER * DS4_MAX_LAYER];
+    const uint32_t n_slots = ds4_tp_window_slots(0u, n_trunk, qwen4_tp_layer_gates, slots);
+    if (n_slots == 0u) return false;
+    for (uint32_t i = 0; i < n_slots; i++) {
+        if (!g->tp_batch_out[slots[i]] || !g->tp_batch_in[slots[i]]) return false;
+    }
+    if (!ds4_tp_batch_block_begin(g_tp_block_ctx, rows, slots, n_slots, DS4_TP_BLOCK_WHOLE_ROWS)) {
+        fprintf(stderr, "ds4: Qwen3.8 tensor-parallel session batch window setup failed (%u rows)\n", rows);
+        return false;
+    }
+    g_qwen4_tp_batch_window_armed = true;
+    return true;
+#else
+    (void)g;
+    (void)rows;
+    return false;
+#endif
+}
+
+static bool qwen4_tp_session_batch_window_end(bool armed) {
+#if !defined(DS4_NO_GPU) && defined(__APPLE__)
+    if (!armed) return true;
+    g_qwen4_tp_batch_window_armed = false;
+    (void)ds4_gpu_flush_commands();
+    if (!ds4_tp_batch_block_end(g_tp_block_ctx)) {
+        fprintf(stderr, "ds4: Qwen3.8 tensor-parallel session batch window did not close\n");
+        return false;
+    }
+    return true;
+#else
+    (void)armed;
+    return true;
+#endif
+}
+
+static void qwen4_tp_session_batch_window_close_cb(bool tp_window, bool *ok) {
+    if (!tp_window) return;
+    const bool cmds_were_active = ds4_gpu_commands_active() != 0;
+    if (cmds_were_active && !ds4_gpu_end_commands()) *ok = false;
+    if (!*ok) (void)ds4_gpu_synchronize();
+    if (!qwen4_tp_session_batch_window_end(true)) *ok = false;
+    if (*ok && cmds_were_active && !ds4_gpu_begin_commands()) *ok = false;
+}
+
+static bool qwen4_batch_decode_fusions(const ds4_qwen4_gpu_graph *g, const ds4_qwen4_gpu_graph *sg,
+                                       const ds4_model *m, const ds4_weights *w) {
+    if (!g || !sg || DS4_N_HC != 4u || g->tp_attn_split || g->tp_delta_split ||
+        sg->dump_prompt_rows || (sg->steer_dirs && sg->steer_attn_scale != 0.0f) ||
+        !g->hc_u || g->hc_u == g->R || !g->inj_alt || g->inj_alt == g->inj ||
+        ds4_gpu_tensor_is_stream_bf16(g->R) ||
+        !ds4_env_flag("DS4_QWEN4_BATCH_FUSIONS", true))
+        return false;
+    if (ds4_gpu_qwen4_decode_fusions_enabled()) return true;
+    if (getenv("DS4_QWEN4_DECODE_FUSIONS") != NULL ||
+        DS4_N_HC_LOWRANK != 320u || DS4_N_LIN_K_HEAD != 16u || DS4_N_LIN_V_HEAD != 48u ||
+        DS4_N_LIN_HEAD_DIM != 128u || DS4_N_LIN_CONV != 4u)
+        return false;
+    if (qwen4_measured_trunk(m, w)) return true;
+    const char *off = getenv("DS4_METAL_DISABLE_QWEN4_M5_DECODE_FUSIONS");
+    return !(off && strcmp(off, "0") != 0) && qwen4_decode_trunk(m, w);
+}
+
 static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int count,
                                                     ds4_qwen4_gpu_graph *g,
-                                                    const ds4_model *m, const ds4_weights *w) {
+                                                    const ds4_model *m, const ds4_weights *w,
+                                                    bool gpu_argmax) {
     const uint32_t T = (uint32_t)count;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     g_qwen4_shared_user = QWEN4_SHARED_BATCH;
+    ds4_gpu_tensor_set_stream_bf16(g->R, 0);
+    if (g->hc_u) ds4_gpu_tensor_set_stream_bf16(g->hc_u, 0);
     const ds4_qwen4_gpu_graph *sg = &items[0].session->qwen4_graph;
-    const bool fusions = !sg->mtp_R && DS4_N_HC == 4u && qwen4_graph_decode_fusions(sg, m, w, 1u);
-    const bool combine_ok = sg->tp_world < 2u && !sg->tp_attn_split &&
+    const bool fusions = qwen4_batch_decode_fusions(g, sg, m, w);
+    const bool combine_ok = sg->tp_world < 2u && !sg->tp_attn_split && !sg->tp_delta_split &&
         !sg->dump_prompt_rows && !(sg->steer_dirs && sg->steer_attn_scale != 0.0f);
 
     qwen4_batch_row views[QWEN4_SESSION_MEMBERS] = {0};
@@ -11698,20 +12923,21 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
     const bool wide = T > QWEN4_SESSION_EXACT_ROWS;
     const bool ple_rows = qwen4_ple_rows_on();
     const bool front = qwen4_graph_fused(sg, 1u) && !ds4_gpu_qwen4_rows_forms_disabled();
-    const bool lin_views = !wide || !front || !qwen4_batch_scan_rows_on(wide);
+    const bool lin_views = g->tp_delta_split ? !qwen4_batch_split_scan_rows_on(g)
+        : !(front && qwen4_batch_scan_rows_on(true));
     const bool attn_views = !qwen4_batch_attn_rows_on(true, wide);
     const bool member_views = !ple_rows || lin_views || attn_views;
-    if (wide) {
-        ds4_gpu_tensor_set_stream_bf16(g->R, 0);
-        ds4_gpu_tensor_set_stream_bf16(g->hc_u, 0);
-    }
     qwen4_batch_tiles v = {0};
     qwen4_session_moe_views mv = {0};
     const uint32_t exact_cap = ds4_gpu_verify_rows_exact(), exact_own = g->verify_rows_exact;
     const bool q8_exact = g_qwen4_batch_q8_exact;
+    const bool prev_fast_moe = g_qwen4_fast_batch_moe;
     g_qwen4_batch_q8_exact = wide && getenv("DS4_METAL_DISABLE_Q8_MV_TOK") != NULL;
-    g->verify_rows_exact = DS4_SPEC_WINDOW_MAX;
-    ds4_gpu_set_verify_rows_exact(DS4_SPEC_WINDOW_MAX);
+    const uint32_t batch_exact = (gpu_argmax && !ds4_gpu_quality_mode() && !g_qwen4_batch_q8_exact && T >= 8u)
+        ? 0u : DS4_SPEC_WINDOW_MAX;
+    g_qwen4_fast_batch_moe = (batch_exact == 0u);
+    g->verify_rows_exact = batch_exact;
+    ds4_gpu_set_verify_rows_exact(batch_exact);
     bool ok = qwen4_batch_tiles_init(&v, g, T, false, front, fusions, combine_ok) &&
         (!wide || qwen4_session_moe_views_init(&mv, g, T)) &&
         (!member_views || qwen4_batch_rows_build(views, count, g, !ple_rows, lin_views, attn_views));
@@ -11735,22 +12961,35 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
 
     uint32_t *ple_ids = g->host_ple_ids;
     bool ngrams_staged = false;
+    const uint32_t zero_bad = 0u;
     if (timing) prof_last = now_sec();
+    if (ok && g->tok_ids) ok = ds4_gpu_tensor_write(g->tok_ids, 0, &zero_bad, sizeof(zero_bad)) != 0;
     if (ok) ok = qwen4_batch_stage_embeddings(items, count, m, w, g, ple_ids);
+    if (ok && DS4_N_PLE_LAYER < n_trunk && qwen4_batch_ngram_gpu_wanted(items[0].session->engine, g)) {
+        ok = qwen4_batch_stage_ngrams_gpu(m, g, ple_ids, T);
+        ngrams_staged = ok;
+    }
+    if (ok && !ngrams_staged && g->tp_world > 1u && DS4_N_PLE_LAYER < n_trunk) {
+        ngrams_staged = true;
+        ok = qwen4_batch_stage_ngrams(count, m, g, ple_ids);
+    }
+    const bool tp_window = ok && qwen4_tp_session_batch_window_begin(g, T);
     QWEN4_BATCH_PROF(0);
 
     for (uint32_t il = 0; ok && il < n_trunk; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         if (!ngrams_staged && ds4_qwen4_layer_is_ple(il)) {
             ngrams_staged = true;
-            ok = (getenv("DS4_QWEN4_NO_NGRAM_OVERLAP") != NULL ||
+            ok = (tp_window || getenv("DS4_QWEN4_NO_NGRAM_OVERLAP") != NULL ||
                   ds4_gpu_flush_commands() != 0) &&
                  qwen4_batch_stage_ngrams(count, m, g, ple_ids);
             if (!ok) break;
         }
         if (ds4_qwen4_layer_is_ple(il)) {
-            ok = qwen4_batch_project(g->ple_key, m, l->ple_key, g->ple_emb, T, v.ple_key, v.ple_emb) &&
-                 qwen4_batch_project(g->ple_val, m, l->ple_value, g->ple_emb, T, v.ple_val, v.ple_emb) &&
+            ok = (T <= QWEN4_SESSION_EXACT_ROWS
+                  ? qwen4_batch_q8_pair(g->ple_key, g->ple_val, g->ple_emb, m, l->ple_key, l->ple_value, T)
+                  : (qwen4_batch_project(g->ple_key, m, l->ple_key, g->ple_emb, T, v.ple_key, v.ple_emb) &&
+                     qwen4_batch_project(g->ple_val, m, l->ple_value, g->ple_emb, T, v.ple_val, v.ple_emb))) &&
                  ds4_gpu_qwen4_ple_gate_tensor(g->ple_gated, g->ple_normed, g->R, g->ple_key,
                                                g->ple_val, m->map, m->size,
                                                l->ple_norm_key->abs_offset,
@@ -11787,15 +13026,24 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                 : qwen4_batch_attention(count, rowg, views, g, m, l, il, T, combine, &combined, &v);
         }
         QWEN4_BATCH_PROF(ds4_qwen4_layer_is_linear(il) ? 3 : 4);
+        if (ok && g->tp_world > 1u &&
+            ((g->tp_attn_split && !ds4_qwen4_layer_is_linear(il)) ||
+             (g->tp_delta_split && ds4_qwen4_layer_is_linear(il))))
+            ok = qwen4_graph_tp_exchange(g, il, DS4_TP_GATE_ATTN, T);
         if (ok) ok = qwen4_batch_ffn_mix(g, m, l, T, combined, fusions, &v);
         QWEN4_BATCH_PROF(5);
         if (ok) ok = qwen4_session_moe(wide ? &mv : NULL, g, m, l, il, T);
         if (ok && g->tp_world > 1u) ok = qwen4_graph_tp_ffn_gate(g, il, T);
+        if (ok && il == 0u && g->tp_world <= 1u && !timing &&
+            ds4_env_flag("DS4_QWEN4_BATCH_EARLY_FLUSH", true)) {
+            ok = ds4_gpu_flush_commands() != 0;
+        }
         QWEN4_BATCH_PROF(6);
     }
     if (ok) {
         const ds4_tensor *head = w->output;
-        const uint32_t vocab_rows = qwen4_batch_vocab_rows(g, T);
+        const uint32_t vocab_rows = head && head->type == DS4_TENSOR_Q8_0
+            ? qwen4_batch_vocab_rows(g, T) : DS4_N_VOCAB;
         ds4_tensor slice;
         if (vocab_rows != DS4_N_VOCAB) {
             slice = *head;
@@ -11803,10 +13051,17 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
             slice.dim[1] = vocab_rows;
             head = &slice;
         }
-        ok = qwen4_batch_hc_mix(g, m, w->output_hc_norm, w->output_hc_down,
+        ok = qwen4_arena_evict_wide_logits(g, NULL, 0u) &&
+             qwen4_batch_hc_mix(g, m, w->output_hc_norm, w->output_hc_down,
                                w->output_hc_up, NULL, T, &v, false) &&
              qwen4_batch_project(g->batch_logits, m, head, g->mixed, T, v.batch_logits, v.mixed);
+        if (ok && gpu_argmax && vocab_rows == DS4_N_VOCAB) {
+            ok = g->selected && ds4_gpu_tensor_bytes(g->selected) >= (uint64_t)T * sizeof(int32_t) &&
+                 ds4_gpu_core_argmax_rows_tensor(g->selected, g->batch_logits, DS4_N_VOCAB, T) != 0;
+        }
+        if (ok) ok = qwen4_batch_encode_plain_mtp_sync(items, count, g, m, w);
     }
+    qwen4_tp_session_batch_window_close_cb(tp_window, &ok);
 
     if (timing) {
         fprintf(stderr, "ds4: Qwen3.8 batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
@@ -11815,6 +13070,7 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                 1e3 * prof[4], 1e3 * prof[5], 1e3 * prof[6]);
     }
 #undef QWEN4_BATCH_PROF
+    g_qwen4_fast_batch_moe = prev_fast_moe;
     g_qwen4_batch_q8_exact = q8_exact;
     ds4_gpu_set_verify_rows_exact(exact_cap);
     g->verify_rows_exact = exact_own;
@@ -11825,12 +13081,12 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
     if (wide) {
         qwen4_session_moe_views_free(&mv);
         qwen4_batch_tiles_free(&v);
-        if (!ok && g->R != R0) {
-            g->hc_u = g->R;
-            g->R = R0;
-            g->inj_alt = g->inj;
-            g->inj = inj0;
-        }
+    }
+    if (!ok && g->R != R0) {
+        g->hc_u = g->R;
+        g->R = R0;
+        g->inj_alt = g->inj;
+        g->inj = inj0;
     }
     return ok;
 }
@@ -11839,7 +13095,7 @@ static ds4_gpu_tensor *qwen4_rows_view(ds4_gpu_tensor *base, uint32_t row0, uint
     return ds4_gpu_tensor_view(base, (uint64_t)row0 * values * sizeof(float), (uint64_t)n * values * sizeof(float));
 }
 
-static bool qwen4_batch_rows_build_ragged(qwen4_batch_row *rows, const qwen4_batch_member *mem, int count,
+static bool qwen4_batch_rows_build_ragged(qwen4_batch_row *rows, const qwen4_wide_member *mem, int count,
                                           const ds4_qwen4_gpu_graph *g, bool ple, bool linear, bool attn) {
     for (int i = 0; i < count; i++) {
         if (!qwen4_batch_row_build(&rows[i], g, mem[i].row0, mem[i].n, ple, linear, attn)) return false;
@@ -11847,7 +13103,7 @@ static bool qwen4_batch_rows_build_ragged(qwen4_batch_row *rows, const qwen4_bat
     return true;
 }
 
-static bool qwen4_batch_stage_embeddings_ragged(const qwen4_batch_member *mem, int count, uint32_t N,
+static bool qwen4_batch_stage_embeddings_ragged(const qwen4_wide_member *mem, int count, uint32_t N,
                                                 const ds4_model *m, const ds4_weights *w,
                                                 ds4_qwen4_gpu_graph *g, uint32_t *ids) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
@@ -11868,30 +13124,36 @@ static bool qwen4_batch_stage_embeddings_ragged(const qwen4_batch_member *mem, i
                 memcpy(rg->snap_ple_prev, rg->ple_prev, sizeof(rg->snap_ple_prev));
                 rg->snap_pos = rg->pos + 1u;
                 rg->snap_mrope_delta = rg->mrope_delta;
+            } else if (t == 1 && rg->snap_after_second) {
+                memcpy(rg->snap2_ple_prev, rg->ple_prev, sizeof(rg->snap2_ple_prev));
+                rg->snap2_pos = rg->pos + 2u;
+                rg->snap2_mrope_delta = rg->mrope_delta;
             }
         }
     }
     return ds4_gpu_tensor_write(g->R, 0, row, (uint64_t)N * hc_dim * sizeof(float)) != 0;
 }
 
-static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_member *mem, int count, uint32_t N,
+static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_wide_member *mem, int count, uint32_t N,
                                                            ds4_qwen4_gpu_graph *g, const ds4_model *m,
-                                                           const ds4_weights *w) {
+                                                           const ds4_weights *w, bool want_output, bool gpu_argmax) {
     const uint32_t T = N;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     g_qwen4_shared_user = QWEN4_SHARED_BATCH;
     const ds4_qwen4_gpu_graph *sg = &mem[0].session->qwen4_graph;
     const bool wide = T > QWEN4_SESSION_EXACT_ROWS;
-    const bool new_width = (uint32_t)count * 2u > QWEN4_SESSION_EXACT_ROWS;
+    const bool new_width = wide || (uint32_t)count * 2u > QWEN4_SESSION_EXACT_ROWS;
     const bool ple_rows = qwen4_ple_rows_on();
-    const bool scan_rows = qwen4_batch_scan_rows_on(new_width);
+    const bool scan_rows = g->tp_delta_split ? qwen4_batch_split_scan_rows_on(g)
+                                             : qwen4_batch_scan_rows_on(new_width);
     const bool attn_rows = qwen4_batch_attn_rows_on(false, new_width);
     const bool member_views = !ple_rows || !scan_rows || !attn_rows;
     const bool front = qwen4_graph_fused(sg, 1u) && !ds4_gpu_qwen4_rows_forms_disabled();
-    const bool combine_ok = sg->tp_world < 2u && !sg->tp_attn_split &&
+    const bool combine_ok = sg->tp_world < 2u && !sg->tp_attn_split && !sg->tp_delta_split &&
         !sg->dump_prompt_rows && !(sg->steer_dirs && sg->steer_attn_scale != 0.0f);
-    if (wide) ds4_gpu_tensor_set_stream_bf16(g->R, 0);
+    ds4_gpu_tensor_set_stream_bf16(g->R, 0);
+    if (g->hc_u) ds4_gpu_tensor_set_stream_bf16(g->hc_u, 0);
     qwen4_batch_row views[QWEN4_SESSION_MEMBERS] = {0};
     qwen4_batch_tiles v = {0};
     qwen4_session_moe_views mv = {0};
@@ -11900,25 +13162,42 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
     uint32_t failed_layer = UINT32_MAX;
     const uint32_t exact_cap = ds4_gpu_verify_rows_exact(), exact_own = g->verify_rows_exact;
     const bool q8_exact = g_qwen4_batch_q8_exact;
+    const bool prev_fast_moe = g_qwen4_fast_batch_moe;
     g_qwen4_batch_q8_exact = new_width && getenv("DS4_METAL_DISABLE_Q8_MV_TOK") != NULL;
-    g->verify_rows_exact = DS4_SPEC_WINDOW_MAX;
-    ds4_gpu_set_verify_rows_exact(DS4_SPEC_WINDOW_MAX);
+    const uint32_t batch_exact = (gpu_argmax && !ds4_gpu_quality_mode() && !g_qwen4_batch_q8_exact && T >= 8u)
+        ? 0u : DS4_SPEC_WINDOW_MAX;
+    g_qwen4_fast_batch_moe = (batch_exact == 0u);
+    g->verify_rows_exact = batch_exact;
+    ds4_gpu_set_verify_rows_exact(batch_exact);
     bool ok = !member_views || qwen4_batch_rows_build_ragged(views, mem, count, g, !ple_rows, !scan_rows, !attn_rows);
     if (ok) {
         stage = "scratch";
-        ok = qwen4_batch_tiles_init(&v, g, T, false, front, false, combine_ok) &&
+        ok = qwen4_batch_tiles_init_ex(&v, g, T, false, front, false, combine_ok, true, want_output) &&
              (!wide || qwen4_session_moe_views_init(&mv, g, T));
     }
+    const uint32_t zero_bad = 0u;
+    if (ok && g->tok_ids) ok = ds4_gpu_tensor_write(g->tok_ids, 0, &zero_bad, sizeof(zero_bad)) != 0;
     if (ok) stage = "embeddings";
     if (ok) ok = qwen4_batch_stage_embeddings_ragged(mem, count, N, m, w, g, ple_ids);
     bool ngrams_staged = false;
+    if (ok && DS4_N_PLE_LAYER < n_trunk && qwen4_batch_ngram_gpu_wanted(mem[0].session->engine, g)) {
+        stage = "ngrams";
+        ok = qwen4_batch_stage_ngrams_gpu(m, g, ple_ids, N);
+        ngrams_staged = ok;
+    }
+    if (ok && !ngrams_staged && g->tp_world > 1u && DS4_N_PLE_LAYER < n_trunk) {
+        ngrams_staged = true;
+        stage = "ngrams";
+        ok = qwen4_batch_stage_ngrams((int)N, m, g, ple_ids);
+    }
+    const bool tp_window = ok && qwen4_tp_session_batch_window_begin(g, T);
     for (uint32_t il = 0; ok && il < n_trunk; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         failed_layer = il;
         if (!ngrams_staged && ds4_qwen4_layer_is_ple(il)) {
             ngrams_staged = true;
             stage = "ngrams";
-            ok = (getenv("DS4_QWEN4_NO_NGRAM_OVERLAP") != NULL || ds4_gpu_flush_commands() != 0) &&
+            ok = (tp_window || getenv("DS4_QWEN4_NO_NGRAM_OVERLAP") != NULL || ds4_gpu_flush_commands() != 0) &&
                  qwen4_batch_stage_ngrams((int)N, m, g, ple_ids);
             if (!ok) break;
         }
@@ -11932,13 +13211,15 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
                                                T, DS4_N_EMBD, DS4_N_HC, DS4_RMS_EPS);
             if (ok && ple_rows) {
                 ds4_gpu_qwen4_gdn_row prows[QWEN4_SESSION_MEMBERS];
+                ds4_gpu_qwen4_gdn_snap2 psnap2[QWEN4_SESSION_MEMBERS] = {{0}};
                 for (int i = 0; i < count; i++) {
                     const ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
                     prows[i] = (ds4_gpu_qwen4_gdn_row){ .hist = r->ple_hist,
-                        .snap_hist = r->snap_after_first ? r->snap_ple_hist : NULL,
+                        .snap_hist = (r->snap_after_first && mem[i].n >= 2u) ? r->snap_ple_hist : NULL,
                         .row0 = mem[i].row0, .n_tok = mem[i].n };
+                    psnap2[i].snap2_hist = (r->snap_after_second && mem[i].n >= 3u) ? r->snap2_ple_hist : NULL;
                 }
-                ok = qwen4_batch_ple_rows(g, m, l, prows, count, T);
+                ok = qwen4_batch_ple_rows_snap2(g, m, l, prows, psnap2, count, T);
             }
             for (int i = 0; ok && !ple_rows && i < count; i++) {
                 const ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
@@ -11946,8 +13227,9 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
                                                    r->ple_hist, m->map, m->size, l->ple_conv->abs_offset,
                                                    l->ple_conv->type, mem[i].n, hc_dim, DS4_N_PLE_CONV,
                                                    DS4_N_PLE_NGRAM,
-                                                   r->snap_after_first ? r->snap_ple_hist : NULL, 0u,
-                                                   NULL, 1u, NULL, 2u);
+                                                   (r->snap_after_first && mem[i].n >= 2u) ? r->snap_ple_hist : NULL, 0u,
+                                                   (r->snap_after_second && mem[i].n >= 3u) ? r->snap2_ple_hist : NULL, 1u,
+                                                   NULL, 2u);
             }
         }
         if (ok) stage = "hc_attn";
@@ -11957,69 +13239,114 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
         const ds4_tensor *out_proj = ds4_qwen4_layer_is_linear(il) ? l->lin_out : l->attn_output;
         const bool combine = combine_ok && out_proj->type == DS4_TENSOR_Q8_0 &&
             out_proj->dim[1] == DS4_N_EMBD;
+        bool combined = false;
         if (ok && ds4_qwen4_layer_is_linear(il)) {
-            ok = qwen4_batch_project(g->qkv, m, l->lin_qkv, g->mixed, T, v.qkv, v.mixed) &&
-                 qwen4_batch_project(g->z, m, l->lin_gate, g->mixed, T, v.z, v.mixed);
-            ds4_gpu_qwen4_gdn_row grows[QWEN4_SESSION_MEMBERS];
-            for (int i = 0; i < count; i++) {
-                const ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
-                const bool snap = r->snap_after_first && r->snap_lin_state[il] && mem[i].n == 2u;
-                grows[i].state = r->layer_lin_state[il];
-                grows[i].hist = r->layer_lin_hist[il];
-                grows[i].snap_state = snap ? r->snap_lin_state[il] : NULL;
-                grows[i].snap_hist = snap ? r->snap_lin_hist[il] : NULL;
-                grows[i].row0 = mem[i].row0;
-                grows[i].n_tok = mem[i].n;
-            }
-            const uint64_t entry0 = (uint64_t)il * QWEN4_BATCH_MAX_ROWS;
-            const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
-            if (ok) ok = ds4_gpu_qwen4_gdn_rows_stage(g->batch_gdn_rows, entry0, grows, (uint32_t)count);
-            if (ok && front) {
-                ok = qwen4_batch_lin_front(g, m, l, grows, count, entry0, T);
-            } else if (ok) {
-                ok = qwen4_batch_project(g->ga, m, l->lin_alpha, g->mixed, T, v.ga, v.mixed) &&
-                     qwen4_batch_project(g->gb, m, l->lin_beta, g->mixed, T, v.gb, v.mixed) &&
-                     ds4_gpu_qwen4_conv_stream_rows2_tensor(g->qkv, m->map, m->size, l->lin_conv->abs_offset,
-                                                            g->batch_gdn_rows, entry0, grows, (uint32_t)count, T,
-                                                            DS4_N_LIN_CONV_DIM, DS4_N_LIN_CONV, DS4_N_LIN_CONV_DIM,
-                                                            1) &&
-                     ds4_gpu_qwen4_gdn_prep_tensor(g->qkv, g->ga, g->gb, m->map, m->size, l->lin_a->abs_offset,
-                                                   l->lin_dt_bias->abs_offset, T, DS4_N_LIN_K_HEAD,
-                                                   DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM);
-            }
-            if (ok && scan_rows) {
-                ok = ds4_gpu_qwen4_gdn_scan_rows2_tensor(g->lin_o, g->qkv, g->ga, g->gb, g->batch_gdn_rows, entry0,
-                                                         grows, (uint32_t)count, T, DS4_N_LIN_K_HEAD,
-                                                         DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_N_LIN_CONV_DIM,
-                                                         (uint32_t)v_dim);
+            if (g->tp_delta_split) {
+                ok = qwen4_batch_linear_split_ragged(mem, count, views, NULL, g, m, l, il, T, &combined);
             } else {
-                for (int i = 0; ok && i < count; i++)
-                    ok = qwen4_batch_lin_scan_member(&views[i], grows[i].state, grows[i].snap_state, grows[i].n_tok);
-            }
-            if (ok) ok = ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
-                                                      DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS, NULL, 0u) != 0 &&
+                ok = qwen4_batch_project(g->qkv, m, l->lin_qkv, g->mixed, T, v.qkv, v.mixed) &&
+                     qwen4_batch_project(g->z, m, l->lin_gate, g->mixed, T, v.z, v.mixed);
+                ds4_gpu_qwen4_gdn_row grows[QWEN4_SESSION_MEMBERS];
+                ds4_gpu_qwen4_gdn_snap2 gsnap2[QWEN4_SESSION_MEMBERS] = {{0}};
+                for (int i = 0; i < count; i++) {
+                    const ds4_qwen4_gpu_graph *r = &mem[i].session->qwen4_graph;
+                    const bool snap = r->snap_after_first && r->snap_lin_state[il] && mem[i].n >= 2u;
+                    const bool snap2 = r->snap_after_second && r->snap2_lin_state[il] && mem[i].n >= 3u;
+                    grows[i].state = r->layer_lin_state[il];
+                    grows[i].hist = r->layer_lin_hist[il];
+                    grows[i].snap_state = snap ? r->snap_lin_state[il] : NULL;
+                    grows[i].snap_hist = snap ? r->snap_lin_hist[il] : NULL;
+                    grows[i].row0 = mem[i].row0;
+                    grows[i].n_tok = mem[i].n;
+                    gsnap2[i].snap2_state = snap2 ? r->snap2_lin_state[il] : NULL;
+                    gsnap2[i].snap2_hist = snap2 ? r->snap2_lin_hist[il] : NULL;
+                }
+                const uint64_t entry0 = (uint64_t)il * QWEN4_BATCH_MAX_ROWS;
+                const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
+                if (ok) ok = ds4_gpu_qwen4_gdn_rows_stage_snap2(g->batch_gdn_rows, entry0, grows, gsnap2, (uint32_t)count);
+                if (ok && front) {
+                    ok = qwen4_batch_lin_front(g, m, l, grows, count, entry0, T);
+                } else if (ok) {
+                    ok = qwen4_batch_project(g->ga, m, l->lin_alpha, g->mixed, T, v.ga, v.mixed) &&
+                         qwen4_batch_project(g->gb, m, l->lin_beta, g->mixed, T, v.gb, v.mixed) &&
+                         ds4_gpu_qwen4_conv_stream_rows2_tensor(g->qkv, m->map, m->size, l->lin_conv->abs_offset,
+                                                                g->batch_gdn_rows, entry0, grows, (uint32_t)count, T,
+                                                                DS4_N_LIN_CONV_DIM, DS4_N_LIN_CONV, DS4_N_LIN_CONV_DIM,
+                                                                1) &&
+                         ds4_gpu_qwen4_gdn_prep_tensor(g->qkv, g->ga, g->gb, m->map, m->size, l->lin_a->abs_offset,
+                                                       l->lin_dt_bias->abs_offset, T, DS4_N_LIN_K_HEAD,
+                                                       DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM);
+                }
+                bool gdn_out_done = false;
+                if (ok && scan_rows && ds4_env_flag("DS4_QWEN4_GDN_SCAN_OUT", false)) {
+                    ok = ds4_gpu_qwen4_gdn_scan_out_rows_tensor(g->lin_o, g->qkv, g->ga, g->gb, g->z, m->map, m->size,
+                                                                l->lin_norm->abs_offset, g->batch_gdn_rows, entry0,
+                                                                grows, (uint32_t)count, T, DS4_N_LIN_K_HEAD,
+                                                                DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_N_LIN_CONV_DIM,
+                                                                (uint32_t)v_dim, DS4_RMS_EPS) != 0;
+                    gdn_out_done = ok;
+                } else if (ok && scan_rows) {
+                    ok = ds4_gpu_qwen4_gdn_scan_rows2_tensor(g->lin_o, g->qkv, g->ga, g->gb, g->batch_gdn_rows, entry0,
+                                                             grows, (uint32_t)count, T, DS4_N_LIN_K_HEAD,
+                                                             DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_N_LIN_CONV_DIM,
+                                                             (uint32_t)v_dim) != 0;
+                } else {
+                    for (int i = 0; ok && i < count; i++)
+                        ok = qwen4_batch_lin_scan_member_snap2(&views[i], grows[i].state, grows[i].snap_state,
+                                                               gsnap2[i].snap2_state, grows[i].n_tok);
+                }
+                if (ok) {
+                    combined = combine;
+                    ok = (gdn_out_done ||
+                          ds4_gpu_qwen4_gdn_out_tensor(g->lin_o, g->z, m->map, m->size, l->lin_norm->abs_offset, T,
+                                                       DS4_N_LIN_V_HEAD, DS4_N_LIN_HEAD_DIM, DS4_RMS_EPS, NULL, 0u) != 0) &&
                          qwen4_batch_proj_out(g, m, l->lin_out, g->lin_o, T, combine, &v, v.lin_o);
+                }
+            }
         } else if (ok) {
+            combined = combine && !g->tp_attn_split;
             ok = qwen4_batch_attn_projections(g, m, l, T, &v) &&
-                         qwen4_batch_attention_ragged(mem, count, T, NULL, attn_rows ? NULL : views, g, m, l, il) &&
-                         qwen4_batch_proj_out(g, m, l->attn_output, g->attn_o, T, combine, &v, v.attn_o);
+                 qwen4_batch_attention_ragged(mem, count, T, NULL, attn_rows ? NULL : views, g, m, l, il) &&
+                 qwen4_batch_attn_proj_out(g, m, l, T, combined, &v);
+        }
+        if (ok && g->tp_world > 1u &&
+            ((g->tp_attn_split && !ds4_qwen4_layer_is_linear(il)) ||
+             (g->tp_delta_split && ds4_qwen4_layer_is_linear(il)))) {
+            stage = "tp_attn_gate";
+            ok = qwen4_graph_tp_exchange(g, il, DS4_TP_GATE_ATTN, T);
         }
         if (ok) {
             stage = "hc_ffn";
-            ok = qwen4_batch_ffn_mix(g, m, l, T, combine, false, &v);
+            ok = qwen4_batch_ffn_mix(g, m, l, T, combined, false, &v);
         }
         if (ok) {
             stage = "moe";
             ok = qwen4_session_moe(wide ? &mv : NULL, g, m, l, il, T);
         }
+        if (ok && g->tp_world > 1u) {
+            stage = "tp_ffn_gate";
+            ok = qwen4_graph_tp_ffn_gate(g, il, T);
+        }
     }
-    if (ok) { stage = "output"; failed_layer = UINT32_MAX; }
-    if (ok) ok = qwen4_batch_hc_mix(g, m, w->output_hc_norm, w->output_hc_down,
-                                    w->output_hc_up, NULL, T, &v, false) &&
-                 qwen4_batch_project(g->batch_logits, m, w->output, g->mixed, T, v.batch_logits, v.mixed);
+    if (ok && want_output) {
+        stage = "output";
+        failed_layer = UINT32_MAX;
+        ds4_session *keep_sessions[QWEN4_SESSION_MEMBERS];
+        for (int i = 0; i < count; i++) keep_sessions[i] = mem[i].session;
+        ok = qwen4_arena_evict_wide_logits(g, keep_sessions, (uint32_t)count) &&
+             qwen4_batch_hc_mix(g, m, w->output_hc_norm, w->output_hc_down,
+                                w->output_hc_up, NULL, T, &v, false) &&
+             qwen4_batch_project(g->batch_logits, m, w->output, g->mixed, T, v.batch_logits, v.mixed);
+        if (ok && gpu_argmax) {
+            ok = g->selected && ds4_gpu_tensor_bytes(g->selected) >= (uint64_t)T * sizeof(int32_t) &&
+                 ds4_gpu_core_argmax_rows_tensor(g->selected, g->batch_logits, DS4_N_VOCAB, T) != 0;
+        }
+    }
+    qwen4_tp_session_batch_window_close_cb(tp_window, &ok);
     if (!ok)
         fprintf(stderr, "ds4: Qwen3.8 ragged session batch failed stage=%s layer=%d rows=%u sessions=%d\n",
                 stage, failed_layer == UINT32_MAX ? -1 : (int)failed_layer, N, count);
+    g_qwen4_fast_batch_moe = prev_fast_moe;
     g_qwen4_batch_q8_exact = q8_exact;
     ds4_gpu_set_verify_rows_exact(exact_cap);
     g->verify_rows_exact = exact_own;
@@ -12031,20 +13358,167 @@ static bool qwen4_graph_encode_native_session_batch_ragged(const qwen4_batch_mem
     return ok;
 }
 
-static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uint32_t *committed,
-                                   const int *parents, const uint32_t *idx0, uint32_t N,
-                                   ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                   int *drafts, bool retain_frontier, bool gpu_argmax,
-                                   const ds4_draft_head *gathered, ds4_gpu_tensor *q4_head) {
+static bool qwen4_batch_mtp_head_argmax(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_tensor *head,
+                                        const ds4_gpu_tensor *head_x, uint32_t count, uint32_t sel_off,
+                                        uint32_t head_rows, bool new_width, bool gpu_argmax, bool fast_wide,
+                                        const ds4_draft_head *gathered, ds4_gpu_tensor *q4_head,
+                                        const qwen4_wide_member *mem) {
+    const uint32_t in_dim = (uint32_t)head->dim[0];
+    const uint64_t logit_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    const uint64_t draft_off = (uint64_t)QWEN4_SESSION_ROWS * logit_bytes;
+    ds4_gpu_tensor *draft_logits =
+        (fast_wide && ds4_gpu_tensor_bytes(g->batch_logits) >= draft_off + (uint64_t)count * logit_bytes)
+        ? ds4_gpu_tensor_view(g->batch_logits, draft_off, (uint64_t)count * logit_bytes)
+        : NULL;
+    ds4_gpu_tensor *logits_buf = draft_logits ? draft_logits : g->batch_logits;
+    if (!draft_logits && !qwen4_arena_evict_wide_logits(g, NULL, 0u)) return false;
+    if (fast_wide && gpu_argmax && !gathered && !q4_head) {
+        ds4_gpu_tensor *sel_view = ds4_gpu_tensor_view(g->selected,
+                (uint64_t)sel_off * sizeof(int32_t), (uint64_t)count * sizeof(int32_t));
+        const bool ok = sel_view &&
+            qwen4_gemv_rows(logits_buf, m, head, head_x, count, head_rows) &&
+            ds4_gpu_core_argmax_rows_tensor(sel_view, logits_buf, head_rows, count) != 0;
+        ds4_gpu_tensor_free(sel_view);
+        if (draft_logits) ds4_gpu_tensor_free(draft_logits);
+        return ok;
+    }
+    bool ok = true;
+    if (!new_width && !gpu_argmax)
+        ok = qwen4_gemv(logits_buf, m, head, head_x, count);
+    for (uint32_t i = 0; ok && i < count; i++) {
+        ds4_qwen4_gpu_graph *sg = &mem[i].session->qwen4_graph;
+        ds4_gpu_tensor *dst_argmax = gpu_argmax
+            ? ds4_gpu_tensor_view(g->selected, (uint64_t)(sel_off + i) * sizeof(int32_t), sizeof(int32_t))
+            : sg->mtp_argmax;
+        if (!new_width && !gpu_argmax) {
+            ds4_gpu_tensor *scores = qwen4_rows_view(logits_buf, i, 1u, DS4_N_VOCAB);
+            ok = scores && dst_argmax &&
+                 ds4_gpu_core_argmax_tensor(dst_argmax, sg->mtp_argmax_tmp, scores, DS4_N_VOCAB) != 0;
+            ds4_gpu_tensor_free(scores);
+            if (gpu_argmax) ds4_gpu_tensor_free(dst_argmax);
+            continue;
+        }
+        ds4_gpu_tensor *x = qwen4_rows_view((ds4_gpu_tensor *)head_x, i, 1u, in_dim);
+        ds4_gpu_tensor *scores = gpu_argmax ? logits_buf :
+            ds4_gpu_tensor_view(logits_buf, (uint64_t)i * logit_bytes, logit_bytes);
+        ok = x && scores && dst_argmax &&
+             (gathered ? ds4_draft_head_argmax(gathered, dst_argmax, scores, sg->mtp_argmax_tmp, in_dim, x)
+              : q4_head ? ds4_gpu_core_matvec_q4_0_weights_tensor(scores, q4_head, in_dim, head_rows, x) != 0
+                        : qwen4_gemv_rows(scores, m, head, x, 1u, head_rows));
+        if (ok && gpu_argmax && !gathered)
+            ok = ds4_gpu_core_argmax_tensor(dst_argmax, sg->mtp_argmax_tmp, scores, head_rows) != 0;
+        if (gpu_argmax) ds4_gpu_tensor_free(dst_argmax);
+        if (!gpu_argmax) ds4_gpu_tensor_free(scores);
+        ds4_gpu_tensor_free(x);
+    }
+    if (draft_logits) ds4_gpu_tensor_free(draft_logits);
+    return ok;
+}
+
+static bool qwen4_batch_mtp_step_layer(const qwen4_wide_member *dmem, int count, const uint32_t *idx0,
+                                       uint32_t D, ds4_qwen4_gpu_graph *g, const ds4_model *m,
+                                       const ds4_layer_weights *l, uint32_t il, bool new_width, bool fast_wide) {
+    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    const bool wide = D > QWEN4_SESSION_EXACT_ROWS;
+    qwen4_batch_tiles v = {0};
+    qwen4_session_moe_views mv = {0};
+    bool ok = qwen4_batch_tiles_init_ex(&v, g, D, true, false, false, false, true, false) &&
+              (!wide || qwen4_session_moe_views_init(&mv, g, D));
+    if (ok) {
+        if (!fast_wide && !new_width) {
+            const uint64_t emb_bytes = (uint64_t)E * sizeof(float);
+            const uint64_t row_bytes = (uint64_t)hc * E * sizeof(float);
+            const uint64_t cat_bytes = (hc + 1u) * 2u * emb_bytes;
+            const uint64_t proj_bytes = (hc + 1u) * emb_bytes;
+            for (uint32_t t = 0; ok && t < D; t++) {
+                ds4_gpu_tensor *emb = ds4_gpu_tensor_view(g->batch_head_x, t * emb_bytes, emb_bytes);
+                ds4_gpu_tensor *R = ds4_gpu_tensor_view(g->R, t * row_bytes, row_bytes);
+                ds4_gpu_tensor *cat = ds4_gpu_tensor_view(g->part, t * cat_bytes, cat_bytes);
+                ok = emb && R && cat && ds4_gpu_qwen4_mtp_stage_tensor(cat, emb, R, m->map, m->size,
+                        l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset, E, hc, DS4_RMS_EPS) != 0;
+                ds4_gpu_tensor_free(cat);
+                ds4_gpu_tensor_free(R);
+                ds4_gpu_tensor_free(emb);
+            }
+            if (ok) {
+                const uint32_t eh_rows = D * (hc + 1u);
+                const uint32_t exact_cap = ds4_gpu_verify_rows_exact();
+                if (eh_rows > exact_cap) ds4_gpu_set_verify_rows_exact(eh_rows);
+                ok = qwen4_gemv(g->mid, m, l->nextn_eh_proj, g->part, eh_rows);
+                if (eh_rows > exact_cap) ds4_gpu_set_verify_rows_exact(exact_cap);
+            }
+            for (uint32_t t = 0; ok && t < D; t++) {
+                ds4_gpu_tensor *proj = ds4_gpu_tensor_view(g->mid, t * proj_bytes, proj_bytes);
+                ds4_gpu_tensor *R = ds4_gpu_tensor_view(g->R, t * row_bytes, row_bytes);
+                ok = proj && R && ds4_gpu_qwen4_mtp_combine_tensor(R, proj, E, hc) != 0;
+                ds4_gpu_tensor_free(R);
+                ds4_gpu_tensor_free(proj);
+            }
+        } else {
+            ok = ds4_gpu_qwen4_mtp_stage_rows_tensor(g->part, g->batch_head_x, g->R, m->map, m->size,
+                            l->nextn_enorm->abs_offset, l->nextn_hnorm->abs_offset, E, hc, DS4_RMS_EPS, D) != 0;
+            if (ok) {
+                const uint32_t eh_rows = D * (hc + 1u);
+                if (fast_wide) {
+                    const uint32_t exact_cap = ds4_gpu_verify_rows_exact();
+                    if (eh_rows > QWEN4_SESSION_EXACT_ROWS) ds4_gpu_set_verify_rows_exact(0u);
+                    ok = qwen4_gemv(g->mid, m, l->nextn_eh_proj, g->part, eh_rows);
+                    if (eh_rows > QWEN4_SESSION_EXACT_ROWS) ds4_gpu_set_verify_rows_exact(exact_cap);
+                } else {
+                    for (int i = 0; ok && i < count; i++) {
+                        const uint32_t row0 = dmem[i].row0 * (hc + 1u);
+                        const uint32_t n = dmem[i].n * (hc + 1u);
+                        ds4_gpu_tensor *cat = qwen4_rows_view(g->part, row0, n, 2u * E);
+                        ds4_gpu_tensor *proj = qwen4_rows_view(g->mid, row0, n, E);
+                        ok = cat && proj && qwen4_gemv(proj, m, l->nextn_eh_proj, cat, n);
+                        ds4_gpu_tensor_free(proj);
+                        ds4_gpu_tensor_free(cat);
+                    }
+                }
+            }
+            if (ok) ok = ds4_gpu_qwen4_mtp_combine_rows_tensor(g->R, g->mid, E, hc, D) != 0;
+        }
+    }
+    if (ok) ok = qwen4_batch_hc_mix(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject,
+                                    D, &v, false);
+    if (ok) ok = qwen4_batch_attn_projections(g, m, l, D, &v);
+    if (ok && qwen4_batch_attn_rows_on(false, new_width)) {
+        ok = qwen4_batch_attention_ragged(dmem, count, D, idx0, NULL, g, m, l, il);
+    } else if (ok) {
+        qwen4_batch_row views[QWEN4_SESSION_MEMBERS] = {0};
+        ok = qwen4_batch_rows_build_ragged(views, dmem, count, g, false, false, true) &&
+             qwen4_batch_attention_ragged(dmem, count, D, idx0, views, g, m, l, il);
+        qwen4_batch_rows_free(views, count);
+    }
+    if (ok) ok = qwen4_batch_proj_out(g, m, l->attn_output, g->attn_o, D, false, &v, v.attn_o);
+    if (ok) ok = ds4_gpu_qwen4_hc_combine_tensor(g->R, g->blk, g->inj, D, E, hc) != 0;
+    if (ok) ok = qwen4_batch_hc_mix(g, m, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject,
+                                    D, &v, false);
+    if (ok) ok = qwen4_session_moe(wide ? &mv : NULL, g, m, l, il, D);
+    if (wide) {
+        qwen4_session_moe_views_free(&mv);
+        qwen4_batch_tiles_free(&v);
+    }
+    return ok;
+}
+
+static bool qwen4_batch_mtp_drafts_exact(const qwen4_wide_member *mem, int count, const uint32_t *committed,
+                                         const int *parents, const uint32_t *idx0,
+                                         ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                         int *drafts, int *drafts2, bool retain_frontier, bool gpu_argmax,
+                                         const ds4_draft_head *gathered, ds4_gpu_tensor *q4_head) {
     const uint32_t il = DS4_N_LAYER - 1u;
     const ds4_layer_weights *l = &w->layer[il];
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
     const uint64_t row_bytes = (uint64_t)hc * E * sizeof(float);
-    int32_t ids[2 * QWEN4_SESSION_MEMBERS];
+    int32_t ids[QWEN4_SESSION_ROWS];
+    uint32_t N = 0;
     for (int i = 0; i < count; i++) {
         for (uint32_t t = 0; t < mem[i].n; t++)
             ids[mem[i].row0 + t] = t + 1u < committed[i] ? mem[i].tokens[t + 1u] : parents[i];
+        N += mem[i].n;
     }
+    if (N == 0u || N > QWEN4_SESSION_ROWS) return false;
     for (uint32_t t = 0; t < N; t++)
         qwen4_ref_row(m, w->token_embd, (uint64_t)ids[t], g->host_row + (uint64_t)t * E);
     if (!ds4_gpu_tensor_write(g->batch_head_x, 0, g->host_row, (uint64_t)N * E * sizeof(float)) ||
@@ -12053,14 +13527,18 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
         for (int i = 0; i < count; i++) {
             const uint32_t last = committed[i] - 1u;
             if (!qwen4_graph_mtp_save_frontier(&mem[i].session->qwen4_graph, g->R,
-                                                mem[i].row0 + last, idx0[i] + last)) return false;
+                                               mem[i].row0 + last, idx0[i] + last)) return false;
         }
     }
+    const bool alone = g->tp_world >= 2u;
+    if (alone) qwen4_graph_tp_world_alone(g, true);
     const bool wide = N > QWEN4_SESSION_EXACT_ROWS;
     const bool new_width = (uint32_t)count * 2u > QWEN4_SESSION_EXACT_ROWS;
     const uint32_t exact_cap = ds4_gpu_verify_rows_exact(), exact_own = g->verify_rows_exact;
     const bool q8_exact = g_qwen4_batch_q8_exact;
+    const bool prev_fast_moe = g_qwen4_fast_batch_moe;
     g_qwen4_batch_q8_exact = false;
+    g_qwen4_fast_batch_moe = false;
     qwen4_batch_tiles v = {0};
     qwen4_session_moe_views mv = {0};
     bool ok = qwen4_batch_tiles_init(&v, g, N, true, false, false, false) &&
@@ -12075,7 +13553,9 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
                 const uint32_t n = step * (hc + 1u);
                 ds4_gpu_tensor *cat = qwen4_rows_view(g->part, row0, n, 2u * E);
                 ds4_gpu_tensor *proj = qwen4_rows_view(g->mid, row0, n, E);
+                if (n > 8u) ds4_gpu_set_verify_rows_exact(DS4_SPEC_WINDOW_MAX);
                 ok = cat && proj && qwen4_gemv(proj, m, l->nextn_eh_proj, cat, n);
+                if (n > 8u) ds4_gpu_set_verify_rows_exact(exact_cap);
                 ds4_gpu_tensor_free(proj);
                 ds4_gpu_tensor_free(cat);
                 t += step;
@@ -12163,11 +13643,13 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
         if (!gpu_argmax) ds4_gpu_tensor_free(scores);
         ds4_gpu_tensor_free(x);
     }
+    g_qwen4_fast_batch_moe = prev_fast_moe;
     g_qwen4_batch_q8_exact = q8_exact;
     if (new_width) {
         g->verify_rows_exact = exact_own;
         ds4_gpu_set_verify_rows_exact(exact_cap);
     }
+    if (alone) qwen4_graph_tp_world_alone(g, false);
     if (wide) {
         qwen4_session_moe_views_free(&mv);
         qwen4_batch_tiles_free(&v);
@@ -12183,15 +13665,204 @@ static bool qwen4_batch_mtp_drafts(qwen4_batch_member *mem, int count, const uin
             if (ok) token = sample_argmax(sg->host_logits, DS4_N_VOCAB);
         }
         ok = ok && token >= 0 && (uint32_t)token < token_rows;
-        if (ok) drafts[i] = token;
-        sg->mtp_pos = idx0[i] + committed[i];
+        if (ok) {
+            drafts[i] = token;
+            if (drafts2) drafts2[i] = -1;
+        }
+        if (retain_frontier || sg->mtp_pos >= idx0[i] || !mem[i].session->engine->tp.bound)
+            sg->mtp_pos = idx0[i] + committed[i];
         sg->mtp_last_rows = 0;
     }
     return ok;
 }
 
-static bool qwen4_batch_arena_fits(const ds4_qwen4_gpu_graph *arena, uint32_t members, bool speculative) {
-    const uint32_t rows = speculative ? 2u * members : members;
+static bool qwen4_batch_mtp_drafts(const qwen4_wide_member *mem, int count, const uint32_t *committed,
+                                   const int *parents, const uint32_t *idx0,
+                                   ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                   int *drafts, int *drafts2, bool retain_frontier, bool gpu_argmax,
+                                   bool fast_wide,
+                                   const ds4_draft_head *gathered, ds4_gpu_tensor *q4_head) {
+    if (!fast_wide)
+        return qwen4_batch_mtp_drafts_exact(mem, count, committed, parents, idx0, g, m, w,
+                                            drafts, drafts2, retain_frontier, gpu_argmax, gathered, q4_head);
+    const uint32_t il = DS4_N_LAYER - 1u;
+    const ds4_layer_weights *l = &w->layer[il];
+    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    const uint64_t emb_bytes = (uint64_t)E * sizeof(float);
+    const uint64_t row_bytes = (uint64_t)hc * E * sizeof(float);
+    qwen4_wide_member dmem[QWEN4_SESSION_MEMBERS];
+    int32_t ids[QWEN4_SESSION_ROWS];
+    uint32_t D = 0;
+    for (int i = 0; i < count; i++) {
+        dmem[i] = mem[i];
+        dmem[i].row0 = D;
+        dmem[i].n = committed[i];
+        for (uint32_t t = 0; t < committed[i]; t++)
+            ids[D + t] = t + 1u < committed[i] ? mem[i].tokens[t + 1u] : parents[i];
+        D += committed[i];
+    }
+    if (D == 0u || D > QWEN4_SESSION_ROWS) return false;
+    const bool alone = g->tp_world >= 2u;
+    if (alone) qwen4_graph_tp_world_alone(g, true);
+    bool ok = glm_graph_begin_commands_if_needed();
+    if (ok && retain_frontier) {
+        for (int i = 0; ok && i < count; i++) {
+            const uint32_t last = committed[i] - 1u;
+            ok = qwen4_graph_mtp_save_frontier(&mem[i].session->qwen4_graph, g->R,
+                                               mem[i].row0 + last, idx0[i] + last);
+        }
+    }
+    bool compact_needed = false;
+    for (int i = 0; i < count; i++) {
+        if (mem[i].row0 != dmem[i].row0) { compact_needed = true; break; }
+    }
+    if (ok && compact_needed) {
+        if (!g->hc_u || g->hc_u == g->R) ok = false;
+        for (int i = 0; ok && i < count; i++) {
+            ok = ds4_gpu_tensor_copy(g->hc_u, (uint64_t)dmem[i].row0 * row_bytes,
+                                     g->R, (uint64_t)mem[i].row0 * row_bytes,
+                                     (uint64_t)committed[i] * row_bytes) != 0;
+        }
+        if (ok) ok = ds4_gpu_tensor_copy(g->R, 0, g->hc_u, 0, (uint64_t)D * row_bytes) != 0;
+    }
+    const ds4_tensor *te = w->token_embd;
+    bool embedded = false;
+    if (ok && fast_wide && qwen4_mtp_embed_gpu_type_ok(te->type) &&
+        ds4_gpu_tensor_bytes(g->tok_ids) >= (uint64_t)D * sizeof(int32_t)) {
+        if (ds4_gpu_tensor_write(g->tok_ids, 0, ids, (uint64_t)D * sizeof(int32_t)) != 0) {
+            embedded = te->type == DS4_TENSOR_BF16
+                ? ds4_gpu_embed_tokens_hc_bf16_tensor(g->batch_head_x, g->tok_ids, m->map, m->size,
+                                                      te->abs_offset, (uint32_t)te->dim[1], D, E, 1u) != 0
+                : ds4_gpu_embed_tokens_quant_tensor(g->batch_head_x, g->tok_ids, m->map, m->size,
+                                                    te->abs_offset, te->type, (uint32_t)te->dim[1], D, E) != 0;
+        }
+    }
+    if (ok && !embedded) {
+        for (uint32_t t = 0; t < D; t++)
+            qwen4_ref_row(m, te, (uint64_t)ids[t], g->host_row + (uint64_t)t * E);
+        ok = ds4_gpu_tensor_write(g->batch_head_x, 0, g->host_row, (uint64_t)D * emb_bytes) != 0;
+    }
+
+    const bool new_width = D > QWEN4_SESSION_EXACT_ROWS || (uint32_t)count * 2u > QWEN4_SESSION_EXACT_ROWS;
+    const uint32_t exact_cap = ds4_gpu_verify_rows_exact(), exact_own = g->verify_rows_exact;
+    const bool q8_exact = g_qwen4_batch_q8_exact;
+    const bool prev_fast_moe = g_qwen4_fast_batch_moe;
+    g_qwen4_batch_q8_exact = new_width && getenv("DS4_METAL_DISABLE_Q8_MV_TOK") != NULL;
+    const uint32_t draft_exact = (fast_wide && gpu_argmax && !ds4_gpu_quality_mode() && !g_qwen4_batch_q8_exact && D >= 8u)
+        ? 0u : QWEN4_SESSION_ROWS;
+    g_qwen4_fast_batch_moe = (draft_exact == 0u);
+    g->verify_rows_exact = draft_exact;
+    ds4_gpu_set_verify_rows_exact(draft_exact);
+
+    if (ok) ok = qwen4_batch_mtp_step_layer(dmem, count, idx0, D, g, m, l, il, new_width, fast_wide);
+    for (int i = 0; ok && i < count; i++) {
+        ok = ds4_gpu_tensor_copy(g->part, (uint64_t)i * row_bytes, g->R,
+                                 (uint64_t)(dmem[i].row0 + committed[i] - 1u) * row_bytes, row_bytes) != 0;
+    }
+    qwen4_batch_tiles hv = {0};
+    if (ok && (uint32_t)count > QWEN4_SESSION_EXACT_ROWS)
+        ok = qwen4_batch_tiles_init_ex(&hv, g, (uint32_t)count, true, false, false, false, true, false);
+    if (ok) {
+        ds4_gpu_tensor *R_save = g->R, *mixed_save = g->mixed;
+        g->R = g->part;
+        g->mixed = g->batch_head_x;
+        ok = qwen4_batch_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL,
+                                (uint32_t)count, &hv, true);
+        g->R = R_save;
+        g->mixed = mixed_save;
+    }
+    const ds4_tensor *head = w->output;
+    const uint32_t head_rows = gathered ? gathered->n_rows :
+        new_width && gpu_argmax ? qwen4_mtp_draft_rows() : DS4_N_VOCAB;
+    const uint32_t token_rows = gathered ? DS4_N_VOCAB : head_rows;
+    const uint64_t logit_bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+    if (ok) ok = qwen4_batch_mtp_head_argmax(g, m, head, g->batch_head_x, (uint32_t)count, 0u,
+                                             head_rows, new_width, gpu_argmax, fast_wide,
+                                             gathered, q4_head, dmem);
+
+    const bool can_chain2 = drafts2 != NULL && gpu_argmax && qwen4_mtp_embed_gpu_ok(w) &&
+        ds4_gpu_tensor_bytes(g->tok_ids) >= (uint64_t)count * sizeof(int32_t) &&
+        ds4_gpu_tensor_bytes(g->selected) >= (uint64_t)(2 * count) * sizeof(int32_t);
+    if (ok && can_chain2) {
+        const uint64_t d1_bytes = (uint64_t)count * sizeof(int32_t);
+        qwen4_wide_member cmem[QWEN4_SESSION_MEMBERS];
+        uint32_t cidx0[QWEN4_SESSION_MEMBERS];
+        for (int i = 0; i < count; i++) {
+            cmem[i] = dmem[i];
+            cmem[i].row0 = (uint32_t)i;
+            cmem[i].n = 1u;
+            cidx0[i] = idx0[i] + committed[i];
+            if (cidx0[i] >= cmem[i].session->qwen4_graph.ctx_cap) { ok = false; break; }
+        }
+        if (ok) ok = ds4_gpu_tensor_copy(g->tok_ids, 0, g->selected, 0, d1_bytes) != 0 &&
+                     ds4_gpu_tensor_copy(g->R, 0, g->part, 0, (uint64_t)count * row_bytes) != 0;
+        if (ok) {
+            ds4_gpu_tensor *d1_toks = ds4_gpu_tensor_view(g->tok_ids, 0, d1_bytes);
+            ok = d1_toks && (te->type == DS4_TENSOR_BF16
+                ? ds4_gpu_embed_tokens_hc_bf16_tensor(g->batch_head_x, d1_toks, m->map, m->size,
+                                                      te->abs_offset, (uint32_t)te->dim[1], (uint32_t)count, E, 1u) != 0
+                : ds4_gpu_embed_tokens_quant_tensor(g->batch_head_x, d1_toks, m->map, m->size,
+                                                    te->abs_offset, te->type, (uint32_t)te->dim[1], (uint32_t)count, E) != 0);
+            ds4_gpu_tensor_free(d1_toks);
+        }
+        if (ok) ok = qwen4_batch_mtp_step_layer(cmem, count, cidx0, (uint32_t)count, g, m, l, il,
+                                                (uint32_t)count > QWEN4_SESSION_EXACT_ROWS, fast_wide);
+        if (ok) {
+            ds4_gpu_tensor *mixed_save = g->mixed;
+            g->mixed = g->batch_head_x;
+            ok = qwen4_batch_hc_mix(g, m, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL,
+                                    (uint32_t)count, &hv, true);
+            g->mixed = mixed_save;
+        }
+        if (ok) ok = qwen4_batch_mtp_head_argmax(g, m, head, g->batch_head_x, (uint32_t)count, (uint32_t)count,
+                                                 head_rows, new_width, true, fast_wide,
+                                                 gathered, q4_head, cmem) &&
+                     ds4_gpu_tensor_copy(g->selected, 0, g->tok_ids, 0, d1_bytes) != 0;
+    }
+
+    if ((uint32_t)count > QWEN4_SESSION_EXACT_ROWS) qwen4_batch_tiles_free(&hv);
+    g_qwen4_fast_batch_moe = prev_fast_moe;
+    g_qwen4_batch_q8_exact = q8_exact;
+    g->verify_rows_exact = exact_own;
+    ds4_gpu_set_verify_rows_exact(exact_cap);
+    if (alone) qwen4_graph_tp_world_alone(g, false);
+    if (!ds4_gpu_end_commands()) ok = false;
+
+    if (ok && gpu_argmax) {
+        int32_t out_ids[2 * QWEN4_SESSION_MEMBERS];
+        const uint32_t read_n = can_chain2 ? (uint32_t)(2 * count) : (uint32_t)count;
+        ok = ds4_gpu_tensor_read(g->selected, 0, out_ids, (uint64_t)read_n * sizeof(int32_t)) != 0;
+        for (int i = 0; ok && i < count; i++) {
+            const int32_t t1 = out_ids[i];
+            ok = t1 >= 0 && (uint32_t)t1 < token_rows;
+            if (ok) drafts[i] = t1;
+            if (ok && drafts2) {
+                const int32_t t2 = can_chain2 ? out_ids[count + i] : -1;
+                drafts2[i] = (can_chain2 && t2 >= 0 && (uint32_t)t2 < token_rows) ? t2 : -1;
+            }
+        }
+    } else {
+        for (int i = 0; ok && i < count; i++) {
+            ds4_qwen4_gpu_graph *sg = &mem[i].session->qwen4_graph;
+            ok = ds4_gpu_tensor_read(g->batch_logits, (uint64_t)i * logit_bytes, sg->host_logits, logit_bytes) != 0;
+            if (ok) {
+                const int32_t token = sample_argmax(sg->host_logits, DS4_N_VOCAB);
+                ok = token >= 0 && (uint32_t)token < token_rows;
+                if (ok) drafts[i] = token;
+                if (drafts2) drafts2[i] = -1;
+            }
+        }
+    }
+    for (int i = 0; ok && i < count; i++) {
+        ds4_qwen4_gpu_graph *sg = &mem[i].session->qwen4_graph;
+        if (retain_frontier || sg->mtp_pos >= idx0[i] || !mem[i].session->engine->tp.bound)
+            sg->mtp_pos = idx0[i] + committed[i];
+        sg->mtp_last_rows = 0;
+    }
+    return ok;
+}
+
+static bool qwen4_batch_arena_fits_rows(const ds4_qwen4_gpu_graph *arena, uint32_t rows, bool speculative) {
     if (!arena || rows > arena->cap_tokens || rows > QWEN4_SESSION_ROWS) return false;
     if (!speculative) return true;
     const uint64_t projection = (uint64_t)rows * (DS4_N_HC + 1u) * DS4_N_EMBD * sizeof(float);
@@ -12199,24 +13870,57 @@ static bool qwen4_batch_arena_fits(const ds4_qwen4_gpu_graph *arena, uint32_t me
            ds4_gpu_tensor_bytes(arena->part) >= 2u * projection;
 }
 
-static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int count,
-                                                   const ds4_engine *e, bool speculative) {
+static bool qwen4_batch_arena_fits(const ds4_qwen4_gpu_graph *arena, uint32_t members, bool speculative) {
+    return qwen4_batch_arena_fits_rows(arena, speculative ? 2u * members : members, speculative);
+}
+
+static bool qwen4_tp_batch_split_enabled(void) {
+    const char *env = getenv("DS4_QWEN4_TP_BATCH_SPLIT");
+    return !(env && env[0] && strcmp(env, "0") == 0);
+}
+
+static bool qwen4_graph_native_session_batch_check_rows(ds4_decode_item *items, int count,
+                                                        uint32_t total_rows, const ds4_engine *e,
+                                                        bool speculative, bool require_mtp_head) {
     #define QWEN4_BATCH_NO(why) do { ds4_session_batch_refused("qwen3.8: " why); return false; } while (0)
     const char *env = getenv("DS4_QWEN4_SESSION_BATCH");
     if (env && env[0] && strcmp(env, "0") == 0) QWEN4_BATCH_NO("DS4_QWEN4_SESSION_BATCH=0");
     if (count < 2) return false;
-    if (count > QWEN4_BATCH_MAX_ROWS) QWEN4_BATCH_NO("more rows than QWEN4_BATCH_MAX_ROWS");
-    if ((speculative ? 2u : 1u) * (uint32_t)count > QWEN4_SESSION_EXACT_ROWS) {
-        if (count > QWEN4_SESSION_MEMBERS || !qwen4_session_wide_requested())
+    if (total_rows > QWEN4_BATCH_MAX_ROWS) QWEN4_BATCH_NO("more rows than QWEN4_BATCH_MAX_ROWS");
+    if (total_rows > QWEN4_SESSION_EXACT_ROWS) {
+        if (count > QWEN4_SESSION_MEMBERS || total_rows > QWEN4_SESSION_ROWS || !qwen4_session_wide_requested())
             QWEN4_BATCH_NO("more rows than the routed experts keep exact");
     }
     if (!e->qwen4_shared_workspace) QWEN4_BATCH_NO("no shared session workspace");
-    if (g_qwen4_tp_split_delta) QWEN4_BATCH_NO("the delta-net split");
-    if (g_qwen4_tp_split_attn) QWEN4_BATCH_NO("the attention split");
     const ds4_qwen4_gpu_graph *arena = e->qwen4_shared_workspace;
+    if (!qwen4_tp_batch_split_enabled()) {
+        if (g_qwen4_tp_split_delta || arena->tp_delta_split) QWEN4_BATCH_NO("the delta-net split");
+        if (g_qwen4_tp_split_attn || arena->tp_attn_split) QWEN4_BATCH_NO("the attention split");
+    } else {
+        if (arena->tp_delta_split &&
+            (arena->tp_vheads == 0u || DS4_N_LIN_K_HEAD == 0u ||
+             arena->tp_vh0 % DS4_N_LIN_K_HEAD != 0u || arena->tp_vheads % DS4_N_LIN_K_HEAD != 0u ||
+             arena->tp_vh0 > DS4_N_LIN_V_HEAD || arena->tp_vheads > DS4_N_LIN_V_HEAD - arena->tp_vh0 ||
+             ds4_gpu_tensor_bytes(arena->qg) <
+                 (uint64_t)total_rows * 2u * DS4_N_LIN_K_HEAD * DS4_N_LIN_HEAD_DIM * sizeof(float)))
+            QWEN4_BATCH_NO("the delta-net split shape does not fit the workspace");
+        if (arena->tp_attn_split) {
+            const uint32_t group = DS4_N_HEAD_KV ? DS4_N_HEAD / DS4_N_HEAD_KV : 0u;
+            const bool sub_group = group != 0u && arena->tp_heads <= group && (group % arena->tp_heads) == 0u &&
+                arena->tp_head0 / group == (arena->tp_head0 + arena->tp_heads - 1u) / group;
+            const bool multi_group = group != 0u && arena->tp_heads > group &&
+                (arena->tp_head0 % group) == 0u && (arena->tp_heads % group) == 0u;
+            if (arena->tp_heads == 0u || DS4_N_HEAD_KV == 0u || group == 0u ||
+                DS4_N_HEAD % DS4_N_HEAD_KV != 0u ||
+                arena->tp_head0 > DS4_N_HEAD ||
+                arena->tp_heads > DS4_N_HEAD - arena->tp_head0 ||
+                (!sub_group && !multi_group))
+                QWEN4_BATCH_NO("the attention split shape does not fit the workspace");
+        }
+    }
     if (e->tp.active && (arena->tp_world < 2u || !arena->tp_bounce_out || !arena->tp_bounce_in))
         QWEN4_BATCH_NO("the shared workspace has not joined the tensor-parallel world");
-    if (!qwen4_batch_arena_fits(arena, (uint32_t)count, speculative)) {
+    if (!qwen4_batch_arena_fits_rows(arena, total_rows, speculative)) {
         if (speculative) QWEN4_BATCH_NO("the workspace is short for a speculative batch");
         QWEN4_BATCH_NO("the shared workspace holds fewer rows");
     }
@@ -12225,17 +13929,25 @@ static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int c
         if (!s || s->engine != e || s->distributed || !s->checkpoint_valid ||
             !s->qwen4_graph_ready || ds4_session_is_cpu(s))
             QWEN4_BATCH_NO("a session is distributed, not ready or without a valid checkpoint");
+        for (int j = 0; j < i; j++) {
+            if (items[j].session == s) QWEN4_BATCH_NO("a session appears twice");
+        }
         const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
         if (g->owns_scratch) QWEN4_BATCH_NO("a session owns its scratch");
         if (!((g->R == arena->R && g->hc_u == arena->hc_u) ||
               (g->R == arena->hc_u && g->hc_u == arena->R)))
             QWEN4_BATCH_NO("a session's residual buffers are not the workspace's");
+        if (g->tp_world != arena->tp_world || g->tp_rank != arena->tp_rank ||
+            g->tp_attn_split != arena->tp_attn_split || g->tp_delta_split != arena->tp_delta_split ||
+            (g->tp_attn_split && (g->tp_head0 != arena->tp_head0 || g->tp_heads != arena->tp_heads)) ||
+            (g->tp_delta_split && (g->tp_vh0 != arena->tp_vh0 || g->tp_vheads != arena->tp_vheads)))
+            QWEN4_BATCH_NO("a session's tensor-parallel split does not match the workspace's");
         if (g->n_block_cap > arena->n_block_cap) QWEN4_BATCH_NO("a session's block cap is past the workspace's");
         if (g->pos != (uint32_t)s->checkpoint.len) QWEN4_BATCH_NO("a session's graph position is not its checkpoint's");
         if (g->pos >= g->ctx_cap) QWEN4_BATCH_NO("a session is at its graph context limit");
         if (g->vis_span_count != 0) QWEN4_BATCH_NO("a session holds image spans");
-        if (speculative && !g->mtp_R) QWEN4_BATCH_NO("a speculative row without an MTP head");
-        if (speculative && g->mtp_prefix_unverified)
+        if (require_mtp_head && !g->mtp_R) QWEN4_BATCH_NO("a speculative row without an MTP head");
+        if (require_mtp_head && g->mtp_prefix_unverified)
             QWEN4_BATCH_NO("a restored session has no proven predictor prefix");
         if (g->snap_after_first || g->snap_after_second || g->snap_after_third)
             QWEN4_BATCH_NO("a session holds an MTP verify snapshot");
@@ -12246,12 +13958,20 @@ static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int c
     return true;
 }
 
+static bool qwen4_graph_native_session_batch_check(ds4_decode_item *items, int count,
+                                                   const ds4_engine *e, bool speculative) {
+    const uint32_t rows = count > 0 ? (speculative ? 2u : 1u) * (uint32_t)count : 0u;
+    return qwen4_graph_native_session_batch_check_rows(items, count, rows, e, speculative, speculative);
+}
+
 enum {
     QWEN4_BATCH_RESERVE_FRONTIER = 1u << 0,
     QWEN4_BATCH_RESERVE_REWIND0  = 1u << 1,
     QWEN4_BATCH_RESERVE_REWIND1  = 1u << 2,
     QWEN4_BATCH_RESERVE_PRIME    = 1u << 3,
     QWEN4_BATCH_RESERVE_SNAP0    = 1u << 4,
+    QWEN4_BATCH_RESERVE_REWIND2  = 1u << 5,
+    QWEN4_BATCH_RESERVE_SNAP2    = 1u << 6,
 };
 
 static uint64_t qwen4_batch_missing_snap0_bytes(const ds4_qwen4_gpu_graph *g) {
@@ -12261,14 +13981,17 @@ static uint64_t qwen4_batch_missing_snap0_bytes(const ds4_qwen4_gpu_graph *g) {
     return bytes;
 }
 
-static unsigned qwen4_batch_member_missing(const ds4_decode_item *item, bool verify, bool snap0) {
+static unsigned qwen4_batch_member_missing(const ds4_decode_item *item, bool verify, bool verify2, bool snap0) {
     const ds4_session *s = item->session;
     const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-    unsigned missing = snap0 && !g->snap0_ple_hist ? QWEN4_BATCH_RESERVE_SNAP0 : 0;
-    if (!qwen4_mtp_wide_local(s)) return missing;
+    unsigned missing = snap0 && !qwen4_graph_has_snapshot_set(g, g->snap0_lin_state, g->snap0_ple_hist)
+        ? QWEN4_BATCH_RESERVE_SNAP0 : 0;
+    if (verify2 && !qwen4_graph_has_snap2(g)) missing |= QWEN4_BATCH_RESERVE_SNAP2;
+    if (!qwen4_mtp_wide_batch(s)) return missing;
     if (!g->mtp_prime_last_R) missing |= QWEN4_BATCH_RESERVE_FRONTIER;
     if (verify && !g->mtp_rewind_R[0]) missing |= QWEN4_BATCH_RESERVE_REWIND0;
     if (verify && !g->mtp_rewind_R[1]) missing |= QWEN4_BATCH_RESERVE_REWIND1;
+    if (verify2 && !g->mtp_rewind_R[2]) missing |= QWEN4_BATCH_RESERVE_REWIND2;
     if (qwen4_mtp_prime_needed(g, item->token, verify)) missing |= QWEN4_BATCH_RESERVE_PRIME;
     return missing;
 }
@@ -12286,6 +14009,10 @@ static void qwen4_batch_member_release(ds4_qwen4_gpu_graph *g, unsigned missing)
         ds4_gpu_tensor_free(g->mtp_rewind_R[1]);
         g->mtp_rewind_R[1] = NULL;
     }
+    if (missing & QWEN4_BATCH_RESERVE_REWIND2) {
+        ds4_gpu_tensor_free(g->mtp_rewind_R[2]);
+        g->mtp_rewind_R[2] = NULL;
+    }
     if (missing & QWEN4_BATCH_RESERVE_PRIME) qwen4_graph_mtp_prime_scratch_free(g);
     if (missing & QWEN4_BATCH_RESERVE_SNAP0) {
         for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -12296,6 +14023,15 @@ static void qwen4_batch_member_release(ds4_qwen4_gpu_graph *g, unsigned missing)
         ds4_gpu_tensor_free(g->snap0_ple_hist);
         g->snap0_ple_hist = NULL;
     }
+    if (missing & QWEN4_BATCH_RESERVE_SNAP2) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            ds4_gpu_tensor_free(g->snap2_lin_state[il]);
+            ds4_gpu_tensor_free(g->snap2_lin_hist[il]);
+            g->snap2_lin_state[il] = g->snap2_lin_hist[il] = NULL;
+        }
+        ds4_gpu_tensor_free(g->snap2_ple_hist);
+        g->snap2_ple_hist = NULL;
+    }
 }
 
 static bool qwen4_batch_member_alloc(ds4_qwen4_gpu_graph *g, unsigned missing, uint64_t row) {
@@ -12305,20 +14041,24 @@ static bool qwen4_batch_member_alloc(ds4_qwen4_gpu_graph *g, unsigned missing, u
                 (g->mtp_rewind_R[0] = ds4_gpu_tensor_alloc(row))) &&
            (!(missing & QWEN4_BATCH_RESERVE_REWIND1) ||
                 (g->mtp_rewind_R[1] = ds4_gpu_tensor_alloc(row))) &&
+           (!(missing & QWEN4_BATCH_RESERVE_REWIND2) ||
+                (g->mtp_rewind_R[2] = ds4_gpu_tensor_alloc(row))) &&
            (!(missing & QWEN4_BATCH_RESERVE_PRIME) || qwen4_graph_mtp_prime_alloc(g, 1u)) &&
-           (!(missing & QWEN4_BATCH_RESERVE_SNAP0) || qwen4_graph_ensure_snap0(g));
+           (!(missing & QWEN4_BATCH_RESERVE_SNAP0) || qwen4_graph_ensure_snap0(g)) &&
+           (!(missing & QWEN4_BATCH_RESERVE_SNAP2) || qwen4_graph_ensure_snap2(g));
 }
 
 static void qwen4_native_session_batch_scratch_sizes(const ds4_session *s, uint32_t members, bool speculative,
                                                      uint64_t sizes[QWEN4_BATCH_SCRATCH_SLOTS]) {
     const bool wide = (speculative ? 2u : 1u) * members > QWEN4_SESSION_EXACT_ROWS;
-    const bool gdn_rows = speculative || qwen4_ple_rows_on() ||
+    const bool gdn_rows = speculative || qwen4_ple_rows_on() || s->qwen4_graph.tp_delta_split ||
         (qwen4_graph_fused(&s->qwen4_graph, 1u) && !ds4_gpu_qwen4_rows_forms_disabled());
     qwen4_batch_scratch_sizes(sizes, gdn_rows, qwen4_batch_attn_rows_on(!speculative, wide));
 }
 
-static bool qwen4_native_session_batch_reserve(ds4_decode_item *items, uint32_t members,
-                                                const int *proposals, const bool *start_snapshot) {
+static bool qwen4_native_session_batch_reserve_ex(ds4_decode_item *items, uint32_t members,
+                                                  const int *proposals, const int *proposals2,
+                                                  const bool *start_snapshot) {
     const ds4_session *s = items[0].session;
     ds4_qwen4_gpu_graph *g = s->engine->qwen4_shared_workspace;
     const bool speculative = proposals != NULL;
@@ -12334,12 +14074,17 @@ static bool qwen4_native_session_batch_reserve(ds4_decode_item *items, uint32_t 
     unsigned missing[QWEN4_SESSION_MEMBERS];
     for (uint32_t i = 0; i < members; i++) {
         const ds4_qwen4_gpu_graph *m = &items[i].session->qwen4_graph;
+        const bool v1 = speculative && proposals[i] >= 0;
+        const bool v2 = v1 && proposals2 && proposals2[i] >= 0;
         const unsigned flags = missing[i] = qwen4_batch_member_missing(&items[i],
-            speculative && proposals[i] >= 0, speculative && start_snapshot[i]);
+            v1, v2, speculative && start_snapshot && start_snapshot[i]);
         bytes += row * (!!(flags & QWEN4_BATCH_RESERVE_FRONTIER) +
-                        !!(flags & QWEN4_BATCH_RESERVE_REWIND0) + !!(flags & QWEN4_BATCH_RESERVE_REWIND1));
+                        !!(flags & QWEN4_BATCH_RESERVE_REWIND0) +
+                        !!(flags & QWEN4_BATCH_RESERVE_REWIND1) +
+                        !!(flags & QWEN4_BATCH_RESERVE_REWIND2));
         if (flags & QWEN4_BATCH_RESERVE_PRIME) bytes += qwen4_graph_mtp_prime_one_bytes(m);
         if (flags & QWEN4_BATCH_RESERVE_SNAP0) bytes += qwen4_batch_missing_snap0_bytes(m);
+        if (flags & QWEN4_BATCH_RESERVE_SNAP2) bytes += qwen4_batch_missing_snap0_bytes(m);
     }
     if (qwen4_gpu_has_room(bytes)) {
         uint32_t attempted = 0;
@@ -12358,8 +14103,71 @@ static bool qwen4_native_session_batch_reserve(ds4_decode_item *items, uint32_t 
     return false;
 }
 
+static bool qwen4_native_session_batch_reserve(ds4_decode_item *items, uint32_t members,
+                                               const int *proposals, const bool *start_snapshot) {
+    return qwen4_native_session_batch_reserve_ex(items, members, proposals, NULL, start_snapshot);
+}
+
+static bool qwen4_batch_group_contiguous_items(const ds4_decode_item *items, int count,
+                                               qwen4_wide_member *mem, ds4_decode_item *unique_items,
+                                               int *n_members_out, bool *has_repeats_out) {
+    if (!items || count < 2 || count > QWEN4_SESSION_ROWS) return false;
+    int m = 0;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        if (!s || items[i].token < 0 || items[i].token >= (int)DS4_N_VOCAB) return false;
+        if (m > 0 && mem[m - 1].session == s) {
+            if (mem[m - 1].n >= QWEN4_SESSION_MAX_SPAN) return false;
+            mem[m - 1].tokens[mem[m - 1].n++] = items[i].token;
+            continue;
+        }
+        for (int j = 0; j < m; j++) {
+            if (mem[j].session == s) return false;
+        }
+        if (m >= QWEN4_SESSION_MEMBERS) return false;
+        mem[m] = (qwen4_wide_member){
+            .session = s, .tokens = { items[i].token, -1, -1 }, .n = 1u, .row0 = (uint32_t)i,
+        };
+        if (unique_items) unique_items[m] = items[i];
+        m++;
+    }
+    *n_members_out = m;
+    *has_repeats_out = count > m;
+    return m >= 1;
+}
+
+static bool qwen4_worker_repeated_batch_supported(ds4_decode_item *items, int count, const ds4_engine *e) {
+    qwen4_wide_member mem[QWEN4_SESSION_MEMBERS];
+    ds4_decode_item uniq[QWEN4_SESSION_MEMBERS];
+    int n_mem = 0;
+    bool repeats = false;
+    if (!qwen4_batch_group_contiguous_items(items, count, mem, uniq, &n_mem, &repeats) || !repeats)
+        return false;
+    if (n_mem < 2) return false;
+    if (!qwen4_graph_native_session_batch_check_rows(uniq, n_mem, (uint32_t)count, e, true, false))
+        return false;
+    int prop1[QWEN4_SESSION_MEMBERS], prop2[QWEN4_SESSION_MEMBERS];
+    for (int i = 0; i < n_mem; i++) {
+        const ds4_session *s = mem[i].session;
+        const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+        if ((int)mem[i].n > s->ctx_size - s->checkpoint.len || mem[i].n > g->ctx_cap - g->pos)
+            return false;
+        if (mem[i].n >= 2u && !qwen4_graph_has_snap(g)) return false;
+        prop1[i] = mem[i].n >= 2u ? mem[i].tokens[1] : -1;
+        prop2[i] = mem[i].n >= 3u ? mem[i].tokens[2] : -1;
+    }
+    return qwen4_native_session_batch_reserve_ex(uniq, (uint32_t)n_mem, prop1, prop2, NULL);
+}
+
 static bool qwen4_graph_native_session_batch_supported(ds4_decode_item *items, int count,
                                                        const ds4_engine *e) {
+    if (e && e->tp.active && e->tp.rank > 0) {
+        qwen4_wide_member mem[QWEN4_SESSION_MEMBERS];
+        int n_mem = 0;
+        bool repeats = false;
+        if (qwen4_batch_group_contiguous_items(items, count, mem, NULL, &n_mem, &repeats) && repeats)
+            return qwen4_worker_repeated_batch_supported(items, count, e);
+    }
     return qwen4_graph_native_session_batch_check(items, count, e, false) &&
            qwen4_native_session_batch_reserve(items, (uint32_t)count, NULL, NULL);
 }
@@ -12386,40 +14194,220 @@ static bool qwen4_family_batch_encode(ds4_decode_item *items, int count, ds4_eng
         return v4_family_batch_encode(items, count, e, prefill, prefill_prompt, prefill_rows,
                                       paths);
     paths->qwen4 = true;
+    g_qwen4_plain_mtp_sync.active = false;
+    if (e->tp.active && e->tp.rank > 0) {
+        qwen4_wide_member mem[QWEN4_SESSION_MEMBERS];
+        int n_mem = 0;
+        bool repeats = false;
+        if (!qwen4_batch_group_contiguous_items(items, count, mem, NULL, &n_mem, &repeats)) return false;
+        if (repeats) {
+            for (int i = 0; i < n_mem; i++) {
+                ds4_qwen4_gpu_graph *rg = &mem[i].session->qwen4_graph;
+                if (mem[i].n >= 3u && !qwen4_graph_has_snap2(rg) && !qwen4_graph_ensure_snap2(rg)) return false;
+                rg->snap_valid = rg->snap2_valid = rg->snap3_valid = rg->snap0_valid = false;
+                rg->snap_logits_valid = false;
+                rg->snap_logit_rows = 0;
+                rg->snap_after_first = mem[i].n >= 2u;
+                rg->snap_after_second = mem[i].n >= 3u;
+            }
+            const char *argmax_env = getenv("DS4_QWEN4_MTP_GPU_ARGMAX");
+            const bool fast_wide = (!argmax_env || strcmp(argmax_env, "0") != 0) &&
+                ds4_env_flag("DS4_QWEN4_WIDE_ZERO_READBACK", true);
+            const bool ok = qwen4_graph_encode_native_session_batch_ragged(
+                mem, n_mem, (uint32_t)count, e->qwen4_shared_workspace, &e->model, &e->weights, false, fast_wide);
+            for (int i = 0; i < n_mem; i++) {
+                ds4_session *s = mem[i].session;
+                ds4_qwen4_gpu_graph *rg = &s->qwen4_graph;
+                rg->snap_valid = ok && rg->snap_after_first;
+                rg->snap2_valid = ok && rg->snap_after_second;
+                rg->snap_after_first = false;
+                rg->snap_after_second = false;
+                if (ok) {
+                    rg->pos += mem[i].n;
+                    qwen4_drop_tp_restore_frontier(rg);
+                    s->qwen4_rewound = false;
+                    s->glm_mtp_have = 0;
+                    s->glm_mtp_have2 = false;
+                    s->glm_mtp_have3 = false;
+                }
+            }
+            if (ok) paths->decode_logits = DS4_BATCH_LOGITS_MISSING;
+            return ok;
+        }
+    }
     if (count > QWEN4_SESSION_EXACT_ROWS) {
         static bool said_wide;
         qwen4_rows_say(&said_wide, (uint32_t)count, "DS4_QWEN4_BATCH_WIDE16 native plain session batch");
     }
+    const uint32_t vocab_rows = e->weights.output && e->weights.output->type == DS4_TENSOR_Q8_0
+        ? qwen4_batch_vocab_rows(e->qwen4_shared_workspace, (uint32_t)count) : DS4_N_VOCAB;
+    bool gpu_argmax = false;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    if (vocab_rows == DS4_N_VOCAB && ds4_batch_gpu_argmax_wanted(items, count, e) &&
+        e->qwen4_shared_workspace && e->qwen4_shared_workspace->selected &&
+        ds4_gpu_tensor_bytes(e->qwen4_shared_workspace->selected) >= (uint64_t)count * sizeof(int32_t)) {
+        gpu_argmax = true;
+    }
+#endif
     const bool ok = qwen4_graph_encode_native_session_batch(
-            items, count, e->qwen4_shared_workspace, &e->model, &e->weights);
-    if (ok) paths->decode_logits = DS4_BATCH_LOGITS_HOST;
+            items, count, e->qwen4_shared_workspace, &e->model, &e->weights, gpu_argmax);
+    if (ok) {
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+        if (gpu_argmax) {
+            paths->decode_gpu_argmax = true;
+            paths->decode_logits = DS4_BATCH_LOGITS_FAMILY;
+        } else
+#endif
+        {
+            paths->decode_logits = vocab_rows != DS4_N_VOCAB ? DS4_BATCH_LOGITS_FAMILY : DS4_BATCH_LOGITS_HOST;
+        }
+    }
     return ok;
 }
 
-static bool qwen4_batch_mtp_sync(const qwen4_batch_member *mem, int count, const uint32_t *pos0,
-                                 const uint32_t *committed, const ds4_qwen4_gpu_graph *arena,
-                                 const ds4_model *m, const ds4_weights *w, bool drafting) {
+static bool qwen4_batch_mtp_sync(const qwen4_wide_member *mem, int count, const uint32_t *pos0,
+                                 const uint32_t *committed, ds4_qwen4_gpu_graph *arena,
+                                 const ds4_model *m, const ds4_weights *w, bool drafting, bool fast_wide) {
     uint32_t prior[QWEN4_SESSION_MEMBERS];
     for (int i = 0; i < count; i++) {
         const ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
         prior[i] = qwen4_graph_mtp_prefix_for(g, pos0[i], mem[i].tokens[0]);
     }
+    const bool alone = arena && arena->tp_world >= 2u;
+    if (alone) qwen4_graph_tp_world_alone(arena, true);
+    bool try_batched = ds4_env_flag("DS4_QWEN4_BATCH_MTP_SYNC_WAVE", fast_wide) &&
+        qwen4_batch_mtp_sync_fused_on() && count > 0 && count <= QWEN4_SESSION_MEMBERS &&
+        arena && arena->hc_u && arena->hc_u != arena->R && !ds4_gpu_tensor_is_stream_bf16(arena->R);
+    ds4_qwen4_gpu_graph *p1_targets[QWEN4_SESSION_MEMBERS], *p2_targets[QWEN4_SESSION_MEMBERS],
+                        *p3_targets[QWEN4_SESSION_MEMBERS];
+    int p1_tokens[QWEN4_SESSION_MEMBERS], p2_tokens[QWEN4_SESSION_MEMBERS], p3_tokens[QWEN4_SESSION_MEMBERS];
+    uint32_t p1_pos[QWEN4_SESSION_MEMBERS], p2_pos[QWEN4_SESSION_MEMBERS], p2_row0[QWEN4_SESSION_MEMBERS];
+    uint32_t p3_pos[QWEN4_SESSION_MEMBERS], p3_row0[QWEN4_SESSION_MEMBERS];
+    uint32_t P1 = 0, P2 = 0, P3 = 0;
+    for (int i = 0; try_batched && i < count; i++) {
+        for (int j = 0; j < i; j++) {
+            if (mem[j].session == mem[i].session) { try_batched = false; break; }
+        }
+        if (!try_batched) break;
+        ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+        if (prior[i] < pos0[i]) {
+            if (pos0[i] - prior[i] != 1u || !g->mtp_prime_last_valid || g->mtp_prime_last_pos != prior[i] ||
+                !g->mtp_prime_last_R) {
+                try_batched = false;
+                break;
+            }
+            p1_targets[P1] = g;
+            p1_tokens[P1] = mem[i].tokens[0];
+            p1_pos[P1] = prior[i];
+            P1++;
+        }
+        if (!drafting && committed[i] >= 2u) {
+            p2_targets[P2] = g;
+            p2_tokens[P2] = mem[i].tokens[1];
+            p2_pos[P2] = pos0[i];
+            p2_row0[P2] = mem[i].row0;
+            P2++;
+        }
+        if (!drafting && committed[i] >= 3u) {
+            p3_targets[P3] = g;
+            p3_tokens[P3] = mem[i].tokens[2];
+            p3_pos[P3] = pos0[i] + 1u;
+            p3_row0[P3] = mem[i].row0 + 1u;
+            P3++;
+        }
+    }
+    if (try_batched && P1 > 0u && !qwen4_batch_mtp_prime_wave_can(arena, w, p1_targets, p1_tokens, p1_pos, P1))
+        try_batched = false;
+    if (try_batched && P2 > 0u && !qwen4_batch_mtp_prime_wave_can(arena, w, p2_targets, p2_tokens, p2_pos, P2))
+        try_batched = false;
+    if (try_batched && P3 > 0u && !qwen4_batch_mtp_prime_wave_can(arena, w, p3_targets, p3_tokens, p3_pos, P3))
+        try_batched = false;
+    if (try_batched) {
+        if (drafting && P1 == 0u) {
+            if (alone) qwen4_graph_tp_world_alone(arena, false);
+            for (int i = 0; i < count; i++) {
+                ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+                g->mtp_last_rows = 0;
+                g->mtp_pos = pos0[i];
+                g->mtp_prime_last_valid = false;
+            }
+            return true;
+        }
+        const uint64_t row_bytes = qwen4_mtp_frontier_bytes();
+        bool ok = glm_graph_begin_commands_if_needed();
+        if (ok && P1 > 0u) {
+            for (uint32_t k = 0; ok && k < P1; k++) {
+                ok = ds4_gpu_tensor_copy(arena->hc_u, (uint64_t)k * row_bytes,
+                                         p1_targets[k]->mtp_prime_last_R, 0, row_bytes) != 0;
+            }
+            if (ok) ok = qwen4_batch_mtp_prime_wave(arena, m, w, p1_targets, p1_tokens, p1_pos, P1);
+        }
+        if (ok && P2 > 0u) {
+            for (uint32_t k = 0; ok && k < P2; k++) {
+                ok = ds4_gpu_tensor_copy(arena->hc_u, (uint64_t)k * row_bytes,
+                                         arena->R, (uint64_t)p2_row0[k] * row_bytes, row_bytes) != 0;
+            }
+            if (ok) ok = qwen4_batch_mtp_prime_wave(arena, m, w, p2_targets, p2_tokens, p2_pos, P2);
+        }
+        if (ok && P3 > 0u) {
+            for (uint32_t k = 0; ok && k < P3; k++) {
+                ok = ds4_gpu_tensor_copy(arena->hc_u, (uint64_t)k * row_bytes,
+                                         arena->R, (uint64_t)p3_row0[k] * row_bytes, row_bytes) != 0;
+            }
+            if (ok) ok = qwen4_batch_mtp_prime_wave(arena, m, w, p3_targets, p3_tokens, p3_pos, P3);
+        }
+        for (int i = 0; ok && !drafting && i < count; i++) {
+            ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+            ok = qwen4_graph_mtp_save_frontier(g, arena->R, mem[i].row0 + committed[i] - 1u,
+                                               pos0[i] + committed[i] - 1u);
+        }
+        if (alone) qwen4_graph_tp_world_alone(arena, false);
+        if (!drafting && !ds4_gpu_wait_committed()) ok = false;
+        if (ok) {
+            for (int i = 0; i < count; i++) {
+                ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+                g->mtp_last_rows = 0;
+                if (prior[i] < pos0[i]) g->mtp_prime_rows++;
+                if (drafting) {
+                    g->mtp_pos = pos0[i];
+                    g->mtp_prime_last_valid = false;
+                } else {
+                    g->mtp_pos = pos0[i] + committed[i] - 1u;
+                    g->mtp_prime_rows += committed[i] - 1u;
+                }
+            }
+            return true;
+        }
+        for (int i = 0; i < count; i++) {
+            ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+            g->mtp_pos = prior[i];
+            g->mtp_prime_last_valid = false;
+        }
+        return false;
+    }
+    if (alone) qwen4_graph_tp_world_alone(arena, false);
+
     bool ok = true;
     for (int i = 0; ok && i < count; i++) {
         ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+        const bool g_alone = g->tp_world >= 2u;
+        if (g_alone) qwen4_graph_tp_world_alone(g, true);
         const uint32_t p = pos0[i], n = committed[i];
         g->mtp_pos = prior[i];
         g->mtp_last_rows = 0;
         const bool pending = qwen4_graph_mtp_has_frontier(g, p);
         ok = qwen4_graph_mtp_sync_frontier(g, m, w, p, mem[i].tokens);
         g->mtp_prime_last_valid = false;
-        if (!ok || drafting) continue;
-        if (n == 2u) {
-            if (pending && !ds4_gpu_wait_committed()) { ok = false; break; }
-            ok = qwen4_graph_mtp_prime_rows(g, m, w, arena->R, mem[i].row0,
-                                             mem[i].tokens + 1u, 1u, p);
+        if (ok && !drafting) {
+            if (n >= 2u) {
+                if (pending && !ds4_gpu_wait_committed()) ok = false;
+                if (ok) ok = qwen4_graph_mtp_prime_rows(g, m, w, arena->R, mem[i].row0,
+                                                        mem[i].tokens + 1u, n - 1u, p);
+            }
+            if (ok) ok = qwen4_graph_mtp_save_frontier(g, arena->R, mem[i].row0 + n - 1u, p + n - 1u);
         }
-        if (ok) ok = qwen4_graph_mtp_save_frontier(g, arena->R, mem[i].row0 + n - 1u, p + n - 1u);
+        if (g_alone) qwen4_graph_tp_world_alone(g, false);
+        if (!ok) break;
     }
     if (!ds4_gpu_wait_committed()) ok = false;
     if (!ok) {
@@ -12435,46 +14423,99 @@ static bool qwen4_batch_mtp_sync(const qwen4_batch_member *mem, int count, const
 static bool qwen4_family_batch_read_logits(ds4_decode_item *items, int count, ds4_engine *e,
         ds4_session *prefill, const ds4_batch_paths *paths) {
     if (!paths->qwen4) return v4_family_batch_read_logits(items, count, e, prefill, paths);
+    ds4_qwen4_gpu_graph *g = e->qwen4_shared_workspace;
+    if (paths->decode_logits == DS4_BATCH_LOGITS_MISSING && !prefill)
+        return qwen4_batch_ngram_gpu_ok(g);
     bool ok = true;
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ok && prefill)
         ok = ds4_gpu_tensor_read(prefill->ds41_graph.logits, 0, prefill->logits,
                                   (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
 #endif
-    const ds4_qwen4_gpu_graph *g = e->qwen4_shared_workspace;
-    const uint32_t vocab_rows = qwen4_batch_vocab_rows(g, (uint32_t)count);
+    const qwen4_plain_mtp_sync_state mtp_sync = g_qwen4_plain_mtp_sync;
+    g_qwen4_plain_mtp_sync.active = false;
+    bool in_cb_mtp = mtp_sync.active && mtp_sync.arena == g && mtp_sync.count == count;
+    for (int i = 0; in_cb_mtp && i < count; i++) {
+        if (mtp_sync.sessions[i] != items[i].session) in_cb_mtp = false;
+    }
+    if (ok) ok = qwen4_batch_ngram_gpu_ok(g);
+    const uint32_t vocab_rows = e->weights.output && e->weights.output->type == DS4_TENSOR_Q8_0
+        ? qwen4_batch_vocab_rows(g, (uint32_t)count) : DS4_N_VOCAB;
     const uint32_t vocab_first = vocab_rows != DS4_N_VOCAB ? g->tp_vocab_v0 : 0u;
     const uint64_t row_bytes = (uint64_t)vocab_rows * sizeof(float);
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+    int32_t argmax_ids[QWEN4_SESSION_MEMBERS];
+    const bool use_gpu_argmax = paths->decode_gpu_argmax && vocab_rows == DS4_N_VOCAB &&
+        count > 0 && count <= QWEN4_SESSION_MEMBERS && g && g->selected;
+    if (ok && use_gpu_argmax) {
+        ok = ds4_gpu_tensor_read(g->selected, 0, argmax_ids, (uint64_t)count * sizeof(int32_t)) != 0;
+    }
+#endif
     for (int i = 0; ok && i < count; i++) {
         ds4_session *s = items[i].session;
-        ok = ds4_gpu_tensor_read(g->batch_logits, (uint64_t)i * row_bytes,
-                                 s->logits + vocab_first, row_bytes) != 0;
+        bool published_argmax = false;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+        if (use_gpu_argmax) {
+            published_argmax = ds4_session_publish_batch_argmax(s, argmax_ids[i]);
+        }
+#endif
+        if (!published_argmax) {
+            ok = ds4_gpu_tensor_read(g->batch_logits, (uint64_t)i * row_bytes,
+                                     s->logits + vocab_first, row_bytes) != 0;
+#ifdef DS4_HAS_BATCH_GPU_ARGMAX
+            if (ok && use_gpu_argmax) ds4_session_publish_batch_host_logits(s);
+#endif
+        }
         if (ok) {
             s->qwen4_graph.pos++;
-            qwen4_drop_tp_restore_frontier(&s->qwen4_graph);
+            if (in_cb_mtp || !e->glm_mtp || !qwen4_session_wide_requested())
+                qwen4_drop_tp_restore_frontier(&s->qwen4_graph);
             s->qwen4_rewound = false;
             s->glm_mtp_have = 0;
             s->glm_mtp_have2 = false;
             s->glm_mtp_have3 = false;
         }
-        if (ok && vocab_rows != DS4_N_VOCAB) {
+        if (ok && !published_argmax && vocab_rows != DS4_N_VOCAB) {
             char err[128];
+            ds4_session_discard_deferred_logits(s);
+            s->logits_behind = false;
             ok = ds4_session_tp_vocab_exchange(s, err, sizeof(err));
             if (!ok) fprintf(stderr, "ds4: %s\n", err);
         }
     }
-    if (ok && e->glm_mtp && qwen4_session_wide_requested()) {
-        qwen4_batch_member mem[QWEN4_SESSION_MEMBERS];
+    if (in_cb_mtp) {
+        for (int i = 0; i < count; i++) {
+            if (!mtp_sync.qual[i]) continue;
+            ds4_qwen4_gpu_graph *sg = &items[i].session->qwen4_graph;
+            if (ok) {
+                sg->mtp_pos = mtp_sync.pos0[i];
+                sg->mtp_last_rows = 0;
+                sg->mtp_prime_last_pos = mtp_sync.pos0[i];
+                sg->mtp_prime_last_token = -1;
+                sg->mtp_prime_last_valid = true;
+                if (mtp_sync.primed[i]) sg->mtp_prime_rows++;
+            } else {
+                sg->mtp_prime_last_valid = false;
+            }
+        }
+    } else if (ok && e->glm_mtp && qwen4_session_wide_requested()) {
+        qwen4_wide_member mem[QWEN4_SESSION_MEMBERS];
         uint32_t pos0[QWEN4_SESSION_MEMBERS], committed[QWEN4_SESSION_MEMBERS];
         int n = 0;
         for (int i = 0; i < count; i++) {
             ds4_session *s = items[i].session;
-            if (!qwen4_mtp_wide_local(s)) continue;
-            mem[n] = (qwen4_batch_member){ .session = s, .tokens = {items[i].token}, .row0 = (uint32_t)i };
+            (void)qwen4_mtp_wide_consume_tp_restore(s, s->qwen4_graph.pos - 1u);
+            qwen4_drop_tp_restore_frontier(&s->qwen4_graph);
+            if (!qwen4_mtp_wide_batch_at(s, s->qwen4_graph.pos - 1u)) continue;
+            if (e->tp.active) s->qwen4_graph.mtp_tp_workers_unverified = true;
+            mem[n] = (qwen4_wide_member){ .session = s, .tokens = {items[i].token, -1, -1}, .n = 1u, .row0 = (uint32_t)i };
             pos0[n] = s->qwen4_graph.pos - 1u;
             committed[n++] = 1u;
         }
-        if (n) ok = qwen4_batch_mtp_sync(mem, n, pos0, committed, g, &e->model, &e->weights, false);
+        if (n) ok = qwen4_batch_mtp_sync(mem, n, pos0, committed, g, &e->model, &e->weights, false, false);
+    } else if (!in_cb_mtp) {
+        for (int i = 0; i < count; i++)
+            qwen4_drop_tp_restore_frontier(&items[i].session->qwen4_graph);
     }
     return ok;
 }
@@ -12492,15 +14533,93 @@ static bool qwen4_batch_spec_next(const ds4_engine *e) {
     return (1.0f + p) * cp > cs ? cycle % 128u >= 2u : cycle % 32u < 2u;
 }
 
-static int qwen4_batch_proposal(const ds4_decode_item *item) {
+static bool qwen4_wide_depth2_wanted(const ds4_engine *e, const ds4_qwen4_gpu_graph *arena,
+                                     int count, int stride, bool gpu_argmax) {
+    if (!e || !arena || count <= 0 || stride < 3 || !gpu_argmax || !qwen4_mtp_embed_gpu_ok(&e->weights))
+        return false;
+    if (!qwen4_batch_arena_fits_rows(arena, 3u * (uint32_t)count, true)) return false;
+    const char *env = getenv("DS4_QWEN4_WIDE_DEPTH");
+    if (env && env[0]) {
+        if (strcmp(env, "1") == 0) return false;
+        if (strcmp(env, "2") == 0 || strcmp(env, "3") == 0) return true;
+    }
+    if (e->qwen4_batch_spec_cycles < 8u) return false;
+    const float min_p = e->tp.active ? 0.80f : (3u * (uint32_t)count > 32u ? 0.78f : 0.72f);
+    return e->qwen4_batch_p >= min_p;
+}
+
+static bool qwen4_batch_spec_sampled_enabled(void) {
+    const char *v = getenv("DS4_BATCH_SPEC_SAMPLED");
+    return !v || strcmp(v, "0") != 0;
+}
+
+static bool qwen4_batch_verify_member_token(ds4_session *s, const float *logits, int draft,
+                                            const ds4_spec_sampling *sp, const ds4_decode_mask *mask,
+                                            bool *accept_out, int *replacement_out,
+                                            char *err, size_t errlen) {
+    const uint32_t V = DS4_N_VOCAB;
+    *accept_out = false;
+    *replacement_out = -1;
+    if (!s || !logits || V == 0u || draft < 0 || (uint32_t)draft >= V) {
+        if (err && errlen) snprintf(err, errlen, "metal speculative batch: invalid draft token");
+        return false;
+    }
+    const bool blocked = mask && ds4_spec_greedy_stop(s, mask, draft);
+    if (sp && sp->rng && sp->temperature > 0.0f) {
+        if (blocked) return true;
+        if (!s->sample_probs) s->sample_probs = xmalloc((size_t)V * sizeof(s->sample_probs[0]));
+        if (!sample_build_probabilities(logits, V, sp->temperature, sp->top_k, sp->top_p,
+                                        sp->min_p, s->sample_probs)) {
+            if (err && errlen) snprintf(err, errlen, "metal speculative batch: target distribution failed");
+            return false;
+        }
+        const bool accept = speculative_point_accept(s->sample_probs[draft], 1.0f, sp->rng);
+        *accept_out = accept;
+        if (!accept) {
+            const int replacement = speculative_point_replacement(s, draft, sp->rng);
+            if (replacement < 0) {
+                if (err && errlen) snprintf(err, errlen, "metal speculative batch: replacement sampling failed");
+                return false;
+            }
+            *replacement_out = replacement;
+        }
+        return true;
+    }
+    *accept_out = !blocked && (sample_argmax(logits, V) == draft || qwen4_spec_force_accept());
+    return true;
+}
+
+static void qwen4_batch_proposals(const ds4_decode_item *item, const ds4_decode_mask *mask, int stride,
+                                  bool allow_depth2, int *p1_out, int *p2_out) {
+    *p1_out = -1;
+    *p2_out = -1;
     const ds4_session *s = item->session;
     const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     if (!s->glm_mtp_have || s->glm_mtp_parent != item->token ||
         s->ctx_size - s->checkpoint.len < 2 || g->ctx_cap - g->pos < 2u ||
-        !g->snap_ple_hist || !g->mtp_R) return -1;
-    if (s->glm_mtp_draft != QWEN4_DRAFT_ON_GPU) return s->glm_mtp_draft;
-    int32_t words[QWEN4_ROUND_ROWS];
-    return qwen4_round_read_drafts(s, words) ? words[1] : -1;
+        !g->snap_ple_hist || !g->mtp_R) return;
+    if (mask && ds4_spec_greedy_stop(s, mask, item->token)) return;
+    int d1 = -1, d2 = -1;
+    if (s->glm_mtp_draft != QWEN4_DRAFT_ON_GPU) {
+        d1 = s->glm_mtp_draft;
+        if (allow_depth2 && stride >= 3 && s->glm_mtp_have2 && s->glm_mtp_draft2 >= 0 &&
+            s->ctx_size - s->checkpoint.len >= 3 && g->ctx_cap - g->pos >= 3u) {
+            d2 = s->glm_mtp_draft2;
+        }
+    } else {
+        int32_t words[QWEN4_ROUND_ROWS];
+        if (qwen4_round_read_drafts(s, words)) {
+            d1 = words[1];
+            if (allow_depth2 && stride >= 3 && s->glm_mtp_have2 && words[2] >= 0 &&
+                s->ctx_size - s->checkpoint.len >= 3 && g->ctx_cap - g->pos >= 3u) {
+                d2 = words[2];
+            }
+        }
+    }
+    if (d1 < 0 || d1 >= (int)DS4_N_VOCAB) return;
+    *p1_out = d1;
+    if (d2 >= 0 && d2 < (int)DS4_N_VOCAB && !(mask && ds4_spec_greedy_stop(s, mask, d1)))
+        *p2_out = d2;
 }
 
 static bool qwen4_batch_snap0_save_logits(ds4_session *s, uint64_t row_bytes) {
@@ -12509,199 +14628,584 @@ static bool qwen4_batch_snap0_save_logits(ds4_session *s, uint64_t row_bytes) {
     const uint64_t off = g->snap0_logits ? 0u : QWEN4_PACKED_START_LOGIT_ROW * row_bytes;
     if (!s->qwen4_device_logits_valid) return ds4_gpu_tensor_write(dst, off, s->logits, row_bytes) != 0;
     const uint32_t row = s->qwen4_device_logits_row;
+    const ds4_qwen4_gpu_graph *arena = s->engine ? s->engine->qwen4_shared_workspace : NULL;
+    if (qwen4_session_has_live_wide_logits(g, arena)) {
+        const uint64_t src = (uint64_t)row * row_bytes;
+        if (ds4_gpu_tensor_bytes(arena->batch_logits) < src + row_bytes) return false;
+        return ds4_gpu_tensor_copy(dst, off, arena->batch_logits, src, row_bytes) != 0;
+    }
     if (!g->snap_logits_valid || row >= g->snap_logit_rows) return false;
     const uint64_t src = (uint64_t)row * row_bytes;
     return (dst == g->snap_logits && off == src) ||
            ds4_gpu_tensor_copy(dst, off, g->snap_logits, src, row_bytes) != 0;
 }
 
-static int qwen4_family_batch_spec_argmax(ds4_decode_item *items, int count, ds4_engine *e,
-                                          int *accepted, int stride, int *n_accepted,
-                                          char *err, size_t errlen) {
-    if (!(count >= 2 && count <= QWEN4_SESSION_MEMBERS && e->glm_mtp &&
-          !e->tp.active && e->backend == DS4_BACKEND_METAL &&
-          qwen4_graph_native_session_batch_check(items, count, e, true))) return -2;
-    const bool new_width = (uint32_t)count * 2u > QWEN4_SESSION_EXACT_ROWS;
-    const bool sync_predictor = qwen4_mtp_wide_local(items[0].session);
-    if (new_width && !sync_predictor) {
+static bool qwen4_wide_predraft_missing(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                        ds4_engine *e, bool want_depth2, bool gpu_argmax,
+                                        const ds4_draft_head *gathered, ds4_gpu_tensor *q4_head,
+                                        int *proposals, int *proposals2, int stride) {
+    ds4_qwen4_gpu_graph *arena = e->qwen4_shared_workspace;
+    qwen4_wide_member pmem[QWEN4_SESSION_MEMBERS];
+    uint32_t pidx0[QWEN4_SESSION_MEMBERS], pcommitted[QWEN4_SESSION_MEMBERS];
+    int pparents[QWEN4_SESSION_MEMBERS], pd1[QWEN4_SESSION_MEMBERS], pd2[QWEN4_SESSION_MEMBERS];
+    int map_idx[QWEN4_SESSION_MEMBERS];
+    int M = 0;
+    for (int i = 0; i < count; i++) {
+        if (proposals[i] >= 0) continue;
+        ds4_session *s = items[i].session;
+        ds4_qwen4_gpu_graph *sg = &s->qwen4_graph;
+        if (s->ctx_size - s->checkpoint.len < 2 || sg->ctx_cap - sg->pos < 2u ||
+            !sg->snap_ple_hist || !sg->mtp_R || !sg->mtp_prime_last_R ||
+            !qwen4_graph_mtp_has_frontier(sg, sg->pos) ||
+            (masks && ds4_spec_greedy_stop(s, &masks[i], items[i].token)))
+            continue;
+        pmem[M] = (qwen4_wide_member){
+            .session = s, .tokens = { items[i].token, -1, -1 }, .n = 1u, .row0 = (uint32_t)M,
+        };
+        pidx0[M] = sg->pos - 1u;
+        pcommitted[M] = 1u;
+        pparents[M] = items[i].token;
+        pd1[M] = pd2[M] = -1;
+        map_idx[M] = i;
+        M++;
+    }
+    if (M == 0) return true;
+    bool d2_ok = want_depth2;
+    for (int k = 0; d2_ok && k < M; k++) {
+        const ds4_session *s = pmem[k].session;
+        if (s->ctx_size - s->checkpoint.len < 3 || s->qwen4_graph.ctx_cap - s->qwen4_graph.pos < 3u)
+            d2_ok = false;
+    }
+    const uint64_t fbytes = qwen4_mtp_frontier_bytes();
+    if (!glm_graph_begin_commands_if_needed()) return false;
+    for (int k = 0; k < M; k++) {
+        if (!ds4_gpu_tensor_copy(arena->R, (uint64_t)k * fbytes,
+                                 pmem[k].session->qwen4_graph.mtp_prime_last_R, 0, fbytes)) {
+            (void)ds4_gpu_end_commands();
+            return false;
+        }
+    }
+    if (!qwen4_batch_mtp_drafts(pmem, M, pcommitted, pparents, pidx0, arena, &e->model, &e->weights,
+                                pd1, d2_ok ? pd2 : NULL, false, gpu_argmax, gpu_argmax, gathered, q4_head)) {
+        (void)ds4_gpu_end_commands();
+        return false;
+    }
+    for (int k = 0; k < M; k++) {
+        const int i = map_idx[k];
+        ds4_session *s = items[i].session;
+        s->qwen4_graph.mtp_prime_last_token = items[i].token;
+        s->glm_mtp_parent = items[i].token;
+        s->glm_mtp_draft = pd1[k];
+        s->glm_mtp_have = 1;
+        s->glm_mtp_draft2 = d2_ok ? pd2[k] : -1;
+        s->glm_mtp_have2 = d2_ok && pd2[k] >= 0;
+        qwen4_batch_proposals(&items[i], masks ? &masks[i] : NULL, stride, want_depth2,
+                              &proposals[i], &proposals2[i]);
+    }
+    return true;
+}
+
+static int qwen4_batch_spec_refuse_undo(ds4_decode_item *items, int count,
+                                        const bool *saved_pending, const bool *saved_workers,
+                                        const uint32_t *saved_mtp_pos) {
+    for (int i = 0; i < count; i++) {
+        ds4_qwen4_gpu_graph *g = &items[i].session->qwen4_graph;
+        if (g->mtp_pos == saved_mtp_pos[i]) {
+            g->mtp_tp_restore_pending = saved_pending[i];
+            g->mtp_tp_workers_unverified = saved_workers[i];
+        }
+    }
+    return DS4_BATCH_ROWS_REFUSED;
+}
+
+static int qwen4_family_batch_spec_impl(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                        ds4_engine *e, int *accepted, int stride, int *n_accepted,
+                                        bool is_spec_wide, char *err, size_t errlen) {
+    if (!(count >= 2 && count <= QWEN4_SESSION_MEMBERS && stride >= 2 && e->glm_mtp &&
+          (!e->tp.active || (is_spec_wide && e->tp.rank == 0)) &&
+          e->backend == DS4_BACKEND_METAL &&
+          qwen4_graph_native_session_batch_check(items, count, e, true)))
+        return DS4_BATCH_ROWS_REFUSED;
+    bool any_sampled = false;
+    for (int i = 0; i < count; i++) {
+        if (items[i].session->block_limit != NULL) return DS4_BATCH_ROWS_REFUSED;
+        const ds4_spec_sampling *sp = items[i].session->spec_sampling;
+        if (sp && sp->rng && sp->temperature > 0.0f) {
+            if (e->tp.active || !qwen4_batch_spec_sampled_enabled() || !e->dspark_exact_sampling) {
+                ds4_session_batch_refused("qwen3.8: sampled speculative batch disabled");
+                return DS4_BATCH_ROWS_REFUSED;
+            }
+            any_sampled = true;
+        }
+    }
+    const bool new_width = is_spec_wide || (uint32_t)count * 2u > QWEN4_SESSION_EXACT_ROWS;
+    bool saved_pending[QWEN4_SESSION_MEMBERS] = {false};
+    bool saved_workers[QWEN4_SESSION_MEMBERS] = {false};
+    uint32_t saved_mtp_pos[QWEN4_SESSION_MEMBERS] = {0};
+    for (int i = 0; i < count; i++) {
+        const ds4_qwen4_gpu_graph *g = &items[i].session->qwen4_graph;
+        saved_pending[i] = g->mtp_tp_restore_pending;
+        saved_workers[i] = g->mtp_tp_workers_unverified;
+        saved_mtp_pos[i] = g->mtp_pos;
+        if (new_width || e->tp.active)
+            (void)qwen4_mtp_wide_consume_tp_restore(items[i].session, g->pos);
+    }
+    const bool sync_predictor = qwen4_mtp_wide_batch(items[0].session);
+    if ((new_width || e->tp.active) && !sync_predictor) {
         ds4_session_batch_refused("qwen3.8: wide packed speculation requires DS4_QWEN4_MTP_PRIME");
-        return -2;
+        return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
     }
     if (sync_predictor) {
         for (int i = 0; i < count; i++) {
             const ds4_qwen4_gpu_graph *g = &items[i].session->qwen4_graph;
             if (g->mtp_pos < g->pos && !qwen4_graph_mtp_has_frontier(g, g->pos)) {
                 ds4_session_batch_refused("qwen3.8: session has no contiguous predictor prefix");
-                return -2;
+                return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
             }
         }
+    }
+    for (int i = 0; i < count; i++) {
+        if (sync_predictor != qwen4_mtp_wide_batch(items[i].session)) {
+            ds4_session_batch_refused("qwen3.8: batch members disagree on predictor sync");
+            return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
+        }
+        if (e->tp.active && items[i].session->tp_session_id == 0)
+            return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
     }
     if (!ds4_gpu_wait_committed()) {
         for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
         if (err && errlen) snprintf(err, errlen, "metal speculative batch: pending GPU work failed");
         return 1;
     }
-    int proposals[QWEN4_SESSION_MEMBERS];
-    bool start_snapshot[QWEN4_SESSION_MEMBERS];
-    for (int i = 0; i < count; i++) {
-        ds4_session *s = items[i].session;
-        if (sync_predictor != qwen4_mtp_wide_local(s)) {
-            ds4_session_batch_refused("qwen3.8: batch members disagree on predictor sync");
-            return -2;
-        }
-        proposals[i] = qwen4_batch_proposal(&items[i]);
-        const bool verify = proposals[i] >= 0;
-        start_snapshot[i] = verify && qwen4_cycle_start_snapshot(s);
-    }
-    if (!qwen4_native_session_batch_reserve(items, (uint32_t)count, proposals, start_snapshot)) return -2;
-    const char *argmax = new_width ? getenv("DS4_QWEN4_MTP_GPU_ARGMAX") : NULL;
-    const bool gpu_argmax = !argmax || strcmp(argmax, "0") != 0;
+
+    ds4_qwen4_gpu_graph *arena = e->qwen4_shared_workspace;
+    const char *argmax_env = new_width ? getenv("DS4_QWEN4_MTP_GPU_ARGMAX") : NULL;
+    const bool gpu_argmax = !argmax_env || strcmp(argmax_env, "0") != 0;
     const bool draft_head = new_width && gpu_argmax && getenv("DS4_QWEN4_NO_BATCH_DRAFT") == NULL;
     const ds4_draft_head *gathered = draft_head ? qwen4_mtp_draft_head(e) : NULL;
     ds4_gpu_tensor *q4_head = draft_head && !gathered ? qwen4_mtp_draft_head_q4(e) : NULL;
-    const ds4_model *m = &e->model;
-    const ds4_weights *w = &e->weights;
-    const uint32_t V = DS4_N_VOCAB;
-    const double t0 = now_sec();
-    const uint64_t row_bytes = (uint64_t)V * sizeof(float);
     if (e->qwen4_batch_width != (uint32_t)count) {
         e->qwen4_batch_width = (uint32_t)count;
         e->qwen4_batch_cycles = e->qwen4_batch_spec_cycles = 0;
         e->qwen4_batch_p = e->qwen4_batch_ms[0] = e->qwen4_batch_ms[1] = 0;
     }
-    qwen4_batch_member mem[QWEN4_SESSION_MEMBERS];
+    const bool allow_depth2 = is_spec_wide && !any_sampled &&
+        qwen4_wide_depth2_wanted(e, arena, count, stride, gpu_argmax);
+
+    int proposals[QWEN4_SESSION_MEMBERS], proposals2[QWEN4_SESSION_MEMBERS];
+    bool start_snapshot[QWEN4_SESSION_MEMBERS];
+    for (int i = 0; i < count; i++) {
+        qwen4_batch_proposals(&items[i], masks ? &masks[i] : NULL, stride, allow_depth2,
+                              &proposals[i], &proposals2[i]);
+        start_snapshot[i] = proposals[i] >= 0 && qwen4_cycle_start_snapshot(items[i].session);
+    }
+
+    int reserve_p1[QWEN4_SESSION_MEMBERS], reserve_p2[QWEN4_SESSION_MEMBERS];
+    for (int i = 0; i < count; i++) {
+        const bool may_predraft = is_spec_wide && sync_predictor && proposals[i] < 0 &&
+            getenv("DS4_QWEN4_NO_BATCH_DRAFT") == NULL &&
+            items[i].session->ctx_size - items[i].session->checkpoint.len >= 2 &&
+            items[i].session->qwen4_graph.ctx_cap - items[i].session->qwen4_graph.pos >= 2u;
+        reserve_p1[i] = may_predraft ? 0 : proposals[i];
+        reserve_p2[i] = allow_depth2 && (proposals2[i] >= 0 || may_predraft) ? 0 : -1;
+    }
+    if (!qwen4_native_session_batch_reserve_ex(items, (uint32_t)count, reserve_p1, reserve_p2, start_snapshot))
+        return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
+
+    if (is_spec_wide && sync_predictor && getenv("DS4_QWEN4_NO_BATCH_DRAFT") == NULL) {
+        bool missing_any = false;
+        for (int i = 0; i < count; i++) {
+            if (proposals[i] < 0) { missing_any = true; break; }
+        }
+        if (missing_any && (is_spec_wide || e->tp.active || qwen4_batch_spec_next(e))) {
+            if (!qwen4_wide_predraft_missing(items, masks, count, e, allow_depth2, gpu_argmax,
+                                             gathered, q4_head, proposals, proposals2, stride)) {
+                for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
+                if (err && errlen) snprintf(err, errlen, "metal speculative batch: initial predictor draft failed");
+                return 1;
+            }
+            for (int i = 0; i < count; i++)
+                start_snapshot[i] = proposals[i] >= 0 && qwen4_cycle_start_snapshot(items[i].session);
+        }
+    }
+
+    uint32_t preview_rows = 0;
+    for (int i = 0; i < count; i++)
+        preview_rows += 1u + (proposals[i] >= 0 ? 1u + (proposals2[i] >= 0 ? 1u : 0u) : 0u);
+    if (preview_rows > QWEN4_SESSION_ROWS || !qwen4_batch_arena_fits_rows(arena, preview_rows, true)) {
+        for (int i = 0; i < count; i++) proposals2[i] = -1;
+        preview_rows = 0;
+        for (int i = 0; i < count; i++) preview_rows += 1u + (proposals[i] >= 0 ? 1u : 0u);
+    }
+    if (!qwen4_graph_native_session_batch_check_rows(items, count, preview_rows, e, true, true))
+        return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
+    if (e->tp.active && preview_rows <= (uint32_t)count)
+        return qwen4_batch_spec_refuse_undo(items, count, saved_pending, saved_workers, saved_mtp_pos);
+    if (e->tp.active) {
+        for (int i = 0; i < count; i++)
+            items[i].session->qwen4_graph.mtp_tp_workers_unverified = true;
+    }
+
+    const ds4_model *m = &e->model;
+    const ds4_weights *w = &e->weights;
+    const uint32_t V = DS4_N_VOCAB;
+    const double t0 = now_sec();
+    const uint64_t row_bytes = (uint64_t)V * sizeof(float);
+    const bool zero_host_logits = is_spec_wide && !any_sampled && gpu_argmax &&
+        ds4_env_flag("DS4_QWEN4_WIDE_ZERO_READBACK", true);
+
+    qwen4_wide_member mem[QWEN4_SESSION_MEMBERS];
     uint32_t pos0[QWEN4_SESSION_MEMBERS], committed[QWEN4_SESSION_MEMBERS];
-    int parents[QWEN4_SESSION_MEMBERS], drafts[QWEN4_SESSION_MEMBERS];
+    int parents[QWEN4_SESSION_MEMBERS], drafts[QWEN4_SESSION_MEMBERS], drafts2[QWEN4_SESSION_MEMBERS];
+    int replacements[QWEN4_SESSION_MEMBERS];
     uint32_t N = 0, n_draft = 0, n_acc = 0;
+    for (int i = 0; i < count; i++) {
+        replacements[i] = -1;
+        drafts[i] = drafts2[i] = -1;
+        ds4_session *s = items[i].session;
+        mem[i].session = s;
+        mem[i].tokens[0] = items[i].token;
+        mem[i].tokens[1] = -1;
+        mem[i].tokens[2] = -1;
+        mem[i].n = 1u;
+        mem[i].row0 = N;
+        pos0[i] = s->qwen4_graph.pos;
+        if (proposals[i] >= 0) {
+            mem[i].tokens[1] = proposals[i];
+            mem[i].n = 2u;
+            if (proposals2[i] >= 0 && qwen4_graph_has_snap2(&s->qwen4_graph)) {
+                mem[i].tokens[2] = proposals2[i];
+                mem[i].n = 3u;
+            }
+        }
+        N += mem[i].n;
+    }
+
+    if (e->tp.active) {
+        ds4_tp_batch_item wire[QWEN4_SESSION_ROWS];
+        uint32_t widx = 0;
+        for (int i = 0; i < count; i++) {
+            for (uint32_t t = 0; t < mem[i].n; t++) {
+                wire[widx++] = (ds4_tp_batch_item){
+                    .session_id = mem[i].session->tp_session_id,
+                    .token = mem[i].tokens[t],
+                };
+            }
+        }
+        if (!ds4_tp_send_eval_batch(e->tp.ctx, wire, N)) {
+            if (err && errlen) snprintf(err, errlen, "tp: worker wide verify batch send failed");
+            return 1;
+        }
+    }
+
+#if defined(__APPLE__)
+    const bool session_batch_mode = e->tp.active &&
+        !ds4_tp_batch_coherent_gates_wanted(NULL, (int)N, e, NULL,
+                                            ds4_tp_batch_rows_descriptor(NULL, (int)N, e));
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(1);
+#endif
     const bool began = ds4_gpu_begin_commands() != 0;
     bool ok = began;
     for (int i = 0; ok && i < count; i++) {
         ds4_session *s = items[i].session;
         ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-        mem[i].session = s;
-        mem[i].tokens[0] = items[i].token;
-        mem[i].n = 1u;
-        mem[i].row0 = N;
-        pos0[i] = g->pos;
+        s->spec_next_held = false;
         g->snap_valid = g->snap2_valid = g->snap3_valid = g->snap0_valid = false;
         g->snap0_logits_gpu = false;
-        if (proposals[i] >= 0) {
-            mem[i].tokens[1] = proposals[i];
-            mem[i].n = 2u;
-            g->snap_after_first = true;
-            if (start_snapshot[i]) {
-                ok = qwen4_batch_snap0_save_logits(s, row_bytes) && qwen4_graph_state_save0_stream(g);
-                g->snap0_valid = g->snap0_logits_gpu = ok;
-            }
+        g->snap_after_first = mem[i].n >= 2u;
+        g->snap_after_second = mem[i].n >= 3u;
+        if (mem[i].n >= 2u && start_snapshot[i]) {
+            ok = qwen4_batch_snap0_save_logits(s, row_bytes) && qwen4_graph_state_save0_stream(g);
+            g->snap0_valid = g->snap0_logits_gpu = ok;
         }
         if (ok && sync_predictor) ok = qwen4_graph_mtp_save_rewind_start(g);
+        else memset(g->mtp_rewind_pos, 0, sizeof(g->mtp_rewind_pos));
         s->glm_mtp_have = 0;
         s->glm_mtp_have2 = false;
         s->glm_mtp_have3 = false;
-        N += mem[i].n;
     }
     if (ok && new_width) {
         static bool said_wide;
         if (!said_wide) {
-            fprintf(stderr, "ds4: Qwen3.8 DS4_QWEN4_BATCH_WIDE16 native speculative batch "
-                            "(first at %d sessions, %u rows)\n", count, N);
+            fprintf(stderr, "ds4: Qwen3.8 WIDE48 native speculative batch "
+                            "(first at %d sessions, %u rows%s)\n",
+                    count, N, e->tp.active ? ", tensor-parallel" : "");
             said_wide = true;
         }
     }
-    ds4_qwen4_gpu_graph *arena = e->qwen4_shared_workspace;
-    if (ok) ok = qwen4_graph_encode_native_session_batch_ragged(mem, count, N, arena, m, w);
+    if (ok) ok = qwen4_graph_encode_native_session_batch_ragged(
+                     mem, count, N, arena, m, w, true, zero_host_logits);
     for (int i = 0; ok && sync_predictor && i < count; i++)
         ok = qwen4_graph_mtp_save_rewind_rows(&items[i].session->qwen4_graph, pos0[i],
                                                arena->R, mem[i].row0, mem[i].n);
-    for (int i = 0; ok && i < count; i++) {
-        if (mem[i].n < 2u) continue;
-        ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
-        ok = ds4_gpu_tensor_copy(g->snap_logits, 0, arena->batch_logits,
-                                 (uint64_t)mem[i].row0 * row_bytes, 2u * row_bytes) != 0;
+    if (!zero_host_logits) {
+        for (int i = 0; ok && i < count; i++) {
+            if (mem[i].n < 2u) continue;
+            ds4_qwen4_gpu_graph *g = &mem[i].session->qwen4_graph;
+            const uint32_t copy_rows = mem[i].n <= g->snap_logit_cap ? mem[i].n : g->snap_logit_cap;
+            if (copy_rows >= 2u) {
+                ok = ds4_gpu_tensor_copy(g->snap_logits, 0, arena->batch_logits,
+                                         (uint64_t)mem[i].row0 * row_bytes,
+                                         (uint64_t)copy_rows * row_bytes) != 0;
+            }
+        }
     }
     if (began && !ds4_gpu_end_commands()) ok = false;
+#if defined(__APPLE__)
+    if (session_batch_mode) ds4_gpu_tp_set_session_batch_mode(0);
+#endif
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (e->tp.active && ds4_gpu_tp_failed()) {
+        ds4_tp_mark_failed(e->tp.ctx);
+        if (ok && err && errlen) snprintf(err, errlen, "tp: wide batch gate transport failed");
+        ok = false;
+    }
+#endif
+    if (ok && e->tp.active) {
+        ok = ds4_tp_leader_wait_command_ack(e->tp.ctx, 0, "qwen4 wide verify", err, errlen);
+    }
+    if (ok && !qwen4_batch_ngram_gpu_ok(arena)) ok = false;
     for (int i = 0; i < count; i++) {
         ds4_qwen4_gpu_graph *g = &items[i].session->qwen4_graph;
         g->snap_valid = ok && g->snap_after_first;
+        g->snap2_valid = ok && g->snap_after_second;
         g->snap_after_first = false;
-        g->snap_logits_valid = g->snap_valid;
-        g->snap_logit_rows = g->snap_valid ? 2u : 0u;
+        g->snap_after_second = false;
+        if (zero_host_logits) {
+            g->snap_logits_valid = false;
+            g->snap_logit_rows = ok ? (QWEN4_WIDE_BATCH_LOGIT_TAG | mem[i].row0) : 0u;
+            g->wide_logit_arena = ok ? arena : NULL;
+            g->wide_logits_epoch = ok ? arena->wide_logits_epoch : 0u;
+            g->wide_logit_span = ok ? mem[i].n : 0u;
+            if (ok && arena->wide_logit_owner_count < DS4_SESSION_BATCH_ROWS)
+                arena->wide_logit_owners[arena->wide_logit_owner_count++] = items[i].session;
+        } else {
+            g->wide_logit_arena = NULL;
+            g->wide_logit_span = 0u;
+            const uint32_t copy_rows = mem[i].n <= g->snap_logit_cap ? mem[i].n : g->snap_logit_cap;
+            g->snap_logits_valid = g->snap_valid && copy_rows >= 2u;
+            g->snap_logit_rows = g->snap_logits_valid ? copy_rows : 0u;
+        }
         if (!ok) g->snap0_valid = false;
     }
     if (!ok) {
         for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
-        if (err && errlen) snprintf(err, errlen, "metal speculative batch failed");
+        if (err && errlen && !err[0]) snprintf(err, errlen, "metal speculative batch failed");
         return 1;
     }
-    for (int i = 0; i < count; i++) {
-        ds4_session *s = items[i].session;
-        ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-        const uint64_t offset = (uint64_t)mem[i].row0 * row_bytes;
-        if (!ds4_gpu_tensor_read(arena->batch_logits, offset, s->logits, row_bytes)) {
+
+    if (zero_host_logits) {
+        int32_t winners[QWEN4_SESSION_ROWS];
+        if (!ds4_gpu_tensor_read(arena->selected, 0, winners, (uint64_t)N * sizeof(int32_t))) {
             for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
-            if (err && errlen) snprintf(err, errlen, "metal speculative batch: logits read failed");
+            if (err && errlen) snprintf(err, errlen, "metal speculative batch: GPU argmax read failed");
             return 1;
         }
-        token_vec_push(&s->checkpoint, mem[i].tokens[0]);
-        committed[i] = 1u;
-        if (mem[i].n == 2u) {
-            s->qwen4_spec_cycles++;
-            const bool accept = sample_argmax(s->logits, V) == mem[i].tokens[1] || qwen4_spec_force_accept();
-            qwen4_spec_note_first_draft(s, accept);
-            n_draft++;
-            n_acc += accept;
-            if (accept) {
-                token_vec_push(&s->checkpoint, mem[i].tokens[1]);
-                if (!ds4_gpu_tensor_read(arena->batch_logits, offset + row_bytes, s->logits, row_bytes)) {
-                    for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
-                    if (err && errlen) snprintf(err, errlen, "metal speculative batch: logits read failed");
-                    return 1;
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+            const ds4_decode_mask *mask = masks ? &masks[i] : NULL;
+            token_vec_push(&s->checkpoint, mem[i].tokens[0]);
+            committed[i] = 1u;
+            if (mem[i].n >= 2u) {
+                s->qwen4_spec_cycles++;
+                if (mem[i].n >= 3u) s->qwen4_depth3_cycles++;
+                else s->qwen4_depth2_cycles++;
+                for (uint32_t d = 1u; d < mem[i].n; d++) {
+                    const int draft = mem[i].tokens[d];
+                    const int32_t win = winners[mem[i].row0 + d - 1u];
+                    const bool blocked = mask && ds4_spec_greedy_stop(s, mask, draft);
+                    const bool accept = !blocked && (win == draft || qwen4_spec_force_accept());
+                    if (d == 1u) qwen4_spec_note_first_draft(s, accept);
+                    else qwen4_spec_note_second_draft(s, accept);
+                    n_draft++;
+                    n_acc += accept;
+                    if (!accept) break;
+                    token_vec_push(&s->checkpoint, draft);
+                    if (d == 1u) s->qwen4_spec_accepted++;
+                    committed[i] = d + 1u;
                 }
-                g->pos = pos0[i] + 2u;
-                s->qwen4_spec_accepted++;
-                committed[i] = 2u;
+                if (committed[i] == mem[i].n) {
+                    g->pos = pos0[i] + mem[i].n;
+                } else if (committed[i] == 1u) {
+                    g->snap2_valid = false;
+                    if (!g->snap_valid || !qwen4_graph_state_swap(g)) {
+                        for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                        if (err && errlen) snprintf(err, errlen, "Qwen3.8 mtp: rejection restore failed");
+                        return 1;
+                    }
+                } else {
+                    if (!g->snap2_valid || !qwen4_graph_state_swap2(g)) {
+                        for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                        if (err && errlen) snprintf(err, errlen, "Qwen3.8 mtp: second-draft rejection restore failed");
+                        return 1;
+                    }
+                }
             } else {
-                if (!g->snap_valid || !qwen4_graph_state_swap(g)) {
+                g->pos = pos0[i] + 1u;
+            }
+            if (e->tp.active && committed[i] < mem[i].n) {
+                if (!ds4_tp_send_rewind(e->tp.ctx, s->tp_session_id, (int)(pos0[i] + committed[i]))) {
                     for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
-                    if (err && errlen) snprintf(err, errlen, "Qwen3.8 mtp: rejection restore failed");
+                    if (err && errlen) snprintf(err, errlen, "tp: worker rewind after wide verify failed");
                     return 1;
                 }
             }
-            if (qwen4_spec_trace()) {
-                fprintf(stderr, "ds4: spec batch pos %u token %d draft %d %s\n", pos0[i], mem[i].tokens[0],
-                        mem[i].tokens[1], accept ? "accept" : "reject");
+            parents[i] = winners[mem[i].row0 + committed[i] - 1u];
+            if (parents[i] < 0 || (uint32_t)parents[i] >= V) {
+                for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                if (err && errlen) snprintf(err, errlen, "metal speculative batch: invalid GPU argmax winner");
+                return 1;
             }
-        } else {
-            g->pos = pos0[i] + 1u;
+            ds4_session_discard_deferred_logits(s);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            s->qwen4_rewound = false;
+            s->spec_window.n = 0;
+            s->logits_behind = false;
+            s->qwen4_device_logits_valid = true;
+            s->qwen4_device_logits_row = mem[i].row0 + committed[i] - 1u;
+            s->qwen4_device_logits_argmax = parents[i];
+            n_accepted[i] = (int)committed[i];
+            for (int j = 0; j < stride; j++)
+                accepted[(size_t)i * stride + j] = (uint32_t)j < committed[i] ? mem[i].tokens[j] : -1;
         }
-        s->checkpoint_valid = true;
-        s->mtp_draft_valid = false;
-        s->qwen4_rewound = false;
-        s->spec_window.n = 0;
-        s->logits_behind = false;
-        ds4_session_discard_deferred_logits(s);
-        n_accepted[i] = (int)committed[i];
-        accepted[(size_t)i * stride] = mem[i].tokens[0];
-        accepted[(size_t)i * stride + 1] = committed[i] == 2u ? mem[i].tokens[1] : -1;
+    } else {
+        for (int i = 0; i < count; i++) {
+            ds4_session *s = items[i].session;
+            ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+            const ds4_decode_mask *mask = masks ? &masks[i] : NULL;
+            const uint64_t offset = (uint64_t)mem[i].row0 * row_bytes;
+            if (!ds4_gpu_tensor_read(arena->batch_logits, offset, s->logits, row_bytes)) {
+                for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                if (err && errlen) snprintf(err, errlen, "metal speculative batch: logits read failed");
+                return 1;
+            }
+            token_vec_push(&s->checkpoint, mem[i].tokens[0]);
+            committed[i] = 1u;
+            if (mem[i].n >= 2u) {
+                s->qwen4_spec_cycles++;
+                if (mem[i].n >= 3u) s->qwen4_depth3_cycles++;
+                else s->qwen4_depth2_cycles++;
+                for (uint32_t d = 1u; d < mem[i].n; d++) {
+                    bool accept = false;
+                    if (!qwen4_batch_verify_member_token(s, s->logits, mem[i].tokens[d], s->spec_sampling,
+                                                         mask, &accept, &replacements[i], err, errlen)) {
+                        for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                        return 1;
+                    }
+                    if (d == 1u) qwen4_spec_note_first_draft(s, accept);
+                    else qwen4_spec_note_second_draft(s, accept);
+                    n_draft++;
+                    n_acc += accept;
+                    if (!accept) break;
+                    token_vec_push(&s->checkpoint, mem[i].tokens[d]);
+                    if (!ds4_gpu_tensor_read(arena->batch_logits, offset + (uint64_t)d * row_bytes,
+                                             s->logits, row_bytes)) {
+                        for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                        if (err && errlen) snprintf(err, errlen, "metal speculative batch: logits read failed");
+                        return 1;
+                    }
+                    if (d == 1u) s->qwen4_spec_accepted++;
+                    committed[i] = d + 1u;
+                }
+                if (committed[i] == mem[i].n) {
+                    g->pos = pos0[i] + mem[i].n;
+                } else if (committed[i] == 1u) {
+                    g->snap2_valid = false;
+                    if (!g->snap_valid || !qwen4_graph_state_swap(g)) {
+                        for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                        if (err && errlen) snprintf(err, errlen, "Qwen3.8 mtp: rejection restore failed");
+                        return 1;
+                    }
+                } else {
+                    if (!g->snap2_valid || !qwen4_graph_state_swap2(g)) {
+                        for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                        if (err && errlen) snprintf(err, errlen, "Qwen3.8 mtp: second-draft rejection restore failed");
+                        return 1;
+                    }
+                }
+            } else {
+                g->pos = pos0[i] + 1u;
+            }
+            if (e->tp.active && committed[i] < mem[i].n) {
+                if (!ds4_tp_send_rewind(e->tp.ctx, s->tp_session_id, (int)(pos0[i] + committed[i]))) {
+                    for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                    if (err && errlen) snprintf(err, errlen, "tp: worker rewind after wide verify failed");
+                    return 1;
+                }
+            }
+            parents[i] = replacements[i] >= 0 ? replacements[i] : sample_argmax(s->logits, V);
+            s->checkpoint_valid = true;
+            s->mtp_draft_valid = false;
+            s->qwen4_rewound = false;
+            s->spec_window.n = 0;
+            s->logits_behind = false;
+            ds4_session_discard_deferred_logits(s);
+            n_accepted[i] = (int)committed[i];
+            for (int j = 0; j < stride; j++)
+                accepted[(size_t)i * stride + j] = (uint32_t)j < committed[i] ? mem[i].tokens[j] : -1;
+        }
     }
+
     if (n_draft) {
         e->qwen4_batch_p = qwen4_ema(e->qwen4_batch_p, (float)n_acc / (float)n_draft, e->qwen4_batch_spec_cycles);
         e->qwen4_batch_spec_cycles++;
     }
-    bool room = qwen4_batch_spec_next(e) && getenv("DS4_QWEN4_NO_BATCH_DRAFT") == NULL;
+    bool room = (is_spec_wide || e->tp.active || qwen4_batch_spec_next(e)) &&
+                getenv("DS4_QWEN4_NO_BATCH_DRAFT") == NULL;
     for (int i = 0; room && i < count; i++) {
         const ds4_qwen4_gpu_graph *g = &items[i].session->qwen4_graph;
         room = g->ctx_cap - g->pos >= 2u;
     }
-    if (sync_predictor && !qwen4_batch_mtp_sync(mem, count, pos0, committed, arena, m, w, room)) {
+    if (sync_predictor && !qwen4_batch_mtp_sync(mem, count, pos0, committed, arena, m, w, room, is_spec_wide)) {
         for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
         if (err && errlen) snprintf(err, errlen, "metal speculative batch: predictor prefix sync failed");
         return 1;
     }
+    if (!sync_predictor) {
+        if (room) {
+            for (int i = 0; i < count; i++) {
+                ds4_session *s = items[i].session;
+                ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+                if (!qwen4_graph_mtp_has_frontier(g, pos0[i])) {
+                    qwen4_drop_tp_restore_frontier(g);
+                    continue;
+                }
+                const qwen4_prime_status prime = qwen4_consume_pending_prime(s, mem[i].tokens[0], pos0[i]);
+                g->mtp_prime_last_valid = false;
+                if (prime == QWEN4_PRIME_ERROR) {
+                    qwen4_drop_tp_restore_frontier(g);
+                    for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+                    if (err && errlen) snprintf(err, errlen, "metal speculative batch: predictor frontier prime failed");
+                    return 1;
+                }
+                if (prime != QWEN4_PRIME_READY) {
+                    qwen4_drop_tp_restore_frontier(g);
+                    g->mtp_prefix_unverified = true;
+                    room = false;
+                    break;
+                }
+                g->mtp_tp_restore_pending = false;
+            }
+            g_qwen4_shared_user = QWEN4_SHARED_BATCH;
+        }
+        if (!room) {
+            for (int i = 0; i < count; i++) qwen4_drop_tp_restore_frontier(&items[i].session->qwen4_graph);
+        }
+    }
     if (room) {
-        for (int i = 0; i < count; i++) parents[i] = sample_argmax(items[i].session->logits, V);
-        if (!qwen4_batch_mtp_drafts(mem, count, committed, parents, pos0, N, arena, m, w, drafts,
-                                    sync_predictor, gpu_argmax, gathered, q4_head)) {
+        bool next_depth2 = is_spec_wide && !any_sampled &&
+            qwen4_wide_depth2_wanted(e, arena, count, stride, gpu_argmax);
+        for (int i = 0; next_depth2 && i < count; i++) {
+            const ds4_session *s = items[i].session;
+            if (s->ctx_size - s->checkpoint.len < 3 || s->qwen4_graph.ctx_cap - s->qwen4_graph.pos < 3u)
+                next_depth2 = false;
+        }
+        if (!qwen4_batch_mtp_drafts(mem, count, committed, parents, pos0, arena, m, w,
+                                    drafts, next_depth2 ? drafts2 : NULL,
+                                    sync_predictor, gpu_argmax, zero_host_logits,
+                                    gathered, q4_head)) {
             (void)ds4_gpu_end_commands();
             for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
             if (err && errlen) snprintf(err, errlen, "metal speculative batch: predictor failed");
@@ -12713,7 +15217,12 @@ static int qwen4_family_batch_spec_argmax(ds4_decode_item *items, int count, ds4
             s->glm_mtp_draft = drafts[i];
             s->glm_mtp_parent = parents[i];
             s->glm_mtp_have = 1;
+            s->glm_mtp_draft2 = next_depth2 ? drafts2[i] : -1;
+            s->glm_mtp_have2 = next_depth2 && drafts2[i] >= 0;
         }
+    }
+    for (int i = 0; i < count; i++) {
+        if (replacements[i] >= 0) ds4_spec_hold_next(items[i].session, replacements[i]);
     }
     if ((n_draft > 0) == room) {
         float *c = &e->qwen4_batch_ms[n_draft > 0];
@@ -12726,6 +15235,18 @@ static int qwen4_family_batch_spec_argmax(ds4_decode_item *items, int count, ds4
     }
     e->qwen4_batch_cycles++;
     return 0;
+}
+
+static int qwen4_family_batch_spec_argmax(ds4_decode_item *items, int count, ds4_engine *e,
+                                          int *accepted, int stride, int *n_accepted,
+                                          char *err, size_t errlen) {
+    return qwen4_family_batch_spec_impl(items, NULL, count, e, accepted, stride, n_accepted, false, err, errlen);
+}
+
+static int qwen4_family_batch_spec_wide(ds4_decode_item *items, const ds4_decode_mask *masks, int count,
+                                        ds4_engine *e, int *accepted, int stride, int *n_accepted,
+                                        char *err, size_t errlen) {
+    return qwen4_family_batch_spec_impl(items, masks, count, e, accepted, stride, n_accepted, true, err, errlen);
 }
 #endif
 static int qwen4_family_argmax_cycle(ds4_session *s, int first_token, int max_tokens, int eos_token,
@@ -12740,11 +15261,14 @@ static int qwen4_family_argmax_cycle(ds4_session *s, int first_token, int max_to
         if (s->distributed)
             return qwen4_pipeline_cycle(s, first_token, accepted, accepted_cap, err, errlen);
         if (!s->qwen4_graph.mtp_prefix_unverified) {
-            if (s->engine->tp.active)
-                return ds4_session_qwen4_tp_leader_cycle(s, first_token, 0.0f, 0, 0.0f, 0.0f, NULL,
-                                                         accepted, accepted_cap, err, errlen);
-            return ds4_session_qwen4_spec_cycle(s, first_token, 0.0f, 0, 0.0f, 0.0f, NULL, false,
-                                                accepted, accepted_cap, err, errlen);
+            if (s->engine->tp.active) {
+                if (!s->qwen4_graph.mtp_tp_workers_unverified)
+                    return ds4_session_qwen4_tp_leader_cycle(s, first_token, 0.0f, 0, 0.0f, 0.0f, NULL,
+                                                             accepted, accepted_cap, err, errlen);
+            } else {
+                return ds4_session_qwen4_spec_cycle(s, first_token, 0.0f, 0, 0.0f, 0.0f, NULL, false,
+                                                    accepted, accepted_cap, err, errlen);
+            }
         }
     }
 #endif
@@ -12773,13 +15297,16 @@ static int qwen4_family_verify(ds4_session *s, int first_token,
             return rc;
         }
         if (!s->qwen4_graph.mtp_prefix_unverified) {
-            if (s->engine->tp.active)
-                return ds4_session_qwen4_tp_leader_cycle(s, first_token, temperature, top_k, top_p,
-                                                         min_p, rng, accepted, accepted_cap,
-                                                         err, errlen);
-            return ds4_session_qwen4_spec_cycle(s, first_token, temperature, top_k, top_p, min_p, rng,
-                                                s->engine->dspark_exact_sampling,
-                                                accepted, accepted_cap, err, errlen);
+            if (s->engine->tp.active) {
+                if (!s->qwen4_graph.mtp_tp_workers_unverified)
+                    return ds4_session_qwen4_tp_leader_cycle(s, first_token, temperature, top_k, top_p,
+                                                             min_p, rng, accepted, accepted_cap,
+                                                             err, errlen);
+            } else {
+                return ds4_session_qwen4_spec_cycle(s, first_token, temperature, top_k, top_p, min_p, rng,
+                                                    s->engine->dspark_exact_sampling,
+                                                    accepted, accepted_cap, err, errlen);
+            }
         }
     }
 #endif
@@ -12792,11 +15319,16 @@ static int qwen4_family_verify(ds4_session *s, int first_token,
 static bool qwen4_family_rewind_state(ds4_session *s, int pos) {
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     int logit_row = -1;
-    if (g->snap_valid && g->snap_pos == (uint32_t)pos && qwen4_graph_state_copy(g, false))
+    const bool worker_swap = s->qwen4_slot < 0 && s->engine &&
+                             s->engine->tp.active && s->engine->tp.rank > 0;
+    if (g->snap_valid && g->snap_pos == (uint32_t)pos &&
+        (worker_swap ? qwen4_graph_state_swap(g) : qwen4_graph_state_copy(g, false)))
         logit_row = 0;
-    else if (g->snap2_valid && g->snap2_pos == (uint32_t)pos && qwen4_graph_state_copy2(g, false))
+    else if (g->snap2_valid && g->snap2_pos == (uint32_t)pos &&
+             (worker_swap ? qwen4_graph_state_swap2(g) : qwen4_graph_state_copy2(g, false)))
         logit_row = 1;
-    else if (g->snap3_valid && g->snap3_pos == (uint32_t)pos && qwen4_graph_state_copy3(g, false))
+    else if (g->snap3_valid && g->snap3_pos == (uint32_t)pos &&
+             (worker_swap ? qwen4_graph_state_swap3(g) : qwen4_graph_state_copy3(g, false)))
         logit_row = 2;
     else if (g->snap0_valid && g->snap0_pos == (uint32_t)pos && qwen4_graph_state_copy0(g, false))
         logit_row = 4;
@@ -12805,6 +15337,16 @@ static bool qwen4_family_rewind_state(ds4_session *s, int pos) {
         if (logit_row < 4 && g->snap_logits_valid) {
             logits_ok = qwen4_graph_read_saved_logit_row(
                 g, (uint32_t)logit_row, s->logits);
+        } else if (logit_row < 3 &&
+                   qwen4_session_has_live_wide_logits(g, s->engine ? s->engine->qwen4_shared_workspace : NULL)) {
+            const ds4_qwen4_gpu_graph *arena = s->engine->qwen4_shared_workspace;
+            const uint32_t row0 = g->snap_logit_rows & ~QWEN4_WIDE_BATCH_LOGIT_TAG;
+            const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+            const uint64_t off = (uint64_t)(row0 + (uint32_t)logit_row) * bytes;
+            if ((uint32_t)logit_row < g->wide_logit_span &&
+                ds4_gpu_tensor_bytes(arena->batch_logits) >= off + bytes) {
+                logits_ok = ds4_gpu_tensor_read(arena->batch_logits, off, s->logits, bytes) != 0;
+            }
         } else if (logit_row == 4 && g->snap0_logits_gpu) {
             const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
             const ds4_gpu_tensor *src = g->snap0_logits ? g->snap0_logits : g->snap_logits;
@@ -12815,14 +15357,23 @@ static bool qwen4_family_rewind_state(ds4_session *s, int pos) {
                    s->qwen4_verify_logits + (size_t)logit_row * DS4_N_VOCAB,
                    (size_t)DS4_N_VOCAB * sizeof(float));
             logits_ok = true;
+        } else if (s->engine && s->engine->tp.active && s->engine->tp.rank > 0) {
+            s->logits_behind = true;
+            logits_ok = true;
         }
-        if (logits_ok && qwen4_mtp_wide_configured(s))
-            logits_ok = qwen4_graph_mtp_restore_rewind(g, (uint32_t)pos, logit_row == 4 ? 0u : (uint32_t)logit_row + 1u);
+        const uint32_t mtp_slot = logit_row == 4 ? 0u : (uint32_t)logit_row + 1u;
+        if (logits_ok && (qwen4_mtp_wide_local_at(s, (uint32_t)pos) ||
+                          (qwen4_mtp_wide_batch_at(s, (uint32_t)pos) &&
+                           pos > 0 && g->mtp_rewind_pos[mtp_slot] == (uint32_t)pos)))
+            logits_ok = qwen4_graph_mtp_restore_rewind(g, (uint32_t)pos, mtp_slot);
         if (logits_ok) {
             g->snap_valid = false;
             g->snap2_valid = false;
             g->snap3_valid = false;
             g->snap0_valid = false;
+            g->snap_logit_rows = 0;
+            g->wide_logit_arena = NULL;
+            g->wide_logit_span = 0u;
             if (g->mtp_pos > (uint32_t)pos) g->mtp_pos = (uint32_t)pos;
             for (uint32_t i = 0; i < g->prefill_snap_count; i++)
                 if (g->prefill_snaps[i].pos > (uint32_t)pos) g->prefill_snaps[i].valid = false;
@@ -12874,6 +15425,9 @@ static void qwen4_graph_tp_world_alone(ds4_qwen4_gpu_graph *g, bool on) {
         g->tp_vocab_nv = 0u;
         g->tp_attn_split = false;
         g->tp_delta_split = false;
+#ifdef DS4_HAS_QWEN4_METAL
+        ds4_gpu_qwen4_set_attn_kv_window(0u, 0u);
+#endif
     } else if (!on && g->tp_bound_world) {
         g->tp_world = g->tp_bound_world;
         g->tp_rank = g->tp_bound_rank;
@@ -12886,6 +15440,11 @@ static void qwen4_graph_tp_world_alone(ds4_qwen4_gpu_graph *g, bool on) {
         g->tp_attn_split = g->tp_bound_attn_split;
         g->tp_delta_split = g->tp_bound_delta_split;
         g->tp_bound_world = 0u;
+#ifdef DS4_HAS_QWEN4_METAL
+        ds4_gpu_qwen4_set_attn_kv_window(
+            g->tp_attn_split ? g->tp_head0 / (DS4_N_HEAD / DS4_N_HEAD_KV) : 0u,
+            g->tp_attn_split ? DS4_N_HEAD_KV : 0u);
+#endif
     }
 }
 
@@ -13037,6 +15596,7 @@ const ds4_family_ops ds4_family_qwen4 = {
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     .tp.bind = qwen4_family_tp_bind,
     .tp.disk_tables = ds4_model_ngram_disk_tables,
+    .tp.auto_leader_tables = qwen4_family_tp_auto_leader_tables,
 #endif
     .tp.gate_schedule = qwen4_family_tp_gate_schedule,
     .tp.coherent_gates = true,
@@ -13154,6 +15714,7 @@ const ds4_family_ops ds4_family_qwen4 = {
     .batch.encode = qwen4_family_batch_encode,
     .batch.read_logits = qwen4_family_batch_read_logits,
     .batch.spec_argmax = qwen4_family_batch_spec_argmax,
+    .batch.spec_wide = qwen4_family_batch_spec_wide,
 #elif !defined(DS4_NO_GPU)
     .batch.session_ok = v4_family_batch_session_ok,
     .batch.encode = v4_family_batch_encode,

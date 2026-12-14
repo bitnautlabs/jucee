@@ -20,6 +20,22 @@ bool download_is_paused(pid_t pid);
 void *download_queue_worker(void *unused);
 void adopt_running_download(void);
 int start_download(const char *id, bool override, char *why, size_t why_cap);
+int start_download_body(const char *id, const char *req_body, char *why, size_t why_cap);
+bool split_target_can_split(const char *id, unsigned long long *whole_need_out);
+bool split_slice_incomplete(const char *path);
+bool split_handoff_payload(buf *b);
+int split_handoff_pause(bool pause, char *why, size_t why_cap);
+bool split_handoff_cancel(void);
+int split_partial_remove(const char *name, char *why, size_t why_cap);
+int split_topup_range(const char *host, int port, const char *file, const char *identity,
+                      int out_fd, unsigned long long off, unsigned long long want_end,
+                      unsigned long long *covered_end, long long *have, char *err, size_t err_cap);
+void serve_split_spans(int fd, const char *body);
+void serve_split_fetch(int fd, const char *body);
+void serve_split_finish(int fd, const char *body);
+void split_topup_authorize(const char *file, const char *identity, int ttl_sec);
+void serve_split_topup(int fd, const char *body);
+int slices_delete_identity(const char *model, const char *layers, const char *identity, char *why, size_t why_cap);
 void cancel_download(void);
 void stop_transfer(void);
 bool pull_route(const char *host, int port, const char *body,

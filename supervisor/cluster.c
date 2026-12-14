@@ -276,6 +276,7 @@ typedef struct {
     char id[128];
     char model_path[MAX_PATH_LEN];
     bool slice;
+    bool allow_topup;
     char last_pull[256];
     char **pulls;
     int pull_count;
@@ -437,8 +438,8 @@ static bool worker_watch_stopped(const worker_watch *w);
 static void *watch_worker(void *arg);
 static bool watch_worker_start_plan(const char *host, int port, const char *body,
                                     const char *id, const char *model_path, char *const *pulls, int pull_count,
-                                    worker_main_state main_state, bool slice, unsigned long stop_epoch, const char *last_pull,
-                                    const char *dest_epoch, worker_transfer_limit limit);
+                                    worker_main_state main_state, bool slice, bool allow_topup, unsigned long stop_epoch,
+                                    const char *last_pull, const char *dest_epoch, worker_transfer_limit limit);
 static bool known_peer_ip(const char *host, int port, char *out, size_t cap);
 bool peer_ip(const char *host, int port, char *out, size_t cap);
 bool peer_log_address(const char *host, int port, char *out, size_t cap);
@@ -447,12 +448,12 @@ bool local_peer_name(char *out, size_t cap);
 int peer_get_whole(const char *host, int port, const char *path, buf *reply, size_t cap);
 static void model_file_stamp(const struct stat *st, char out[COMPANION_SOURCE_ID_SIZE]);
 static launch_transfer_result send_transfer_plan(buf *b, const char *host, int port, const char *ip,
-    const char *id, const char *model_path, const char *launch_body, const char *answer, bool slice,
+    const char *id, const char *model_path, const char *launch_body, const char *answer, bool slice, bool allow_topup,
     unsigned long stop_epoch, worker_transfer_limit limit, bool watching, char *refused, size_t refused_cap);
 bool send_model_then_start(buf *b, const char *host, int port, const char *ip,
                                   const char *id, const char *model_path,
-                                  const char *launch_body, const char *answer, bool slice, unsigned long stop_epoch,
-                                  char *refused, size_t refused_cap);
+                                  const char *launch_body, const char *answer, bool slice, bool allow_topup,
+                                  unsigned long stop_epoch, char *refused, size_t refused_cap);
 void cluster_launch_via(int fd, const char *body, const char *via_host, int via_port);
 bool cluster_launch_send(int fd, const char *host, int port, const char *ip,
                                 const char *body, const char *answer, unsigned long stop_epoch);
@@ -1818,11 +1819,38 @@ static void peer_refresh_addresses(peer *p) {
 static pthread_mutex_t g_probe_wake_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_probe_wake_cv = PTHREAD_COND_INITIALIZER;
 static unsigned long g_probe_wake_seq = 0;
+static unsigned long g_probe_done_seq = 0;
+static int g_probe_loop_running = 0;
 
 void peers_wake_probe(void) {
     pthread_mutex_lock(&g_probe_wake_mu);
     g_probe_wake_seq++;
     pthread_cond_broadcast(&g_probe_wake_cv);
+    pthread_mutex_unlock(&g_probe_wake_mu);
+}
+
+void peers_probe_sync(double timeout_s) {
+    if (!__atomic_load_n(&g_probe_loop_running, __ATOMIC_RELAXED) || timeout_s <= 0.0) {
+        peers_wake_probe();
+        return;
+    }
+    int count = 0;
+    peer *snap = peers_snapshot(&count);
+    free(snap);
+    if (count <= 0) return;
+    pthread_mutex_lock(&g_probe_wake_mu);
+    const unsigned long target = ++g_probe_wake_seq;
+    pthread_cond_broadcast(&g_probe_wake_cv);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    const long whole = (long)timeout_s;
+    const long nsec = (long)((timeout_s - (double)whole) * 1e9);
+    until.tv_sec += whole + (until.tv_nsec + nsec) / 1000000000L;
+    until.tv_nsec = (until.tv_nsec + nsec) % 1000000000L;
+    while (g_probe_done_seq < target) {
+        if (pthread_cond_timedwait(&g_probe_wake_cv, &g_probe_wake_mu, &until) == ETIMEDOUT)
+            break;
+    }
     pthread_mutex_unlock(&g_probe_wake_mu);
 }
 
@@ -1845,6 +1873,7 @@ void *probe_loop(void *arg) {
     int round = 0;
     double blocked_since = 0.0;
     int blocked_rounds = 0;
+    __atomic_store_n(&g_probe_loop_running, 1, __ATOMIC_RELAXED);
     for (;;) {
         pthread_mutex_lock(&g_probe_wake_mu);
         const unsigned long seen = g_probe_wake_seq;
@@ -1874,6 +1903,10 @@ void *probe_loop(void *arg) {
         else if (round_reachable || !round_blocked)
             __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
         cluster_host_refresh();
+        pthread_mutex_lock(&g_probe_wake_mu);
+        if (seen > g_probe_done_seq) g_probe_done_seq = seen;
+        pthread_cond_broadcast(&g_probe_wake_cv);
+        pthread_mutex_unlock(&g_probe_wake_mu);
         if (++round % 12 == 0) {
             snap = peers_snapshot(&count);
             if (snap) {
@@ -2996,20 +3029,32 @@ void *await_ready(void *arg) {
                                                : 128 + WTERMSIG(status);
             pthread_mutex_lock(&g_instance_mu);
             const bool mine = g_child_pid == pid;
+            const run_state was = g_instance.state;
+            const bool deliberate = was == RUN_OFF || was == RUN_STOPPING;
             const double started_at = mine ? g_instance.started_at : 0.0;
+            char exit_run_id[sizeof(g_instance.run_id)] = "";
+            stopped_run_info info = {0};
+            if (mine && !deliberate) {
+                snprintf(exit_run_id, sizeof(exit_run_id), "%s", g_instance.run_id);
+                stopped_run_info_capture(0, &info);
+            }
             pthread_mutex_unlock(&g_instance_mu);
-            if (mine) {
+            if (mine && !deliberate) {
                 usleep(200000);
                 char said[sizeof(g_instance.last_error)] = "";
                 pthread_mutex_lock(&g_engine_line_mu);
                 if (g_engine_line_at >= started_at - 1.0)
                     snprintf(said, sizeof(said), "%s", g_engine_last_line);
                 pthread_mutex_unlock(&g_engine_line_mu);
+                char stopped_err[sizeof(g_instance.last_error)] = "";
+                model_stopped_sentence(was, 0, code, &info, stopped_err, sizeof(stopped_err));
                 pthread_mutex_lock(&g_instance_mu);
-                const bool still_mine = g_child_pid == pid && g_instance.state != RUN_STOPPING;
-                const run_state was = g_instance.state;
+                const bool still_mine = g_child_pid == pid &&
+                                        g_instance.state != RUN_OFF &&
+                                        g_instance.state != RUN_STOPPING &&
+                                        strcmp(g_instance.run_id, exit_run_id) == 0;
                 if (still_mine) {
-                    model_stopped_sentence(was, 0, code, g_instance.last_error, sizeof(g_instance.last_error));
+                    snprintf(g_instance.last_error, sizeof(g_instance.last_error), "%s", stopped_err);
                     run_move(RUN_FAILED);
                     g_child_pid = 0;
                     if (g_child_pid_path[0]) unlink(g_child_pid_path);
@@ -4268,7 +4313,7 @@ static void *watch_worker(void *arg) {
     int failure = 0;
     char detail[512] = "";
     while (awake_sec() < w->limit.deadline) {
-        sleep(5);
+        for (int s = 0; s < 4 && !worker_watch_stopped(w); s++) usleep(250000);
         if (worker_watch_stopped(w)) goto cancelled;
         if (awake_sec() >= w->limit.deadline) break;
         if (w->pull_next == w->pull_count || w->last_pull[0]) {
@@ -4341,10 +4386,12 @@ static void *watch_worker(void *arg) {
             if (replan_main && !slice && json_top_bool(reply.ptr, "wholeMain") != 1) {
                 placement pl;
                 placement_read(w->body, &pl);
-                slice = placement_can_slice(&pl) && !(pl.stream_set && pl.stream);
+                slice = placement_can_slice(&pl) &&
+                    (!(pl.stream_set && pl.stream) || placement_can_stream_slice(&pl));
             }
+            const bool retry_topup = w->allow_topup && json_top_value(w->body, "failoverFrom", NULL) == NULL;
             const launch_transfer_result result = send_transfer_plan(&sent, w->host, w->port, w->host, w->id,
-                w->model_path, w->body, reply.ptr, slice, w->stop_epoch, limit, true, reason, sizeof(reason));
+                w->model_path, w->body, reply.ptr, slice, retry_topup, w->stop_epoch, limit, true, reason, sizeof(reason));
             if (result == TRANSFER_WAIT_PREPARATION) {
                 w->main_state = WATCH_PREPARING_MAIN;
                 w->limit = limit;
@@ -4408,13 +4455,14 @@ cancelled:
 
 static bool watch_worker_start_plan(const char *host, int port, const char *body,
                                     const char *id, const char *model_path, char *const *pulls, int pull_count,
-                                    worker_main_state main_state, bool slice, unsigned long stop_epoch, const char *last_pull,
-                                    const char *dest_epoch, worker_transfer_limit limit) {
+                                    worker_main_state main_state, bool slice, bool allow_topup, unsigned long stop_epoch,
+                                    const char *last_pull, const char *dest_epoch, worker_transfer_limit limit) {
     worker_watch *w = calloc(1, sizeof(*w));
     if (!w) return false;
     w->main_state = main_state;
     w->limit = limit;
     w->slice = slice;
+    w->allow_topup = allow_topup;
     snprintf(w->model_path, sizeof(w->model_path), "%s", model_path);
     snprintf(w->last_pull, sizeof(w->last_pull), "%s", last_pull ? last_pull : "");
     w->stop_epoch = stop_epoch;
@@ -4697,6 +4745,16 @@ bool model_export_readable(const char *name, char path[MAX_PATH_LEN]) {
 static bool configured_export(const char *path, const char *name) {
     char exported[MAX_PATH_LEN];
     if (!model_export_path(name, exported) || slice_present(exported) || slice_present(path)) return false;
+    struct stat configured, published;
+    return stat(path, &configured) == 0 && S_ISREG(configured.st_mode) &&
+           stat(exported, &published) == 0 && configured.st_dev == published.st_dev &&
+           configured.st_ino == published.st_ino;
+}
+
+static bool configured_slice_export(const char *path, const char *name) {
+    char exported[MAX_PATH_LEN];
+    if (!path || !path[0] || !model_export_path(name, exported) ||
+        !slice_present(exported) || !slice_present(path)) return false;
     struct stat configured, published;
     return stat(path, &configured) == 0 && S_ISREG(configured.st_mode) &&
            stat(exported, &published) == 0 && configured.st_dev == published.st_dev &&
@@ -5481,12 +5539,12 @@ static jv *peer_model_inventory(const char *host, int port) {
 }
 
 static launch_transfer_result wait_for_model_preparation(buf *b, const char *ip, int port, const char *id,
-    const char *model_path, const char *launch_body, bool slice, unsigned long stop_epoch, const char *epoch,
-    worker_transfer_limit limit, bool watching, char *refused, size_t refused_cap) {
+    const char *model_path, const char *launch_body, bool slice, bool allow_topup, unsigned long stop_epoch,
+    const char *epoch, worker_transfer_limit limit, bool watching, char *refused, size_t refused_cap) {
     if (epoch[0] && stop_epoch == transfer_epoch() && awake_sec() < limit.deadline) {
         if (watching && json_top_value(launch_body, "launchEpoch", NULL)) return TRANSFER_WAIT_PREPARATION;
         if (!watching && watch_worker_start_plan(ip, port, launch_body, id, model_path, NULL, 0,
-                WATCH_PREPARING_MAIN, slice, stop_epoch, base_name(model_path), epoch, limit)) {
+                WATCH_PREPARING_MAIN, slice, allow_topup, stop_epoch, base_name(model_path), epoch, limit)) {
             buf_puts(b, ",\"downloading\":true,\"detail\":\"that machine is still preparing its model\"");
             return TRANSFER_ACCEPTED;
         }
@@ -5588,8 +5646,404 @@ static bool peer_slice_source(const char *target_ip, int target_port, const char
     return found;
 }
 
+static void slice_merged_ranges_json(buf *b, const slice_manifest *m);
+
+static int collect_slice_sources(const char *target_ip, int target_port, const char *me,
+                                 const char *model_path, const char *file, const char *id,
+                                 const char *want_identity,
+                                 char *host_out, size_t host_cap, int *port_out,
+                                 long long *file_bytes_out, unsigned long long *header_bytes_out,
+                                 char identity_out[SLICE_IDENTITY_SIZE], buf *links_out,
+                                 buf *sources_json) {
+    host_out[0] = '\0';
+    *port_out = 0;
+    *file_bytes_out = 0;
+    *header_bytes_out = 0;
+    identity_out[0] = '\0';
+    int count = 0;
+    bool have_header_source = false;
+
+    if (me && me[0] && configured_slice_export(model_path, file) &&
+        !(target_port == g_cfg.port && host_is_local(target_ip))) {
+        struct stat st;
+        gguf_header gh;
+        memset(&gh, 0, sizeof(gh));
+        slice_manifest *m = calloc(1, sizeof(*m));
+        if (m && stat(model_path, &st) == 0 && st.st_size >= (64ll << 20) &&
+            slice_load(model_path, m) && slice_identity_is_pinned(m->identity) &&
+            m->size == (unsigned long long)st.st_size && m->count > 0) {
+            gguf_read_cached(model_path, &gh);
+            if (gh.readable && gh.data_start > 0 && (unsigned long long)st.st_size > gh.data_start) {
+                snprintf(host_out, host_cap, "%s", me);
+                *port_out = g_cfg.port;
+                *file_bytes_out = (long long)st.st_size;
+                *header_bytes_out = (unsigned long long)gh.data_start;
+                snprintf(identity_out, SLICE_IDENTITY_SIZE, "%s", m->identity);
+                if (links_out) put_link_addresses(links_out);
+                have_header_source = slice_range_covered(m, 0, (unsigned long long)gh.data_start);
+                buf_puts(sources_json, "{\"host\":");
+                json_escape(sources_json, me);
+                buf_printf(sources_json, ",\"port\":%d,\"sliced\":true", g_cfg.port);
+                put_link_addresses(sources_json);
+                slice_merged_ranges_json(sources_json, m);
+                buf_puts(sources_json, "}");
+                count++;
+            }
+        }
+        free(m);
+    }
+
+    int peerc = 0;
+    peer *snap = peers_snapshot(&peerc);
+    uint8_t cluster[32];
+    const bool keyed = cluster_key(cluster);
+    memset(cluster, 0, sizeof(cluster));
+    for (int i = 0; snap && i < peerc && count < SLICE_SOURCES_MAX; i++) {
+        const peer *p = &snap[i];
+        if (!p->answered || p->offline || !p->member || p->port <= 0) continue;
+        const char *probe_addr = p->ip[0] ? p->ip : p->host;
+        if (!probe_addr[0]) continue;
+        if (p->port == target_port &&
+            (strcmp(probe_addr, target_ip) == 0 || strcmp(p->host, target_ip) == 0)) continue;
+        buf ep = {0};
+        buf_puts(&ep, "/models/file/meta?name=");
+        url_escape_name(&ep, file);
+        buf_puts(&ep, "&id=");
+        url_escape_name(&ep, id);
+        buf_puts(&ep, "&main=");
+        url_escape_name(&ep, file);
+        buf_puts(&ep, "&companion=model&allowSlice=1");
+        buf resp = {0};
+        const int st = peer_get_whole_mode(probe_addr, p->port, ep.ptr, &resp, 512u << 10, keyed, NULL);
+        buf_free(&ep);
+        if (st != 200 || !resp.ptr) { buf_free(&resp); continue; }
+        jv *doc = jv_parse(resp.ptr);
+        buf_free(&resp);
+        if (!doc) continue;
+        const bool readable = jv_is_true(jv_get(doc, "readable"));
+        const bool sliced = jv_is_true(jv_get(doc, "sliced"));
+        const char *named = jv_s(jv_get(doc, "name"));
+        const long long fb = (long long)jv_num(jv_get(doc, "fileBytes"), 0);
+        const unsigned long long hb = (unsigned long long)jv_num(jv_get(doc, "headerBytes"), 0);
+        const char *ident = jv_s(jv_get(doc, "identity"));
+        const jv *ranges = jv_get(doc, "ranges");
+        bool ok = readable && strcmp(named, file) == 0 && fb >= (64ll << 20) &&
+            hb > 0 && (unsigned long long)fb > hb && slice_identity_is_pinned(ident) &&
+            (!want_identity || !want_identity[0] || strcmp(ident, want_identity) == 0) &&
+            (!sliced || (jv_is_arr(ranges) && jv_len(ranges) > 0));
+        if (ok && count > 0)
+            ok = strcmp(ident, identity_out) == 0 && fb == *file_bytes_out && hb == *header_bytes_out;
+        if (!ok) { jv_free(doc); continue; }
+        const char *chosen = NULL;
+        if (p->ip[0] && strncmp(p->ip, "169.254.", 8) != 0) chosen = p->ip;
+        for (int k = 0; !chosen && k < p->alt_count; k++)
+            if (p->alt[k][0] && strncmp(p->alt[k], "169.254.", 8) != 0) chosen = p->alt[k];
+        if (!chosen) chosen = p->host[0] ? p->host : probe_addr;
+        buf plinks = {0};
+        bool first_lk = true;
+        if (p->ip[0] && strncmp(p->ip, "169.254.", 8) == 0) {
+            buf_puts(&plinks, ",\"links\":[");
+            json_escape(&plinks, p->ip);
+            first_lk = false;
+        }
+        for (int k = 0; k < p->alt_count; k++) {
+            if (!p->alt[k][0] || strncmp(p->alt[k], "169.254.", 8) != 0) continue;
+            if (!first_lk && strcmp(p->alt[k], p->ip) == 0) continue;
+            buf_puts(&plinks, first_lk ? ",\"links\":[" : ",");
+            json_escape(&plinks, p->alt[k]);
+            first_lk = false;
+        }
+        if (!first_lk) buf_puts(&plinks, "]");
+        bool peer_has_header = !sliced;
+        if (sliced) {
+            for (int k = 0; k < jv_len(ranges); k++) {
+                const jv *rg = jv_at(ranges, k);
+                if (jv_is_arr(rg) && jv_len(rg) >= 2 &&
+                    (unsigned long long)jv_num(jv_at(rg, 0), 1) == 0 &&
+                    (unsigned long long)jv_num(jv_at(rg, 1), 0) >= hb) {
+                    peer_has_header = true;
+                    break;
+                }
+            }
+        }
+        if (count == 0 || (!have_header_source && peer_has_header)) {
+            snprintf(host_out, host_cap, "%s", chosen);
+            *port_out = p->port;
+            *file_bytes_out = fb;
+            *header_bytes_out = hb;
+            snprintf(identity_out, SLICE_IDENTITY_SIZE, "%s", ident);
+            if (links_out) {
+                buf_clear(links_out);
+                if (plinks.len) buf_puts(links_out, plinks.ptr);
+            }
+            if (peer_has_header) have_header_source = true;
+        }
+        if (count) buf_puts(sources_json, ",");
+        buf_puts(sources_json, "{\"host\":");
+        json_escape(sources_json, chosen);
+        buf_printf(sources_json, ",\"port\":%d,\"sliced\":%s", p->port, sliced ? "true" : "false");
+        if (plinks.len) buf_puts(sources_json, plinks.ptr);
+        if (sliced) {
+            buf_puts(sources_json, ",\"ranges\":[");
+            bool first_rg = true;
+            for (int k = 0; k < jv_len(ranges); k++) {
+                const jv *rg = jv_at(ranges, k);
+                if (!jv_is_arr(rg) || jv_len(rg) < 2) continue;
+                const unsigned long long a = (unsigned long long)jv_num(jv_at(rg, 0), 0);
+                const unsigned long long b = (unsigned long long)jv_num(jv_at(rg, 1), 0);
+                if (b <= a || b > (unsigned long long)fb) continue;
+                buf_printf(sources_json, "%s[%llu,%llu]", first_rg ? "" : ",", a, b);
+                first_rg = false;
+            }
+            buf_puts(sources_json, "]");
+        }
+        buf_puts(sources_json, "}");
+        buf_free(&plinks);
+        jv_free(doc);
+        count++;
+    }
+    free(snap);
+    return count;
+}
+
+typedef struct {
+    char *body;
+    char from_ip[64];
+    char id[128];
+    unsigned long stop_epoch;
+    int prev_gen;
+    bool respect_load_hold;
+    uint64_t replay_owner;
+} leader_slice_launch;
+
+static void *finish_leader_slice_launch(void *arg) {
+    leader_slice_launch *job = arg;
+    const double deadline = awake_sec() + 3600.0;
+    bool ok = false;
+    bool finished = false;
+    char pull_err[256] = "";
+    while (awake_sec() < deadline) {
+        if (transfer_epoch() != job->stop_epoch) {
+            cancel_inbound_transfer();
+            log_line("launch: leader slice pull for %s stopped before completion", job->id);
+            free(job->body);
+            free(job);
+            return NULL;
+        }
+        pthread_mutex_lock(&g_pull.mu);
+        const bool done = !g_pull.active && g_pull.generation != job->prev_gen;
+        if (done) {
+            ok = strcmp(g_pull.stage, "complete") == 0;
+            snprintf(pull_err, sizeof(pull_err), "%s", g_pull.error);
+        }
+        pthread_mutex_unlock(&g_pull.mu);
+        if (done) { finished = true; break; }
+        usleep(100 * 1000);
+    }
+    if (!finished) {
+        cancel_inbound_transfer();
+        snprintf(pull_err, sizeof(pull_err), "The missing model parts took too long to arrive.");
+    }
+    char fail_msg[512] = "";
+    if (ok && transfer_epoch() == job->stop_epoch) {
+        char lwhy[512] = "";
+        const int st = instance_launch_recovered(job->body, job->from_ip[0] ? job->from_ip : NULL,
+                                                 job->respect_load_hold, job->replay_owner,
+                                                 lwhy, sizeof(lwhy));
+        if (st == 202) {
+            log_line("launch: leader slice for %s landed and started", job->id);
+        } else {
+            snprintf(fail_msg, sizeof(fail_msg), "%s",
+                     lwhy[0] ? lwhy : "The model could not start after copying its missing parts.");
+            log_line("launch: leader slice for %s landed, but launch answered %d: %s", job->id, st, fail_msg);
+        }
+    } else if (transfer_epoch() == job->stop_epoch) {
+        snprintf(fail_msg, sizeof(fail_msg), "%s",
+                 pull_err[0] ? pull_err : "The missing model parts could not be copied.");
+        log_line("launch: leader slice pull for %s did not finish: %s", job->id, fail_msg);
+    }
+    if (fail_msg[0] && transfer_epoch() == job->stop_epoch) {
+        pthread_mutex_lock(&g_instance_mu);
+        if (g_child_pid == 0 && (g_instance.state == RUN_OFF || g_instance.state == RUN_FAILED)) {
+            run_move(RUN_FAILED);
+            g_instance.bench_id[0] = '\0';
+            g_instance.started_at = 0;
+            instance_clear_wait();
+            snprintf(g_instance.model_id, sizeof(g_instance.model_id), "%s", job->id);
+            snprintf(g_instance.last_error, sizeof(g_instance.last_error), "%s", fail_msg);
+        }
+        pthread_mutex_unlock(&g_instance_mu);
+    }
+    free(job->body);
+    free(job);
+    return NULL;
+}
+
+int recover_launch_slice(const reg_entry *entry, const char *model_path, const placement *pl,
+                         const char *body_in, const char *from_ip, bool allow_topup,
+                         unsigned long stop_epoch, bool respect_load_hold, uint64_t replay_owner,
+                         buf *reply, char *why, size_t why_cap) {
+    if (!entry || !model_path || !model_path[0] || !pl || !body_in || !body_in[0]) return 404;
+    pthread_mutex_lock(&g_instance_mu);
+    const bool busy = run_state_up(g_instance.state) || g_instance.state == RUN_STOPPING;
+    pthread_mutex_unlock(&g_instance_mu);
+    if (transfer_epoch() != stop_epoch) {
+        snprintf(why, why_cap, "The pending launch was stopped before its files arrived.");
+        return 409;
+    }
+    if (busy) {
+        snprintf(why, why_cap, "A model is already running or starting on this machine.");
+        return 409;
+    }
+    slice_manifest *m = calloc(1, sizeof(*m));
+    gguf_header gh;
+    memset(&gh, 0, sizeof(gh));
+    const bool m_ok = m && slice_load(model_path, m) && slice_identity_is_content(m->identity);
+    if (m_ok) gguf_read_cached(model_path, &gh);
+    if (!m_ok || !gh.readable || gh.data_start <= 0 || m->size <= (unsigned long long)gh.data_start) {
+        free(m);
+        return 404;
+    }
+    char ident[SLICE_IDENTITY_SIZE];
+    snprintf(ident, sizeof(ident), "%s", m->identity);
+    const unsigned long long file_bytes = m->size;
+    const unsigned long long header_bytes = (unsigned long long)gh.data_start;
+    free(m);
+
+    const char *name = base_name(model_path);
+    char remote_host[256] = "";
+    int remote_port = 0;
+    long long remote_size = 0;
+    unsigned long long remote_header = 0;
+    char remote_identity[SLICE_IDENTITY_SIZE] = "";
+    buf remote_links = {0}, sources_json = {0};
+    const int nsrc = collect_slice_sources("127.0.0.1", g_cfg.port, NULL, model_path, name, entry->id,
+                                           ident, remote_host, sizeof(remote_host), &remote_port,
+                                           &remote_size, &remote_header, remote_identity,
+                                           &remote_links, &sources_json);
+    const bool peers_match = nsrc > 0 && strcmp(remote_identity, ident) == 0 &&
+        (unsigned long long)remote_size == file_bytes && remote_header == header_bytes;
+    const bool can_topup = allow_topup && slice_identity_is_content(ident);
+    if (!peers_match && !can_topup) {
+        buf_free(&remote_links);
+        buf_free(&sources_json);
+        return 404;
+    }
+    if (!peers_match) {
+        snprintf(remote_host, sizeof(remote_host), "127.0.0.1");
+        remote_port = g_cfg.port;
+        buf_clear(&remote_links);
+        buf_clear(&sources_json);
+    }
+
+    buf slice_body = {0};
+    {
+        static const char *const tp_keys[5] = {
+            "tpShares", "tpDenseShares", "tpPrefillShares", "tpPrefillDenseShares", "tpPrefillRowsShares",
+        };
+        const char *tp_vals[5] = {
+            pl->tp_shares, pl->tp_dense, pl->tp_pf, pl->tp_pf_dense, pl->tp_pf_rows,
+        };
+        const char *open = strchr(body_in, '{');
+        if (open) {
+            buf extra_tp = {0};
+            for (int k = 0; k < 5; k++) {
+                if (!tp_vals[k][0] || json_top_value(body_in, tp_keys[k], NULL)) continue;
+                if (extra_tp.len) buf_putc_write(&extra_tp, ',');
+                buf_printf(&extra_tp, "\"%s\":", tp_keys[k]);
+                json_escape(&extra_tp, tp_vals[k]);
+            }
+            if (extra_tp.len) {
+                const char *rest = open + 1;
+                while (isspace((unsigned char)*rest)) rest++;
+                buf_putc_write(&slice_body, '{');
+                buf_puts(&slice_body, extra_tp.ptr);
+                if (*rest != '}') buf_putc_write(&slice_body, ',');
+                buf_puts(&slice_body, rest);
+            }
+            buf_free(&extra_tp);
+        }
+    }
+    const char *slice_src = slice_body.ptr ? slice_body.ptr : body_in;
+
+    buf pb = {0};
+    buf_puts(&pb, "{\"host\":");
+    json_escape(&pb, remote_host);
+    buf_printf(&pb, ",\"port\":%d,\"file\":", remote_port);
+    json_escape(&pb, name);
+    buf_puts(&pb, ",\"id\":");
+    json_escape(&pb, entry->id);
+    buf_put_travelling_settings(&pb, entry);
+    buf_puts(&pb, ",\"slice\":");
+    json_escape(&pb, slice_src);
+    buf_printf(&pb, ",\"fileBytes\":%llu,\"headerBytes\":%llu,\"identity\":", file_bytes, header_bytes);
+    json_escape(&pb, ident);
+    buf_puts(&pb, ",\"slicedOnly\":true");
+    if (remote_links.len) buf_puts(&pb, remote_links.ptr);
+    if (sources_json.len) {
+        buf_puts(&pb, ",\"sources\":[");
+        buf_puts(&pb, sources_json.ptr);
+        buf_puts(&pb, "]");
+    }
+    if (can_topup) {
+        split_topup_authorize(name, ident, 1800);
+        buf_printf(&pb, ",\"allowTopup\":true,\"topupHost\":\"127.0.0.1\",\"topupPort\":%d", g_cfg.port);
+    }
+    buf_printf(&pb, ",\"launchEpoch\":\"%lu\"}", stop_epoch);
+    buf_free(&remote_links);
+    buf_free(&sources_json);
+
+    leader_slice_launch *job = calloc(1, sizeof(*job));
+    if (!job || !(job->body = strdup(slice_src))) {
+        buf_free(&slice_body);
+        if (job) free(job->body);
+        free(job);
+        buf_free(&pb);
+        snprintf(why, why_cap, "Out of memory.");
+        return 500;
+    }
+    buf_free(&slice_body);
+    snprintf(job->id, sizeof(job->id), "%s", entry->id);
+    if (from_ip && from_ip[0]) snprintf(job->from_ip, sizeof(job->from_ip), "%s", from_ip);
+    job->stop_epoch = stop_epoch;
+    job->respect_load_hold = respect_load_hold;
+    job->replay_owner = replay_owner;
+
+    char pull_why[256] = "";
+    int st = 409;
+    if (!model_mutation_lock(model_path)) {
+        snprintf(why, why_cap, "Another operation is already using this model.");
+    } else {
+        pthread_mutex_lock(&g_pull.mu);
+        job->prev_gen = g_pull.generation;
+        pthread_mutex_unlock(&g_pull.mu);
+        st = start_pull(remote_host, remote_port, name, entry->id, pb.ptr, true, pull_why, sizeof(pull_why));
+        model_mutation_unlock();
+        if (st != 202)
+            snprintf(why, why_cap, "%s", pull_why[0] ? pull_why : "A transfer is already in progress.");
+    }
+    buf_free(&pb);
+    if (st != 202) {
+        free(job->body);
+        free(job);
+        return st == 409 ? 409 : 500;
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, finish_leader_slice_launch, job) != 0) {
+        cancel_inbound_transfer();
+        free(job->body);
+        free(job);
+        snprintf(why, why_cap, "Could not wait for missing model parts.");
+        return 500;
+    }
+    pthread_detach(th);
+    log_line("launch: leader slice for %s lacks ranges; pulling from %d peer source(s)", entry->id, peers_match ? nsrc : 0);
+    buf_puts(reply, "{\"leader\":{\"downloading\":true,\"detail\":\"The missing model parts are being copied.\"}}");
+    return 202;
+}
+
 static launch_transfer_result send_transfer_plan(buf *b, const char *host, int port, const char *ip,
-    const char *id, const char *model_path, const char *launch_body, const char *answer, bool slice,
+    const char *id, const char *model_path, const char *launch_body, const char *answer, bool slice, bool allow_topup,
     unsigned long stop_epoch, worker_transfer_limit limit, bool watching, char *refused, size_t refused_cap) {
     bool sending = false;
     if (stop_epoch != transfer_epoch()) {
@@ -5610,7 +6064,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
     if (proven) json_top_field(answer, "launchEpoch", epoch, sizeof(epoch));
     if (strspn(epoch, "0123456789") != strlen(epoch)) epoch[0] = '\0';
     if (proven && json_top_bool(answer, "mainPreparing") == 1)
-        return wait_for_model_preparation(b, ip, port, id, model_path, launch_body, slice, stop_epoch, epoch,
+        return wait_for_model_preparation(b, ip, port, id, model_path, launch_body, slice, allow_topup, stop_epoch, epoch,
                                           limit, watching, refused, refused_cap);
     char name[256] = "";
     const char *slash = model_path ? strrchr(model_path, '/') : NULL;
@@ -5643,21 +6097,42 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         int remote_port = 0;
         long long remote_size = 0;
         unsigned long long remote_header = 0;
-        char remote_identity[COMPANION_SOURCE_ID_SIZE] = "";
+        char remote_identity[SLICE_IDENTITY_SIZE] = "";
         buf remote_links = {0};
-        const bool remote_source = !can_send_model && !keep_main && slice && launch_body &&
+        buf slice_sources_json = {0};
+        int slice_source_count = 0;
+        bool sliced_only = false;
+        bool remote_source = !can_send_model && !keep_main && slice && launch_body &&
             (!proven || json_top_bool(answer, "wholeMain") != 1) &&
             peer_slice_source(ip, port, name, id, remote_host, sizeof(remote_host), &remote_port,
                               &remote_size, &remote_header, remote_identity, &remote_links);
+        if (!can_send_model && !remote_source && !keep_main && slice && launch_body &&
+            (!proven || json_top_bool(answer, "wholeMain") != 1)) {
+            slice_source_count = collect_slice_sources(ip, port, me, model_path, name, id, NULL,
+                                                       remote_host, sizeof(remote_host), &remote_port,
+                                                       &remote_size, &remote_header, remote_identity,
+                                                       &remote_links, &slice_sources_json);
+            if (slice_source_count > 0) {
+                remote_source = true;
+                sliced_only = true;
+            }
+        }
         if (!can_send_model && !remote_source && !keep_main) {
+            buf_free(&slice_sources_json);
             buf_free(&remote_links);
             jv_free(inventory);
             free(need);
-            export_refusal(b, host, port, name, true, refused, refused_cap);
+            if (configured_slice_export(model_path, name)) {
+                snprintf(refused, refused_cap,
+                         "This launch needs the whole model on one Mac, and this model is split across Macs.");
+            } else {
+                export_refusal(b, host, port, name, true, refused, refused_cap);
+            }
             return TRANSFER_REFUSED;
         }
         const bool legacy_companions = keep_main && !need;
         if (legacy_companions && !jv_s(jv_path(row, "gguf.arch"))[0]) {
+            buf_free(&slice_sources_json);
             buf_free(&remote_links);
             jv_free(inventory);
             return TRANSFER_REFUSED;
@@ -5666,6 +6141,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         placement_read(launch_body, &pl);
         const bool bound = need != NULL;
         if (bound && !epoch[0]) {
+            buf_free(&slice_sources_json);
             buf_free(&remote_links);
             jv_free(inventory);
             free(need);
@@ -5698,25 +6174,38 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             launch_body && (remote_source || (stat(model_path, &mst) == 0 && mst.st_size >= (64ll << 20)))) {
             if (model_path && model_path[0]) gguf_read(model_path, &mgh);
             const engine_launch args = {
-                .role = pl.role, .arch = mgh.arch, .tensor = pl.tensor,
+                .role = pl.role, .arch = mgh.arch, .layers = pl.layers, .tensor = pl.tensor,
                 .stream = pl.stream, .stream_set = pl.stream_set,
                 .model_value = model_setting, .model_ctx = (void *)entry,
             };
             const long long fsize = remote_source ? remote_size : (long long)mst.st_size;
             const unsigned long long hbytes = remote_source ? remote_header : (unsigned long long)mgh.data_start;
-            if (!engine_streams_from_ssd(&args) && hbytes > 0 && (unsigned long long)fsize > hbytes) {
+            if ((!engine_streams_from_ssd(&args) || placement_can_stream_slice(&pl)) &&
+                hbytes > 0 && (unsigned long long)fsize > hbytes) {
                 preparing_slice = file_only && pl.run_id[0];
                 remote_sliced = remote_source;
                 buf_puts(&pb, ",\"slice\":");
                 json_escape(&pb, launch_body);
-                char identity[96];
+                char identity[SLICE_IDENTITY_SIZE];
                 if (remote_source) snprintf(identity, sizeof(identity), "%s", remote_identity);
                 else if (file_only) model_file_stamp(&mst, identity);
                 else snprintf(identity, sizeof(identity), "%lld:%lld", (long long)mst.st_size, (long long)mst.st_mtime);
                 buf_printf(&pb, ",\"fileBytes\":%lld,\"headerBytes\":%llu,\"identity\":\"%s\"",
                            fsize, hbytes, identity);
+                if (sliced_only && slice_sources_json.len) {
+                    buf_puts(&pb, ",\"slicedOnly\":true,\"sources\":[");
+                    buf_puts(&pb, slice_sources_json.ptr);
+                    buf_puts(&pb, "]");
+                    if (allow_topup) {
+                        split_topup_authorize(name, identity, 1800);
+                        buf_puts(&pb, ",\"allowTopup\":true,\"topupHost\":");
+                        json_escape(&pb, me);
+                        buf_printf(&pb, ",\"topupPort\":%d", g_cfg.port);
+                    }
+                }
             }
         }
+        buf_free(&slice_sources_json);
         if (remote_source && !remote_sliced) {
             buf_free(&remote_links);
             buf_free(&pb);
@@ -5727,7 +6216,11 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             return TRANSFER_REFUSED;
         }
         if (remote_source) {
-            log_line("launch: %s:%d pulls its slice of %s from %s:%d", host, port, id, remote_host, remote_port);
+            if (sliced_only)
+                log_line("launch: %s:%d pulls its slice of %s from %d slice source(s)",
+                         host, port, id, slice_source_count);
+            else
+                log_line("launch: %s:%d pulls its slice of %s from %s:%d", host, port, id, remote_host, remote_port);
         }
         unsigned companion_files = ENGINE_COMPANION_ALL;
         if (legacy_companions) {
@@ -5864,7 +6357,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             } else if (status == 409) {
                 if (json_top_bool(peer.ptr, "mainPreparing") == 1 && launch_refusal_epoch_matches(peer.ptr, epoch) &&
                     launch_refusal_proven(peer.ptr)) {
-                    result = wait_for_model_preparation(b, ip, port, id, model_path, launch_body, slice,
+                    result = wait_for_model_preparation(b, ip, port, id, model_path, launch_body, slice, allow_topup,
                         stop_epoch, epoch, limit, watching, refused, refused_cap);
                 } else {
                     json_field(peer.ptr, "message", refused, refused_cap);
@@ -5910,7 +6403,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             (busy_pull || pull_status == 200 || pull_status == 202);
         sending = accepted_transfer && watch_worker_start_plan(ip, port, launch_body, id, model_path,
             plan + accepted, plan_count - accepted, keep_main ? WATCH_RETAINED_MAIN : WATCH_SENT_MAIN,
-            slice, stop_epoch, last_pull, epoch, limit);
+            slice, allow_topup, stop_epoch, last_pull, epoch, limit);
         if (stop_epoch != transfer_epoch()) {
             snprintf(refused, refused_cap, "The launch was stopped before its files arrived.");
             sending = false;
@@ -5948,9 +6441,9 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
 
 bool send_model_then_start(buf *b, const char *host, int port, const char *ip,
                            const char *id, const char *model_path, const char *launch_body, const char *answer,
-                           bool slice, unsigned long stop_epoch, char *refused, size_t refused_cap) {
+                           bool slice, bool allow_topup, unsigned long stop_epoch, char *refused, size_t refused_cap) {
     const worker_transfer_limit limit = { .deadline = awake_sec() + COMPANION_WAIT_SECONDS };
-    return send_transfer_plan(b, host, port, ip, id, model_path, launch_body, answer, slice, stop_epoch,
+    return send_transfer_plan(b, host, port, ip, id, model_path, launch_body, answer, slice, allow_topup, stop_epoch,
                               limit, false, refused, refused_cap) == TRANSFER_ACCEPTED;
 }
 
@@ -6051,12 +6544,14 @@ bool cluster_launch_send(int fd, const char *host, int port, const char *ip,
     bool slice = false;
     if (pl) {
         placement_read(body, pl);
-        const bool whole_main = (pl->stream_set && pl->stream) ||
+        const bool whole_main = (pl->stream_set && pl->stream && !placement_can_stream_slice(pl)) ||
             (launch_refusal_proven(answer) && json_top_bool(answer, "wholeMain") == 1);
         slice = placement_can_slice(pl) && !whole_main;
         free(pl);
     }
-    const bool sending = send_model_then_start(&out, host, port, ip, id, model_path, body, answer, slice,
+    const bool allow_topup = json_top_bool(body, "allowTopup") == 1 &&
+                             json_top_value(body, "failoverFrom", NULL) == NULL;
+    const bool sending = send_model_then_start(&out, host, port, ip, id, model_path, body, answer, slice, allow_topup,
                                                stop_epoch, refused, sizeof(refused));
     buf_puts(&out, "}}");
     if (sending) {
@@ -6166,6 +6661,10 @@ unsigned placement_companion_files(const placement *pl, const reg_entry *entry, 
 }
 void placement_engine_launch(engine_launch *el, const char *model_path, const char *ctx,
                                     const placement *pl, const char *arch, char *port_text) {
+    uint64_t gpu_ceiling = 0, ram_ceiling = 0;
+    rank_memory_ceilings(pl ? atoi(pl->ranks_here) : 1,
+                         pl ? atoi(pl->ceiling_permille) : 0,
+                         &gpu_ceiling, &ram_ceiling);
     *el = (engine_launch){
         .model_path = model_path,
         .ctx = ctx,
@@ -6194,8 +6693,8 @@ void placement_engine_launch(engine_launch *el, const char *model_path, const ch
         .arch = arch,
         .model_value = model_setting,
         .machine_value = machine_setting_locked,
-        .memory_ceiling_bytes = rank_memory_ceiling(pl ? atoi(pl->ranks_here) : 1,
-                                                    pl ? atoi(pl->ceiling_permille) : 0),
+        .memory_ceiling_bytes = gpu_ceiling,
+        .kv_memory_ceiling_bytes = ram_ceiling,
         .sessions_cap = pl ? atoi(pl->sessions_fit) : 0,
         .sessions_asked = pl ? atoi(pl->sessions_asked) : 0,
         .ngram_tables = pl ? pl->ngram_tables : "",
@@ -6571,15 +7070,47 @@ static void model_file_stamp(const struct stat *st, char out[COMPANION_SOURCE_ID
     for (size_t i = 0; i < sizeof(digest); i++) snprintf(out + 2 * i, 3, "%02x", digest[i]);
 }
 
-static bool model_file_qualified(const char *query, const char *file, const struct stat *opened, bool *metadata) {
-    char id[128], main[256], key[64], identity[COMPANION_SOURCE_ID_SIZE];
+static int slice_interval_cmp(const void *a, const void *b) {
+    const slice_range *x = a, *y = b;
+    return x->off < y->off ? -1 : x->off > y->off ? 1 : x->end < y->end ? -1 : x->end > y->end ? 1 : 0;
+}
+
+static void slice_merged_ranges_json(buf *b, const slice_manifest *m) {
+    buf_puts(b, ",\"ranges\":[");
+    if (m && m->count > 0) {
+        slice_range *tmp = malloc((size_t)m->count * sizeof(*tmp));
+        if (tmp) {
+            memcpy(tmp, m->r, (size_t)m->count * sizeof(*tmp));
+            qsort(tmp, (size_t)m->count, sizeof(*tmp), slice_interval_cmp);
+            bool first = true;
+            for (int i = 0; i < m->count; ) {
+                const unsigned long long off = tmp[i].off;
+                unsigned long long end = tmp[i++].end;
+                while (i < m->count && tmp[i].off <= end) {
+                    if (tmp[i].end > end) end = tmp[i].end;
+                    i++;
+                }
+                if (end <= off) continue;
+                buf_printf(b, "%s[%llu,%llu]", first ? "" : ",", off, end);
+                first = false;
+            }
+            free(tmp);
+        }
+    }
+    buf_puts(b, "]");
+}
+
+static bool model_file_qualified_ex(const char *query, const char *file, const struct stat *opened,
+                                    bool *metadata, bool allow_slice,
+                                    unsigned long long range_off, unsigned long long range_end) {
+    char id[128], main[256], key[64], identity[SLICE_IDENTITY_SIZE];
     if (!model_query_file_part(query, "id", id, sizeof(id)) ||
         !model_query_file_part(query, "main", main, sizeof(main)) ||
         !model_query_file_part(query, "companion", key, sizeof(key)) ||
         !model_query_file_part(query, "identity", identity, sizeof(identity))) return false;
     if (metadata) *metadata = id[0] || main[0] || key[0];
-    if (!id[0] && !main[0] && !key[0]) return !identity[0];
-    if (!metadata) {
+    if (!id[0] && !main[0] && !key[0]) return !allow_slice && !identity[0];
+    if (!allow_slice && !metadata) {
         char current[COMPANION_SOURCE_ID_SIZE];
         model_file_stamp(opened, current);
         if (strcmp(current, identity) != 0) return false;
@@ -6588,24 +7119,50 @@ static bool model_file_qualified(const char *query, const char *file, const stru
     registry_load(&reg, g_cfg.registry);
     const reg_entry *entry = registry_get(&reg, id);
     const char *value = registry_value(entry, key);
-    const bool found_key = strcmp(key, "model") == 0 || entry_companion_key(key);
+    const bool found_key = allow_slice ? strcmp(key, "model") == 0
+                                       : (strcmp(key, "model") == 0 || entry_companion_key(key));
     bool found = entry && main[0] && found_key &&
         strcmp(main, base_name(registry_value(entry, "model"))) == 0 &&
         strcmp(file, base_name(value)) == 0;
+    char configured[MAX_PATH_LEN] = "";
     if (found) {
-        char configured[MAX_PATH_LEN];
         entry_file_path(value, configured, sizeof(configured));
         struct stat st;
-        found = !slice_present(configured) && stat(configured, &st) == 0 &&
+        const bool is_slice = slice_present(configured);
+        found = (allow_slice ? is_slice : !is_slice) && stat(configured, &st) == 0 &&
             opened->st_dev == st.st_dev && opened->st_ino == st.st_ino;
     }
     registry_free(&reg);
+    if (!found && allow_slice && !metadata && found_key && main[0] && strcmp(main, file) == 0 &&
+        slice_identity_is_content(identity)) {
+        bool active_relay = false;
+        pthread_mutex_lock(&g_dl.mu);
+        active_relay = g_dl.active && g_dl.split && strcmp(g_dl.id, id) == 0 && strcmp(g_dl.label, file) == 0;
+        pthread_mutex_unlock(&g_dl.mu);
+        if (active_relay) {
+            snprintf(configured, sizeof(configured), "%s/%s", g_cfg.models_dir, file);
+            struct stat st;
+            found = slice_present(configured) && stat(configured, &st) == 0 &&
+                opened->st_dev == st.st_dev && opened->st_ino == st.st_ino;
+        }
+    }
+    if (found && allow_slice && !metadata) {
+        slice_manifest *m = calloc(1, sizeof(*m));
+        found = m && identity[0] && slice_load(configured, m) &&
+            m->identity[0] && strcmp(m->identity, identity) == 0 &&
+            m->size == (unsigned long long)opened->st_size &&
+            slice_range_covered(m, range_off, range_end);
+        free(m);
+    }
     return found;
 }
 
+static bool model_file_qualified(const char *query, const char *file, const struct stat *opened, bool *metadata) {
+    return model_file_qualified_ex(query, file, opened, metadata, false, 0, 0);
+}
+
 bool model_file_pin(buf *url, const char *id, const char *name, const char *key, const char *identity) {
-    if (!id[0] || strspn(identity, "0123456789abcdef") != COMPANION_SOURCE_ID_SIZE - 1 ||
-        identity[COMPANION_SOURCE_ID_SIZE - 1] != '\0') return false;
+    if (!id[0] || !slice_identity_is_pinned(identity)) return false;
     buf_puts(url, "&id=");
     url_escape_name(url, id);
     buf_puts(url, "&main=");
@@ -6613,28 +7170,49 @@ bool model_file_pin(buf *url, const char *id, const char *name, const char *key,
     buf_puts(url, "&companion=");
     url_escape_name(url, key);
     buf_puts(url, "&identity=");
-    buf_puts(url, identity);
+    url_escape_name(url, identity);
     return true;
 }
 
 void serve_model_metadata(int cfd, const char *query) {
-    char file[256], path[MAX_PATH_LEN];
+    char file[256], path[MAX_PATH_LEN], allow_slice_s[8] = "";
+    query_value(query, "allowSlice", allow_slice_s, sizeof(allow_slice_s));
+    const bool allow_slice = strcmp(allow_slice_s, "1") == 0;
     struct stat st;
     bool qualified = false;
-    const bool found = model_query_file_part(query, "name", file, sizeof(file)) &&
+    bool found = model_query_file_part(query, "name", file, sizeof(file)) &&
         model_export_readable(file, path) && stat(path, &st) == 0 &&
         model_file_qualified(query, file, &st, &qualified);
-    if (found) {
-        gguf_header gh;
-        memset(&gh, 0, sizeof(gh));
+    bool sliced = false;
+    slice_manifest *m = NULL;
+    gguf_header gh;
+    memset(&gh, 0, sizeof(gh));
+    if (!found && allow_slice && file[0] && model_export_path(file, path) &&
+        slice_present(path) && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+        model_file_qualified_ex(query, file, &st, &qualified, true, 0, 0) && qualified) {
         gguf_read_cached(path, &gh);
+        m = calloc(1, sizeof(*m));
+        if (m && gh.readable && gh.data_start > 0 && slice_load(path, m) &&
+            m->identity[0] && m->size == (unsigned long long)st.st_size && m->count > 0) {
+            found = true;
+            sliced = true;
+        }
+    }
+    if (found) {
+        if (!sliced) gguf_read_cached(path, &gh);
         buf body = {0};
-        buf_puts(&body, "{\"readable\":true,\"name\":");
+        buf_puts(&body, "{\"readable\":true");
+        if (sliced) buf_puts(&body, ",\"sliced\":true");
+        buf_puts(&body, ",\"name\":");
         json_escape(&body, file);
         buf_printf(&body, ",\"fileBytes\":%lld", (long long)st.st_size);
         if (gh.readable && gh.data_start > 0)
             buf_printf(&body, ",\"headerBytes\":%llu", (unsigned long long)gh.data_start);
-        if (qualified) {
+        if (sliced) {
+            buf_puts(&body, ",\"identity\":");
+            json_escape(&body, m->identity);
+            slice_merged_ranges_json(&body, m);
+        } else if (qualified) {
             char identity[COMPANION_SOURCE_ID_SIZE];
             model_file_stamp(&st, identity);
             buf_puts(&body, ",\"identity\":");
@@ -6646,6 +7224,7 @@ void serve_model_metadata(int cfd, const char *query) {
     } else {
         respond_error(cfd, 404, "no_file", "No such model file is available on this machine.");
     }
+    free(m);
 }
 
 void serve_model_file(int cfd, const char *query) {
@@ -6656,7 +7235,8 @@ void serve_model_file(int cfd, const char *query) {
         respond_error(cfd, 404, "no_file", "No such model on this machine.");
         return;
     }
-    if (slice_present(path)) {
+    const bool sliced = slice_present(path);
+    if (sliced && (request_range_from < 0 || request_range_to < request_range_from)) {
         respond_error(cfd, 404, "no_file", "This machine holds only part of that model.");
         return;
     }
@@ -6666,8 +7246,7 @@ void serve_model_file(int cfd, const char *query) {
         return;
     }
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || fst.st_dev != st.st_dev || fst.st_ino != st.st_ino ||
-        !model_file_qualified(query, base, &st, NULL)) {
+    if (fstat(fileno(f), &st) != 0 || fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
         fclose(f);
         respond_error(cfd, 404, "no_file", "No such model on this machine.");
         return;
@@ -6676,7 +7255,22 @@ void serve_model_file(int cfd, const char *query) {
     const long long from = request_range_from;
     long long to = request_range_to;
     if (to >= size) to = size - 1;
-    if (from >= 0 && (from >= size || (request_range_to >= 0 && to < from))) {
+    const bool bad_range = from >= 0 && (from >= size || (request_range_to >= 0 && to < from));
+    const int read_slot = (sliced && !bad_range) ? slice_reads_in_flight_enter(base) : -2;
+    const unsigned long long q_from = (!bad_range && from >= 0) ? (unsigned long long)from : 0;
+    const unsigned long long q_end = (!bad_range && from >= 0 && to >= from) ? (unsigned long long)to + 1 : 0;
+    const bool allowed = sliced
+        ? model_file_qualified_ex(query, base, &st, NULL, true, q_from, q_end)
+        : model_file_qualified(query, base, &st, NULL);
+    if (!allowed) {
+        if (read_slot != -2) slice_reads_in_flight_leave(read_slot);
+        fclose(f);
+        respond_error(cfd, 404, "no_file",
+                      sliced ? "This machine holds only part of that model." : "No such model on this machine.");
+        return;
+    }
+    if (bad_range) {
+        if (read_slot != -2) slice_reads_in_flight_leave(read_slot);
         fclose(f);
         char head416[256];
         const int m = snprintf(head416, sizeof(head416),
@@ -6690,6 +7284,7 @@ void serve_model_file(int cfd, const char *query) {
     long long want_bytes = size - (from > 0 ? from : 0);
     if (from >= 0 && request_range_to >= 0) {
         if (fseeko(f, (off_t)from, SEEK_SET) != 0) {
+            if (sliced) slice_reads_in_flight_leave(read_slot);
             fclose(f);
             respond_error(cfd, 500, "seek_failed", "The file could not be read from there.");
             return;
@@ -6702,6 +7297,7 @@ void serve_model_file(int cfd, const char *query) {
                      from, to, size, want_bytes);
     } else if (from > 0) {
         if (fseeko(f, (off_t)from, SEEK_SET) != 0) {
+            if (sliced) slice_reads_in_flight_leave(read_slot);
             fclose(f);
             respond_error(cfd, 500, "seek_failed", "The file could not be read from there.");
             return;
@@ -6727,6 +7323,7 @@ void serve_model_file(int cfd, const char *query) {
                                               ? want_bytes - sent : (long long)sizeof(chunk)), f)) > 0)
         sent += (long long)send_all(cfd, chunk, got);
     fclose(f);
+    if (sliced) slice_reads_in_flight_leave(read_slot);
     const long long want = want_bytes;
     if (sent < want) {
         log_line("model file: sent %lld of %lld bytes of %s — the peer stopped reading",

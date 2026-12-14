@@ -85,7 +85,14 @@ static void serve_part(void *context, size_t part) {
     }
 }
 
-static int serve_rows(const ds4_disk_rows_table *t, const uint32_t *ids, size_t count, uint8_t *out) {
+static int serve_rows(const ds4_disk_rows_table *t, const uint8_t *map, const uint32_t *ids, size_t count,
+                      uint8_t *out) {
+    if (map) {
+        const size_t rb = t->row_bytes;
+        for (size_t i = 0; i < count; i++)
+            memcpy(out + i * rb, map + (uint64_t)ids[i] * rb, rb);
+        return 0;
+    }
     serve_batch b = {.table = t, .ids = ids, .out = out, .count = count,
                      .parts = count < 16 ? (count ? count : 1) : 16};
 #ifdef __APPLE__
@@ -113,7 +120,8 @@ void ds4_disk_rows_serve(int fd, void *context) {
         }
         if ((h.count && !ids) || !ds4_tp_side_read(fd, ids, (size_t)h.count * sizeof(*ids))) break;
         const ds4_disk_rows_table *t = h.table_or_status < server->count ? &server->table[h.table_or_status] : NULL;
-        int status = !t || t->fd < 0 || h.row_bytes != t->row_bytes ? EINVAL : 0;
+        const uint8_t *map = h.table_or_status < server->count ? server->map[h.table_or_status] : NULL;
+        int status = !t || (t->fd < 0 && !map) || h.row_bytes != t->row_bytes ? EINVAL : 0;
         for (uint32_t i = 0; !status && i < h.count; i++) if (ids[i] >= t->rows) status = EINVAL;
         const size_t bytes = status ? 0 : (size_t)h.count * h.row_bytes;
         if (bytes > rows_cap) {
@@ -122,7 +130,7 @@ void ds4_disk_rows_serve(int fd, void *context) {
             rows_cap = rows ? bytes : 0;
             if (!rows) status = ENOMEM;
         }
-        if (!status && h.count) status = serve_rows(t, ids, h.count, rows);
+        if (!status && h.count) status = serve_rows(t, map, ids, h.count, rows);
         const ds4_disk_rows_header reply = {DS4_DISK_ROWS_MAGIC, (uint32_t)status, h.count, h.row_bytes};
         if (!ds4_tp_side_write(fd, &reply, sizeof(reply)) ||
             (!status && h.count && !ds4_tp_side_write(fd, rows, (size_t)h.count * h.row_bytes))) break;

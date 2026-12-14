@@ -13,6 +13,7 @@ lint:
 	@scripts/comment-guard.sh worktree
 	@python3 scripts/doc-lint.py
 	@python3 scripts/repo-lint.py
+	@python3 -m unittest ds4/gguf-tools/tests/test_block_hashes.py
 	@scripts/log-text-guard.sh
 	@scripts/layer-guard.sh check
 

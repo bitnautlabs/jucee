@@ -104,7 +104,7 @@ Every launch goes through the supervisor's own API, as the console's does. The
 speculative prefill and extraEnv the gate clears for its runs go back to what
 each model had when it was measured, whatever ended the run.
 """
-import json, math, os, re, signal, statistics, sys, time, urllib.error, urllib.request
+import json, math, os, re, signal, statistics, sys, threading, time, urllib.error, urllib.request
 import gate_reach
 
 SPREAD_FLOOR = 0.015
@@ -122,6 +122,9 @@ APPROVALS_DEFAULT = "~/.jucee/speed-gate-approvals.json"
 APPROVAL_DEFAULT_TTL_HOURS = 12.0
 APPROVAL_MAX_TTL_HOURS = 48.0
 CONFIRM_CHECK = None
+FALLBACK_POLICY = {"allow": True, "require_long": False}
+LONG_CLOCK_FIRST_DELAY_SECONDS = 0.25
+LONG_CLOCK_POLL_SECONDS = 2.0
 
 
 def pinned_env(mid):
@@ -249,6 +252,14 @@ def stop_own(host, mid):
         wait(host, ("off",), 300)
 
 
+def raw_log_lines(host):
+    s, d = call(host, "/logs")
+    if s != 200 or not isinstance(d, dict):
+        return []
+    text = d.get("text", "") if isinstance(d.get("text"), str) else ""
+    return text.splitlines() if text else []
+
+
 def log_lines(host, pattern):
     s, d = call(host, "/logs")
     if not isinstance(d, dict):
@@ -294,6 +305,79 @@ def decode_texts(code, prose):
             [prose[100000 + k * 30000:100000 + k * 30000 + n] + "\n\nContinue this passage." for k in range(PROSE_TEXTS)])
 
 
+def _valid_finite_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def sample_long_gpu_clock(host, stop_event, samples_out):
+    if LONG_CLOCK_FIRST_DELAY_SECONDS > 0 and stop_event.wait(LONG_CLOCK_FIRST_DELAY_SECONDS):
+        return
+    while not stop_event.is_set():
+        try:
+            s, d = call(host, "/supervisor", timeout=5)
+            if s == 200 and isinstance(d, dict):
+                h = d.get("host")
+                if isinstance(h, dict) and _valid_finite_num(h.get("gpuClockMHz")) and float(h["gpuClockMHz"]) > 0:
+                    clk = float(h["gpuClockMHz"])
+                    usage = float(h["gpuUsagePercent"]) if _valid_finite_num(h.get("gpuUsagePercent")) else None
+                    power = float(h["gpuPowerWatts"]) if _valid_finite_num(h.get("gpuPowerWatts")) else None
+                    temp = float(h["gpuTempC"]) if _valid_finite_num(h.get("gpuTempC")) and float(h["gpuTempC"]) > 0 else None
+                    active = ((usage is not None and usage >= 20.0) or
+                              (power is not None and power >= 15.0) or
+                              (usage is None and power is None))
+                    samples_out.append((clk, temp, active))
+        except Exception:
+            pass
+        if stop_event.wait(max(0.01, float(LONG_CLOCK_POLL_SECONDS))):
+            break
+
+
+def summarize_gpu_clock_samples(samples):
+    chosen = [(c, t) for c, t, active in (samples or ()) if active]
+    if not chosen:
+        return None
+    clocks = [c for c, _ in chosen]
+    temps = [t for _, t in chosen if t is not None]
+    out = {
+        "samples": len(clocks),
+        "minMHz": round(min(clocks)),
+        "meanMHz": round(statistics.mean(clocks)),
+        "maxMHz": round(max(clocks)),
+    }
+    if temps:
+        out["maxTempC"] = round(max(temps), 1)
+    return out
+
+
+def merge_gpu_clock_long(a, b):
+    if not isinstance(a, dict) or not a.get("samples"):
+        return b if isinstance(b, dict) and b.get("samples") else None
+    if not isinstance(b, dict) or not b.get("samples"):
+        return a
+    n1, n2 = int(a["samples"]), int(b["samples"])
+    out = {
+        "samples": n1 + n2,
+        "minMHz": min(int(a["minMHz"]), int(b["minMHz"])),
+        "meanMHz": round((float(a["meanMHz"]) * n1 + float(b["meanMHz"]) * n2) / (n1 + n2)),
+        "maxMHz": max(int(a["maxMHz"]), int(b["maxMHz"])),
+    }
+    temps = [t for t in (a.get("maxTempC"), b.get("maxTempC")) if _valid_finite_num(t)]
+    if temps:
+        out["maxTempC"] = round(max(float(t) for t in temps), 1)
+    return out
+
+
+def format_gpu_clock_long(stats):
+    if not isinstance(stats, dict) or not stats.get("samples"):
+        return ""
+    lo, hi, mean, n = stats.get("minMHz"), stats.get("maxMHz"), stats.get("meanMHz"), stats.get("samples")
+    if not all(_valid_finite_num(x) for x in (lo, hi, mean, n)) or int(n) <= 0:
+        return ""
+    span = f"{float(lo):.0f} MHz" if round(float(lo)) == round(float(hi)) else f"{float(lo):.0f}..{float(hi):.0f} MHz (mean {float(mean):.0f})"
+    temp = f", peak {float(stats['maxTempC']):.1f} C" if _valid_finite_num(stats.get("maxTempC")) else ""
+    return f"; long GPU clock {span}, n={int(n)}{temp}"
+
+
 def measure_long(host, mid):
     text = open(CORPUS).read()
     s, record = chat(host, mid, f"Speed gate long sample {time.time()}.\n" + text[:LONG_SAMPLE_CHARS], 1)
@@ -303,32 +387,118 @@ def measure_long(host, mid):
     chars = min(len(text), int(LONG_TOKENS * LONG_SAMPLE_CHARS / counts[0]))
     head = f"Speed gate long {time.time()}.\n" + text[:chars] + "\n\n"
     dec, steps, rate, raw = [], [], None, 0
-    for ask in LONG_ASKS:
-        s, record = chat(host, mid, head + ask, 128, prompt_cache=True)
-        r = decode_rate(record)
-        if s != 200 or r is None:
-            return None, f"{mid}: a question on the long prompt answered HTTP {s} with no record"
-        if rate is None:
-            rate, counts = prefill_rate(record)
+    clock_samples = []
+    stop_clock = threading.Event()
+    clock_thread = threading.Thread(target=sample_long_gpu_clock, args=(host, stop_clock, clock_samples), daemon=True)
+    clock_thread.start()
+    try:
+        for ask in LONG_ASKS:
+            s, record = chat(host, mid, head + ask, 128, prompt_cache=True)
+            r = decode_rate(record)
+            if s != 200 or r is None:
+                return None, f"{mid}: a question on the long prompt answered HTTP {s} with no record"
             if rate is None:
-                return None, f"{mid}: the long prompt's first question carried no prefill rate"
-            raw, ev = counts
-            if ev < raw:
-                return None, f"{mid}: the target evaluated {ev} of {raw} tokens of the long prompt"
-        dec.append(r)
-        steps.append(target_step(record))
+                rate, counts = prefill_rate(record)
+                if rate is None:
+                    return None, f"{mid}: the long prompt's first question carried no prefill rate"
+                raw, ev = counts
+                if ev < raw:
+                    return None, f"{mid}: the target evaluated {ev} of {raw} tokens of the long prompt"
+            dec.append(r)
+            steps.append(target_step(record))
+    finally:
+        stop_clock.set()
+        clock_thread.join(timeout=2.0)
     got = {"decodeLong": statistics.mean(dec), "prefillLong": rate, "decodeLongRuns": dec, "longPromptTokens": raw}
     drafted = [x for x in steps if x]
     if drafted:
         got.update(stepLongRuns=[round(ms, 2) for ms, _ in drafted], keptLongRuns=[kept for _, kept in drafted])
+    clock_stats = summarize_gpu_clock_samples(clock_samples)
+    if clock_stats:
+        got["gpuClockLong"] = clock_stats
     return got, None
 
 
-def measure(host, mid, stream=False):
+def resident_bytes(entry):
+    val = ((entry or {}).get("gguf") or {}).get("residentBytes")
+    return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
+
+
+def order_models(models, entry_lookup, files=None):
+    if len(models) < 2:
+        return list(models), []
+    entries = {name: entry_lookup(name.partition(":")[0]) for name in models}
+    by_size = sorted(models, key=lambda n: -resident_bytes(entries[n]))
+    if not files:
+        return by_size, []
+    return gate_reach.prioritize_models(
+        by_size,
+        lambda n: ((entries.get(n) or {}).get("gguf") or {}).get("arch"),
+        files,
+    )
+
+
+def baseline_has_long(rec):
+    if not isinstance(rec, dict):
+        return False
+    history = rec.get("history")
+    if isinstance(history, list) and history:
+        if any("decodeLong" in r for r in baseline(history) if isinstance(r, dict)):
+            return True
+    prev = rec.get("previous")
+    return isinstance(prev, dict) and "decodeLong" in prev
+
+
+def memory_guard_fallback(status, answer, entry_was, require_long):
+    if status != 409 or not isinstance(answer, dict) or answer.get("memoryGuard") is not True:
+        return None, None
+    best_fit = answer.get("bestFitCtx")
+    if not isinstance(best_fit, int) or isinstance(best_fit, bool) or best_fit <= 0:
+        return None, None
+    if require_long and best_fit < LONG_CONTEXT:
+        return None, (f"bestFitCtx {gate_reach.fmt_ctx(best_fit)} is under "
+                      f"{gate_reach.fmt_ctx(LONG_CONTEXT)} required for long-context baseline")
+    raw_req = answer.get("requestedCtx")
+    req_ctx = raw_req if isinstance(raw_req, int) and not isinstance(raw_req, bool) and raw_req > 0 else entry_was.get("ctx")
+    if isinstance(req_ctx, int) and not isinstance(req_ctx, bool) and req_ctx > 0 and best_fit >= req_ctx:
+        return None, None
+    wired_bytes = answer.get("wiredBytes")
+    ceiling_bytes = answer.get("ceilingBytes")
+    wired_gib = (round(float(wired_bytes) / (1024 ** 3), 2)
+                 if isinstance(wired_bytes, (int, float)) and not isinstance(wired_bytes, bool) else None)
+    ceiling_gib = (round(float(ceiling_bytes) / (1024 ** 3), 2)
+                   if isinstance(ceiling_bytes, (int, float)) and not isinstance(ceiling_bytes, bool) else None)
+    wired_txt = f"{wired_gib:.2f}" if wired_gib is not None else "?"
+    ceiling_txt = f"{ceiling_gib:.2f}" if ceiling_gib is not None else "?"
+    req_txt = gate_reach.fmt_ctx(req_ctx) if isinstance(req_ctx, int) and not isinstance(req_ctx, bool) and req_ctx > 0 else "?"
+    best_txt = gate_reach.fmt_ctx(best_fit)
+    note = f"{req_txt} refused by memory guard (wired {wired_txt} GiB, ceiling {ceiling_txt} GiB), measured at {best_txt}"
+    meta = {"ctx": best_fit, "note": note}
+    if isinstance(req_ctx, int) and not isinstance(req_ctx, bool) and req_ctx > 0:
+        meta["registeredCtx"] = req_ctx
+    if wired_gib is not None:
+        meta["wiredGib"] = wired_gib
+    if ceiling_gib is not None:
+        meta["ceilingGib"] = ceiling_gib
+    return meta, None
+
+
+def measure(host, mid, stream=False, allow_ctx_fallback=None, require_long=None):
+    allow_fb = FALLBACK_POLICY["allow"] if allow_ctx_fallback is None else allow_ctx_fallback
+    need_long = FALLBACK_POLICY["require_long"] if require_long is None else require_long
     entry_was = settings(host, mid)
+    before_logs = raw_log_lines(host)
     body = {"modelId": mid}
     if stream: body["ssdStreaming"] = True
+    fallback = None
     status, answer = call(host, "/instance", body)
+    if status != 202 and allow_fb:
+        meta, reason = memory_guard_fallback(status, answer, entry_was, need_long)
+        if meta is not None:
+            fallback = meta
+            status, answer = call(host, "/instance", dict(body, ctx=str(meta["ctx"])))
+        elif reason:
+            return None, f"{mid}: the launch was refused, HTTP {status} ({reason}): {str(answer)[:300]}"
     if status != 202:
         return None, f"{mid}: the launch was refused, HTTP {status}: {str(answer)[:300]}"
     if wait(host, SERVING, 1200) not in SERVING:
@@ -339,6 +509,8 @@ def measure(host, mid, stream=False):
     b_app = ((sup_now or {}).get("build") or {}).get("app") if isinstance(sup_now, dict) else None
     drafter = gate_reach.active_drafter_line(log_lines(host, gate_reach.DRAFTER_LINE.pattern))
     print(f"{mid}: running on {host} build={b_app or '?'}" + (f" | {drafter}" if drafter else ""), flush=True)
+    if fallback:
+        print(f"{mid}: {fallback['note']}", flush=True)
     long_text = open(LONG_PROMPT).read()
     texts = decode_texts(long_text, open(CORPUS).read())
     chat(host, mid, f"Warm {time.time()}.\n" + texts[0], 16)
@@ -365,9 +537,10 @@ def measure(host, mid, stream=False):
         if ev < raw:
             return None, f"{mid}: the target evaluated {ev} of {raw} prompt tokens"
         pre.append(r)
-    if (entry_was.get("ctx") or 0) >= LONG_CONTEXT:
+    launch_ctx = fallback["ctx"] if fallback else (entry_was.get("ctx") or 0)
+    if launch_ctx >= LONG_CONTEXT:
         print(f"{mid}: running long-context measurement (~{LONG_TOKENS} tokens) on {host}...", flush=True)
-    long_got, err = measure_long(host, mid) if (entry_was.get("ctx") or 0) >= LONG_CONTEXT else ({}, None)
+    long_got, err = measure_long(host, mid) if launch_ctx >= LONG_CONTEXT else ({}, None)
     if err: return None, err
     got = {"decodeTexts": statistics.mean(dec), "prefill": statistics.median(pre),
            "decodeRuns": dec, "prefillRuns": pre}
@@ -375,6 +548,8 @@ def measure(host, mid, stream=False):
     if drafted:
         got.update(stepRuns=[round(ms, 2) for ms, _ in drafted], keptRuns=[kept for _, kept in drafted])
     got.update(long_got)
+    if fallback:
+        got["ctxFallback"] = fallback
     if callable(CONFIRM_CHECK) and "decodeLong" in got and not STOP_REQUEST["seen"] and CONFIRM_CHECK(got):
         first_long = got["decodeLong"]
         print(f"{mid}: decodeLong {first_long:.1f} t/s under line on {len(got['decodeLongRuns'])} texts; "
@@ -388,8 +563,14 @@ def measure(host, mid, stream=False):
             got["stepLongRuns"] = got["stepLongRuns"] + more_got["stepLongRuns"]
         if "keptLongRuns" in got and "keptLongRuns" in more_got:
             got["keptLongRuns"] = got["keptLongRuns"] + more_got["keptLongRuns"]
+        merged_clock = merge_gpu_clock_long(got.get("gpuClockLong"), more_got.get("gpuClockLong"))
+        if merged_clock:
+            got["gpuClockLong"] = merged_clock
         print(f"{mid}: decodeLong confirmation -> {got['decodeLong']:.1f} t/s over "
               f"{len(got['decodeLongRuns'])} texts", flush=True)
+    stalls = gate_reach.pre_gpu_start_stalls(gate_reach.log_new(before_logs, raw_log_lines(host)))
+    if stalls["count"] > 0:
+        got["preGpuStartStalls"] = stalls
     stop_own(host, mid)
     return got, None
 
@@ -531,9 +712,12 @@ def trace_refuses(what):
     if TRACE: raise SystemExit(f"a trace (--env {' '.join(TRACE)}) writes no {what}")
 
 
-def record_pass(key, name, builds):
+def record_pass(key, name, builds, meta=None):
     trace_refuses("pass")
-    gate_reach.record_pass(key, name, builds)
+    if meta is None:
+        gate_reach.record_pass(key, name, builds)
+    else:
+        gate_reach.record_pass(key, name, builds, meta)
 
 
 def flag_failures(flag, lines):
@@ -716,22 +900,17 @@ def main(argv):
         print("speed gate: passed")
         return 0
     models = measured
-    if mode == "check" and len(models) > 1:
-        change = gate_reach.change_of(gate_reach.REPO)
-        if change:
-            models, moved = gate_reach.prioritize_models(
-                models,
-                lambda n: ((entry_of(host, n.partition(":")[0]) or {}).get("gguf") or {}).get("arch"),
-                change[0],
-            )
-            if moved:
-                print(f"speed gate: running branch-touched model(s) first: {', '.join(moved)}", flush=True)
+    if len(models) > 1:
+        change = gate_reach.change_of(gate_reach.REPO) if mode == "check" else None
+        models, moved = order_models(models, lambda mid: entry_of(host, mid), change[0] if change else None)
+        if moved:
+            print(f"speed gate: running branch-touched model(s) first: {', '.join(moved)}", flush=True)
     settle = float(opts["--settle"])
     if settle > 0:
         print(f"speed gate: settling {settle:.0f}s before measuring {', '.join(models)} on {host} "
               f"(build {host_build or '?'}; pass --settle 0 if already idle)", flush=True)
         time.sleep(settle)
-    failures, when, heated = [], time.strftime("%Y-%m-%d %H:%M"), False
+    failures, when, heated, store_dirty = [], time.strftime("%Y-%m-%d %H:%M"), False, False
     for name in models:
         if failures:
             print(f"speed gate: stopped at the first failure, {len(models) - models.index(name)} model(s) not run",
@@ -745,6 +924,8 @@ def main(argv):
             if rec_before.get("previous") else [])
         was = entry_state(host, mid)
         CONFIRM_CHECK = (lambda g, h=hist_before: should_confirm_long(h, g)) if mode == "check" else None
+        FALLBACK_POLICY["allow"] = mode == "check"
+        FALLBACK_POLICY["require_long"] = baseline_has_long(rec_before)
         try:
             try:
                 got, err = measure(host, mid, how == "stream")
@@ -756,6 +937,8 @@ def main(argv):
             if err: failures.append(err)
         finally:
             CONFIRM_CHECK = None
+            FALLBACK_POLICY["allow"] = True
+            FALLBACK_POLICY["require_long"] = False
             STOP_REQUEST["deferred"] = True
             stop_own(host, mid)
             if not put_back(host, mid, was):
@@ -764,6 +947,7 @@ def main(argv):
             if STOP_REQUEST["seen"]: failures.append("stopped by SIGTERM")
         if err:
             continue
+        fallback = got.get("ctxFallback") if isinstance(got, dict) else None
         rec = store.get(mid, {})
         history = rec.get("history") or ([{k: rec["previous"][k] for k in ("decode", "decodeTexts", "prefill") if k in rec["previous"]}]
                                          if rec.get("previous") else [])
@@ -774,17 +958,28 @@ def main(argv):
             said += f"; at {got['longPromptTokens']} tokens decode {got['decodeLong']:.1f} t/s, prefill {got['prefillLong']:.0f} t/s"
             if (rec.get("previous") or {}).get("decodeLong"):
                 said += f" (previous landing {rec['previous']['decodeLong']:.1f} / {rec['previous']['prefillLong']:.0f})"
+        elif fallback:
+            said += f"; no long figures, launched at {gate_reach.fmt_ctx(fallback['ctx'])}"
         else:
             said += f"; no long figures, its entry holds under {LONG_CONTEXT} tokens of context"
+        if fallback and fallback.get("note"):
+            said += f"; {fallback['note']}"
         steps = (drafting(got, rec.get("previous"))
                  + drafting(got, rec.get("previous"), "stepLongRuns", "keptLongRuns", "at long context a target step"))
+        clock_note = format_gpu_clock_long(got.get("gpuClockLong"))
+        stall_note = gate_reach.format_pre_gpu_start_stalls(got.get("preGpuStartStalls"), host)
         slow, verdict = judge(history, got)
-        print(f"{said}{steps}; {verdict}", flush=True)
+        print(f"{said}{steps}{clock_note}{stall_note}; {verdict}", flush=True)
         if slow and mode == "check":
-            failures.append(f"{mid}: " + "; ".join(slow.values()) + steps + already_open(history, slow) +
+            prefix = f"{mid} ({fallback['note']}): " if fallback and fallback.get("note") else f"{mid}: "
+            failures.append(prefix + "; ".join(slow.values()) + steps + clock_note + stall_note + already_open(history, slow) +
                             ("" if TRACE else "; fix it before anything else lands, or a person records the new level"))
             continue
         if TRACE:
+            continue
+        if fallback:
+            if mode == "check":
+                record_pass("speed check", name, builds, fallback)
             continue
         if mode == "record" and history:
             approved = consume_approval(approvals_path, mid, branch)
@@ -794,7 +989,8 @@ def main(argv):
             elif not person_accepts(mid):
                 print(f"FAILED: {mid}: it has readings, and starting its baseline over takes a person at a terminal")
                 return 1
-        entry = dict(got, at=when)
+        entry = {k: v for k, v in got.items() if k != "preGpuStartStalls"}
+        entry["at"] = when
         if got.get("stepRuns"):
             entry["stepShort"] = round(statistics.mean(got["stepRuns"]), 2)
         if got.get("stepLongRuns"):
@@ -808,6 +1004,7 @@ def main(argv):
                                                            "stepShort", "stepLong", "at", "explained", "recorded")
                                      if k in entry}]
         store[mid] = rec
+        store_dirty = True
         if mode == "check": record_pass("speed check", name, builds)
         if mode == "record": save(path, store)
     if failures:
@@ -820,7 +1017,7 @@ def main(argv):
     if TRACE:
         print(f"speed gate: a trace with {' '.join(TRACE)}, no figure under its line; nothing recorded")
         return 0
-    if mode == "check": save(path, store)
+    if mode == "check" and store_dirty: save(path, store)
     print("speed gate: passed")
     return 0
 

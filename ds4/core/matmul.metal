@@ -360,7 +360,7 @@ struct ds4_core_stage_bf16_raw {
     }
 };
 
-template <typename block_q, short nl, typename stage_t, bool SPLIT, bool RB = false, typename AT = half>
+template <typename block_q, short nl, typename stage_t, bool SPLIT, bool RB = false, typename AT = half, int BM = 64>
 kernel void kernel_core_mm_staged(
         constant ds4_metal_args_mul_mm & args,
         device const char * srcA,
@@ -371,11 +371,12 @@ kernel void kernel_core_mm_staged(
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort lane  [[thread_index_in_simdgroup]]) {
-    constexpr int BM = 64;
     constexpr int BN = 64;
-    constexpr int BK = 64;
+    constexpr int BK = BM == 16 ? 32 : 64;
     constexpr int BKP = BK + 8;
     constexpr int SM = 16;
+    constexpr int WN = BM == 64 ? 1 : 2;
+    constexpr int SN = BN / WN;
     constexpr int NC = BK / 16;
     constexpr int TILE = BN * BKP;
     threadgroup AT Ws[2 * TILE];
@@ -399,7 +400,8 @@ kernel void kernel_core_mm_staged(
     stage_t st0, st1;
 
     const int ntok = args.ne1;
-    const int sm = SM * (int)sgitg;
+    const int sm = SM * ((int)sgitg / WN);
+    const int sn = SN * ((int)sgitg % WN);
     const int rows = min(SM, ntok - r1 - sm);
     const short2 fc = ds4_core_frag_coord(lane);
     const int ldx = (int)(args.nb11 / sizeof(AT));
@@ -409,8 +411,8 @@ kernel void kernel_core_mm_staged(
     device const AT *x0 = xb + (uint64_t)t0 * ldx + fc.x;
     device const AT *x1 = xb + (uint64_t)t1 * ldx + fc.x;
 
-    vec<float, 8> acc[BN / 16];
-    FOR_UNROLL (short j = 0; j < BN / 16; j++) acc[j] = 0.0f;
+    vec<float, 8> acc[SN / 16];
+    FOR_UNROLL (short j = 0; j < SN / 16; j++) acc[j] = 0.0f;
     vec<AT, 4> a_cur[NC][2];
     vec<AT, 4> a_next[NC][2];
 
@@ -442,14 +444,14 @@ kernel void kernel_core_mm_staged(
                 a_next[s][0] = *(device const vec<AT, 4> *)(x0 + kn + s*16);
                 a_next[s][1] = *(device const vec<AT, 4> *)(x1 + kn + s*16);
             }
-            threadgroup const AT *ws = Ws + (it & 1) * TILE + fc.y * BKP + fc.x;
+            threadgroup const AT *ws = Ws + (it & 1) * TILE + (sn + fc.y) * BKP + fc.x;
             FOR_UNROLL (short s = 0; s < NC; s++) {
                 vec<AT, 8> a;
                 FOR_UNROLL (short c = 0; c < 4; c++) {
                     a[c]     = a_cur[s][0][c];
                     a[4 + c] = a_cur[s][1][c];
                 }
-                FOR_UNROLL (short j = 0; j < BN / 16; j += 2) {
+                FOR_UNROLL (short j = 0; j < SN / 16; j += 2) {
                     threadgroup const AT *p0 = ws + (j * 16) * BKP + s * 16;
                     threadgroup const AT *p1 = p0 + 16 * BKP;
                     vec<AT, 8> b0, b1;
@@ -490,8 +492,8 @@ kernel void kernel_core_mm_staged(
     }
     const bool row0 = fc.y < rows;
     const bool row1 = fc.y + 8 < rows;
-    device float *d = dst_batch + (uint64_t)(r1 + sm + fc.y) * ldd + r0 + fc.x;
-    FOR_UNROLL (short j = 0; j < BN / 16; j++) {
+    device float *d = dst_batch + (uint64_t)(r1 + sm + fc.y) * ldd + r0 + sn + fc.x;
+    FOR_UNROLL (short j = 0; j < SN / 16; j++) {
         FOR_UNROLL (short c = 0; c < 4; c++) {
             if (row0) d[j*16 + c]         = ds4_store_value<RB>(acc[j][c]);
             if (row1) d[8*ldd + j*16 + c] = ds4_store_value<RB>(acc[j][4 + c]);
@@ -658,6 +660,146 @@ template [[host_name("kernel_core_mm_staged_exact_q8_0")]] kernel core_mm_staged
 template [[host_name("kernel_core_mm_staged_split_exact_q8_0")]] kernel core_mm_staged_exact_q8_0_t kernel_core_mm_staged_exact_q8_0<true>;
 template [[host_name("kernel_core_mm_staged_exact_q8_0_rbf16")]] kernel core_mm_staged_exact_q8_0_t kernel_core_mm_staged_exact_q8_0<false, true>;
 
+template <bool SPLIT, int BM = 32>
+kernel void kernel_core_mm_staged_exact_bf16(
+        constant ds4_metal_args_mul_mm & args,
+        device const char * srcA,
+        device const char * srcB,
+        device       char * dst,
+        constant int      & k_part,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]]) {
+    constexpr int BN = 64;
+    constexpr int BK = BM == 16 ? 32 : 64;
+    constexpr int BKP = BK + 8;
+    constexpr int SM = 16;
+    constexpr int WN = BM == 64 ? 1 : 2;
+    constexpr int SN = BN / WN;
+    constexpr int NC = BK / 16;
+    constexpr int TILE = BN * BKP;
+    threadgroup bfloat Ws[2 * TILE];
+
+    const int im = SPLIT ? 0 : (int)tgpig.z;
+    const int i12 = im % args.ne12;
+    const int i13 = im / args.ne12;
+    const int r1 = tgpig.x * BM;
+    const int r0 = tgpig.y * BN;
+    const int k0 = SPLIT ? (int)tgpig.z * k_part : 0;
+    const int k1 = SPLIT ? k0 + k_part : args.ne00;
+    const uint64_t offset0 = (i12 / args.r2) * args.nb02 + (i13 / args.r3) * args.nb03;
+    device const char *wrow = srcA + offset0 + args.nb01 * (uint64_t)r0;
+
+    const int lrow = tiitg / NC;
+    const int lc16 = tiitg % NC;
+    device const ds4_core_block_bf16 *wl0 = (device const ds4_core_block_bf16 *)(wrow + args.nb01 * (uint64_t)lrow);
+    device const ds4_core_block_bf16 *wl1 = (device const ds4_core_block_bf16 *)(wrow + args.nb01 * (uint64_t)(lrow + 32));
+    const int wd0 = lrow * BKP + lc16 * 16;
+    const int wd1 = (lrow + 32) * BKP + lc16 * 16;
+    ds4_core_stage_bf16_raw st0, st1;
+
+    const int ntok = args.ne1;
+    const int sm = SM * ((int)sgitg / WN);
+    const int sn = SN * ((int)sgitg % WN);
+    const int rows = min(SM, ntok - r1 - sm);
+    const short2 fc = ds4_core_frag_coord(lane);
+    const int ldx = (int)(args.nb11 / sizeof(float));
+    device const float *xb = (device const float *)(srcB + args.nb12 * i12 + args.nb13 * i13);
+    const int t0 = min(r1 + sm + fc.y, ntok - 1);
+    const int t1 = min(r1 + sm + fc.y + 8, ntok - 1);
+    device const float *x0 = xb + (uint64_t)t0 * ldx + fc.x;
+    device const float *x1 = xb + (uint64_t)t1 * ldx + fc.x;
+
+    vec<float, 8> acc[SN / 16];
+    FOR_UNROLL (short j = 0; j < SN / 16; j++) acc[j] = 0.0f;
+
+    {
+        const int kp = k0 + lc16 * 16;
+        st0.fetch(wl0 + kp / 16, 0);
+        st1.fetch(wl1 + kp / 16, 0);
+        st0.store((threadgroup bfloat4 *)(Ws + wd0));
+        st1.store((threadgroup bfloat4 *)(Ws + wd1));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = k0, it = 0; k < k1; k += BK, it++) {
+        const bool more = k + BK < k1;
+        if (more) {
+            const int kp = k + BK + lc16 * 16;
+            st0.fetch(wl0 + kp / 16, 0);
+            st1.fetch(wl1 + kp / 16, 0);
+        }
+        if (rows > 0) {
+            threadgroup const bfloat *ws = Ws + (it & 1) * TILE + (sn + fc.y) * BKP + fc.x;
+            FOR_UNROLL (short s = 0; s < NC; s++) {
+                device const float *p0 = x0 + k + s * 16;
+                device const float *p1 = x1 + k + s * 16;
+                const float4 f0 = float4(p0[0], p0[1], p0[2], p0[3]);
+                const float4 f1 = float4(p1[0], p1[1], p1[2], p1[3]);
+                const bfloat4 h0 = bfloat4(f0), h1 = bfloat4(f1);
+                const bfloat4 l0 = bfloat4(f0 - float4(h0));
+                const bfloat4 l1 = bfloat4(f1 - float4(h1));
+                vec<bfloat, 8> ahi, alo;
+                FOR_UNROLL (short c = 0; c < 4; c++) {
+                    ahi[c] = h0[c];
+                    ahi[4 + c] = h1[c];
+                    alo[c] = l0[c];
+                    alo[4 + c] = l1[c];
+                }
+                FOR_UNROLL (short j = 0; j < SN / 16; j += 2) {
+                    threadgroup const bfloat *w0 = ws + (j * 16) * BKP + s * 16;
+                    threadgroup const bfloat *w1 = w0 + 16 * BKP;
+                    vec<bfloat, 8> b0, b1;
+                    FOR_UNROLL (short c = 0; c < 4; c++) {
+                        b0[c] = w0[c];
+                        b0[4 + c] = w0[8 * BKP + c];
+                        b1[c] = w1[c];
+                        b1[4 + c] = w1[8 * BKP + c];
+                    }
+                    ds4_core_frag_mma(acc[j], acc[j + 1], ahi, b0, b1);
+                    ds4_core_frag_mma(acc[j], acc[j + 1], alo, b0, b1);
+                }
+            }
+        }
+        if (more) {
+            threadgroup bfloat *wn = Ws + ((it + 1) & 1) * TILE;
+            st0.store((threadgroup bfloat4 *)(wn + wd0));
+            st1.store((threadgroup bfloat4 *)(wn + wd1));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (rows <= 0) return;
+    const int M = args.ne0;
+    device float *dst_batch;
+    uint64_t ldd;
+    if (SPLIT) {
+        dst_batch = (device float *)dst + (uint64_t)tgpig.z * (uint64_t)ntok * M;
+        ldd = (uint64_t)M;
+    } else {
+        dst_batch = args.dst_nb1
+            ? (device float *)dst + (uint64_t)im * args.dst_nb2
+            : (device float *)dst + (uint64_t)im * ntok * M;
+        ldd = args.dst_nb1 ? args.dst_nb1 : (uint64_t)M;
+    }
+    const bool row0 = fc.y < rows;
+    const bool row1 = fc.y + 8 < rows;
+    device float *d = dst_batch + (uint64_t)(r1 + sm + fc.y) * ldd + r0 + sn + fc.x;
+    FOR_UNROLL (short j = 0; j < SN / 16; j++) {
+        FOR_UNROLL (short c = 0; c < 4; c++) {
+            if (row0) d[j * 16 + c] = acc[j][c];
+            if (row1) d[8 * ldd + j * 16 + c] = acc[j][4 + c];
+        }
+    }
+}
+
+typedef decltype(kernel_core_mm_staged_exact_bf16<false, 16>) core_mm_staged_exact_bf16_t;
+template [[host_name("kernel_core_mm_staged_bm16_exact_bf16")]] kernel core_mm_staged_exact_bf16_t kernel_core_mm_staged_exact_bf16<false, 16>;
+template [[host_name("kernel_core_mm_staged_bm16_split_exact_bf16")]] kernel core_mm_staged_exact_bf16_t kernel_core_mm_staged_exact_bf16<true, 16>;
+template [[host_name("kernel_core_mm_staged_bm32_exact_bf16")]] kernel core_mm_staged_exact_bf16_t kernel_core_mm_staged_exact_bf16<false, 32>;
+template [[host_name("kernel_core_mm_staged_bm32_split_exact_bf16")]] kernel core_mm_staged_exact_bf16_t kernel_core_mm_staged_exact_bf16<true, 32>;
+
 typedef decltype(kernel_core_mm_tile<block_q8_0, 2, dequantize_q8_0_pairs>) core_mm_tile_t;
 typedef decltype(kernel_core_mm_staged<block_q8_0, 2, ds4_core_stage_q8_0, false>) core_mm_staged_t;
 
@@ -675,7 +817,11 @@ template [[host_name("kernel_core_mm_" fmt "_n64")]]  kernel mul_mm_mpp_direct_r
 template [[host_name("kernel_core_mm_" fmt "_n128")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<128, half, half4x4, block, nl, deq, float, float4x4, half>; \
 template [[host_name("kernel_core_mm_tile_" fmt)]]    kernel core_mm_tile_t kernel_core_mm_tile<block, nl, deq>; \
 template [[host_name("kernel_core_mm_staged_" fmt)]]       kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false>; \
-template [[host_name("kernel_core_mm_staged_split_" fmt)]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, true>;
+template [[host_name("kernel_core_mm_staged_split_" fmt)]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, true>; \
+template [[host_name("kernel_core_mm_staged_bm32_" fmt)]]       kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false, false, half, 32>; \
+template [[host_name("kernel_core_mm_staged_bm32_split_" fmt)]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, true,  false, half, 32>; \
+template [[host_name("kernel_core_mm_staged_bm16_" fmt)]]       kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false, false, half, 16>; \
+template [[host_name("kernel_core_mm_staged_bm16_split_" fmt)]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, true,  false, half, 16>;
 
 DS4_CORE_MM("q8_0", block_q8_0,           2,  dequantize_q8_0_pairs,    ds4_core_stage_q8_0)
 DS4_CORE_MM("q4_0", ds4_dense_block_q4_0, 2,  dequantize_dense_q4_0,    ds4_core_stage_q4_0)
@@ -691,7 +837,9 @@ template [[host_name("kernel_core_mm_" fmt "_n32_rbf16")]]  kernel mul_mm_mpp_di
 template [[host_name("kernel_core_mm_" fmt "_n64_rbf16")]]  kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<64,  half, half4x4, block, nl, deq, float, float4x4, half, 4, true>; \
 template [[host_name("kernel_core_mm_" fmt "_n128_rbf16")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<128, half, half4x4, block, nl, deq, float, float4x4, half, 4, true>; \
 template [[host_name("kernel_core_mm_tile_" fmt "_rbf16")]]   kernel core_mm_tile_t kernel_core_mm_tile<block, nl, deq, true>; \
-template [[host_name("kernel_core_mm_staged_" fmt "_rbf16")]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false, true>;
+template [[host_name("kernel_core_mm_staged_" fmt "_rbf16")]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false, true>; \
+template [[host_name("kernel_core_mm_staged_bm32_" fmt "_rbf16")]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false, true, half, 32>; \
+template [[host_name("kernel_core_mm_staged_bm16_" fmt "_rbf16")]] kernel core_mm_staged_t kernel_core_mm_staged<block, nl, stage, false, true, half, 16>;
 
 DS4_CORE_MM_RBF16("q8_0", block_q8_0, 2, dequantize_q8_0_pairs, ds4_core_stage_q8_0)
 
@@ -702,6 +850,10 @@ template [[host_name("kernel_mul_mm_q8_0_f32_nax_direct_rhs")]] kernel mul_mm_mp
 typedef decltype(kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, false, false, bfloat>) core_mm_staged_bf16_t;
 template [[host_name("kernel_core_mm_staged_bf16_bf16")]] kernel core_mm_staged_bf16_t kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, false, false, bfloat>;
 template [[host_name("kernel_core_mm_staged_split_bf16_bf16")]] kernel core_mm_staged_bf16_t kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, true, false, bfloat>;
+template [[host_name("kernel_core_mm_staged_bm32_bf16_bf16")]] kernel core_mm_staged_bf16_t kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, false, false, bfloat, 32>;
+template [[host_name("kernel_core_mm_staged_bm32_split_bf16_bf16")]] kernel core_mm_staged_bf16_t kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, true, false, bfloat, 32>;
+template [[host_name("kernel_core_mm_staged_bm16_bf16_bf16")]] kernel core_mm_staged_bf16_t kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, false, false, bfloat, 16>;
+template [[host_name("kernel_core_mm_staged_bm16_split_bf16_bf16")]] kernel core_mm_staged_bf16_t kernel_core_mm_staged<ds4_core_block_bf16, 1, ds4_core_stage_bf16_raw, true, false, bfloat, 16>;
 #endif
 
 template <bool RB>

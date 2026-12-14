@@ -83,9 +83,13 @@ jobs:
 
       - name: Build, sign, notarize and staple Jucee.dmg
         run: |
+          RELEASE_BASE=""
+          if [ "$GITHUB_REPOSITORY" = "bitnautlabs/jucee" ]; then
+            RELEASE_BASE="https://jucee.ai/releases"
+          fi
           make -C launcher dmg SIGN_ID="$SIGN_ID" NOTARY_PROFILE="$NOTARY_PROFILE" \
             SIGN_KEYCHAIN="$KEYCHAIN" RELEASE_REPO="$GITHUB_REPOSITORY" \
-            APP_VERSION="$TAG"
+            RELEASE_BASE="$RELEASE_BASE" APP_VERSION="$TAG"
           spctl --assess --type execute -vv launcher/Jucee.app
           codesign --verify --verbose=2 launcher/Jucee.dmg
           xcrun stapler validate launcher/Jucee.dmg

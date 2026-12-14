@@ -141,12 +141,15 @@ static int64_t (* p_ioreport_value)(CFDictionaryRef, int32_t);
 #define GPU_CLOCK_STATES_MAX 64
 #define GPU_CLAMP_ACTIVE_MIN 0.15
 #define GPU_CLAMP_BOOST_FRAC 0.70
-#define GPU_CLAMP_ACTUAL_MAX_FRAC 0.45
+#define GPU_CLAMP_ACTUAL_MAX_FRAC 0.35
 #define GPU_CLAMP_CLTM_MIN 0.15
 #define GPU_CLAMP_CLTM_ACTIVE_SHARE 0.50
-#define GPU_CLAMP_COOL_MAX_C 80.0
-#define GPU_CLAMP_LATCH_SAMPLES 3
+#define GPU_CLAMP_COOL_MAX_C 65.0
+#define GPU_CLAMP_LATCH_SAMPLES 6
 #define GPU_CLAMP_CLEAR_SAMPLES 2
+#define GPU_CLAMP_CLEAR_MHZ_FRAC 0.55
+#define GPU_CLAMP_CLTM_CLEAR_MAX 0.05
+#define GPU_CLAMP_IDLE_EXPIRE_S 30.0
 
 typedef struct {
     double gpu_mhz;
@@ -159,17 +162,19 @@ typedef struct {
 
 typedef struct {
     bool clamped;
+    bool synthetic_clock;
     int clamp_streak;
     int clear_streak;
     double clock_mhz;
     double max_mhz;
     double temp_c;
+    double last_clamped_at;
 } gpu_clamp_state;
 
 static double g_gpu_clock_mhz[GPU_CLOCK_STATES_MAX];
 static int g_gpu_clock_states;
 static pthread_mutex_t g_sensors_mu = PTHREAD_MUTEX_INITIALIZER;
-static gpu_clamp_state g_gpu_clamp = { false, 0, 0, -1.0, -1.0, -1.0 };
+static gpu_clamp_state g_gpu_clamp = { false, false, 0, 0, -1.0, -1.0, -1.0, 0.0 };
 static int32_t (*p_ioreport_state_count)(CFDictionaryRef);
 static CFStringRef (*p_ioreport_state_name)(CFDictionaryRef, int32_t);
 static int64_t (*p_ioreport_residency)(CFDictionaryRef, int32_t);
@@ -697,10 +702,30 @@ static bool ioreport_gpu_cltm_fraction(CFDictionaryRef item, double *cltm_frac_o
     return true;
 }
 
-static void gpu_clamp_observe(const ioreport_gpu_sample *sample, double gpu_temp_c) {
-    const double max_mhz = gpu_clock_max_mhz();
+static void gpu_clamp_reset_locked(void) {
+    g_gpu_clamp.clamped = false;
+    g_gpu_clamp.synthetic_clock = false;
+    g_gpu_clamp.clamp_streak = 0;
+    g_gpu_clamp.clear_streak = 0;
+    g_gpu_clamp.clock_mhz = -1.0;
+    g_gpu_clamp.max_mhz = -1.0;
+    g_gpu_clamp.temp_c = -1.0;
+    g_gpu_clamp.last_clamped_at = 0.0;
+}
+
+static void gpu_clamp_observe(const ioreport_gpu_sample *sample, double max_mhz, double gpu_temp_c,
+                              double at, bool synthetic_clock) {
     if (max_mhz <= 0.0 || !sample->have_boost || !sample->have_cltm) return;
-    if (sample->gpu_active_frac < GPU_CLAMP_ACTIVE_MIN) return;
+    if (sample->gpu_active_frac < GPU_CLAMP_ACTIVE_MIN) {
+        g_gpu_clamp.clamp_streak = 0;
+        if (g_gpu_clamp.clamped && g_gpu_clamp.last_clamped_at > 0.0 &&
+            (at - g_gpu_clamp.last_clamped_at) >= GPU_CLAMP_IDLE_EXPIRE_S) {
+            log_line("gpu: GPU clock clamp cleared after %.0fs idle",
+                     at - g_gpu_clamp.last_clamped_at);
+            gpu_clamp_reset_locked();
+        }
+        return;
+    }
     const bool cool = gpu_temp_c < 0.0 || gpu_temp_c < GPU_CLAMP_COOL_MAX_C;
     const bool clamped_now = cool
         && sample->boost_mhz >= max_mhz * GPU_CLAMP_BOOST_FRAC
@@ -708,32 +733,42 @@ static void gpu_clamp_observe(const ioreport_gpu_sample *sample, double gpu_temp
         && sample->gpu_mhz <= max_mhz * GPU_CLAMP_ACTUAL_MAX_FRAC
         && sample->cltm_frac >= GPU_CLAMP_CLTM_MIN
         && sample->cltm_frac >= sample->gpu_active_frac * GPU_CLAMP_CLTM_ACTIVE_SHARE;
-    const bool healthy_now = sample->gpu_mhz >= max_mhz * GPU_CLAMP_BOOST_FRAC;
+    const bool healthy_now = sample->gpu_mhz >= max_mhz * GPU_CLAMP_CLEAR_MHZ_FRAC
+        || (sample->gpu_mhz > 0.0 && sample->cltm_frac <= GPU_CLAMP_CLTM_CLEAR_MAX);
     if (clamped_now) {
         g_gpu_clamp.clear_streak = 0;
-        if (++g_gpu_clamp.clamp_streak >= GPU_CLAMP_LATCH_SAMPLES) {
-            if (!g_gpu_clamp.clamped) {
-                log_line("gpu: macOS thermal controller clamped GPU to %.0f MHz (max %.0f MHz, %.1f C)",
-                         sample->gpu_mhz, max_mhz, gpu_temp_c);
-            }
+        if (g_gpu_clamp.clamped) {
+            g_gpu_clamp.clock_mhz = sample->gpu_mhz;
+            g_gpu_clamp.max_mhz = max_mhz;
+            g_gpu_clamp.temp_c = gpu_temp_c;
+            g_gpu_clamp.last_clamped_at = at;
+            g_gpu_clamp.synthetic_clock = synthetic_clock;
+        } else if (++g_gpu_clamp.clamp_streak >= GPU_CLAMP_LATCH_SAMPLES) {
+            log_line("gpu: macOS thermal controller clamped GPU to %.0f MHz (max %.0f MHz, %.1f C)",
+                     sample->gpu_mhz, max_mhz, gpu_temp_c);
             g_gpu_clamp.clamped = true;
             g_gpu_clamp.clock_mhz = sample->gpu_mhz;
             g_gpu_clamp.max_mhz = max_mhz;
             g_gpu_clamp.temp_c = gpu_temp_c;
+            g_gpu_clamp.last_clamped_at = at;
+            g_gpu_clamp.synthetic_clock = synthetic_clock;
         }
     } else if (healthy_now) {
         g_gpu_clamp.clamp_streak = 0;
-        if (++g_gpu_clamp.clear_streak >= GPU_CLAMP_CLEAR_SAMPLES && g_gpu_clamp.clamped) {
+        if (g_gpu_clamp.clamped && ++g_gpu_clamp.clear_streak >= GPU_CLAMP_CLEAR_SAMPLES) {
             log_line("gpu: GPU clock clamp cleared (%.0f MHz of %.0f MHz)",
                      sample->gpu_mhz, max_mhz);
-            g_gpu_clamp.clamped = false;
-            g_gpu_clamp.clock_mhz = -1.0;
-            g_gpu_clamp.max_mhz = -1.0;
-            g_gpu_clamp.temp_c = -1.0;
+            gpu_clamp_reset_locked();
         }
     } else {
         g_gpu_clamp.clamp_streak = 0;
         g_gpu_clamp.clear_streak = 0;
+        if (g_gpu_clamp.clamped && g_gpu_clamp.last_clamped_at > 0.0 &&
+            (at - g_gpu_clamp.last_clamped_at) >= GPU_CLAMP_IDLE_EXPIRE_S) {
+            log_line("gpu: GPU clock clamp expired after %.0fs without cool floor clamp",
+                     at - g_gpu_clamp.last_clamped_at);
+            gpu_clamp_reset_locked();
+        }
     }
 }
 
@@ -807,6 +842,12 @@ static bool ioreport_power(double *cpu_w, double *gpu_w, double *other_w, iorepo
     return true;
 }
 
+static const char *gpu_clamp_test_file(void) {
+    if (strcmp(g_cfg.host, "127.0.0.1") != 0) return NULL;
+    const char *p = getenv("JUCEE_TEST_GPU_CLAMP_FILE");
+    return (p && p[0]) ? p : NULL;
+}
+
 void sensors_read(sensor_readings *out) {
     static sensor_readings last = { -1, -1, -1, -1, -1, -1 };
     static double last_at = 0.0;
@@ -850,14 +891,39 @@ void sensors_read(sensor_readings *out) {
     double temp = -1.0;
     if (smc_temp_avg(g_cpu_keys, g_cpu_key_n, &temp)) last.cpu_temp_c = temp;
     if (smc_temp_avg(g_gpu_keys, g_gpu_key_n, &temp)) last.gpu_temp_c = temp;
-    if (have_ioreport) gpu_clamp_observe(&gpu_sample, last.gpu_temp_c);
+    if (have_ioreport && !gpu_clamp_test_file())
+        gpu_clamp_observe(&gpu_sample, gpu_clock_max_mhz(), last.gpu_temp_c, at, false);
 
     *out = last;
     pthread_mutex_unlock(&g_sensors_mu);
 }
 
 bool gpu_clamped_read(double *clock_mhz, double *max_mhz, double *temp_c) {
+    const double at = now_sec();
     pthread_mutex_lock(&g_sensors_mu);
+    const char *test_clamp = gpu_clamp_test_file();
+    if (test_clamp) {
+        static FILE *test_fp;
+        static bool test_opened;
+        if (!test_opened) {
+            test_opened = true;
+            test_fp = fopen(test_clamp, "r");
+        }
+        char line[256];
+        double tmax = 0.0, tgpu = 0.0, tact = 0.0, tboost = 0.0, tcltm = 0.0, ttemp = -1.0, tat = 0.0;
+        if (test_fp && fgets(line, sizeof(line), test_fp) &&
+            sscanf(line, "%lf %lf %lf %lf %lf %lf %lf",
+                   &tmax, &tgpu, &tact, &tboost, &tcltm, &ttemp, &tat) == 7) {
+            ioreport_gpu_sample s = { tgpu, tact, tboost, tcltm, true, true };
+            gpu_clamp_observe(&s, tmax, ttemp, tat, true);
+        }
+    }
+    if (g_gpu_clamp.clamped && !g_gpu_clamp.synthetic_clock && g_gpu_clamp.last_clamped_at > 0.0 &&
+        (at - g_gpu_clamp.last_clamped_at) >= GPU_CLAMP_IDLE_EXPIRE_S) {
+        log_line("gpu: GPU clock clamp expired after %.0fs without clamped load",
+                 at - g_gpu_clamp.last_clamped_at);
+        gpu_clamp_reset_locked();
+    }
     const bool clamped = g_gpu_clamp.clamped;
     if (clamped) {
         if (clock_mhz) *clock_mhz = g_gpu_clamp.clock_mhz;

@@ -32,6 +32,11 @@ static const char DASH[] = "\xe2\x80\x94";
 
 static double M(const jv *v) { return jv_is_num(v) ? v->n : NAN; }
 static double Z(double x) { return isnan(x) ? 0.0 : x; }
+static bool switch_is_on(const jv *v) {
+    if (jv_is_true(v)) return true;
+    const char *s = jv_s(v);
+    return !strcmp(s, "on") || !strcmp(s, "true") || !strcmp(s, "1");
+}
 static double OR(double a, double b) { return (a != 0 && !isnan(a)) ? a : b; }
 static double jround(double x) { return floor(x + 0.5); }
 
@@ -78,6 +83,38 @@ static const char *FB(double v) {
     group_int(num, sizeof(num), jround(n));
     snprintf(out, 48, "%s %s", num, units[i]);
     return out;
+}
+
+void planner_format_ctx_k(double ctx, char *out, size_t cap) {
+    if (!out || !cap) return;
+    const double n = jround(Z(ctx));
+    if (n > 0 && fmod(n, 1024.0) == 0.0) {
+        snprintf(out, cap, "%.0fK", n / 1024.0);
+        return;
+    }
+    group_int(out, cap, n);
+}
+
+static const char *FK(double ctx) {
+    static _Thread_local char ring[16][32];
+    static _Thread_local unsigned at;
+    char *out = ring[at++ & 15u];
+    planner_format_ctx_k(ctx, out, 32);
+    return out;
+}
+
+static void format_mem_pair(double need, double room, char need_s[48], char room_s[48]) {
+    scpy(need_s, 48, FB(need));
+    scpy(room_s, 48, FB(room));
+    if (need >= GIB && room >= GIB &&
+        (strcmp(need_s, room_s) == 0 || (need >= 100 * GIB && fabs(need - room) < 2.0 * GIB))) {
+        snprintf(need_s, 48, "%.1f GiB", need / GIB);
+        snprintf(room_s, 48, "%.1f GiB", room / GIB);
+        if (strcmp(need_s, room_s) == 0 && need != room) {
+            snprintf(need_s, 48, "%.2f GiB", need / GIB);
+            snprintf(room_s, 48, "%.2f GiB", room / GIB);
+        }
+    }
 }
 
 static const char *base_name(const char *p) {
@@ -131,6 +168,12 @@ static bool issues_have_other_error(const pissues *is) {
     return false;
 }
 
+static bool issues_have_size_error(const pissues *is) {
+    for (int i = 0; i < is->n; i++)
+        if (strcmp(is->it[i].level, "error") == 0 && is->it[i].size) return true;
+    return false;
+}
+
 static bool issues_have_text(const pissues *is, const char *text) {
     for (int i = 0; i < is->n; i++)
         if (is->it[i].text && strcmp(is->it[i].text, text) == 0) return true;
@@ -177,8 +220,8 @@ typedef struct {
     int port;
     bool self;
     double memFree, gpu, workingSet, memTotal, memUsable, ceiling, guardFree;
-    double sysWired, sysApp;
-    bool guardBalanced;
+    double sysWired, sysApp, mteUnwireable;
+    bool guardBalanced, guardAggressive;
 } pnode;
 
 typedef struct {
@@ -253,6 +296,9 @@ typedef struct {
     pchoice lead_for;
     int lead_was;
     bool failover_why;
+    bool probing_ctx;
+    bool tensor_probe_skip;
+    bool skip_way_out;
 } pw;
 
 static const jv *peers_arr(const pw *w) { return w->peerList; }
@@ -377,6 +423,28 @@ static void self_host(const pw *w, char *out, size_t cap) {
     scpy(out, cap, "127.0.0.1");
 }
 
+static bool chip_has_mte(const char *chip) {
+    if (!chip) return false;
+    const char *p = strstr(chip, "Apple M");
+    if (!p) return false;
+    p += 7;
+    if (*p < '0' || *p > '9') return false;
+    int gen = 0;
+    while (*p >= '0' && *p <= '9') { gen = gen * 10 + (*p - '0'); p++; }
+    return gen >= 5;
+}
+
+static double node_mte_unwireable(const jv *host, const jv *node, const jv *ident, double memTotal, double memUsable) {
+    const double explicit_b = M(jv_get(host, "mteTagStorageBytes"));
+    if (explicit_b > 0) return explicit_b;
+    const bool mte = jv_is_true(jv_get(host, "mte"))
+        || chip_has_mte(jv_str(jv_get(node, "chipId")))
+        || chip_has_mte(jv_str(jv_get(ident, "chipId")));
+    if (!mte) return 0;
+    const double phys = memTotal > 0 ? memTotal : memUsable;
+    return phys > 0 ? floor(phys / 32.0) : 0;
+}
+
 static void build_cluster(pw *w) {
     const jv *host = jv_get(w->sup, "host");
     pnode *s = &w->nodes[0];
@@ -399,6 +467,11 @@ static void build_cluster(pw *w) {
     s->sysWired = M(jv_get(host, "systemWiredBytes"));
     s->sysApp = M(jv_get(host, "systemAppBytes"));
     s->guardBalanced = strcmp(jv_s(jv_get(host, "memoryGuard")), "balanced") == 0;
+    s->guardAggressive = strcmp(jv_s(jv_get(host, "memoryGuard")), "aggressive") == 0;
+    const jv *idents = jv_get(w->state, "nodeIdentities");
+    s->mteUnwireable = node_mte_unwireable(host, jv_get(w->sup, "node"),
+                                           w->has_self ? jv_get(idents, w->self_id) : NULL,
+                                           s->memTotal, s->memUsable);
     s->self = true;
     w->n = 1;
     const jv *list = peers_arr(w);
@@ -435,6 +508,9 @@ static void build_cluster(pw *w) {
         n->sysWired = M(jv_get(ph, "systemWiredBytes"));
         n->sysApp = M(jv_get(ph, "systemAppBytes"));
         n->guardBalanced = strcmp(jv_s(jv_get(ph, "memoryGuard")), "balanced") == 0;
+        n->guardAggressive = strcmp(jv_s(jv_get(ph, "memoryGuard")), "aggressive") == 0;
+        n->mteUnwireable = node_mte_unwireable(ph, jv_path(p, "probe.supervisor.node"),
+                                               jv_get(idents, pid), n->memTotal, n->memUsable);
     }
 }
 
@@ -940,6 +1016,21 @@ static double row_context(const prow *r) {
     return 0;
 }
 
+enum { PLAN_MIN_CTX = 4096, PLAN_DEFAULT_MAX_CTX = 131072, PLAN_CTX_STEP = 16384, PLAN_LOWEST_MSG_CTX = 32768 };
+
+static double row_max_ctx(const prow *r) {
+    double m = r && r->gguf ? Z(M(jv_get(r->gguf, "contextLength"))) : 0;
+    if (!(m > 0)) m = row_context(r);
+    if (!(m > 0)) m = PLAN_DEFAULT_MAX_CTX;
+    if (r && !strcmp(row_arch(r), "hy_v4_flash") && m > HY4_MAX_CONTEXT) m = HY4_MAX_CONTEXT;
+    return m;
+}
+
+static double row_min_ctx(const prow *r) {
+    const double m = row_max_ctx(r);
+    return m > 0 && m < PLAN_MIN_CTX ? m : PLAN_MIN_CTX;
+}
+
 static double row_resident_bytes(const prow *r) {
     if (!r || !jv_truthy(r->gguf)) return 0;
     const jv *res = jv_get(r->gguf, "residentBytes");
@@ -1104,7 +1195,13 @@ static double aggressive_ceiling(const pnode *n) {
     const double app = Z(n->sysApp);
     const double kept = app - floor(app * 0.8);
     const double reserve = 4.0 * GIB + kept;
-    const double room = usable > wired + reserve ? usable - wired - reserve : 0;
+    double room = usable > wired + reserve ? usable - wired - reserve : 0;
+    const double mte = Z(n->mteUnwireable);
+    if (mte > 0) {
+        const double wireable = usable > mte ? usable - mte : 0;
+        const double wireable_room = wireable > wired + 4.0 * GIB ? wireable - wired - 4.0 * GIB : 0;
+        if (wireable_room < room) room = wireable_room;
+    }
     const double limit = Z(n->gpu) > 0 ? Z(n->gpu) : Z(n->workingSet);
     const double agg = limit > 0 && limit < room ? limit : room;
     return agg > machine_ceiling(n) ? agg : 0;
@@ -1139,13 +1236,15 @@ static int cmp_ceiling_desc_id(const pw *w, int a, int b, const void *ctx) {
     return strcmp(w->nodes[a].id, w->nodes[b].id);
 }
 
+static bool row_sliced_only(const pw *w, const prow *row);
+
 static int best_leader_for(const pw *w, const prow *row) {
     const nlist plan = plan_nodes(w);
     if (!plan.n) return -1;
     int holders[MAXN], nh = 0;
     for (int i = 0; i < plan.n; i++)
         if (!leader_lacks_weights(w, row, &w->nodes[plan.idx[i]])) holders[nh++] = plan.idx[i];
-    if (row && !nh) return -1;
+    if (row && !nh && !row_sliced_only(w, row)) return -1;
     int pool[MAXN], np = 0;
     if (nh) { memcpy(pool, holders, sizeof(int) * (size_t)nh); np = nh; }
     else { memcpy(pool, plan.idx, sizeof(int) * (size_t)plan.n); np = plan.n; }
@@ -1257,8 +1356,43 @@ static bool tensor_refuses_streaming(const pw *w, const prow *r) {
            strcmp(row_arch(r), "hy_v4_flash") == 0;
 }
 
+static bool node_holds_slice_of(const pw *w, const prow *row, const pnode *n) {
+    if (!w || !row || !n) return false;
+    if (n->self) return jv_is_true(RG(row, "sliced"));
+    const jv *sh = RG(row, "slicedHolders");
+    for (int i = 0; i < jv_len(sh); i++) {
+        if (strcmp(jv_s(jv_get(jv_at(sh, i), "nodeId")), n->id) == 0) return true;
+    }
+    const jv *pay = peer_payload(w, topo_peer(w, n->id)).j;
+    const jv *sliced = jv_get(pay, "slicedHere");
+    for (int i = 0; i < jv_len(sliced); i++) {
+        if (strcmp(jv_s(jv_at(sliced, i)), row->id) == 0) return true;
+    }
+    return false;
+}
+
+static bool row_sliced_only(const pw *w, const prow *row) {
+    if (!row || !row->j) return false;
+    if (jv_is_true(jv_get(row->j, "onDisk"))) return false;
+    const jv *holders = jv_get(row->j, "holders");
+    if (jv_is_arr(holders) && jv_len(holders) > 0) return false;
+    if (jv_is_true(jv_get(row->j, "sliced"))) return true;
+    const jv *sh = jv_get(row->j, "slicedHolders");
+    if (jv_is_arr(sh) && jv_len(sh) > 0) return true;
+    if (!w) return false;
+    for (int i = 0; i < w->n; i++) {
+        if (!w->nodes[i].self && node_holds_slice_of(w, row, &w->nodes[i])) return true;
+    }
+    return false;
+}
+
+static bool sliced_only_pipeline(const pw *w) {
+    return strcmp(w->c.placement, "pipeline") == 0 && plan_nodes(w).n > 1;
+}
+
 static bool launch_streams_offered(const pw *w, const prow *r) {
-    return streams_offered(r) && !split_refuses_pipeline_streaming(w, r) && !tensor_refuses_streaming(w, r) &&
+    return streams_offered(r) && (!row_sliced_only(w, r) || sliced_only_pipeline(w)) &&
+           !split_refuses_pipeline_streaming(w, r) && !tensor_refuses_streaming(w, r) &&
            !(strcmp(w->c.placement, "helper") == 0 && plan_nodes(w).n > 1 && helper_refuses_streaming(r));
 }
 
@@ -1270,9 +1404,13 @@ static bool row_streams(const pw *w, const prow *row) {
 
 static const char *explicit_stream_refusal(const pw *w, const prow *row) {
     if (!row || w->c.streamRun != 1 || strcmp(row->id, w->c.selected)) return NULL;
-    if (!streams_offered(row)) return "This target family does not support SSD streaming.";
+    if (!streams_offered(row)) return "This model doesn't support SSD streaming.";
     if (split_refuses_pipeline_streaming(w, row))
-        return "DeepSeek V4.1 does not support SSD streaming when its target is split by pipeline layers.";
+        return "DeepSeek V4.1 doesn't support SSD streaming in Pipeline mode.";
+    if (tensor_refuses_streaming(w, row))
+        return "HY4-Flash does not support SSD streaming in Tensor mode.";
+    if (row_sliced_only(w, row) && !sliced_only_pipeline(w))
+        return "Streaming from disk needs Pipeline mode or the whole model on one Mac, and this model is split across Macs.";
     if (!strcmp(w->c.placement, "helper") && plan_nodes(w).n > 1 && !strcmp(row_arch(row), "deepseek4"))
         return "DeepSeek V4 does not support SSD streaming with Co-Prefill.";
     return NULL;
@@ -1936,11 +2074,13 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
     m->streamNextn = SK(gguf, "streamNextnBytes");
     m->sharedPages = jv_get(gguf, "streamSharedPages");
     m->tiedHead = jv_is_true(jv_get(gguf, "streamTiedHead"));
+    if (L > 0 && L <= GGUF_MAX_LAYERS && jv_is_arr(narrow) && jv_len(narrow) == L) {
+        for (int i = 0; i < L; i++) m->narrow[i + 1] = m->narrow[i] + SAT(narrow, i);
+    }
     m->streamMeasured = strcmp(arch, "hy_v4_flash") != 0 && L > 0 && L <= GGUF_MAX_LAYERS && jv_len(stream) == L &&
                         jv_len(narrow) == L && jv_len(m->slotBytes) == L && m->pageBytes > 0;
     for (int i = 0; m->streamMeasured && i < L; i++) {
         m->streamPayload[i + 1] = m->streamPayload[i] + SAT(stream, i);
-        m->narrow[i + 1] = m->narrow[i] + SAT(narrow, i);
         m->routedMeasured |= SAT(m->slotBytes, i) > 0;
     }
     const double overlap = M(jv_get(gguf, "embedHeadOverlapBytes"));
@@ -2198,10 +2338,9 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
         if (m->visionBytes > 0) m->visionBytes += visionCache;
     }
     m->hyExperts = hy4_workers_expert_only(row);
-    const char *kv = jv_s(RG(row, "hy4KvF32"));
     if (m->ergo) m->eg.chunk = Z(M(RG(row, "prefillChunk")));
     if (m->hy4) {
-        m->hy.kvElem = !strcmp(kv, "on") || !strcmp(kv, "true") || !strcmp(kv, "1") ? 4 : 2;
+        m->hy.kvElem = switch_is_on(RG(row, "hy4KvF32")) ? 4 : 2;
         m->hy.chunk = Z(M(RG(row, "prefillChunk")));
         const char *env = jv_str(RG(row, "extraEnv"));
         m->hy.moeTiles = !streamed && hy4_env_flag(env, "DS4_HY4_MOE_TILES", true) &&
@@ -2398,11 +2537,16 @@ static double stage_weights(const smodel *m, int from, int to, bool tail, bool c
     return fmax(estimate, stage_weight_minimum(m, from, to, output));
 }
 
+static double muse_narrow_bytes(const smodel *m, int from, int to) {
+    if (!m || !m->muse || m->narrowOff || from < 0 || to < from || to >= m->L || to >= GGUF_MAX_LAYERS) return 0;
+    return m->narrow[to + 1] - m->narrow[from];
+}
+
 static double stage_overhead(const smodel *m, int from, int to, double ctx) {
     if (m->v41) return ds41_graph_bytes(&m->s41, ctx, from, to) + ds41_e4m3_bytes(&m->s41, from, to) + 2 * GIB;
     if (m->hy4) return hy4_graph_bytes(&m->hy, ctx, from, to) + 2 * GIB;
     if (m->ergo) return ergo_graph_bytes(&m->eg, ctx, from, to) + 2 * GIB;
-    return muse_graph_bytes(&m->mu, ctx, from, to) + 2 * GIB;
+    return muse_graph_bytes(&m->mu, ctx, from, to) + muse_narrow_bytes(m, from, to) + 2 * GIB;
 }
 
 static double stage_caches(const smodel *m, int from, int to, double ctx) {
@@ -2929,7 +3073,7 @@ static double stream_tp_transport_bytes(const smodel *m, int world, bool lead) {
     const double slab = slots * vec + inRegions * slots * vec +
                         slots * 8 + inRegions * slots * 8 +
                         16 + slots * 4 +
-                        (inRegions + 1) * slots * 8 * vec;
+                        (inRegions + 1) * slots * (double)DS4_TP_BATCH_MAX_ROWS * vec;
     return slab + vec;
 }
 
@@ -2949,6 +3093,14 @@ static streamcost stream_rank_cost(const smodel *m, int from, int to, double ctx
                                      : stream_drafter_session(m, from, to, ctx, pipeline, owns);
     int matching = 0;
     const double slab = stream_expert_slab(m, from, to, &matching);
+    if (m->muse && slab > 0 && m->expertCount > 0) {
+        const double page = m->pageBytes > 0 ? m->pageBytes : 16384;
+        for (int il = from; il <= to; il++) {
+            const double size = SAT(m->slotBytes, il);
+            if (size > 0 && size != slab)
+                c.weights += ceil(size * m->expertCount / page) * page;
+        }
+    }
     const double stride = m->pageBytes > 0 ? ceil(slab / m->pageBytes) * m->pageBytes : slab;
     const double prefill = slab * m->expertCount * fmin(STREAM_RESERVE_LAYERS, matching);
     const double reserve = m->streamCache > 0 ? fmin(prefill, fmax(0, m->streamCache - slab)) : 0;
@@ -3029,26 +3181,26 @@ static const char *stream_model_refusal(const smodel *m, bool pipeline, bool ten
            SK(m->shape, "attention.q_lora_rank") > 0 && SK(m->shape, "attention.output_lora_rank") > 0 &&
            SK(m->shape, "attention.output_group_count") > 0 && SK(m->shape, "attention.indexer.head_count") > 0 &&
            SK(m->shape, "expert_feed_forward_length") > 0 && SK(m->shape, "expert_shared_count") > 0))))
-        return "The target header does not say how much memory its SSD streaming plan needs yet.";
+        return "This model file is missing the size details needed for SSD streaming.";
     if (m->visionOn && m->visionBytes <= 0)
-        return "The selected vision file could not be measured for SSD streaming.";
+        return "Couldn't read the vision file size needed for SSD streaming.";
     if (m->drafterAt == DRAFTER_NO_STAGE)
-        return "DeepSeek V4's legacy MTP drafter needs a resident target. Choose DSpark to draft with SSD streaming.";
+        return "DeepSeek V4's older MTP drafter needs the full model in memory. Use DSpark with SSD streaming.";
     if (m->drafterAt != DRAFTER_NONE && !(m->fullGlm && (pipeline || tensor))) {
         if (!(m->streamDrafterBytes > 0))
-            return "The selected drafter file could not be measured for SSD streaming.";
+            return "Couldn't read the drafter file size needed for SSD streaming.";
         if (!m->draftCompatible)
-            return "The selected drafter's shape does not match this SSD streaming target.";
+            return "This drafter doesn't match this model for SSD streaming.";
     }
     if (m->mtpEmbedded && !pipeline && (!tensor || !m->fullGlm) && !m->glm.nextn)
-        return "The selected target does not carry built-in MTP weights.";
+        return "This model doesn't include built-in MTP drafting weights.";
     if (!pipeline && m->streamGlm && m->glm.nextn > 0 && m->streamNextn <= 0) {
         bool measured = false;
         for (int i = 0; !measured && i < jv_len(m->sharedPages); i++) {
             const jv *groups = jv_at(m->sharedPages, i);
             for (int j = 0; j < jv_len(groups); j++) measured |= jv_num(jv_at(groups, j), 0) == GGUF_STREAM_NEXTN;
         }
-        if (!measured) return "The target header does not describe the built-in MTP weights for SSD streaming.";
+        if (!measured) return "This model file is missing the built-in MTP details needed for SSD streaming.";
     }
     return NULL;
 }
@@ -3176,6 +3328,20 @@ static double stage_cost(const smodel *m, int from, int to, double ctx, bool tai
 static double stage_minimum(const smodel *m, int from, int to, double ctx, bool tail, bool coordinator) {
     return stage_weight_minimum(m, from, to, tail || coordinator)
         + (stage_has_overhead(m) ? stage_overhead(m, from, to, ctx) : 0);
+}
+
+static double stage_guard_need(const smodel *m, const pnode *n, double cost) {
+    const double cushion = stage_has_overhead(m) ? 2.0 * GIB : 0.0;
+    const double exact = fmax(0.0, cost - cushion);
+    return n && n->guardAggressive ? exact + (cost - exact) * 0.5 : exact;
+}
+
+static double stage_floor_need(const smodel *m, const pnode *n, int from, int to, double ctx,
+                               bool tail, bool coordinator) {
+    const double min_need = stage_minimum(m, from, to, ctx, tail, coordinator);
+    if (!stage_has_overhead(m)) return min_need;
+    const double guard = stage_guard_need(m, n, stage_cost(m, from, to, ctx, tail, coordinator));
+    return fmax(min_need, guard);
 }
 
 bool planner_muse_restore_bytes(const jv *model, const jv *drafter, int ctx, bool coordinator,
@@ -3330,12 +3496,17 @@ static double engine_size_bytes(const jv *raw) {
 
 static int plan_sessions(const pw *w, const prow *row) {
     if (w->c.sessionsRun > 0) return w->c.sessionsRun;
-    double most = Z(M(jv_get(w->sup, "batchedSession")));
+    double most = 0;
+    bool set = false;
+    const double self = M(jv_get(w->sup, "batchedSession"));
+    if (!isnan(self)) { set = true; most = fmax(most, self); }
     const jv *list = peers_arr(w);
-    for (int i = 0; i < jv_len(list); i++)
-        most = fmax(most, Z(M(jv_get(peer_payload(w, jv_at(list, i)).j, "batchedSession"))));
+    for (int i = 0; i < jv_len(list); i++) {
+        const double pv = M(jv_get(peer_payload(w, jv_at(list, i)).j, "batchedSession"));
+        if (!isnan(pv)) { set = true; most = fmax(most, pv); }
+    }
     if (most < 1) most = Z(M(RG(row, "batchedSession")));
-    if (most < 1) most = SESSIONS_BY_DEFAULT;
+    if (most < 1) most = set ? 1 : SESSIONS_BY_DEFAULT;
     return most > 1 ? (int)most : 1;
 }
 
@@ -3358,7 +3529,7 @@ static double plan_companion_bytes(const pw *w, const prow *row, double bytes, b
     stage_model(model, bytes, blocks, row->gguf);
     stage_companions(model, w, row, streamed);
     if (streamed && !stream_uses_sessions(model)) stage_without_drafter(model);
-    const double b = whole_companion_bytes(model, tensor);
+    const double b = whole_companion_bytes(model, tensor) + (streamed ? 0 : muse_narrow_bytes(model, 0, model->L - 1));
     free(model);
     return b;
 }
@@ -3566,11 +3737,11 @@ static psplit slice_split_at_cuts(const splitctx *s, const int *order, int n) {
                     if (cost <= usable) {
                         load = cost / usable;
                     } else {
-                        const double cushion = !s->streamed && stage_has_overhead(s->model) ? 2.0 * GIB : 0.0;
-                        const double exact = fmax(0.0, cost - cushion);
-                        load = cushion > 0.0 && exact <= usable
-                            ? 1.0 + (cost - usable) / cushion
-                            : 2.0 + (exact - usable) / GIB;
+                        const double need = !s->streamed ? stage_guard_need(s->model, node, cost) : cost;
+                        const double slack = cost - need;
+                        load = slack > 0.0 && need <= usable
+                            ? 1.0 + (cost - usable) / slack
+                            : 2.0 + (need - usable) / GIB;
                     }
                 }
                 const double worst = fmax(prior, load);
@@ -3755,8 +3926,9 @@ static bool ss_find_fit(const splitctx *s, const int *order, int n, bool minimum
             for (int start = latest; start >= k - 1; start--) {
                 if (!prev[k - 1][start]) continue;
                 const int from = pos[start];
-                const double cost = !s->streamed && minimum ? stage_minimum(s->model, from, to, s->ctx, tail, k == 1)
-                                                            : split_stage_cost(s, node, from, to, tail, k == 1);
+                const double cost = !s->streamed && minimum
+                    ? stage_floor_need(s->model, node, from, to, s->ctx, tail, k == 1)
+                    : split_stage_cost(s, node, from, to, tail, k == 1);
                 if (s->streamed && stream_uses_sessions(s->model) ? room > 0 && cost <= room : room <= 0 || cost <= room) {
                     prev[k][end] = (uint16_t)(start + 1);
                     reached = true;
@@ -3786,7 +3958,7 @@ static bool ss_keeps_candidate(const splitctx *s, const int *order, int n, const
         const pnode *node = SN(s, order[k]);
         const double room = split_stage_room(s, node);
         const double need = s->streamed ? split_stage_cost(s, node, from, to, k == n - 1, k == 0)
-                                        : stage_minimum(s->model, from, to, s->ctx, k == n - 1, k == 0);
+                                        : stage_floor_need(s->model, node, from, to, s->ctx, k == n - 1, k == 0);
         if (s->streamed && stream_uses_sessions(s->model) ? !(room > 0 && need <= room) : room > 0 && need > room) return false;
     }
     return true;
@@ -4164,11 +4336,34 @@ typedef struct {
     double needBytes, roomBytes;
 } tsplit;
 
-static const jv *tensor_answer(pw *w, const char *model, const char *ranks, double ctx) {
+static bool tensor_reply_usable(const jv *v) {
+    return v && (jv_is_obj(jv_get(v, "short")) || jv_is_arr(jv_get(v, "shares")) || jv_is_arr(jv_get(v, "windows")));
+}
+
+static const jv *tensor_answer(pw *w, const char *model, const char *ranks, double ctx, int sessions, jv **temp_out) {
+    if (temp_out) *temp_out = NULL;
     char ask[2048];
-    snprintf(ask, sizeof(ask), "tensor/shares?model=%s&ranks=%s&ctx=%.0f", model, ranks, ctx);
+    if (sessions > 1)
+        snprintf(ask, sizeof(ask), "tensor/shares?model=%s&ranks=%s&ctx=%.0f&sessions=%d", model, ranks, ctx, sessions);
+    else
+        snprintf(ask, sizeof(ask), "tensor/shares?model=%s&ranks=%s&ctx=%.0f", model, ranks, ctx);
     for (int i = 0; i < w->nasks; i++)
         if (!strcmp(w->askKey[i], ask)) return w->askAnswer[i];
+    if (w->probing_ctx) {
+        if (w->tensorFixture) return jv_truthy(w->tensorFixture) ? w->tensorFixture : NULL;
+        if (w->tensor_probe_skip || !w->hooks || !w->hooks->tensor_shares) return NULL;
+        jb out = { 0 };
+        if (!w->hooks->tensor_shares(w->hooks->ctx, model, ranks, ctx, sessions, &out) || !out.p) {
+            jb_free(&out);
+            w->tensor_probe_skip = true;
+            return NULL;
+        }
+        jv *v = jv_parse(out.p);
+        jb_free(&out);
+        if (!tensor_reply_usable(v)) w->tensor_probe_skip = true;
+        if (temp_out) *temp_out = v;
+        return v;
+    }
     if (w->nasks >= 16) return NULL;
     const int at = w->nasks++;
     scpy(w->askKey[at], sizeof(w->askKey[at]), ask);
@@ -4177,12 +4372,23 @@ static const jv *tensor_answer(pw *w, const char *model, const char *ranks, doub
         w->askAnswer[at] = jv_truthy(w->tensorFixture) ? w->tensorFixture : NULL;
         return w->askAnswer[at];
     }
-    if (!w->hooks || !w->hooks->tensor_shares || w->nowned >= 64) return NULL;
+    if (!w->hooks || !w->hooks->tensor_shares || w->nowned >= 64) {
+        w->tensor_probe_skip = true;
+        return NULL;
+    }
     jb out = { 0 };
-    if (!w->hooks->tensor_shares(w->hooks->ctx, model, ranks, ctx, &out) || !out.p) { jb_free(&out); return NULL; }
+    if (!w->hooks->tensor_shares(w->hooks->ctx, model, ranks, ctx, sessions, &out) || !out.p) {
+        jb_free(&out);
+        w->tensor_probe_skip = true;
+        return NULL;
+    }
     jv *v = jv_parse(out.p);
     jb_free(&out);
-    if (!v) return NULL;
+    if (!v) {
+        w->tensor_probe_skip = true;
+        return NULL;
+    }
+    if (!tensor_reply_usable(v)) w->tensor_probe_skip = true;
     w->owned[w->nowned++] = v;
     w->askAnswer[at] = v;
     return v;
@@ -4212,8 +4418,10 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
         const size_t at = strlen(words);
         snprintf(words + at, sizeof(words) - at, "%s%s", k ? "," : "", word);
     }
-    const jv *v = tensor_answer(w, model, words, ctx);
-    if (!v) return t;
+    jv *temp_v = NULL;
+    const int sessions = w->probing_ctx ? 1 : plan_sessions(w, row);
+    const jv *v = tensor_answer(w, model, words, ctx, sessions, &temp_v);
+    if (!v) { jv_free(temp_v); return t; }
     const jv *sh = jv_get(v, "short");
     if (jv_is_obj(sh)) {
         t.ok = true;
@@ -4233,6 +4441,7 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
                 for (int k = 0; k < t.nranks; k++) t.dense[k] = jv_num(jv_at(ds, k), 0);
             }
         }
+        jv_free(temp_v);
         return t;
     }
     const jv *shares = jv_get(v, "shares");
@@ -4244,7 +4453,7 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
         t.windowTotal = mapped_of;
         for (int k = 0; k < t.nranks; k++) t.windows[k] = jv_num(jv_at(windows, k), 0);
     }
-    if (!jv_is_arr(shares) || jv_len(shares) != t.nranks) return t;
+    if (!jv_is_arr(shares) || jv_len(shares) != t.nranks) { jv_free(temp_v); return t; }
     t.ok = true;
     t.has_shares = true;
     for (int k = 0; k < t.nranks; k++) { t.shares[k] = jv_num(jv_at(shares, k), 0); t.total += t.shares[k]; }
@@ -4258,6 +4467,7 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
         t.has_prefill = true;
         for (int k = 0; k < t.nranks; k++) t.prefill[k] = jv_num(jv_at(pf, k), 0);
     }
+    jv_free(temp_v);
     return t;
 }
 
@@ -4351,9 +4561,15 @@ static double ergo_tensor_node_bytes(const prow *row, double bytes, double exper
     ergo_tp_share_arrays(t, world, exp_sh, &exp_ptr, dense_sh, &dense_ptr);
     const uint32_t *dsh = dense_ptr ? dense_ptr : exp_ptr;
     const double E = eg.embd, D = eg.headDim, H = eg.head, HK = eg.headKv;
-    const double attn_bytes = (double)eg.layers * E * (2.0 * H + 2.0 * HK) * D * 2.0;
-    const double ffn_dense_bytes = (double)eg.leadDense * 2.0 * E * eg.ffDense * 2.0;
-    const double ffn_shared_bytes = (double)(eg.layers - eg.leadDense) * 2.0 * E * eg.ffShared * 2.0;
+    const jv *dense = jv_get(row->gguf, "ergoDenseBytes");
+    const bool measured = jv_is_arr(dense) && jv_len(dense) == 3 && jv_num(jv_at(dense, 0), 0) > 0 &&
+        jv_num(jv_at(dense, 1), 0) > 0 && jv_num(jv_at(dense, 2), 0) > 0;
+    const double attn_bytes = measured ? jv_num(jv_at(dense, 0), 0)
+        : (double)eg.layers * E * (2.0 * H + 2.0 * HK) * D * 2.0;
+    const double ffn_dense_bytes = measured ? jv_num(jv_at(dense, 1), 0)
+        : (double)eg.leadDense * 2.0 * E * eg.ffDense * 2.0;
+    const double ffn_shared_bytes = measured ? jv_num(jv_at(dense, 2), 0)
+        : (double)(eg.layers - eg.leadDense) * 2.0 * E * eg.ffShared * 2.0;
     const double head_bytes = E * eg.vocab * 2.0;
     const double accounted = expert + attn_bytes + ffn_dense_bytes + ffn_shared_bytes + head_bytes;
     const double replicated = bytes > accounted ? bytes - accounted : 0.0;
@@ -4468,6 +4684,19 @@ static const char *Where_word(const pnode *n) {
     static _Thread_local unsigned at;
     char *out = ring[at++ & 7u];
     scpy(out, NAME_CAP, where_word(n));
+    if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
+    return out;
+}
+
+static const char *mac_word(const pnode *n) {
+    return n->self ? "this Mac" : (n->name[0] ? n->name : n->host);
+}
+
+static const char *Mac_word(const pnode *n) {
+    static _Thread_local char ring[8][NAME_CAP];
+    static _Thread_local unsigned at;
+    char *out = ring[at++ & 7u];
+    scpy(out, NAME_CAP, mac_word(n));
     if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');
     return out;
 }
@@ -4640,6 +4869,12 @@ static psender weights_sender(pw *w, const prow *row, int lead) {
 static void weights_refusal_for(pw *w, const prow *row, int lead, ptext *t) {
     t->s[0] = '\0';
     if (lead < 0 || !leader_lacks_weights(w, row, &w->nodes[lead]) || weights_sender(w, row, lead).ok) return;
+    if (row_sliced_only(w, row)) {
+        if (!strcmp(w->c.placement, "tensor") || !strcmp(w->c.placement, "pipeline")) return;
+        tx_catf(t, "%s needs the whole model on one Mac, and this model is split across Macs.",
+                !strcmp(w->c.placement, "helper") ? "Co-Prefill" : "Single");
+        return;
+    }
     const pnode *L = &w->nodes[lead];
     const char *who = L->self ? "This machine" : (L->name[0] ? L->name : NODE_LABEL(w, L->id));
     const jv *h = RG(row, "holders");
@@ -4696,12 +4931,394 @@ typedef struct {
     bool streamed;
 } psizing;
 
-static void stream_way_out(pw *w, const psizing *over, ptext *t) {
-    prow rb;
-    const prow *row = over && over->on ? over->row : selected_row(w, &rb);
-    const bool on = over && over->on ? over->streamed : run_streams(w);
-    if (w->failover_why) return;
-    if (launch_streams_offered(w, row) && !on) tx_cat(t, " Turn on SSD streaming to run it from disk.");
+static double v41_rank_fixed(const smodel *m, int from, int to, double weights,
+                             bool hasVision, bool hasDrafter, bool dflyHere);
+static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks, double bytes, double ctx,
+                        bool streamed, phelper *out, ptext *why);
+
+static bool placed_allows_streaming(const pw *w, const prow *row, const nlist *nodes, const char *placed) {
+    if (!row || !streams_offered(row)) return false;
+    const famrule *rule = family_rule(row_arch(row));
+    const bool multi = nodes && nodes->n > 1;
+    if (row_sliced_only(w, row) && !(multi && !strcmp(placed, "pipeline"))) return false;
+    if (rule && rule->pipelineStreaming == 0 && multi && !strcmp(placed, "pipeline")) return false;
+    if (multi && !strcmp(placed, "tensor") && !strcmp(row_arch(row), "hy_v4_flash")) return false;
+    if (multi && !strcmp(placed, "helper") && helper_refuses_streaming(row)) return false;
+    return true;
+}
+
+static bool v41_rank_fits_budget(const smodel *m, const pnode *n, int from, int to, double weights, double ctx,
+                                 bool hasVision, bool hasDrafter, bool dflyHere) {
+    if (!stage_has_overhead(m) || !m->v41) return true;
+    double budget = v41_budget(n);
+    const double ceil = Z(n->ceiling);
+    if (budget > 0 && ceil > 0 && ceil < budget) budget = ceil;
+    if (!(budget > 0)) return true;
+    const double each = ds41_graph_bytes(&m->s41, ctx, from, to) +
+                        (m->v41Dfly ? ds41_spec_session_bytes(m, dflyHere) : 0);
+    if (!(each > 0)) return true;
+    const double fixed = v41_rank_fixed(m, from, to, weights, hasVision, hasDrafter, dflyHere);
+    return fixed + each < budget;
+}
+
+static int single_target_node(pw *w, const nlist *nodes, const prow *row, double ctx, bool streamed) {
+    const int lead = plan_leader_at(w, row, ctx, streamed);
+    for (int i = 0; i < nodes->n; i++) if (nodes->idx[i] == lead) return nodes->idx[i];
+    for (int i = 0; i < nodes->n; i++) if (w->nodes[nodes->idx[i]].self) return nodes->idx[i];
+    return nodes->n > 0 ? nodes->idx[0] : -1;
+}
+
+static bool stream_rank_fits_node(const smodel *m, const pnode *n, int from, int to, double ctx,
+                                  bool pipeline, int world, bool lead, bool tail, bool helper) {
+    const streamcost c = stream_rank_cost(m, from, to, ctx, pipeline, world, lead, tail, helper);
+    const double room = stream_metal_room(n);
+    if (!(room > 0) || c.maxSlots < c.minSlots) return false;
+    if (c.fixed + c.first > room) return false;
+    if (c.familyFixed > 0 && c.familyFixed + c.first > stream_family_room(n)) return false;
+    return true;
+}
+
+static bool plan_fits_at_ctx(pw *w, const prow *row, const nlist *nodes, const char *placed_in,
+                             double bytes, double ctx, bool streamed) {
+    if (!row || !(bytes > 0) || !nodes || !nodes->n || !(ctx > 0)) return false;
+    const char *placed = (strcmp(placed_in, "single") != 0 && nodes->n < 2) ? "single" : placed_in;
+    const bool pipeline = !strcmp(placed, "pipeline");
+    const bool tensor = !strcmp(placed, "tensor");
+    const bool helper_mode = !strcmp(placed, "helper");
+    const char *arch = row_arch(row);
+    if (!strcmp(arch, "hy_v4_flash") && ctx > HY4_MAX_CONTEXT) return false;
+    if (tensor && hy4_per_row_experts(row)) return false;
+    if (streamed && !placed_allows_streaming(w, row, nodes, placed)) return false;
+    const int blocks = (int)row_blocks(row);
+    if (helper_mode) {
+        if (nodes->n != 2 || blocks < 1) return false;
+        const int lead = plan_leader_at(w, row, ctx, streamed);
+        int hidx = -1;
+        if (lead >= 0) for (int i = 0; i < nodes->n; i++) if (nodes->idx[i] != lead) hidx = nodes->idx[i];
+        if (lead < 0 || hidx < 0) return false;
+        phelper hs = { 0 };
+        ptext why = { "" };
+        return helper_size(w, row, lead, hidx, blocks, bytes, ctx, streamed, &hs, &why);
+    }
+    const bool streamSessions = streamed && row_uses_stream_sessions(row);
+    const bool streamLegacy = streamed && !streamSessions;
+    if (streamSessions) {
+        if (blocks < 1) return false;
+        smodel *m = calloc(1, sizeof(*m));
+        if (!m) return false;
+        stage_model(m, bytes, blocks, row->gguf);
+        stage_companions(m, w, row, true);
+        if (pipeline) stage_pipeline_companions(m, row, true);
+        if (stream_model_refusal(m, pipeline, tensor) != NULL) { free(m); return false; }
+        bool ok = true;
+        if (!pipeline && !tensor) {
+            const int where = single_target_node(w, nodes, row, ctx, true);
+            ok = where >= 0 && stream_rank_fits_node(m, &w->nodes[where], 0, blocks - 1, ctx, false, 0, true, true, false);
+        } else if (tensor) {
+            if (nodes->n > 8) ok = false;
+            else {
+                const int lead = plan_leader_at(w, row, ctx, true);
+                for (int i = 0; i < nodes->n && ok; i++) {
+                    const int idx = nodes->idx[i];
+                    ok = stream_rank_fits_node(m, &w->nodes[idx], 0, blocks - 1, ctx, false, nodes->n, idx == lead, true, false);
+                }
+            }
+        } else {
+            const famrule *rule = family_rule(arch);
+            const int nc = rule && rule->ncuts ? pipeline_cuts(rule, blocks, NULL) : 0;
+            if (nodes->n > blocks || (rule && rule->ncuts && nodes->n > nc + 1)) ok = false;
+            else {
+                const int lead = plan_leader_at(w, row, ctx, true);
+                const pslices sl = slice_plan(w, nodes, blocks, bytes, lead >= 0 ? w->nodes[lead].id : NULL, row, ctx, true);
+                ok = sl.ok && sl.fits;
+                for (int i = 0; i < nodes->n && ok; i++) {
+                    if (!sl.s[i][0]) continue;
+                    int from = 0, to = -1;
+                    if (!slice_range(sl.s[i], blocks, &from, &to)) { ok = false; break; }
+                    const bool tail = ends_output(sl.s[i]);
+                    const bool leads = from == 0;
+                    ok = stream_rank_fits_node(m, &w->nodes[nodes->idx[i]], from, to, ctx, true, 0, leads, tail, false);
+                }
+            }
+        }
+        free(m);
+        return ok;
+    }
+    if (streamLegacy) {
+        const double graph = plan_session_bytes(w, row, bytes, ctx, tensor ? nodes->n : 0, !pipeline, true);
+        const double buffers = graph + plan_companion_bytes(w, row, bytes, tensor, true);
+        const hy4_stream_cfg hy4Stream = hy4_stream_config(w, row, ctx, true);
+        if (!pipeline && !tensor) {
+            const int where = single_target_node(w, nodes, row, ctx, true);
+            if (where < 0) return false;
+            const pnode *L = &w->nodes[where];
+            const double ceil = machine_ceiling(L);
+            if (!(ceil > 0)) return true;
+            const double cost = stream_need(row, L, 0, blocks - 1, bytes, true, buffers, graph, hy4Stream);
+            return cost <= ceil;
+        }
+        if (pipeline) {
+            const famrule *rule = family_rule(arch);
+            const int nc = rule && rule->ncuts ? pipeline_cuts(rule, blocks, NULL) : 0;
+            if (blocks < 1 || nodes->n > blocks || (rule && rule->ncuts && nodes->n > nc + 1)) return false;
+            const int lead = plan_leader_at(w, row, ctx, true);
+            const pslices sl = slice_plan(w, nodes, blocks, bytes, lead >= 0 ? w->nodes[lead].id : NULL, row, ctx, true);
+            if (!sl.ok) return false;
+            smodel *m = calloc(1, sizeof(*m));
+            if (!m) return false;
+            stage_model(m, bytes, blocks, row->gguf);
+            stage_companions(m, w, row, true);
+            stage_pipeline_companions(m, row, true);
+            bool ok = true;
+            for (int i = 0; i < nodes->n && ok; i++) {
+                if (!sl.s[i][0]) continue;
+                int from = 0, to = -1;
+                if (!slice_range(sl.s[i], blocks, &from, &to)) { ok = false; break; }
+                const pnode *n = &w->nodes[nodes->idx[i]];
+                const double ceil = machine_ceiling(n);
+                if (!(ceil > 0)) continue;
+                const bool isTail = ends_output(sl.s[i]);
+                const bool coord = nodes->idx[i] == lead;
+                const double wt = stage_weights(m, from, to, isTail, coord);
+                const double fixed = stage_fixed_bytes(m, from, to, ctx, isTail);
+                const double cost = stream_need(row, n, from, to, wt, false, fixed, graph, hy4Stream);
+                if (cost > ceil) ok = false;
+            }
+            free(m);
+            return ok;
+        }
+        if (nodes->n > 8) return false;
+        const int lead = plan_leader_at(w, row, ctx, true);
+        const double expertBytes = M(jv_get(row->gguf, "expertBytes"));
+        const bool was_probing = w->probing_ctx;
+        w->probing_ctx = true;
+        tsplit split = tensor_split(w, nodes, row, lead, ctx);
+        w->probing_ctx = was_probing;
+        if (split.has_short) { split.has_shares = false; split.has_dense = false; split.total = 0; }
+        const double workerBuffers = plan_tensor_worker_bytes(w, row, bytes, ctx, nodes->n, buffers);
+        const double transport = plan_tensor_transport_bytes(row, nodes->n);
+        for (int i = 0; i < nodes->n; i++) {
+            const pnode *n = &w->nodes[nodes->idx[i]];
+            const double ceil = machine_ceiling(n);
+            if (!(ceil > 0)) continue;
+            const double wt = ergo_tensor_node_bytes(row, bytes, expertBytes, nodes->n, &split, nodes->idx[i], lead);
+            const double held = plan_tensor_rank_bytes(w, row, bytes, ctx, nodes->n, &split,
+                                                       nodes->idx[i], lead, buffers, workerBuffers) + transport;
+            if (wt + held > ceil) return false;
+        }
+        return true;
+    }
+    if (!pipeline && !tensor) {
+        const int where = single_target_node(w, nodes, row, ctx, false);
+        if (where < 0) return false;
+        const pnode *L = &w->nodes[where];
+        const double ceil = machine_ceiling(L);
+        if (!(ceil > 0)) return true;
+        const double buffers = plan_session_bytes(w, row, bytes, ctx, 0, true, false)
+            + plan_companion_bytes(w, row, bytes, false, false);
+        if (bytes + buffers > ceil) return false;
+        if (!strcmp(arch, "deepseek41") && blocks > 0) {
+            smodel *m = calloc(1, sizeof(*m));
+            if (m) {
+                stage_model(m, bytes, blocks, row->gguf);
+                stage_companions(m, w, row, false);
+                const bool ok = v41_rank_fits_budget(m, L, 0, blocks - 1, bytes, ctx, true, true, m->v41Dfly);
+                free(m);
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+    if (pipeline) {
+        if (blocks < 1 || nodes->n > blocks) return false;
+        const famrule *rule = family_rule(arch);
+        if (rule && rule->ncuts && nodes->n > pipeline_cuts(rule, blocks, NULL) + 1) return false;
+        if (hy4_dfly_configured(row)) {
+            const int first = hy4_dfly_tail_limit(row, blocks);
+            if (first < 0 || nodes->n - 1 > first) return false;
+        }
+        const int lead = plan_leader_at(w, row, ctx, false);
+        const pslices sl = slice_plan(w, nodes, blocks, bytes, lead >= 0 ? w->nodes[lead].id : NULL, row, ctx, false);
+        if (!sl.ok) return false;
+        pshort sh[MAXN];
+        if (slice_shortfall(w, nodes, &sl, bytes, blocks, lead, sh, row, ctx) > 0) return false;
+        if (!strcmp(arch, "deepseek41")) {
+            smodel *m = calloc(1, sizeof(*m));
+            if (m) {
+                stage_model(m, bytes, blocks, row->gguf);
+                stage_companions(m, w, row, false);
+                stage_pipeline_companions(m, row, false);
+                bool ok = true;
+                for (int i = 0; i < nodes->n && ok; i++) {
+                    if (!sl.s[i][0]) continue;
+                    int from = 0, to = -1;
+                    if (!slice_range(sl.s[i], blocks, &from, &to)) { ok = false; break; }
+                    const bool isTail = ends_output(sl.s[i]);
+                    const bool coord = nodes->idx[i] == lead;
+                    const double wt = stage_weights(m, from, to, isTail, coord);
+                    ok = v41_rank_fits_budget(m, &w->nodes[nodes->idx[i]], from, to, wt, ctx,
+                                              from == 0, isTail, isTail && m->v41Dfly);
+                }
+                free(m);
+                if (!ok) return false;
+            }
+        }
+        return true;
+    }
+    if (nodes->n > 8) return false;
+    const int lead = plan_leader_at(w, row, ctx, false);
+    const double expertBytes = M(jv_get(row->gguf, "expertBytes"));
+    const bool was_probing = w->probing_ctx;
+    w->probing_ctx = true;
+    const tsplit split = tensor_split(w, nodes, row, lead, ctx);
+    w->probing_ctx = was_probing;
+    if (split.ok && split.has_short && split.shortNode >= 0) return false;
+    const double buffers = plan_session_bytes(w, row, bytes, ctx, nodes->n, true, false)
+        + plan_companion_bytes(w, row, bytes, true, false);
+    const double workerBuffers = plan_tensor_worker_bytes(w, row, bytes, ctx, nodes->n, buffers);
+    const double transport = plan_tensor_transport_bytes(row, nodes->n);
+    for (int i = 0; i < nodes->n; i++) {
+        const pnode *n = &w->nodes[nodes->idx[i]];
+        const double ceil = machine_ceiling(n);
+        if (!(ceil > 0)) continue;
+        const double need = ergo_tensor_node_bytes(row, bytes, expertBytes, nodes->n, &split, nodes->idx[i], lead);
+        const double held = plan_tensor_rank_bytes(w, row, bytes, ctx, nodes->n, &split,
+                                                   nodes->idx[i], lead, buffers, workerBuffers) + transport;
+        if (need + held > ceil) return false;
+    }
+    if (!strcmp(arch, "deepseek41") && blocks > 0) {
+        smodel *m = calloc(1, sizeof(*m));
+        if (m) {
+            stage_model(m, bytes, blocks, row->gguf);
+            stage_companions(m, w, row, false);
+            bool ok = true;
+            for (int i = 0; i < nodes->n && ok; i++) {
+                const int idx = nodes->idx[i];
+                const bool isTail = idx == lead;
+                const double wt = ergo_tensor_node_bytes(row, bytes, expertBytes, nodes->n, &split, idx, lead);
+                ok = v41_rank_fits_budget(m, &w->nodes[idx], 0, blocks - 1, wt, ctx,
+                                          true, isTail, isTail && m->v41Dfly);
+            }
+            free(m);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+static double best_fit_ctx_for(pw *w, const prow *row, const nlist *nodes, const char *placed_in,
+                               double bytes, double upper_ctx, bool streamed) {
+    if (!row || !(bytes > 0) || !nodes || !nodes->n || !(upper_ctx >= PLAN_CTX_STEP)) return 0;
+    const char *placed = (strcmp(placed_in, "single") != 0 && nodes->n < 2) ? "single" : placed_in;
+    const double start = floor(upper_ctx / PLAN_CTX_STEP) * PLAN_CTX_STEP;
+    if (start < PLAN_CTX_STEP) return 0;
+    if (!streamed && !strcmp(placed, "tensor")) {
+        int hi = (int)(start / PLAN_CTX_STEP);
+        if (plan_fits_at_ctx(w, row, nodes, placed, bytes, (double)hi * PLAN_CTX_STEP, false))
+            return (double)hi * PLAN_CTX_STEP;
+        if (!plan_fits_at_ctx(w, row, nodes, placed, bytes, (double)PLAN_CTX_STEP, false))
+            return 0;
+        int lo = 1;
+        while (lo + 1 < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (plan_fits_at_ctx(w, row, nodes, placed, bytes, (double)mid * PLAN_CTX_STEP, false)) lo = mid;
+            else hi = mid;
+        }
+        return (double)lo * PLAN_CTX_STEP;
+    }
+    for (double c = start; c >= PLAN_CTX_STEP; c -= PLAN_CTX_STEP) {
+        if (plan_fits_at_ctx(w, row, nodes, placed, bytes, c, streamed)) return c;
+    }
+    return 0;
+}
+
+static void format_ctx_suffix(double ctx, ptext *t) {
+    if (ctx > 0) tx_catf(t, " at %s context", FK(ctx));
+}
+
+static void format_single_memory_problem(const pnode *L, double need, double room, double ctx,
+                                         bool live_limit, const ptext *cap, ptext *t) {
+    char need_s[48], room_s[48];
+    format_mem_pair(need, room, need_s, room_s);
+    tx_catf(t, "Single needs %s", need_s);
+    format_ctx_suffix(ctx, t);
+    if (live_limit)
+        tx_catf(t, ". %s has %s of live available memory.", Mac_word(L), room_s);
+    else
+        tx_catf(t, ". %s can hold %s%s", Mac_word(L), room_s, cap && cap->s[0] ? cap->s : ".");
+}
+
+static void append_verified_way_out(bool streamed, bool can_stream, double ctx_alone, bool stream_alone,
+                                    double both_ctx, bool multi, double req_ctx, ptext *t) {
+    const char *low_k = (req_ctx > 0 && req_ctx < PLAN_LOWEST_MSG_CTX) ? FK(req_ctx) : "32K";
+    const char *macs = multi ? "these Macs" : "this Mac";
+    if (streamed) {
+        if (ctx_alone > 0)
+            tx_catf(t, " Even with SSD streaming, lower context to %s to fit.", FK(ctx_alone));
+        else
+            tx_catf(t, " Too big for %s, even with SSD streaming at %s.", macs, low_k);
+        return;
+    }
+    if (ctx_alone > 0 && stream_alone)
+        tx_catf(t, " Lower context to %s, or turn on SSD streaming.", FK(ctx_alone));
+    else if (ctx_alone > 0)
+        tx_catf(t, " Lower context to %s to fit.", FK(ctx_alone));
+    else if (stream_alone)
+        tx_cat(t, " Turn on SSD streaming to run it from disk.");
+    else if (both_ctx > 0)
+        tx_catf(t, " Turn on SSD streaming and lower context to %s to fit.", FK(both_ctx));
+    else if (can_stream)
+        tx_catf(t, " Too big for %s, even with SSD streaming at %s.", macs, low_k);
+    else
+        tx_catf(t, " Too big for %s, even at %s.", macs, low_k);
+}
+
+typedef struct {
+    bool active;
+    bool streamed;
+    bool can_stream;
+    bool stream_alone;
+    bool multi;
+    double ctx_alone;
+    double both_ctx;
+    double req_ctx;
+} memory_way_out;
+
+static memory_way_out compute_memory_way_out(pw *w, const prow *row, const nlist *nodes, const char *placed_in,
+                                             double bytes, double req_ctx, bool streamed) {
+    memory_way_out out = { 0 };
+    if (w->failover_why || w->skip_way_out || !row || !(bytes > 0) || !nodes || !nodes->n) return out;
+    const char *placed = (strcmp(placed_in, "single") != 0 && nodes->n < 2) ? "single" : placed_in;
+    out.active = true;
+    out.streamed = streamed;
+    out.can_stream = placed_allows_streaming(w, row, nodes, placed);
+    const double max_ctx = row_max_ctx(row);
+    const double eff_ctx = req_ctx > 0 ? req_ctx : row_context(row);
+    const double lower_upper = eff_ctx > 0 ? fmin(max_ctx, eff_ctx - 1) : max_ctx;
+    out.multi = nodes->n > 1;
+    out.req_ctx = eff_ctx;
+    if (streamed) {
+        out.ctx_alone = best_fit_ctx_for(w, row, nodes, placed, bytes, lower_upper, true);
+        return out;
+    }
+    out.ctx_alone = best_fit_ctx_for(w, row, nodes, placed, bytes, lower_upper, false);
+    out.stream_alone = out.can_stream && eff_ctx > 0
+        && plan_fits_at_ctx(w, row, nodes, placed, bytes, eff_ctx, true);
+    if (!(out.ctx_alone > 0) && !out.stream_alone && out.can_stream)
+        out.both_ctx = best_fit_ctx_for(w, row, nodes, placed, bytes, lower_upper, true);
+    return out;
+}
+
+static void append_memory_way_out(const memory_way_out *way, ptext *t) {
+    if (!way || !way->active) return;
+    append_verified_way_out(way->streamed, way->can_stream, way->ctx_alone, way->stream_alone,
+                            way->both_ctx, way->multi, way->req_ctx, t);
+}
+
+static void memory_way_out_append(pw *w, const prow *row, const nlist *nodes, const char *placed_in,
+                                  double bytes, double req_ctx, bool streamed, ptext *t) {
+    const memory_way_out way = compute_memory_way_out(w, row, nodes, placed_in, bytes, req_ctx, streamed);
+    append_memory_way_out(&way, t);
 }
 
 typedef enum { SIZING_MEMORY, SIZING_STRUCTURE, SIZING_SEARCH } sizing_refusal;
@@ -4718,25 +5335,199 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
     const char *placed = (strcmp(w->c.placement, "single") != 0 && nodes.n < 2) ? "single" : w->c.placement;
     const bool pipeline = !strcmp(placed, "pipeline");
     const bool streamed = ov ? over->streamed : run_streams(w);
-    if (!pipeline && (streamed || bytes <= 0)) return;
+    if (!pipeline && bytes <= 0) return;
     const double ctxTok = ov ? over->ctx : row_context(sel);
     const prow *srow = ov && over->row ? over->row : sel;
     const int lead = ov ? plan_leader_at(w, srow, ctxTok, streamed) : leader_node(w);
     if (lead < 0 || !nodes.n) return;
     const bool tensor = !strcmp(placed, "tensor");
-    const double buffers = pipeline ? 0 : plan_session_bytes(w, srow, bytes, ctxTok, tensor ? nodes.n : 0, true, streamed)
+    if (streamed) {
+        if (bytes <= 0 || !srow) return;
+        const int blocks = (int)row_blocks(srow);
+        if (blocks < 1) return;
+        if (tensor && nodes.n > 8) {
+            tx_catf(t, "Tensor works across at most 8 machines. This plan has %d.", nodes.n);
+            return;
+        }
+        if (pipeline) {
+            if (nodes.n > blocks) {
+                if (kind) *kind = SIZING_STRUCTURE;
+                tx_catf(t, "Pipeline gives every machine at least one layer. This model has %d layers for %d machines.",
+                        blocks, nodes.n);
+                return;
+            }
+            const famrule *rule = family_rule(row_arch(srow));
+            if (rule && rule->ncuts) {
+                const int nc = pipeline_cuts(rule, blocks, NULL);
+                if (nodes.n > nc + 1) {
+                    if (kind) *kind = SIZING_STRUCTURE;
+                    char words[256];
+                    cuts_words(rule, words, sizeof(words));
+                    tx_catf(t, "Pipeline can split this model only at layers %s, so it can run on at most %d machines. "
+                                "This plan has %d.", words, nc + 1, nodes.n);
+                    return;
+                }
+            }
+        }
+        const bool streamSessions = row_uses_stream_sessions(srow);
+        if (streamSessions) {
+            smodel *m = calloc(1, sizeof(*m));
+            if (!m) return;
+            stage_model(m, bytes, blocks, srow->gguf);
+            stage_companions(m, w, srow, true);
+            if (pipeline) stage_pipeline_companions(m, srow, true);
+            if (stream_model_refusal(m, pipeline, tensor) != NULL) { free(m); return; }
+            if (!pipeline && !tensor) {
+                const int where = single_target_node(w, &nodes, srow, ctxTok, true);
+                if (where >= 0) {
+                    const pnode *L = &w->nodes[where];
+                    const streamcost c = stream_rank_cost(m, 0, blocks - 1, ctxTok, false, 0, true, true, false);
+                    const double room = stream_metal_room(L);
+                    const double familyRoom = c.familyFixed > 0 ? stream_family_room(L) : INFINITY;
+                    const double need = c.fixed + c.first, familyNeed = c.familyFixed + c.first;
+                    if (room > 0 && c.maxSlots >= c.minSlots && (need > room || familyNeed > familyRoom)) {
+                        const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "single", bytes, ctxTok, true);
+                        const bool metalShort = need > room;
+                        char need_s[48], room_s[48];
+                        format_mem_pair(metalShort ? need : familyNeed, metalShort ? room : familyRoom, need_s, room_s);
+                        tx_catf(t, "SSD streaming needs at least %s on %s", need_s, mac_word(L));
+                        format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+                        tx_catf(t, ". %s can hold %s.", Mac_word(L), room_s);
+                        append_memory_way_out(&way, t);
+                    }
+                }
+            } else if (tensor) {
+                for (int i = 0; i < nodes.n; i++) {
+                    const int idx = nodes.idx[i];
+                    const pnode *n = &w->nodes[idx];
+                    const streamcost c = stream_rank_cost(m, 0, blocks - 1, ctxTok, false, nodes.n, idx == lead, true, false);
+                    const double room = stream_metal_room(n);
+                    const double familyRoom = c.familyFixed > 0 ? stream_family_room(n) : INFINITY;
+                    const double need = c.fixed + c.first, familyNeed = c.familyFixed + c.first;
+                    if (room > 0 && c.maxSlots >= c.minSlots && (need > room || familyNeed > familyRoom)) {
+                        const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "tensor", bytes, ctxTok, true);
+                        const bool metalShort = need > room;
+                        char need_s[48], room_s[48];
+                        format_mem_pair(metalShort ? need : familyNeed, metalShort ? room : familyRoom, need_s, room_s);
+                        tx_catf(t, "SSD streaming needs at least %s on %s", need_s, mac_word(n));
+                        format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+                        tx_catf(t, ". %s can hold %s.", Mac_word(n), room_s);
+                        append_memory_way_out(&way, t);
+                        break;
+                    }
+                }
+            } else {
+                const pslices slices = slice_plan(w, &nodes, blocks, bytes, w->nodes[lead].id, srow, ctxTok, true);
+                if (!slices.ok || !slices.fits) {
+                    const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "pipeline", bytes, ctxTok, true);
+                    tx_cat(t, "Pipeline with SSD streaming needs more memory than these Macs can hold");
+                    format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+                    tx_cat(t, ".");
+                    append_memory_way_out(&way, t);
+                } else {
+                    for (int i = 0; i < nodes.n; i++) {
+                        if (!slices.s[i][0]) continue;
+                        int from = 0, to = -1;
+                        if (!slice_range(slices.s[i], blocks, &from, &to)) continue;
+                        const pnode *n = &w->nodes[nodes.idx[i]];
+                        const streamcost c = stream_rank_cost(m, from, to, ctxTok, true, 0, from == 0,
+                                                              ends_output(slices.s[i]), false);
+                        const double room = stream_metal_room(n);
+                        const double familyRoom = c.familyFixed > 0 ? stream_family_room(n) : INFINITY;
+                        const double need = c.fixed + c.first, familyNeed = c.familyFixed + c.first;
+                        if (room > 0 && c.maxSlots >= c.minSlots && (need > room || familyNeed > familyRoom)) {
+                            const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "pipeline", bytes, ctxTok, true);
+                            const bool metalShort = need > room;
+                            char need_s[48], room_s[48];
+                            format_mem_pair(metalShort ? need : familyNeed, metalShort ? room : familyRoom, need_s, room_s);
+                            tx_catf(t, "SSD streaming needs at least %s on %s", need_s, mac_word(n));
+                            format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+                            tx_catf(t, ". %s can hold %s.", Mac_word(n), room_s);
+                            append_memory_way_out(&way, t);
+                            break;
+                        }
+                    }
+                }
+            }
+            free(m);
+            return;
+        }
+        const double graph_s = plan_session_bytes(w, srow, bytes, ctxTok, tensor ? nodes.n : 0, !pipeline, true);
+        const double buffers_s = graph_s + plan_companion_bytes(w, srow, bytes, tensor, true);
+        const hy4_stream_cfg hy4Stream = hy4_stream_config(w, srow, ctxTok, true);
+        if (!pipeline && !tensor) {
+            const int where = single_target_node(w, &nodes, srow, ctxTok, true);
+            if (where < 0) return;
+            const pnode *L = &w->nodes[where];
+            const double room = machine_ceiling(L);
+            if (!(room > 0)) return;
+            const double cost = stream_need(srow, L, 0, blocks - 1, bytes, true, buffers_s, graph_s, hy4Stream);
+            if (cost <= room) return;
+            const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "single", bytes, ctxTok, true);
+            char need_s[48], room_s[48];
+            format_mem_pair(cost, room, need_s, room_s);
+            tx_catf(t, "SSD streaming needs at least %s on %s", need_s, mac_word(L));
+            format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+            tx_catf(t, ". %s can hold %s.", Mac_word(L), room_s);
+            append_memory_way_out(&way, t);
+            return;
+        }
+        if (pipeline) {
+            const pslices slices = slice_plan(w, &nodes, blocks, bytes, w->nodes[lead].id, srow, ctxTok, true);
+            if (!slices.ok) {
+                const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "pipeline", bytes, ctxTok, true);
+                tx_cat(t, "Pipeline with SSD streaming needs more memory than these Macs can hold");
+                format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+                tx_cat(t, ".");
+                append_memory_way_out(&way, t);
+                return;
+            }
+            smodel *m = calloc(1, sizeof(*m));
+            if (!m) return;
+            stage_model(m, bytes, blocks, srow->gguf);
+            stage_companions(m, w, srow, true);
+            stage_pipeline_companions(m, srow, true);
+            for (int i = 0; i < nodes.n; i++) {
+                if (!slices.s[i][0]) continue;
+                int from = 0, to = -1;
+                if (!slice_range(slices.s[i], blocks, &from, &to)) continue;
+                const pnode *n = &w->nodes[nodes.idx[i]];
+                const double room = machine_ceiling(n);
+                if (!(room > 0)) continue;
+                const bool isTail = ends_output(slices.s[i]);
+                const bool coord = nodes.idx[i] == lead;
+                const double wt = stage_weights(m, from, to, isTail, coord);
+                const double fixed = stage_fixed_bytes(m, from, to, ctxTok, isTail);
+                const double cost = stream_need(srow, n, from, to, wt, false, fixed, graph_s, hy4Stream);
+                if (cost > room) {
+                    const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "pipeline", bytes, ctxTok, true);
+                    char need_s[48], room_s[48];
+                    format_mem_pair(cost, room, need_s, room_s);
+                    tx_catf(t, "SSD streaming needs at least %s on %s", need_s, mac_word(n));
+                    format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+                    tx_catf(t, ". %s can hold %s.", Mac_word(n), room_s);
+                    append_memory_way_out(&way, t);
+                    break;
+                }
+            }
+            free(m);
+            return;
+        }
+        return;
+    }
+    const double buffers = pipeline ? 0 : plan_session_bytes(w, srow, bytes, ctxTok, tensor ? nodes.n : 0, true, false)
         + plan_companion_bytes(w, srow, bytes, tensor, false);
-    #define ROOM(N) fmax(0, machine_ceiling(N) - buffers)
     ptext cap;
     if (!strcmp(placed, "single")) {
         const pnode *L = &w->nodes[lead];
-        if (!machine_ceiling(L)) return;
-        const double usable = ROOM(L);
-        if (bytes <= usable) return;
-        wired_cap_tail(L, usable, &cap);
-        tx_catf(t, "Single needs %s of weights. %s can hold %s%s", FB(bytes), Where_word(L), FB(usable),
-                cap.s[0] ? cap.s : ".");
-        stream_way_out(w, over, t);
+        const double room = machine_ceiling(L);
+        if (!(room > 0)) return;
+        const double need = bytes + buffers;
+        if (need <= room) return;
+        const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "single", bytes, ctxTok, false);
+        wired_cap_tail(L, room, &cap);
+        format_single_memory_problem(L, need, room, way.ctx_alone > 0 ? ctxTok : 0, false, &cap, t);
+        append_memory_way_out(&way, t);
         return;
     }
     if (!strcmp(placed, "tensor")) {
@@ -4744,16 +5535,19 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
             tx_catf(t, "Tensor works across at most 8 machines. This plan has %d.", nodes.n);
             return;
         }
-        const prow *srow = ov ? over->row : sel;
         const double expertBytes = srow ? M(jv_get(srow->gguf, "expertBytes")) : NAN;
         const tsplit split = tensor_split(w, &nodes, srow, lead, ctxTok);
         if (split.ok && split.has_short && split.shortNode >= 0) {
+            const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "tensor", bytes, ctxTok, false);
             const pnode *n = &w->nodes[split.shortNode];
-            tx_catf(t, "Tensor needs %s", FB(split.needBytes));
-            if (split.every) tx_cat(t, " on every machine. ");
-            else tx_catf(t, " on %s. ", where_word(n));
-            tx_catf(t, "%s can hold %s.", Where_word(n), FB(split.roomBytes));
-            stream_way_out(w, over, t);
+            char need_s[48], room_s[48];
+            format_mem_pair(split.needBytes, split.roomBytes, need_s, room_s);
+            tx_catf(t, "Tensor needs %s", need_s);
+            if (split.every) tx_cat(t, " on every machine");
+            else tx_catf(t, " on %s", mac_word(n));
+            format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+            tx_catf(t, ". %s can hold %s.", Mac_word(n), room_s);
+            append_memory_way_out(&way, t);
             return;
         }
         const double workerBuffers = plan_tensor_worker_bytes(w, srow, bytes, ctxTok, nodes.n, buffers);
@@ -4767,16 +5561,21 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
             if (machine_ceiling(n) > 0 && need + held > machine_ceiling(n)) first = nodes.idx[i];
         }
         if (first < 0) return;
+        const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "tensor", bytes, ctxTok, false);
         const pnode *s0 = &w->nodes[first];
         const double firstHeld = plan_tensor_rank_bytes(w, srow, bytes, ctxTok, nodes.n, &split,
                                                         first, lead, buffers, workerBuffers) + transport;
         const double room = fmax(0, machine_ceiling(s0) - firstHeld);
+        const double rankNeed = ergo_tensor_node_bytes(srow, bytes, expertBytes, nodes.n, &split, first, lead);
         wired_cap_tail(s0, room, &cap);
-        tx_catf(t, "Tensor needs %s", FB(ergo_tensor_node_bytes(srow, bytes, expertBytes, nodes.n, &split, first, lead)));
-        if (split.ok && split.has_shares) tx_catf(t, " on %s. ", where_word(s0));
-        else tx_cat(t, " on every machine. ");
-        tx_catf(t, "%s can hold %s%s", Where_word(s0), FB(room), cap.s[0] ? cap.s : ".");
-        stream_way_out(w, over, t);
+        char need_s[48], room_s[48];
+        format_mem_pair(rankNeed, room, need_s, room_s);
+        tx_catf(t, "Tensor needs %s", need_s);
+        if (split.ok && split.has_shares) tx_catf(t, " on %s", mac_word(s0));
+        else tx_cat(t, " on every machine");
+        format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+        tx_catf(t, ". %s can hold %s%s", Mac_word(s0), room_s, cap.s[0] ? cap.s : ".");
+        append_memory_way_out(&way, t);
         return;
     }
     const prow *prow_ = ov ? over->row : NULL;
@@ -4788,7 +5587,6 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
         return;
     }
     {
-        const prow *srow = prow_ ? prow_ : sel;
         const famrule *rule = family_rule(row_arch(srow));
         if (rule && rule->ncuts) {
             const int nc = pipeline_cuts(rule, blocks, NULL);
@@ -4802,12 +5600,12 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
             }
         }
     }
-    if (!streamed && blocks > 0 && bytes > 0) {
+    if (blocks > 0 && bytes > 0) {
         const pslices slices = slice_plan(w, &nodes, blocks, bytes, w->nodes[lead].id, srow, ctxTok, false);
         if (slices.ok) return;
         if (!slices.exhaustive) {
             if (kind) *kind = SIZING_SEARCH;
-            tx_cat(t, "No safe contiguous pipeline split was found. Try a different set of machines.");
+            tx_cat(t, "Pipeline couldn't fit this model across these Macs. Try a different set of Macs.");
             return;
         }
         smodel *model = malloc(sizeof(*model));
@@ -4819,21 +5617,26 @@ static void size_refusal(pw *w, const psizing *over, ptext *t, sizing_refusal *k
         const double room = machine_ceiling(coordinator);
         const famrule *rule = family_rule(row_arch(srow));
         const int firstEnd = rule && rule->ncuts ? rule->cuts[0] - 1 : 0;
-        const double need = stage_minimum(model, 0, firstEnd, ctxTok, false, true);
+        const double need = stage_floor_need(model, coordinator, 0, firstEnd, ctxTok, false, true);
         free(model);
-        if (room > 0 && need > room)
-            tx_catf(t, "Pipeline needs %s on %s for its first layer%s. %s can hold %s.",
-                    FB(need), where_word(coordinator), firstEnd ? "s" : "", Where_word(coordinator), FB(room));
-        else
-            tx_cat(t, "No contiguous pipeline split fits the selected machines' mandatory memory needs.");
+        const memory_way_out way = compute_memory_way_out(w, srow, &nodes, "pipeline", bytes, ctxTok, false);
+        if (room > 0 && need > room) {
+            char need_s[48], room_s[48];
+            format_mem_pair(need, room, need_s, room_s);
+            tx_catf(t, "Pipeline needs %s on %s for its first layer%s",
+                    need_s, mac_word(coordinator), firstEnd ? "s" : "");
+            format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+            tx_catf(t, ". %s can hold %s.", Mac_word(coordinator), room_s);
+        } else {
+            tx_cat(t, "Pipeline needs more memory than these Macs can hold");
+            format_ctx_suffix(way.ctx_alone > 0 ? ctxTok : 0, t);
+            tx_cat(t, ".");
+        }
         if (hy4_dfly_configured(srow))
-            tx_cat(t, " The split keeps DFly2’s target layers on the last machine.");
+            tx_cat(t, " With DFly2 on, the last Mac has to hold the layers it drafts from.");
+        append_memory_way_out(&way, t);
     }
-    #undef ROOM
 }
-
-static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks, double bytes, double ctx,
-                        bool streamed, phelper *out, ptext *why);
 
 static void helper_refusal(pw *w, const psizing *over, ptext *t) {
     t->s[0] = '\0';
@@ -4903,21 +5706,19 @@ static void placement_refusal(pw *w, const psizing *over, ptext *t) {
                 for (int i = 0; i < nb; i++) {
                     const pnode *m = &w->nodes[busy[i]];
                     const char *model = jv_str(jv_get(instance_of(w, busy[i]), "modelId"));
-                    tx_catf(t, "%s%s is already serving %s", i ? "; " : "", m->name[0] ? m->name : NODE_LABEL(w, m->id),
+                    tx_catf(t, "%s%s is already running %s", i ? "; " : "", m->name[0] ? m->name : NODE_LABEL(w, m->id),
                             model && model[0] ? model : "a model");
                 }
-                tx_catf(t, " \xe2\x80\x94 stop %s from the list beside Launch to free this blend",
-                        nb > 1 ? "those runs" : "that run");
+                tx_cat(t, nb > 1 ? ". Stop those runs first to run this blend."
+                                 : ". Stop it first to run this blend.");
                 return;
             }
             for (int i = 0; i < nb; i++) {
                 const pnode *m = &w->nodes[busy[i]];
                 tx_catf(t, "%s%s", i ? ", " : "", m->name[0] ? m->name : NODE_LABEL(w, m->id));
             }
-            tx_cat(t, nb > 1 ? " are already running another model. Stop it first to use them."
-                             : " is already running another model. Stop it first to use it.");
-            tx_catf(t, ". Stop %s from the list beside Launch to free %s",
-                    nb > 1 ? "those runs" : "that run", nb > 1 ? "them" : "it");
+            tx_cat(t, nb > 1 ? " are already running another model. Stop those runs first to use these Macs."
+                             : " is already running another model. Stop it first to use this Mac.");
             return;
         }
     }
@@ -4933,7 +5734,7 @@ typedef struct {
     char layers[24];
     int layerCount;
     int stage;
-    double weights, cost, over, table;
+    double weights, fileWeights, cost, over, table;
     double draftWeights, draftSession;
     bool has_room;
     double room;
@@ -5333,10 +6134,23 @@ static double disk_reclaimable_of(const pw *w, const pnode *n) {
     return (!isnan(cache) && cache > 0) ? cache : 0.0;
 }
 
+static double per_slice_weights(const pper *e) {
+    if (!e) return 0;
+    return e->fileWeights > 0 ? e->fileWeights : e->weights;
+}
+
 static bool plan_leader_slices(const pplan *P, const pnode *L, bool streamed) {
-    if (!P || !L || streamed || strcmp(P->mode, "pipeline") != 0 || P->nodes.n < 2) return false;
-    const pper *e = per_get(P, L->id);
-    return e && e->has_layers && e->layers[0] && strcmp(e->layers, "0:output") != 0 && e->weights > 0;
+    if (!P || !L || P->nodes.n < 2) return false;
+    if (strcmp(P->mode, "pipeline") == 0) {
+        const pper *e = per_get(P, L->id);
+        return e && e->has_layers && e->layers[0] && strcmp(e->layers, "0:output") != 0 && per_slice_weights(e) > 0;
+    }
+    if (streamed) return false;
+    if (strcmp(P->mode, "tensor") == 0) {
+        const pper *e = per_get(P, L->id);
+        return e && per_slice_weights(e) > 0;
+    }
+    return false;
 }
 
 static double machine_table_bytes(const prow *row, const pper *e, bool pipeline);
@@ -5348,43 +6162,144 @@ static double leader_transfer_bytes(const prow *row, const pplan *P, const pnode
     if (!is_slice || !row) return fileBytes;
     const pper *e = per_get(P, L->id);
     const double diskOnly = machine_table_bytes(row, e, true);
-    const double total = e->weights + (diskOnly > 0 ? diskOnly : 0);
+    const double total = per_slice_weights(e) + (diskOnly > 0 ? diskOnly : 0);
     return (!isnan(fileBytes) && fileBytes > 0 && total > fileBytes) ? fileBytes : total;
+}
+
+static double node_slice_bytes(const prow *row, const pnode *n) {
+    if (!row || !n) return NAN;
+    if (n->self) {
+        const double b = M(RG(row, "sliceBytes"));
+        return !isnan(b) && b >= 0 ? b : NAN;
+    }
+    const jv *sh = RG(row, "slicedHolders");
+    for (int i = 0; i < jv_len(sh); i++) {
+        const jv *x = jv_at(sh, i);
+        if (strcmp(jv_s(jv_get(x, "nodeId")), n->id) != 0) continue;
+        const double b = M(jv_get(x, "bytes"));
+        return !isnan(b) && b >= 0 ? b : NAN;
+    }
+    return NAN;
+}
+
+static const char *node_slice_layers(const prow *row, const pnode *n) {
+    if (!row || !n) return NULL;
+    if (n->self) {
+        const char *s = jv_str(RG(row, "sliceLayers"));
+        return s && s[0] ? s : NULL;
+    }
+    const jv *sh = RG(row, "slicedHolders");
+    for (int i = 0; i < jv_len(sh); i++) {
+        const jv *x = jv_at(sh, i);
+        if (strcmp(jv_s(jv_get(x, "nodeId")), n->id) != 0) continue;
+        const char *s = jv_str(jv_get(x, "layers"));
+        return s && s[0] ? s : NULL;
+    }
+    return NULL;
+}
+
+static void slice_layers_overlap(const char *held_layers, int blocks, int from, int to,
+                                 int *held_count, int *overlap) {
+    *held_count = 0;
+    *overlap = 0;
+    if (!held_layers || !held_layers[0] || blocks <= 0 || blocks > GGUF_MAX_LAYERS) return;
+    bool seen[GGUF_MAX_LAYERS];
+    memset(seen, 0, (size_t)blocks * sizeof(bool));
+    const char *p = held_layers;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        if (*p >= '0' && *p <= '9') {
+            char tok[32];
+            size_t len = (size_t)(end - p);
+            if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            int a = -1, b = -1;
+            char *colon = strchr(tok, ':');
+            if (colon) {
+                *colon = '\0';
+                a = atoi(tok);
+                b = strcmp(colon + 1, "output") == 0 ? blocks - 1 : atoi(colon + 1);
+            } else {
+                a = b = atoi(tok);
+            }
+            if (a < 0) a = 0;
+            if (b >= blocks) b = blocks - 1;
+            for (int l = a; l <= b; l++) seen[l] = true;
+        }
+        p = end;
+    }
+    for (int l = 0; l < blocks; l++) {
+        if (!seen[l]) continue;
+        (*held_count)++;
+        if (l >= from && l <= to) (*overlap)++;
+    }
 }
 
 static void disk_short_issues(pw *w, const prow *row, const nlist *nodes, const pplan *plan, bool streamed, pissues *is) {
     if (!row) return;
     const double fileBytes = M(jv_get(row->gguf, "fileBytes"));
     if (isnan(fileBytes) || !fileBytes) return;
-    const bool pipe_or_helper = plan && (!strcmp(plan->mode, "pipeline") || !strcmp(plan->mode, "helper"));
+    const bool pipe_mode = plan && !strcmp(plan->mode, "pipeline");
+    const bool pipe_or_helper = plan && (pipe_mode || !strcmp(plan->mode, "helper"));
+    const bool tensor_mode = plan && !strcmp(plan->mode, "tensor");
+    const bool sliced_only = row_sliced_only(w, row);
+    if (sliced_only && !pipe_mode && !tensor_mode) return;
+    const bool whole_needed = streamed && !pipe_mode;
     for (int i = 0; i < nodes->n; i++) {
         const pnode *n = &w->nodes[nodes->idx[i]];
         if (!leader_lacks_weights(w, row, n)) continue;
+        const bool holds_slice = node_holds_slice_of(w, row, n);
+        const double held_slice = holds_slice ? node_slice_bytes(row, n) : NAN;
+        if (sliced_only && !whole_needed && holds_slice && isnan(held_slice)) continue;
         const double free_ = disk_free_of(w, n);
         if (isnan(free_)) continue;
         const double reclaimable = disk_reclaimable_of(w, n);
         const double room = free_ + reclaimable;
         const pper *e = per_get(plan, n->id);
         double sliceNeed = fileBytes;
-        if (e && e->weights > 0) {
-            sliceNeed = e->weights + (pipe_or_helper ? fmax(0.0, machine_table_bytes(row, e, true)) : 0.0);
+        const double pw_bytes = per_slice_weights(e);
+        if (e && pw_bytes > 0) {
+            const double tables = (pipe_or_helper || tensor_mode) ? fmax(0.0, machine_table_bytes(row, e, true)) : 0.0;
+            sliceNeed = pw_bytes + tables;
             if (sliceNeed > fileBytes) sliceNeed = fileBytes;
         }
-        const double need = streamed ? fileBytes : sliceNeed;
-        if (!need || room >= need) continue;
+        double need = whole_needed ? fileBytes : sliceNeed;
+        const bool delta_only = sliced_only && !whole_needed && holds_slice && !isnan(held_slice);
+        if (delta_only) {
+            double reusable = held_slice;
+            const char *held_layers = node_slice_layers(row, n);
+            int from = 0, to = -1;
+            if (held_layers && e && e->has_layers && plan->blocks > 0 && slice_range(e->layers, plan->blocks, &from, &to) && to >= from) {
+                int held_n = 0, overlap_n = 0;
+                slice_layers_overlap(held_layers, plan->blocks, from, to, &held_n, &overlap_n);
+                if (held_n > 0) {
+                    const int need_n = to - from + 1;
+                    const double held_in_range = held_slice * ((double)overlap_n / (double)held_n);
+                    const double max_cover = sliceNeed * ((double)overlap_n / (double)need_n);
+                    reusable = fmin(held_in_range, max_cover);
+                }
+            }
+            need = sliceNeed > reusable ? sliceNeed - reusable : 0.0;
+        }
+        if (!(need > 0) || room >= need) continue;
         ptext t = { "" };
         const char *free_s = FB(free_), *room_s = FB(room);
+        const char *from_who = sliced_only ? "from your other Macs." : "from the machine that holds the model.";
         if (reclaimable > 0 && strcmp(free_s, room_s) != 0)
-            tx_catf(&t, "%s has %s free (%s with cached layers cleared)%s%s has to be copied %s from the machine that holds the model.",
+            tx_catf(&t, "%s has %s free (%s with cached layers cleared)%s%s%s has to be copied %s %s",
                     n->self ? "This machine" : LABEL(w, n->id), free_s, room_s,
-                    streamed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
-                    n->self ? "here" : "there");
+                    whole_needed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
+                    delta_only ? " more" : "", n->self ? "here" : "there", from_who);
         else
-            tx_catf(&t, "%s has %s free%s%s has to be copied %s from the machine that holds the model.",
+            tx_catf(&t, "%s has %s free%s%s%s has to be copied %s %s",
                     n->self ? "This machine" : LABEL(w, n->id), free_s,
-                    streamed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
-                    n->self ? "here" : "there");
-        if (streamed) admission_error(is, t.s);
+                    whole_needed ? ", and a streaming run needs the whole file, " : ", and about ", FB(need),
+                    delta_only ? " more" : "", n->self ? "here" : "there", from_who);
+        if (whole_needed || sliced_only) admission_error(is, t.s);
         else issue_add(is, "warn", t.s, false, false, false);
     }
 }
@@ -5744,10 +6659,9 @@ static double stream_need(const prow *row, const pnode *n, int from, int to, dou
 static double stream_over(pissues *is, const pnode *n, double need) {
     const double room = machine_ceiling(n);
     const double over = room > 0 ? fmax(0, need - room) : 0;
-    if (over > 0) {
+    if (over > 0 && !issues_have(is, "error")) {
         ptext t = { "" };
-        tx_catf(&t, "Streaming from the SSD needs about %s on %s: the weights it keeps in memory, its expert cache "
-                    "and its sessions. %s can hold %s.", FB(need), where_word(n), Where_word(n),
+        tx_catf(&t, "SSD streaming needs at least %s on %s. %s can hold %s.", FB(need), mac_word(n), Mac_word(n),
                 FB(room));
         if (!issues_have_text(is, t.s)) admission_error(is, t.s);
     }
@@ -5798,14 +6712,14 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
         } else {
             const int first = hy4_dfly_tail_limit(row, blocks);
             if (first < 0) {
-                admission_error(is, "Pipeline needs to read the DFly2 drafter’s target layers to keep drafting on. "
-                                    "Make its file available or turn DFly2 off.");
+                admission_error(is, "Couldn't read the DFly2 drafter file for Pipeline mode. "
+                                    "Make sure the file is present or turn DFly2 off.");
                 return;
             }
             if (nodes.n - 1 > first) {
                 ptext why = { "" };
-                tx_catf(&why, "DFly2 needs its target layers on the last machine. Pipeline can use at most %d "
-                              "machines with this drafter; this plan has %d.", first + 1, nodes.n);
+                tx_catf(&why, "With DFly2 on, Pipeline can use at most %d Macs (this plan has %d). "
+                              "Turn DFly2 off or use fewer Macs.", first + 1, nodes.n);
                 admission_error(is, why.s);
                 return;
             }
@@ -5822,7 +6736,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
     memcpy(sorted, nodes.idx, sizeof(int) * (size_t)nodes.n);
     stable_sort(w, sorted, nodes.n, cmp_open_room, &buffers);
     int bestRoom = -1;
-    for (int i = 0; i < nodes.n && bytes > 0 && (!streamed || !strcmp(mode, "pipeline")); i++) {
+    for (int i = 0; i < nodes.n && bytes > 0 && !row_sliced_only(w, row) && (!streamed || !strcmp(mode, "pipeline")); i++) {
         const pnode *node = &w->nodes[sorted[i]];
         if (instance_of(w, sorted[i])) continue;
         const double cost = streamLegacy
@@ -5842,7 +6756,10 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
     ptext sizeHold = { "" }, cannotHold = { "" }, benching = { "" };
     sizing_refusal sizeKind;
     size_refusal(w, sizing.on ? &sizing : NULL, &sizeHold, &sizeKind);
-    if (sizeHold.s[0]) issue_add(is, "error", sizeHold.s, sizeKind == SIZING_MEMORY, false, sizeKind == SIZING_STRUCTURE);
+    if (sizeHold.s[0]) {
+        issue_add(is, "error", sizeHold.s, sizeKind == SIZING_MEMORY, false, sizeKind == SIZING_STRUCTURE);
+        if (streamed && !P->streamRefusal.s[0]) tx_cat(&P->streamRefusal, sizeHold.s);
+    }
     placement_refusal(w, sizing.on ? &sizing : NULL, &cannotHold);
     bench_blocking(w, &benching);
     if (cannotHold.s[0] && strcmp(cannotHold.s, sizeHold.s) != 0)
@@ -5915,7 +6832,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             : bytes + buffers + table;
         const double usable = ROOM(W);
         const double sizeOver = fmax(0, bytes - usable);
-        pper e = { .stage = 1, .weights = bytes, .cost = cost, .table = table,
+        pper e = { .stage = 1, .weights = bytes, .fileWeights = bytes, .cost = cost, .table = table,
                    .over = streamed ? (streamLegacy ? stream_over(is, W, cost) : 0) : sizeOver,
                    .has_room = !streamed, .room = usable, .layerCount = blocks };
         scpy(e.id, sizeof(e.id), W->id);
@@ -5959,14 +6876,14 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
         if (!slices.ok) {
             if (streamLegacy) {
                 if (!sizeHold.s[0])
-                    admission_error(is, "No Pipeline split can give every machine a share of this streamed model.");
+                    admission_error(is, "Pipeline with SSD streaming can't divide this model across these Macs.");
                 P->ok = !issues_have(is, "error");
             } else {
                 if (streamed && !sizeHold.s[0])
                     tx_cat(&P->streamRefusal, slices.why ? slices.why :
-                           "No pipeline split fits the memory needed for SSD streaming on these machines.");
+                           "Pipeline with SSD streaming needs more memory than these Macs can hold.");
                 if (!sizeHold.s[0])
-                    issue_add(is, "error", streamed ? P->streamRefusal.s : "No safe contiguous pipeline split was found.",
+                    issue_add(is, "error", streamed ? P->streamRefusal.s : "Pipeline couldn't fit this model across these Macs.",
                               false, false, false);
                 if (!streamed) pipeline_aggressive_hint(w, &nodes, blocks, bytes, lead, row, ctxTok, P, is);
                 P->ok = false;
@@ -6006,7 +6923,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
                 ? stream_need(row, n, from, to, weights, false, fixed, graph, hy4Stream)
                 : weights + fixed;
             pper e = { .has_layers = true, .layerCount = layers_in(slice, blocks), .stage = k + 1,
-                       .weights = weights, .cost = cost, .tail = isTail,
+                       .weights = weights, .fileWeights = weights, .cost = cost, .tail = isTail,
                        .over = streamed ? (streamLegacy ? stream_over(is, n, cost) : 0) : fmax(0, cost - machine_ceiling(n)) };
             scpy(e.id, sizeof(e.id), n->id);
             scpy(e.layers, sizeof(e.layers), slice);
@@ -6018,10 +6935,11 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             if (!l || !l->answered) broken++;
         }
         if (broken) {
-            ptext t = { "" };
-            tx_catf(&t, "The machines in this plan are not all connected: %d%s between them %s no measurement.",
-                    broken, broken == 1 ? " link" : " links", broken == 1 ? "has" : "have");
-            issue_add(is, "error", t.s, false, false, false);
+            issue_add(is, "error",
+                      ns <= 2
+                          ? "These Macs can't reach each other right now. Check the connection between them."
+                          : "These Macs can't all reach each other right now. Check the connections between them.",
+                      false, false, false);
         }
         pshort sh[MAXN];
         const int nshort = streamed ? 0 : slice_shortfall(w, &nodes, &slices, bytes, blocks, lead, sh, row, ctxTok);
@@ -6032,6 +6950,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
                     tx_catf(&t, "%s%s needs %s for %d layers; it can hold %s", i ? "; " : "",
                             sh[i].name[0] ? sh[i].name : "", FB(sh[i].need), sh[i].layers, FB(sh[i].room));
                 tx_cat(&t, ".");
+                memory_way_out_append(w, row, &nodes, "pipeline", bytes, ctxTok, false, &t);
                 issue_add(is, "warn", t.s, true, false, false);
             }
             if (!streamed) pipeline_aggressive_hint(w, &nodes, blocks, bytes, lead, row, ctxTok, P, is);
@@ -6105,7 +7024,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             const double cost = streamLegacy
                 ? stream_need(row, L, 0, blocks - 1, bytes, true, buffers + table, graph, hy4Stream)
                 : bytes + buffers + table;
-            pper e = { .stage = 1, .weights = bytes, .cost = cost, .table = table,
+            pper e = { .stage = 1, .weights = bytes, .fileWeights = bytes, .cost = cost, .table = table,
                        .over = streamed ? (streamLegacy ? stream_over(is, L, cost) : 0) : fmax(0, bytes - usable),
                        .has_room = !streamed, .room = usable,
                        .layerCount = blocks };
@@ -6117,7 +7036,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             const pnode *H = &w->nodes[helper];
             char slice[24];
             snprintf(slice, sizeof(slice), "0:%d", hs.k - 1);
-            pper e = { .has_layers = true, .layerCount = hs.k, .stage = 2, .weights = hs.weights,
+            pper e = { .has_layers = true, .layerCount = hs.k, .stage = 2, .weights = hs.weights, .fileWeights = hs.weights,
                        .cost = hs.need, .over = streamed ? (streamLegacy ? stream_over(is, H, hs.need) : 0)
                                                          : fmax(0, hs.need - machine_ceiling(H)) };
             scpy(e.id, sizeof(e.id), H->id);
@@ -6149,7 +7068,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
         const double held = plan_tensor_rank_bytes(w, row, bytes, ctxTok, nodes.n, &split,
                                                    nodes.idx[i], lead, buffers, workerBuffers) + transport;
         const double cost = weights + held;
-        pper e = { .layerCount = blocks, .stage = 1, .weights = weights, .cost = cost,
+        pper e = { .layerCount = blocks, .stage = 1, .weights = weights, .fileWeights = weights, .cost = cost,
                    .over = fmax(0, cost - machine_ceiling(n)) };
         scpy(e.id, sizeof(e.id), n->id);
         if (blocks) { e.has_layers = true; scpy(e.layers, sizeof(e.layers), "0:output"); }
@@ -6256,10 +7175,8 @@ static void plan_v41_fit(pw *w, const smodel *m, double ctx, bool streamed, ppla
         if (fit < 1) {
             if (issues_have(&P->issues, "error")) return;
             ptext t = { "" };
-            tx_catf(&t, "DeepSeek V4.1 needs %.1f GiB on %s for one session. "
-                        "The machine can give the GPU only %.1f GiB of memory.", (fixed + each) / GIB,
-                    w->nodes[idx].self ? "this machine" : (w->nodes[idx].name[0] ? w->nodes[idx].name : w->nodes[idx].host),
-                    budget / GIB);
+            tx_catf(&t, "DeepSeek V4.1 needs %.1f GiB on %s. %s can hold %.1f GiB.", (fixed + each) / GIB,
+                    mac_word(&w->nodes[idx]), Mac_word(&w->nodes[idx]), budget / GIB);
             pissue *x = issue_add(&P->issues, "error", t.s, true, false, false);
             if (x) x->admission = true;
             P->ok = false;
@@ -6298,12 +7215,12 @@ static void plan_stream_rank(pw *w, pplan *P, pper *e, const smodel *m, const pn
     e->has_room = room > 0;
     e->room = room;
     if (!(room > 0)) {
-        stream_plan_refuse(P, "A machine has not reported a usable Metal working set for SSD streaming.");
+        stream_plan_refuse(P, "A Mac hasn't reported its available GPU memory for SSD streaming yet.");
         return;
     }
     if (c.maxSlots < c.minSlots) {
         ptext why = { "" };
-        tx_catf(&why, "SSD streaming needs at least %.0f expert cache slots on %s. The cache setting can supply %.0f.",
+        tx_catf(&why, "SSD streaming needs at least %.0f cache slots on %s, but the current cache setting only allows %.0f.",
                 c.minSlots, LABEL(w, e->id), c.maxSlots);
         stream_plan_refuse(P, why.s);
         return;
@@ -6316,8 +7233,8 @@ static void plan_stream_rank(pw *w, pplan *P, pper *e, const smodel *m, const pn
         const double required = metalShort ? need : familyNeed;
         e->over = required - available;
         ptext why = { "" };
-        tx_catf(&why, "SSD streaming needs at least %s on %s. It can give this part %s.",
-                FB(required), LABEL(w, e->id), FB(available));
+        tx_catf(&why, "SSD streaming needs at least %s on %s. %s can hold %s.",
+                FB(required), mac_word(n), Mac_word(n), FB(available));
         stream_plan_refuse(P, why.s);
     } else if (c.each > 0) {
         const double fit = 1 + floor(fmin(room - need, familyRoom - familyNeed) / c.each);
@@ -6457,7 +7374,7 @@ static void plan_sessions_fit(pw *w, const prow *preview, double ctxRun, pplan *
     P->sessionsAsked = P->sessionsFit = plan_sessions(w, row);
     if (!row) return;
     if (P->streamed && (P->blocks < 1 || P->bytes <= 0)) {
-        stream_plan_refuse(P, "The target header does not say how much memory its SSD streaming plan needs yet.");
+        stream_plan_refuse(P, "This model file is missing the size details needed for SSD streaming.");
         return;
     }
     if (P->blocks < 1 || !P->nper) return;
@@ -6592,7 +7509,7 @@ static bool plan_fits(pw *w, const pplan *P) {
     if (!P->streamed && P->tensor.ok && P->tensor.has_short) return false;
     for (int i = 0; i < P->issues.n; i++) {
         const pissue *x = &P->issues.it[i];
-        if (!strcmp(x->level, "error") && !(P->streamed && x->size)) return false;
+        if (!strcmp(x->level, "error")) return false;
         if (!strcmp(x->level, "warn") && x->size) return false;
     }
     for (int i = 0; i < P->nper; i++) {
@@ -7130,8 +8047,7 @@ static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks
     }
     const bool known = machine_ceiling(H) > 0;
     if (!out->measured && !known) {
-        tx_catf(why, "Co-Prefill can't choose how many layers %s runs yet: nothing has been measured, and %s hasn't "
-                     "reported its memory.", where_word(H), Where_word(H));
+        tx_catf(why, "Waiting for %s to report its available memory before planning Co-Prefill.", mac_word(H));
         return false;
     }
     int snapped = -1;
@@ -7261,6 +8177,16 @@ static bool preselect_strategy(pw *w, char *mode_out, size_t cap, char *leader_o
             if (fits) { fits_single = true; singleOn = order[i]; break; }
         }
     }
+    bool fits_stream_pipeline = false;
+    if (!fits_single && !fits_tensor && !fits_pipeline && saved.streamRun != 0
+        && row_sliced_only(w, sel) && planner_pipeline_streams_offered(row_arch(sel))) {
+        w->c = saved;
+        scpy(w->c.placement, sizeof(w->c.placement), "pipeline");
+        w->c.streamRun = 1;
+        topo_plan(w, "pipeline", NULL, saved.ctxRun, P);
+        fits_stream_pipeline = plan_fits(w, P);
+        plan_free(P);
+    }
     free(P);
     w->c = saved;
     const bool wifi = nodes_over_wifi(w, &nodes);
@@ -7272,6 +8198,7 @@ static bool preselect_strategy(pw *w, char *mode_out, size_t cap, char *leader_o
     else if (fast_tensor && fits_tensor) mode = "tensor";
     else if (fits_pipeline) mode = "pipeline";
     else if (fits_tensor) mode = "tensor";
+    else if (fits_stream_pipeline) mode = "pipeline";
     if (!mode) return false;
     scpy(mode_out, cap, mode);
     if (!strcmp(mode, "single") && singleOn >= 0 && singleOn != leader_node(w))
@@ -7464,7 +8391,7 @@ char *planner_stage_bytes(const jv *req) {
     const bool muse = !strcmp(arch, "muse-spark") && muse_shape_read(&mu, sh);
     const bool hy4 = !strcmp(arch, "hy_v4_flash") && hy4_shape_read(&hy, sh);
     const bool ergo = !strcmp(arch, "ergo") && ergo_shape_read(&eg, sh);
-    if (hy4 && jv_is_true(jv_get(req, "hy4KvF32"))) hy.kvElem = 4;
+    if (hy4 && switch_is_on(jv_get(req, "hy4KvF32"))) hy.kvElem = 4;
     if (hy4) {
         hy.chunk = Z(M(jv_get(req, "prefillChunk")));
         hy4_topk_settings(&hy, jv_str(jv_get(req, "extraEnv")));
@@ -7595,6 +8522,11 @@ char *planner_kinds(const jv *world) {
 bool planner_streams_offered(const char *arch) {
     const famrule *rule = family_rule(arch);
     return !(rule && rule->streaming == 0);
+}
+
+bool planner_pipeline_streams_offered(const char *arch) {
+    const famrule *rule = family_rule(arch);
+    return !(rule && (rule->streaming == 0 || rule->pipelineStreaming == 0));
 }
 
 static void read_world(pw *w, const jv *world) {
@@ -7732,6 +8664,31 @@ static bool catalog_parse_memory(const char *memory, int *macs, int *gb) {
 static int cmp_double_desc(const void *a, const void *b) {
     const double x = *(const double *)a, y = *(const double *)b;
     return x > y ? -1 : x < y ? 1 : 0;
+}
+
+const char *planner_catalog_arch_for_id(const char *id) {
+    if (!id || !id[0]) return "";
+    if (strncmp(id, "ds41", 4) == 0) return "deepseek41";
+    if (strncmp(id, "qwen38", 6) == 0 || strncmp(id, "qwen4", 5) == 0) return "qwen4exp";
+    if (strncmp(id, "glm53-full", 10) == 0) return "glm-dsa";
+    if (strncmp(id, "glm", 3) == 0) return "glm5-next";
+    if (strncmp(id, "hy4", 3) == 0) return "hy_v4_flash";
+    if (strncmp(id, "muse", 4) == 0) return "muse-spark";
+    if (strncmp(id, "ergo", 4) == 0) return "ergo";
+    if (strncmp(id, "ds4f", 4) == 0 || strncmp(id, "pro-", 4) == 0) return "deepseek4";
+    return "";
+}
+
+static const char *catalog_item_arch(const pw *w, const jv *it) {
+    const char *arch = jv_s(jv_get(it, "arch"));
+    if (arch[0]) return gguf_arch_family(arch);
+    const char *id = jv_s(jv_get(it, "id"));
+    prow row;
+    if (id[0] && find_row(w, id, &row)) {
+        const char *ra = row_arch(&row);
+        if (ra[0]) return ra;
+    }
+    return planner_catalog_arch_for_id(id);
 }
 
 static bool catalog_item_fit_json(const pw *w, const jv *it, jb *b) {
@@ -7887,6 +8844,43 @@ static bool catalog_item_fit_json(const pw *w, const jv *it, jb *b) {
     jb_puts(b, ",\"residentBytes\":");
     if (resident > 0) jb_num(b, resident); else jb_puts(b, "null");
     jb_puts(b, ",\"text\":"); jb_str(b, text);
+    if (w->n >= 2) {
+        const char *arch = catalog_item_arch(w, it);
+        const bool pipe_stream = planner_pipeline_streams_offered(arch);
+        const bool split_allowed = strcmp(mode, "stream") != 0 || pipe_stream;
+        jb_puts(b, ",\"splitAllowed\":"); jb_puts(b, split_allowed ? "true" : "false");
+        if (split_allowed) {
+            int order[MAXN], n_idle = 0;
+            for (int i = 0; i < w->n; i++) {
+                if (!instance_of(w, i)) order[n_idle++] = i;
+            }
+            if (n_idle < 2) {
+                n_idle = 0;
+                for (int i = 0; i < w->n; i++) order[n_idle++] = i;
+            }
+            for (int i = 1; i < n_idle; i++) {
+                const int x = order[i];
+                int j = i - 1;
+                while (j >= 0 && rooms[order[j]] < rooms[x]) { order[j + 1] = order[j]; j--; }
+                order[j + 1] = x;
+            }
+            int pick_n = n_idle;
+            if (machines >= 2 && machines < n_idle) pick_n = machines;
+            nlist auto_nl = {0};
+            for (int i = 0; i < pick_n && auto_nl.n < MAXN; i++) auto_nl.idx[auto_nl.n++] = order[i];
+            const bool stream_pipe = strcmp(mode, "stream") == 0 && pipe_stream;
+            const bool fast_tp = !stream_pipe && !nodes_over_wifi(w, &auto_nl) && nodes_fast_for_tensor(w, &auto_nl);
+            jb_puts(b, ",\"splitMode\":"); jb_str(b, fast_tp ? "tensor" : "pipeline");
+            jb_puts(b, ",\"splitMembers\":[");
+            for (int i = 0; i < auto_nl.n; i++) {
+                if (i) jb_putc(b, ',');
+                jb_str(b, w->nodes[auto_nl.idx[i]].id);
+            }
+            jb_putc(b, ']');
+        } else {
+            jb_puts(b, ",\"splitMode\":null,\"splitMembers\":[]");
+        }
+    }
     jb_putc(b, '}');
     return true;
 }
@@ -7896,6 +8890,8 @@ char *planner_setup_pick(const jv *world) {
     if (!w) return NULL;
     read_world(w, world);
     build_cluster(w);
+    build_topo(w);
+    build_links(w);
     const jv *items = jv_get(w->catalog, "items");
     const int count = jv_len(items);
     setup_candidate *cands = calloc(count > 0 ? (size_t)count : 1, sizeof(*cands));
@@ -8100,6 +9096,100 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
     jb_printf(&b, ",\"streams\":%s,\"streamsOffered\":%s,\"launchStreamsOffered\":%s",
               streams ? "true" : "false", streams_offered(sel) ? "true" : "false",
               launch_streams_offered(w, sel) ? "true" : "false");
+    {
+        const prow *ctxRow = preview ? preview : sel;
+        const nlist ctxNodes = plan_nodes(w);
+        const char *ctxPlaced = (strcmp(shown, "single") != 0 && ctxNodes.n < 2) ? "single" : shown;
+        const double savedCtx = ctxRow ? row_context(ctxRow) : 0;
+        const double reqCtx = !same ? savedCtx : (w->c.ctxRun > 0 ? w->c.ctxRun : savedCtx);
+        const double maxCtx = ctxRow ? row_max_ctx(ctxRow) : PLAN_DEFAULT_MAX_CTX;
+        const double minCtx = ctxRow ? row_min_ctx(ctxRow) : PLAN_MIN_CTX;
+        const double ctxBytes = ctxRow ? row_resident_bytes(ctxRow) : 0;
+        const bool ctxStreamed = P->streamed;
+        const bool canEval = ctxRow && ctxBytes > 0 && ctxNodes.n > 0;
+        const bool savedFits = !canEval || !(savedCtx > 0)
+            ? true : plan_fits_at_ctx(w, ctxRow, &ctxNodes, ctxPlaced, ctxBytes, savedCtx, ctxStreamed);
+        const bool reqFits = !canEval || !(reqCtx > 0)
+            ? true : (reqCtx == savedCtx ? savedFits : plan_fits_at_ctx(w, ctxRow, &ctxNodes, ctxPlaced, ctxBytes, reqCtx, ctxStreamed));
+        double bestFit = 0;
+        if (canEval) {
+            double upper = maxCtx;
+            if (!reqFits && reqCtx > 0) upper = fmin(maxCtx, reqCtx - 1);
+            else if (!savedFits && savedCtx > 0) upper = fmin(maxCtx, savedCtx - 1);
+            else if (savedCtx > 0) upper = fmin(maxCtx, fmax(savedCtx, reqCtx));
+            bestFit = best_fit_ctx_for(w, ctxRow, &ctxNodes, ctxPlaced, ctxBytes, upper, ctxStreamed);
+        }
+        jb_puts(&b, ",\"requestedCtx\":");
+        if (reqCtx > 0) jb_num(&b, reqCtx); else jb_puts(&b, "null");
+        jb_puts(&b, ",\"savedCtx\":");
+        if (savedCtx > 0) jb_num(&b, savedCtx); else jb_puts(&b, "null");
+        jb_puts(&b, ",\"maxCtx\":");
+        jb_num(&b, maxCtx);
+        jb_puts(&b, ",\"minCtx\":");
+        jb_num(&b, minCtx);
+        jb_puts(&b, ",\"bestFitCtx\":");
+        if (bestFit > 0) jb_num(&b, bestFit); else jb_puts(&b, "null");
+        jb_printf(&b, ",\"savedCtxFits\":%s,\"contextOptions\":[", savedFits ? "true" : "false");
+        struct ctx_opt {
+            double ctx;
+            bool saved;
+            bool bestFit;
+        } ctxOpts[8];
+        int nopts = 0;
+        if (ctxRow && savedCtx > 0 && savedFits) {
+            ctxOpts[nopts].ctx = savedCtx;
+            ctxOpts[nopts].saved = true;
+            ctxOpts[nopts].bestFit = (bestFit > 0 && bestFit == savedCtx);
+            nopts++;
+        }
+        if (ctxRow && bestFit > 0) {
+            bool dup = false;
+            for (int k = 0; k < nopts && !dup; k++) dup = ctxOpts[k].ctx == bestFit;
+            if (!dup) {
+                ctxOpts[nopts].ctx = bestFit;
+                ctxOpts[nopts].saved = false;
+                ctxOpts[nopts].bestFit = true;
+                nopts++;
+            }
+        }
+        static const double presets[] = { 32768, 65536, 131072, 196608 };
+        for (size_t pi = 0; ctxRow && pi < sizeof(presets) / sizeof(*presets); pi++) {
+            const double pc = presets[pi];
+            if (pc > maxCtx) continue;
+            bool dup = false;
+            for (int k = 0; k < nopts && !dup; k++) dup = ctxOpts[k].ctx == pc;
+            if (dup) continue;
+            bool pfits = true;
+            if (canEval) {
+                if (!ctxStreamed && !strcmp(ctxPlaced, "tensor") && savedFits && pc <= savedCtx) pfits = true;
+                else pfits = plan_fits_at_ctx(w, ctxRow, &ctxNodes, ctxPlaced, ctxBytes, pc, ctxStreamed);
+            }
+            if (!pfits) continue;
+            ctxOpts[nopts].ctx = pc;
+            ctxOpts[nopts].saved = false;
+            ctxOpts[nopts].bestFit = false;
+            nopts++;
+        }
+        for (int i = 1; i < nopts; i++) {
+            const struct ctx_opt key = ctxOpts[i];
+            int j = i - 1;
+            while (j >= 0 && ctxOpts[j].ctx > key.ctx) {
+                ctxOpts[j + 1] = ctxOpts[j];
+                j--;
+            }
+            ctxOpts[j + 1] = key;
+        }
+        for (int i = 0; i < nopts; i++) {
+            if (i) jb_putc(&b, ',');
+            jb_puts(&b, "{\"ctx\":");
+            jb_num(&b, ctxOpts[i].ctx);
+            jb_puts(&b, ",\"fits\":true");
+            if (ctxOpts[i].saved) jb_puts(&b, ",\"saved\":true");
+            if (ctxOpts[i].bestFit) jb_puts(&b, ",\"bestFit\":true");
+            jb_putc(&b, '}');
+        }
+        jb_putc(&b, ']');
+    }
     jb_puts(&b, ",\"kvCache\":");
     jb_num(&b, plan_kv_cache_bytes(w, preview ? preview : sel, P->mode, lead >= 0 ? w->nodes[lead].id : NULL));
     jb_puts(&b, ",\"ceilings\":[");
@@ -8119,8 +9209,8 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
     jb_puts(&b, "],\"body\":");
     {
         jb body = { 0 };
-        bool allowed = same ? (!held && !P->streamRefusal.s[0])
-            : (launch && !admission_refusal(&launch->issues) && !launch->streamRefusal.s[0]);
+        bool allowed = same ? (!held && !P->streamRefusal.s[0] && !issues_have_size_error(&P->issues))
+            : (launch && !admission_refusal(&launch->issues) && !launch->streamRefusal.s[0] && !issues_have_size_error(&launch->issues));
         int sessions = streams ? (launch_plan ? launch_plan->sessionsAsked : w->c.sessionsRun) : w->c.sessionsRun;
         int fit = launch_plan ? launch_plan->sessionsFit : P->sessionsFit;
         int asked = launch_plan ? launch_plan->sessionsAsked : P->sessionsAsked;
@@ -8171,7 +9261,10 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
             scpy(w->c.selected, sizeof(w->c.selected), id);
             w->c.blend[0] = '\0';
             w->c.streamRun = -1;
+            const bool prev_skip = w->skip_way_out;
+            w->skip_way_out = true;
             topo_plan(w, shown, &rr, 0, R);
+            w->skip_way_out = prev_skip;
             bool runnable = !R->streamRefusal.s[0] && (strcmp(R->mode, "pipeline") != 0 || R->nper > 0);
             for (int x = 0; x < R->issues.n && runnable; x++)
                 if (R->issues.it[x].admission ||
@@ -8258,4 +9351,266 @@ bool planner_launch_stage_budget(const jv *world, const char *model_id, const ch
     out->cost = exact;
     out->exact = exact;
     return true;
+}
+
+static bool stage_stream_fits_local(pw *w, const prow *row, const pnode *self, double bytes, int blocks,
+                                    int from, int to, bool tail, bool coordinator, bool helper, double ctx,
+                                    double room) {
+    if (row_uses_stream_sessions(row)) {
+        smodel *m = calloc(1, sizeof(*m));
+        if (!m) return false;
+        stage_model(m, bytes, blocks, row->gguf);
+        stage_companions(m, w, row, true);
+        if (helper) stage_helper_companions(m, true);
+        else stage_pipeline_companions(m, row, true);
+        const bool ok = stream_model_refusal(m, !helper, false) == NULL
+            && stream_rank_fits_node(m, self, from, to, ctx, !helper, 0, from == 0, tail, helper);
+        free(m);
+        return ok;
+    }
+    smodel *m = calloc(1, sizeof(*m));
+    if (!m) return false;
+    stage_model(m, bytes, blocks, row->gguf);
+    stage_companions(m, w, row, true);
+    if (helper) stage_helper_companions(m, true);
+    else stage_pipeline_companions(m, row, true);
+    const double graph = plan_session_bytes(w, row, bytes, ctx, 0, false, true);
+    const hy4_stream_cfg hy4Stream = hy4_stream_config(w, row, ctx, true);
+    const double wt = stage_weights(m, from, to, tail, coordinator);
+    const double fixed = stage_fixed_bytes(m, from, to, ctx, tail);
+    const double cost = stream_need(row, self, from, to, wt, false, fixed, graph, hy4Stream);
+    free(m);
+    return cost <= room;
+}
+
+bool planner_launch_memory_guard(const jv *world, const char *model_id, const char *layers, const char *role,
+                                 double ctx, double ceiling_bytes, double live_free_bytes,
+                                 bool aggressive, double wired_bytes, planner_launch_guard *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!world || !model_id || !model_id[0]) return false;
+    pw *w = calloc(1, sizeof(*w));
+    if (!w) return false;
+    read_world(w, world);
+    build_cluster(w);
+    build_topo(w);
+    build_links(w);
+    prow rb;
+    if (!w->n || !find_row(w, model_id, &rb)) { free(w); return false; }
+    const double bytes = row_resident_bytes(&rb);
+    const int blocks = (int)row_blocks(&rb);
+    if (!(bytes > 0)) { free(w); return false; }
+    const double eff_ctx = ctx > 0 ? ctx : row_context(&rb);
+    const double max_ctx = row_max_ctx(&rb);
+    const bool staged = layers && layers[0];
+    double cost = 0, exact = 0;
+    int from = 0, to = blocks > 0 ? blocks - 1 : 0;
+    bool helper = false, tail = false, coordinator = true;
+    smodel *smod = NULL;
+    if (staged) {
+        if (blocks < 1 || !slice_range(layers, blocks, &from, &to) || from < 0 || to >= blocks) {
+            free(w);
+            return false;
+        }
+        helper = role && strcmp(role, "helper") == 0;
+        tail = !helper && ends_output(layers);
+        coordinator = !role || !role[0] || strcmp(role, "coordinator") == 0;
+        smod = calloc(1, sizeof(*smod));
+        if (!smod) { free(w); return false; }
+        stage_model(smod, bytes, blocks, rb.gguf);
+        stage_companions(smod, w, &rb, false);
+        if (helper) stage_helper_companions(smod, false);
+        else stage_pipeline_companions(smod, &rb, false);
+        cost = stage_cost(smod, from, to, eff_ctx, tail, coordinator);
+        const double cushion = stage_has_overhead(smod) ? 2.0 * GIB : 0.0;
+        exact = fmax(0.0, cost - cushion);
+        if (!smod->known || !(cost > 0)) { free(smod); free(w); return false; }
+    } else {
+        const double session = plan_session_bytes(w, &rb, bytes, eff_ctx, 0, true, false);
+        const double companions = plan_companion_bytes(w, &rb, bytes, false, false);
+        exact = bytes + session + companions;
+        cost = exact;
+        if (!(exact > 0)) { free(w); return false; }
+    }
+    const double need = aggressive ? exact + (cost - exact) * 0.5 : exact;
+    const bool over_ceil = ceiling_bytes > 0 && need > ceiling_bytes;
+    const bool over_live = live_free_bytes > 0 && need > live_free_bytes;
+    if (!over_ceil && !over_live) { free(smod); free(w); return false; }
+    const bool by_ceil = over_ceil && (!over_live || ceiling_bytes <= live_free_bytes);
+    const double room = by_ceil ? ceiling_bytes : live_free_bytes;
+    w->nodes[0].ceiling = room;
+    w->nodes[0].guardAggressive = aggressive;
+    const nlist one = { .idx = { 0 }, .n = 1 };
+    const double lower_upper = eff_ctx > 0 ? fmin(max_ctx, eff_ctx - 1) : max_ctx;
+    double best_fit = 0;
+    ptext msg = { "" };
+    if (staged) {
+        const double start = floor(lower_upper / PLAN_CTX_STEP) * PLAN_CTX_STEP;
+        for (double c = start; c >= PLAN_CTX_STEP; c -= PLAN_CTX_STEP) {
+            const double cc = stage_cost(smod, from, to, c, tail, coordinator);
+            const double cushion = stage_has_overhead(smod) ? 2.0 * GIB : 0.0;
+            const double ex = fmax(0.0, cc - cushion);
+            const double nd = aggressive ? ex + (cc - ex) * 0.5 : ex;
+            if (nd <= room) { best_fit = c; break; }
+        }
+        char need_s[48], room_s[48];
+        format_mem_pair(need, room, need_s, room_s);
+        tx_catf(&msg, "Pipeline needs %s for layers %s", need_s, layers);
+        format_ctx_suffix(best_fit > 0 ? eff_ctx : 0, &msg);
+        if (by_ceil)
+            tx_catf(&msg, ". This Mac can hold %s (memory ceiling).", room_s);
+        else
+            tx_catf(&msg, ". This Mac has %s of live available memory.", room_s);
+        const bool can_stream = helper ? (streams_offered(&rb) && !helper_refuses_streaming(&rb))
+            : planner_pipeline_streams_offered(row_arch(&rb));
+        const bool stream_alone = can_stream && eff_ctx > 0
+            && stage_stream_fits_local(w, &rb, &w->nodes[0], bytes, blocks, from, to, tail, coordinator, helper, eff_ctx, room);
+        double both_ctx = 0;
+        if (!(best_fit > 0) && !stream_alone && can_stream) {
+            for (double c = start; c >= PLAN_CTX_STEP; c -= PLAN_CTX_STEP) {
+                if (stage_stream_fits_local(w, &rb, &w->nodes[0], bytes, blocks, from, to, tail, coordinator, helper, c, room)) {
+                    both_ctx = c;
+                    break;
+                }
+            }
+        }
+        append_verified_way_out(false, can_stream, best_fit, stream_alone, both_ctx, false, eff_ctx, &msg);
+    } else {
+        const memory_way_out way = compute_memory_way_out(w, &rb, &one, "single", bytes, eff_ctx, false);
+        best_fit = way.ctx_alone;
+        ptext cap = { "" };
+        if (by_ceil) wired_cap_tail(&w->nodes[0], room, &cap);
+        format_single_memory_problem(&w->nodes[0], need, room, way.ctx_alone > 0 ? eff_ctx : 0, !by_ceil, &cap, &msg);
+        append_memory_way_out(&way, &msg);
+    }
+    out->refused = true;
+    out->requested_ctx = eff_ctx;
+    out->best_fit_ctx = best_fit;
+    out->need_bytes = need;
+    out->ceiling_bytes = ceiling_bytes > 0 ? ceiling_bytes : room;
+    out->wired_bytes = wired_bytes;
+    out->cost_bytes = cost;
+    out->exact_bytes = exact;
+    out->live_free_bytes = live_free_bytes;
+    out->by_live_free = !by_ceil;
+    scpy(out->message, sizeof(out->message), msg.s);
+    free(smod);
+    free(w);
+    return true;
+}
+
+void planner_engine_refused_sentence(const jv *world, const char *model_id, const char *layers, const char *role,
+                                     double ctx, bool tensor, bool streamed,
+                                     double need_gib, double allows_gib, char *out, size_t cap) {
+    if (!out || !cap) return;
+    const double need = need_gib * GIB;
+    const double room = allows_gib * GIB;
+    char need_s[48], room_s[48];
+    format_mem_pair(need, room, need_s, room_s);
+    const bool staged = layers && layers[0];
+    memory_way_out way = { 0 };
+    if (world && model_id && model_id[0]) {
+        pw *w = calloc(1, sizeof(*w));
+        if (w) {
+            read_world(w, world);
+            build_cluster(w);
+            build_topo(w);
+            build_links(w);
+            prow rb;
+            if (w->n && find_row(w, model_id, &rb)) {
+                const double bytes = row_resident_bytes(&rb);
+                const int blocks = (int)row_blocks(&rb);
+                const double eff_ctx = ctx > 0 ? ctx : row_context(&rb);
+                w->nodes[0].ceiling = room;
+                if (bytes > 0) {
+                    if (staged && blocks > 0) {
+                        int from = 0, to = 0;
+                        if (slice_range(layers, blocks, &from, &to) && from >= 0 && to < blocks) {
+                            const bool helper = role && strcmp(role, "helper") == 0;
+                            const bool tail = !helper && ends_output(layers);
+                            const bool coordinator = !role || !role[0] || strcmp(role, "coordinator") == 0;
+                            const double max_ctx = row_max_ctx(&rb);
+                            const double lower_upper = eff_ctx > 0 ? fmin(max_ctx, eff_ctx - 1) : max_ctx;
+                            const double start = floor(lower_upper / PLAN_CTX_STEP) * PLAN_CTX_STEP;
+                            const bool can_stream = helper
+                                ? (streams_offered(&rb) && !helper_refuses_streaming(&rb))
+                                : planner_pipeline_streams_offered(row_arch(&rb));
+                            double lower_fit = 0, both_ctx = 0;
+                            bool stream_alone = false;
+                            if (streamed) {
+                                for (double c = start; c >= PLAN_CTX_STEP; c -= PLAN_CTX_STEP) {
+                                    if (stage_stream_fits_local(w, &rb, &w->nodes[0], bytes, blocks, from, to,
+                                                                tail, coordinator, helper, c, room)) {
+                                        lower_fit = c;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                smodel *smod = calloc(1, sizeof(*smod));
+                                if (smod) {
+                                    stage_model(smod, bytes, blocks, rb.gguf);
+                                    stage_companions(smod, w, &rb, false);
+                                    if (helper) stage_helper_companions(smod, false);
+                                    else stage_pipeline_companions(smod, &rb, false);
+                                    for (double c = start; c >= PLAN_CTX_STEP; c -= PLAN_CTX_STEP) {
+                                        const double cc = stage_cost(smod, from, to, c, tail, coordinator);
+                                        const double cushion = stage_has_overhead(smod) ? 2.0 * GIB : 0.0;
+                                        const double ex = fmax(0.0, cc - cushion);
+                                        const double nd = w->nodes[0].guardAggressive ? ex + (cc - ex) * 0.5 : ex;
+                                        if (nd <= room) { lower_fit = c; break; }
+                                    }
+                                    free(smod);
+                                }
+                                stream_alone = can_stream && eff_ctx > 0
+                                    && stage_stream_fits_local(w, &rb, &w->nodes[0], bytes, blocks, from, to,
+                                                               tail, coordinator, helper, eff_ctx, room);
+                                if (!(lower_fit > 0) && !stream_alone && can_stream) {
+                                    for (double c = start; c >= PLAN_CTX_STEP; c -= PLAN_CTX_STEP) {
+                                        if (stage_stream_fits_local(w, &rb, &w->nodes[0], bytes, blocks, from, to,
+                                                                    tail, coordinator, helper, c, room)) {
+                                            both_ctx = c;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            way.active = true;
+                            way.streamed = streamed;
+                            way.can_stream = can_stream;
+                            way.ctx_alone = lower_fit;
+                            way.stream_alone = stream_alone;
+                            way.both_ctx = both_ctx;
+                            way.multi = false;
+                            way.req_ctx = eff_ctx;
+                        }
+                    } else if (!tensor) {
+                        const nlist one = { .idx = { 0 }, .n = 1 };
+                        way = compute_memory_way_out(w, &rb, &one, "single", bytes, eff_ctx, streamed);
+                    }
+                }
+            }
+            free(w);
+        }
+    }
+    const double show_ctx = way.ctx_alone > 0 ? ctx : 0;
+    ptext msg = { "" };
+    if (staged) {
+        tx_catf(&msg, "Pipeline needs %s for layers %s", need_s, layers);
+        format_ctx_suffix(show_ctx, &msg);
+        tx_catf(&msg, ". This Mac can hold %s.", room_s);
+    } else if (tensor) {
+        tx_catf(&msg, "Tensor needs %s on this Mac", need_s);
+        format_ctx_suffix(show_ctx, &msg);
+        tx_catf(&msg, ". This Mac can hold %s.", room_s);
+    } else if (streamed) {
+        tx_catf(&msg, "SSD streaming needs at least %s on this Mac", need_s);
+        format_ctx_suffix(show_ctx, &msg);
+        tx_catf(&msg, ". This Mac can hold %s.", room_s);
+    } else {
+        tx_catf(&msg, "Single needs %s", need_s);
+        format_ctx_suffix(show_ctx, &msg);
+        tx_catf(&msg, ". This Mac can hold %s.", room_s);
+    }
+    append_memory_way_out(&way, &msg);
+    scpy(out, cap, msg.s);
 }
