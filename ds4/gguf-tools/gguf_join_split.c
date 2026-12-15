@@ -1,4 +1,5 @@
 #define _DARWIN_C_SOURCE 1
+#define _XOPEN_SOURCE 700
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
