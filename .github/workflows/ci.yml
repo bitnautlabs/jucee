@@ -69,7 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
 
       - name: Check whether supervisor E2E is affected
         id: filter
@@ -80,7 +80,7 @@ jobs:
             exit 0
           fi
           base="origin/${GITHUB_BASE_REF}"
-          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${GITHUB_BASE_REF}"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
           changed=$(mktemp)
           trap 'rm -f "$changed"' EXIT
           git diff --name-only "${base}...HEAD" > "$changed"
