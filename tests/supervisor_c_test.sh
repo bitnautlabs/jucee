@@ -30898,6 +30898,97 @@ upd_1214_rc=$?
 kill "$UPD_1214_PID" 2>/dev/null || true
 wait "$UPD_1214_PID" 2>/dev/null || true
 
+UPD_REV_PORT=$((PORT + 265))
+UPD_REV_HF=$((PORT + 266))
+mkdir -p "$UPD_DIR/models_rev"
+dd if=/dev/zero of="$UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1214-Vision.gguf" bs=1024 count=1 2>/dev/null
+cat > "$UPD_DIR/models_rev.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf
+ctx = 65536
+INIEOF
+cat > "$UPD_DIR/block_hashes_rev.json" <<'JEOF'
+{
+  "version": 1,
+  "blockBytes": 16777216,
+  "targets": {
+    "ds41f-q2": {
+      "repo": "jucee/Pin-GGUF",
+      "revision": "1111111111111111111111111111111111111111",
+      "output": "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf",
+      "artifacts": [
+        {
+          "remote": "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf",
+          "bytes": 2048,
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "blocks": ["0000000000000000000000000000000000000000000000000000000000000000"]
+        }
+      ]
+    }
+  }
+}
+JEOF
+cat > "$UPD_DIR/downloader_rev.sh" <<'SHEOF'
+#!/bin/sh
+case "${1:-}" in
+  --list-tsv)
+    printf 'ds41f-q2\tPinned manifest model\t1 GiB\tjucee/Pin-GGUF\tDeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf\t\t1\n'
+    printf 'ds41f-vision\tPinned vision\t1 GiB\tjucee/Pin-GGUF\tDeepSeek-V4.1-Flash-1214-Vision.gguf\t\t0\n'
+    exit 0 ;;
+  --list-tsv-parked) exit 0 ;;
+esac
+exit 0
+SHEOF
+chmod +x "$UPD_DIR/downloader_rev.sh"
+python3 - "$UPD_REV_HF" "$UPD_DIR/rev_hf.log" <<'PYEOF' &
+import http.server, sys
+port, log_path = int(sys.argv[1]), sys.argv[2]
+PINNED = "/jucee/Pin-GGUF/resolve/1111111111111111111111111111111111111111/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
+class H(http.server.BaseHTTPRequestHandler):
+    def _handle(self):
+        with open(log_path, "a") as f:
+            f.write(f"{self.command} {self.path}\n")
+        if self.path == PINNED:
+            self.send_response(200)
+            self.send_header("Content-Length", "2048")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_HEAD(self): self._handle()
+    def do_GET(self): self._handle()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PYEOF
+UPD_REV_HF_PID=$!
+HOME="$UPD_DIR/home" \
+  JUCEE_BLOCK_HASHES="$UPD_DIR/block_hashes_rev.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$UPD_REV_HF" \
+  JUCEE_TEST_DISK_FREE=900000000000 \
+  "$BIN" --port "$UPD_REV_PORT" --host 127.0.0.1 --no-advertise --service "_ds4urev$PORT._tcp" \
+  --allow-control --dashboard-dir "$HERE/../console" --downloader "$UPD_DIR/downloader_rev.sh" \
+  --models-dir "$UPD_DIR/models_rev" --self "$HERE/fake_model_server.py" \
+  --registry "$UPD_DIR/models_rev.ini" --log "$UPD_DIR/sup-rev.log" > "$UPD_DIR/sup-rev.out" 2>&1 &
+UPD_REV_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$UPD_REV_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+upd_rev_http=$(curl -s --noproxy '*' -o "$UPD_DIR/rev_dl.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds41f-q2","replaceOld":"before","oldFile":"DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"}' \
+  "http://127.0.0.1:$UPD_REV_PORT/models/download")
+upd_rev_log=$(cat "$UPD_DIR/rev_hf.log" 2>/dev/null || true)
+[ "$upd_rev_http" = "202" ] \
+  && printf '%s' "$upd_rev_log" | grep -q "/resolve/1111111111111111111111111111111111111111/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf" \
+  && ! printf '%s' "$upd_rev_log" | grep -q "/resolve/main/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf" \
+  && [ ! -e "$UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf" ] \
+  && ok "replaceOld=before preflight checks pinned manifest revision instead of main" \
+  || bad "replaceOld=before preflight checks pinned manifest revision instead of main" "http=$upd_rev_http body=$(cat "$UPD_DIR/rev_dl.json" 2>/dev/null) hf=$upd_rev_log"
+kill "$UPD_REV_PID" "$UPD_REV_HF_PID" 2>/dev/null || true
+wait "$UPD_REV_PID" "$UPD_REV_HF_PID" 2>/dev/null || true
+
 run_moves_refused=$(find "$WORK" -name '*.log' -exec grep -h 'run state: .* refused' {} + 2>/dev/null | head -3)
 [ -z "$run_moves_refused" ] \
   && ok "no run moved between two states its table does not allow" \

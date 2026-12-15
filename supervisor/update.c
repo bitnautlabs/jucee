@@ -7517,9 +7517,10 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
                 return 409;
             }
             if (have_manifest && target.repo[0] && target.n_arts > 0) {
+                const char *pre_rev = target.revision[0] ? target.revision : "main";
                 for (int ai = 0; ai < target.n_arts; ai++) {
                     if (!target.arts[ai].remote[0]) continue;
-                    const int pre_st = update_preflight_remote(target.repo, "main", target.arts[ai].remote, why, why_cap);
+                    const int pre_st = update_preflight_remote(target.repo, pre_rev, target.arts[ai].remote, why, why_cap);
                     if (pre_st != 0) {
                         buf_free(&shares_raw);
                         split_target_free(&target);
