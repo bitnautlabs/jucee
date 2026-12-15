@@ -728,6 +728,12 @@ static int tp_peer_closed(const ds4_tp *tp) {
     if (n > 0) return 0;
     return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
 }
+
+static int tp_peer_closed_eof(const ds4_tp *tp) {
+    if (!tp || tp->control_fd < 0) return 0;
+    char byte;
+    return recv(tp->control_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+}
 #endif
 
 static int tp_listen(const char *host, int port, char *err, size_t errlen) {
@@ -7905,6 +7911,7 @@ static int tp_rdma_recover_link(ds4_tp *link, bool reset_qps) {
             exchanged = 1;
         }
         tp_socket_set_io_timeout(link->control_fd, 0);
+        if (!exchanged && tp_peer_closed_eof(link)) return 0;
         if (!exchanged && attempt == 0 && !tp_link_rehome(link)) return 0;
     }
     if (!exchanged) return 0;
@@ -7933,7 +7940,8 @@ int ds4_tp_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint64_t seq
 #ifdef DS4_TP_HAVE_VERBS
     if (tp->rdma_active) {
         if (tp_rdma_gate_exchange(tp, layer, gate, seq)) return 1;
-        if ((tp->n_cables > 1u || tp_tcp_fallback_enabled()) && tp_rdma_recover_link(tp, true)) {
+        if (!tp_peer_closed_eof(tp) &&
+            (tp->n_cables > 1u || tp_tcp_fallback_enabled()) && tp_rdma_recover_link(tp, true)) {
             if (tp->rdma_active) return tp_rdma_gate_exchange(tp, layer, gate, seq);
         } else {
             return 0;
@@ -8370,12 +8378,14 @@ int ds4_tp_big_gate_exchange_sizes(ds4_tp *tp, uint32_t layer, uint64_t seq,
 #ifdef DS4_TP_HAVE_VERBS
     if (tp->rdma_active && tp_rdma_big_gate_capable(tp)) {
         if (!tp_rdma_drain_decode_window(tp) || !tp_rdma_drain_batch_windows(tp)) {
-            if (!(tp->n_cables > 1u || tp_tcp_fallback_enabled()) || !tp_rdma_recover_link(tp, true))
+            if (tp_peer_closed_eof(tp) ||
+                !(tp->n_cables > 1u || tp_tcp_fallback_enabled()) || !tp_rdma_recover_link(tp, true))
                 return 0;
         }
         if (tp->rdma_active) {
             int ok = tp_rdma_big_gate_exchange_sizes(tp, out, bytes, in, in_bytes);
-            if (!ok && (tp->n_cables > 1u || tp_tcp_fallback_enabled()) && tp_rdma_recover_link(tp, true)) {
+            if (!ok && !tp_peer_closed_eof(tp) &&
+                (tp->n_cables > 1u || tp_tcp_fallback_enabled()) && tp_rdma_recover_link(tp, true)) {
                 if (tp->rdma_active) ok = tp_rdma_big_gate_exchange_sizes(tp, out, bytes, in, in_bytes);
                 else ok = -1;
             }

@@ -797,7 +797,48 @@ static void check_tp_dial_refused_retry(void) {
     }
 }
 
+#ifdef DS4_TP_HAVE_VERBS
+static void check_tp_peer_closed_eof(void) {
+    int fd[2] = {-1, -1};
+    pair(fd, true);
+    ds4_tp tp = {0};
+    tp.control_fd = fd[0];
+    assert(tp_peer_closed_eof(&tp) == 0);
+    const char ping = 'x';
+    assert(send(fd[1], &ping, 1, 0) == 1);
+    usleep(10000);
+    assert(tp_peer_closed_eof(&tp) == 0);
+    char got = 0;
+    assert(recv(fd[0], &got, 1, 0) == 1 && got == 'x');
+    assert(tp_peer_closed_eof(&tp) == 0);
+    close(fd[1]);
+    fd[1] = -1;
+    int eof = 0;
+    for (int i = 0; i < 100 && !eof; i++) {
+        eof = tp_peer_closed_eof(&tp);
+        if (!eof) usleep(1000);
+    }
+    assert(eof == 1);
+    close(fd[0]);
+
+    int rfd[2] = {-1, -1};
+    pair(rfd, true);
+    struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    assert(setsockopt(rfd[1], SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
+    close(rfd[1]);
+    usleep(10000);
+    ds4_tp rtp = {0};
+    rtp.control_fd = rfd[0];
+    assert(tp_peer_closed_eof(&rtp) == 0);
+    close(rfd[0]);
+    puts("TP peer_closed_eof distinguishes open idle/RST socket from peer FIN: PASS");
+}
+#endif
+
 int main(void) {
+#ifdef DS4_TP_HAVE_VERBS
+    check_tp_peer_closed_eof();
+#endif
     check_tp_dial_refused_retry();
     for (int tcp = 0; tcp < 2; tcp++) {
         check_exchange(tcp, false);
