@@ -81,7 +81,10 @@ jobs:
           fi
           base="origin/${GITHUB_BASE_REF}"
           git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${GITHUB_BASE_REF}"
-          if git diff --name-only "${base}...HEAD" | grep -qE '^(supervisor/|tests/(supervisor|node_loss_e2e|app_update_e2e|fake_model_server|make_fake_gguf|status_say|fake_downloader\.sh|legacy_server\.py|slow_file_server\.py|v1m_server\.py|fixtures/|.*_graph_bytes\.json)|ds4/(download_model\.sh|gguf-tools/|.*\.h$)|launcher/Sources/Jucee/Resources/installer/jucee-install-update\.sh$|bench/|console/(mock/|index\.html$|app\.js$|styles\.css$|favicon\.png$|jucee-mark\.png$)|scripts/log-text-guard\.sh$|docs/STATES\.md$|Makefile$|\.github/workflows/ci\.yml$)'; then
+          changed=$(mktemp)
+          trap 'rm -f "$changed"' EXIT
+          git diff --name-only "${base}...HEAD" > "$changed"
+          if grep -qE '^(supervisor/|tests/(supervisor|node_loss_e2e|app_update_e2e|fake_model_server|make_fake_gguf|status_say|fake_downloader\.sh|legacy_server\.py|slow_file_server\.py|v1m_server\.py|fixtures/|.*_graph_bytes\.json)|ds4/(download_model\.sh|gguf-tools/|.*\.h$)|launcher/Sources/Jucee/Resources/installer/jucee-install-update\.sh$|bench/|console/(mock/|index\.html$|app\.js$|styles\.css$|favicon\.png$|jucee-mark\.png$)|scripts/log-text-guard\.sh$|docs/STATES\.md$|Makefile$|\.github/workflows/ci\.yml$)' "$changed"; then
             echo "supervisor=true" >> "$GITHUB_OUTPUT"
           else
             echo "supervisor=false" >> "$GITHUB_OUTPUT"
