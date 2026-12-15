@@ -1,0 +1,3 @@
+# mmap'd Model Weights vs. Private Buffer Copying on macOS
+
+Short answer: **mmap is almost always the better choice for model loading on macOS** — but with important caveats around page cache eviction, `msync` traps on Apple Silicon, and shared-memory semantics that bite differently than

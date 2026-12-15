@@ -1,0 +1,8 @@
+# Testing a Command-Line Parser: Edge Cases and Strategies
+
+A command-line parser is deceptively simple — until you test it. Here's a structured approach to testing one thoroughly.
+
+## 1. Test Categories to Cover
+
+### Argument Syntax
+- **No arguments at all** — does it print help

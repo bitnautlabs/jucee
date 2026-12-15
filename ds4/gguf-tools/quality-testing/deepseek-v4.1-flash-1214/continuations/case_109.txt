@@ -1,0 +1,1 @@
+A good benchmark should measure **what matters in practice—performance on realistic tasks the system will actually face—reliably, fairly, and without being gameable.**

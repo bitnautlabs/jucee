@@ -1,0 +1,3 @@
+# Why a Page Cache Makes a Second File Read Faster
+
+A **page cache** is a portion of RAM that the operating system uses to keep recently accessed file data (organized in fixed-size "pages," typically 4 KB). When you read a file a second time, the OS can often serve the data directly from

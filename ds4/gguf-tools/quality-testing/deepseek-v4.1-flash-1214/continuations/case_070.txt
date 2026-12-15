@@ -1,0 +1,6 @@
+Small logit differences can change a greedy continuation because greedy decoding commits to the **argmax at every step**, and that single choice can alter the entire future context.
+
+A few mechanisms:
+
+1. **Discrete, winner-take-all choice**  
+   Greedy decoding picks `argmax(logits)`. Even

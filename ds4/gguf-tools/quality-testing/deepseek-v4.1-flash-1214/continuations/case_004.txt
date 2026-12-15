@@ -1,0 +1,5 @@
+# Why Bounds Checks Matter Before Array Access
+
+A **bounds check** verifies that an index is within the array's valid range (typically `0 <= i < length`) before dereferencing it. Skipping this check is one of the most common sources of serious bugs.
+
+## 1. Memory Safety /

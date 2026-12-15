@@ -1,0 +1,3 @@
+# "Consistenza eventuale" (Eventual Consistency) in un database distribuito
+
+La **consistenza eventuale** è un modello di consistenza debole utilizzato nei sistemi distribuiti. Significa che, **se non vengono effettuate nuove scritture su un dato, prima

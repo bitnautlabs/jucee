@@ -1,0 +1,3 @@
+Here are three practical differences:
+
+1. **What gets recorded vs. what gets inferred.** An observation records what your senses or instruments directly detect ("the sample turned blue after 5 minutes"); an interpretation assigns meaning to that ("the reaction reached the endpoint"). In note-taking, this means observations go in as raw data—

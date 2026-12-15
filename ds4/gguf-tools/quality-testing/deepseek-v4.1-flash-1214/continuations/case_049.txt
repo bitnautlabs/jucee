@@ -1,0 +1,5 @@
+# Binary Search for Insertion Point
+
+Binary search can find the insertion point for a value in a sorted array in **O(log n)** time. This is the basis of functions like Python's `bisect_left` / `bisect_right` and C++'s `std::lower_bound`.
+
+## The Idea

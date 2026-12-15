@@ -1,0 +1,5 @@
+# Testing a Parser Against Truncated Messages Deterministically
+
+Random truncation tests (fuzzing with random cut points) are flaky by nature: they sample a subset of cases, can't reproduce failures reliably, and give no coverage guarantees. Here's how to make truncation testing deterministic and exhaustive.
+
+##

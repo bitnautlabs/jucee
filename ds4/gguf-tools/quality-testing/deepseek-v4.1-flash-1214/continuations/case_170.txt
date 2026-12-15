@@ -1,0 +1,8 @@
+# Running Mean Without Storing All Input
+
+Here's a clean implementation using **Welford's online algorithm**, which computes the running mean (and optionally variance) in a single pass with **O(1) memory**:
+
+```python
+def running_mean():
+    """
+    Generator that yields the running mean of numbers

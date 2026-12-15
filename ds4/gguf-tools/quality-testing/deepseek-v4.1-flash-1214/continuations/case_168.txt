@@ -1,0 +1,9 @@
+Here's a regular expression that matches a decimal integer with an optional minus sign, no spaces, and no leading plus:
+
+```
+^-?\d+$
+```
+
+**Breakdown:**
+- `^` — start of string (no leading spaces or characters)
+- `-?` — optional minus sign (zero or one

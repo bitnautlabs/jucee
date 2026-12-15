@@ -1,0 +1,11 @@
+# Online Softmax nell'Attenzione (spiegazione semplice)
+
+## Il problema di base
+
+Nell'attenzione standard calcoli:
+
+```
+attention(Q, K, V) = softmax(Q·Kᵀ / √d) · V
+```
+
+Il problema: **softmax richiede di

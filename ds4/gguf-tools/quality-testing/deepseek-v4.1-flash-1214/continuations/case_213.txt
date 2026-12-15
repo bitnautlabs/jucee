@@ -1,0 +1,6 @@
+# Funzione per trovare tutte le posizioni di una sottostringa (incluse le sovrapposte)
+
+```python
+def trova_tutte_posizioni(testo: str, sottostringa: str) -> list[int]:
+    """
+    Restituisce tutte le posizioni (indici)

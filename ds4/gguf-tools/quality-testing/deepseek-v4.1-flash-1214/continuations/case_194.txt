@@ -1,0 +1,18 @@
+Let's go through it step-by-step.
+
+---
+
+**Step 1: Total number of balls**
+
+We have:
+
+- Red: 3  
+- Blue: 2  
+
+Total = \( 3 + 2 = 5 \) balls.
+
+---
+
+**Step 2: Probability the first ball is red**
+
+There are

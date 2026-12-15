@@ -577,8 +577,295 @@ static const char *download_record_take(const char *id, const char *label) {
     return NULL;
 }
 
+static bool replaced_file_in_use(const char *path, const char *filename) {
+    if (slice_in_use(path)) return true;
+    bool busy = false;
+    char running_id[128] = "";
+    pthread_mutex_lock(&g_instance_mu);
+    if (g_instance.model_id[0] && g_instance.state != RUN_OFF && g_instance.state != RUN_FAILED)
+        snprintf(running_id, sizeof(running_id), "%s", g_instance.model_id);
+    pthread_mutex_unlock(&g_instance_mu);
+    if (running_id[0]) {
+        registry reg;
+        if (registry_load(&reg, g_cfg.registry)) {
+            const reg_entry *e = registry_get(&reg, running_id);
+            if (e) {
+                const char *m = kv(e, "model");
+                const char *s = kv(e, "mtp_model");
+                const char *v = kv(e, "vision");
+                if ((m[0] && strcmp(base_name(m), filename) == 0) ||
+                    (s[0] && strcmp(base_name(s), filename) == 0) ||
+                    (v[0] && strcmp(base_name(v), filename) == 0))
+                    busy = true;
+            }
+            registry_free(&reg);
+        }
+    }
+    return busy;
+}
+
+static bool replaced_file_referenced_except(const char *filename, const char *skip_id) {
+    registry reg;
+    if (!registry_load(&reg, g_cfg.registry)) return true;
+    bool ref = false;
+    for (int i = 0; i < reg.count && !ref; i++) {
+        const reg_entry *e = &reg.entries[i];
+        if (blend_entry_p(e)) continue;
+        if (skip_id && skip_id[0] && e->id && strcmp(e->id, skip_id) == 0) continue;
+        const char *m = kv(e, "model");
+        const char *s = kv(e, "mtp_model");
+        const char *v = kv(e, "vision");
+        if ((m[0] && strcmp(base_name(m), filename) == 0) ||
+            (s[0] && strcmp(base_name(s), filename) == 0) ||
+            (v[0] && strcmp(base_name(v), filename) == 0))
+            ref = true;
+    }
+    registry_free(&reg);
+    return ref;
+}
+
+static int replaced_file_delete_internal(const char *filename, bool require_unreferenced,
+                                         const char *skip_id, long long *freed_out,
+                                         char *why, size_t why_cap) {
+    if (freed_out) *freed_out = 0;
+    if (!filename || !filename[0] || strchr(filename, '/') || strstr(filename, "..")) {
+        snprintf(why, why_cap, "Invalid model filename.");
+        return 400;
+    }
+    if (!package_is_replaced_file(filename)) {
+        snprintf(why, why_cap, "%s is not a retired catalog file.", filename);
+        return 403;
+    }
+    char path[MAX_PATH_LEN];
+    path_join(path, sizeof(path), g_cfg.models_dir, filename);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        snprintf(why, why_cap, "%s is not on this machine.", filename);
+        return 404;
+    }
+    if (replaced_file_in_use(path, filename)) {
+        snprintf(why, why_cap, "This machine is running %s. Stop it before removing the old file.", filename);
+        return 409;
+    }
+    if (require_unreferenced && replaced_file_referenced_except(filename, skip_id)) {
+        snprintf(why, why_cap, "%s is still referenced in the models list.", filename);
+        return 409;
+    }
+    const bool is_slice = slice_present(path);
+    const long long bytes = is_slice ? (long long)st.st_blocks * 512LL : (long long)st.st_size;
+    if (is_slice) {
+        slice_remove_whole(path);
+        split_pending_clear(path);
+    } else {
+        if (unlink(path) != 0) {
+            snprintf(why, why_cap, "Could not delete %s: %s", filename, strerror(errno));
+            return 500;
+        }
+        char sent[MAX_PATH_LEN];
+        snprintf(sent, sizeof(sent), "%s.sent", path);
+        unlink(sent);
+    }
+    if (freed_out) *freed_out = bytes;
+    log_line("update: removed retired file %s (%lld bytes)", filename, bytes);
+    return 200;
+}
+
+int replaced_file_delete_local(const char *filename, long long *freed_out,
+                               char *why, size_t why_cap) {
+    return replaced_file_delete_internal(filename, true, NULL, freed_out, why, why_cap);
+}
+
+int replaced_file_delete_peer(const char *filename, const char *skip_id,
+                              long long *freed_out, char *why, size_t why_cap) {
+    return replaced_file_delete_internal(filename, true, skip_id, freed_out, why, why_cap);
+}
+
+void replaced_file_cleanup_peers_for(const char *filename, const char *for_id) {
+    if (!filename || !filename[0] || !package_is_replaced_file(filename)) return;
+    if (replaced_file_referenced_except(filename, for_id)) return;
+    int peerc = 0;
+    peer *peers = peers_snapshot(&peerc);
+    for (int k = 0; k < peerc; k++) {
+        if (peers[k].offline || !peers[k].host[0] || peers[k].port <= 0) continue;
+        char ip[64] = "";
+        if (!peer_ip(peers[k].host, peers[k].port, ip, sizeof(ip)))
+            snprintf(ip, sizeof(ip), "%s", peers[k].host);
+        buf target = {0}, reply = {0};
+        buf_puts(&target, "/models/slices?model=");
+        url_escape_name(&target, filename);
+        buf_puts(&target, "&replaced=1&peer=1");
+        if (for_id && for_id[0]) {
+            buf_puts(&target, "&for=");
+            url_escape_name(&target, for_id);
+        }
+        const int st = peer_send("DELETE", ip, peers[k].port, target.ptr, "", &reply);
+        if (st == 200 || st == 409)
+            log_line("update: %s asked to remove retired file %s: %d",
+                     peers[k].host, filename, st);
+        buf_free(&target);
+        buf_free(&reply);
+    }
+    free(peers);
+}
+
+void replaced_file_cleanup_peers(const char *filename) {
+    replaced_file_cleanup_peers_for(filename, NULL);
+}
+
+int models_switch_update(const char *id, const char *target_id, bool remove_old,
+                         buf *out, char *why, size_t why_cap) {
+    if (!id || !id[0] || !target_id || !target_id[0]) {
+        snprintf(why, why_cap, "Missing model id.");
+        return 400;
+    }
+    int count = 0;
+    const catalog_item *items = catalog_lock(&count);
+    const catalog_item *it = catalog_find(items, count, target_id);
+    const package_meta *meta = package_for(target_id);
+    char new_model[512] = "", new_vision[512] = "", new_support[512] = "";
+    if (it && it->runnable && it->model[0]) {
+        snprintf(new_model, sizeof(new_model), "%s", it->model);
+        if (meta && meta->companion[0]) {
+            const catalog_item *side = catalog_find(items, count, meta->companion);
+            if (side) snprintf(new_vision, sizeof(new_vision), "%s", side->model);
+        }
+        if (meta && meta->support[0]) {
+            const catalog_item *side = catalog_find(items, count, meta->support);
+            if (side) snprintf(new_support, sizeof(new_support), "%s", side->model);
+        }
+    }
+    catalog_unlock();
+    if (!new_model[0]) {
+        snprintf(why, why_cap, "No catalog target named %s.", target_id);
+        return 404;
+    }
+    char new_path[MAX_PATH_LEN];
+    path_join(new_path, sizeof(new_path), g_cfg.models_dir, new_model);
+    struct stat st;
+    if (stat(new_path, &st) != 0) {
+        snprintf(why, why_cap, "The newer version (%s) is not on this machine yet.", base_name(new_model));
+        return 404;
+    }
+    if (slice_present(new_path) && split_slice_incomplete(new_path)) {
+        snprintf(why, why_cap, "The newer version (%s) is not finished downloading yet.", base_name(new_model));
+        return 409;
+    }
+    pthread_mutex_lock(&g_instance_mu);
+    const bool running = g_instance.model_id[0] && strcmp(g_instance.model_id, id) == 0 &&
+                         g_instance.state != RUN_OFF && g_instance.state != RUN_FAILED;
+    pthread_mutex_unlock(&g_instance_mu);
+    if (running) {
+        snprintf(why, why_cap, "Stop %s before switching it to the newer version.", id);
+        return 409;
+    }
+
+    char old_model[256] = "", old_vision[256] = "", old_support[256] = "";
+    bool swapped = false;
+    pthread_mutex_lock(&g_sync_mu);
+    registry reg;
+    if (registry_load(&reg, g_cfg.registry)) {
+        const reg_entry *was = registry_get(&reg, id);
+        if (!was) {
+            snprintf(why, why_cap, "No model named %s.", id);
+        } else if (!package_replaces_file(target_id, "model", kv(was, "model"))) {
+            snprintf(why, why_cap, "%s is not pointing at an older replaced file for %s.", id, target_id);
+        } else {
+            snprintf(old_model, sizeof(old_model), "%s", base_name(kv(was, "model")));
+            char vis_path[MAX_PATH_LEN] = "", sup_path[MAX_PATH_LEN] = "";
+            if (new_vision[0]) {
+                path_join(vis_path, sizeof(vis_path), g_cfg.models_dir, new_vision);
+                if (stat(vis_path, &st) != 0 || !header_admits_vision(new_path)) new_vision[0] = '\0';
+            }
+            if (new_support[0]) {
+                path_join(sup_path, sizeof(sup_path), g_cfg.models_dir, new_support);
+                if (stat(sup_path, &st) != 0) new_support[0] = '\0';
+            }
+            char rev[96];
+            rev_now(rev, sizeof(rev));
+            reg_pair head = {NULL, NULL, NULL};
+            reg_pair *tail = &head;
+            bool has_rev = false;
+            for (const reg_pair *p = was->pairs; p; p = p->next) {
+                if (!p->key || !p->key[0]) continue;
+                reg_pair *np = calloc(1, sizeof(*np));
+                if (!np) continue;
+                np->key = (char *)p->key;
+                if (strcmp(p->key, "model") == 0) {
+                    np->value = new_path;
+                } else if (strcmp(p->key, "rev") == 0) {
+                    np->value = rev;
+                    has_rev = true;
+                } else if (strcmp(p->key, "vision") == 0 && p->value &&
+                           package_replaces_file(target_id, "vision", p->value)) {
+                    snprintf(old_vision, sizeof(old_vision), "%s", base_name(p->value));
+                    np->value = new_vision[0] ? new_vision : (char *)"";
+                } else if (strcmp(p->key, "mtp_model") == 0 && p->value &&
+                           package_replaces_file(target_id, "support", p->value)) {
+                    snprintf(old_support, sizeof(old_support), "%s", base_name(p->value));
+                    np->value = new_support[0] ? new_support : (char *)"";
+                } else {
+                    np->value = p->value;
+                }
+                tail->next = np;
+                tail = np;
+            }
+            if (!has_rev) {
+                reg_pair *added = calloc(1, sizeof(*added));
+                if (added) {
+                    added->key = (char *)"rev";
+                    added->value = rev;
+                    tail->next = added;
+                    tail = added;
+                }
+            }
+            swapped = registry_put(g_cfg.registry, id, head.next);
+            if (swapped) registry_stamped(id);
+            for (reg_pair *p = head.next; p;) { reg_pair *nxt = p->next; free(p); p = nxt; }
+            if (!swapped) snprintf(why, why_cap, "Could not save the updated model entry.");
+        }
+        registry_free(&reg);
+    } else {
+        snprintf(why, why_cap, "The models list could not be read.");
+    }
+    pthread_mutex_unlock(&g_sync_mu);
+    if (!swapped) return why[0] && strstr(why, "No model") ? 404 : 400;
+
+    bool deleted_old = false;
+    long long freed = 0;
+    if (remove_old && old_model[0]) {
+        char dwhy[256] = "";
+        int rc = replaced_file_delete_local(old_model, &freed, dwhy, sizeof(dwhy));
+        if (rc == 200) deleted_old = true;
+        if (rc != 409) replaced_file_cleanup_peers_for(old_model, id);
+        if (old_vision[0]) {
+            long long vf = 0;
+            int vrc = replaced_file_delete_local(old_vision, &vf, dwhy, sizeof(dwhy));
+            if (vrc == 200) freed += vf;
+            if (vrc != 409) replaced_file_cleanup_peers_for(old_vision, id);
+        }
+        if (old_support[0]) {
+            long long sf = 0;
+            int src = replaced_file_delete_local(old_support, &sf, dwhy, sizeof(dwhy));
+            if (src == 200) freed += sf;
+            if (src != 409) replaced_file_cleanup_peers_for(old_support, id);
+        }
+    }
+    if (out) {
+        buf_puts(out, "{\"switched\":true,\"id\":");
+        json_escape(out, id);
+        buf_puts(out, ",\"model\":");
+        json_escape(out, new_path);
+        buf_printf(out, ",\"deletedOld\":%s,\"freedBytes\":%lld}",
+                   deleted_old ? "true" : "false", freed);
+    }
+    log_line("update: switched %s from %s to %s%s",
+             id, old_model, base_name(new_path), deleted_old ? " (removed old file)" : "");
+    return 200;
+}
+
 static void finish_download(const char *id, int code, bool cancelled, bool adopted) {
     bool registered = false;
+    char old_vision[256] = "", old_support[256] = "";
     if (code == 0 && !cancelled) {
         int count = 0;
         const catalog_item *items = catalog_lock(&count);
@@ -658,6 +945,8 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
                     reg_pair *tail = &head;
                     bool has_model = false, has_rev = false, has_vis = false;
                     bool has_sup = false, has_df = false, has_ds = false, has_mtp = false;
+                    const bool replacing_support = kv(was, "mtp_model")[0] &&
+                        package_replaces_file(item_id, "support", kv(was, "mtp_model"));
                     for (const reg_pair *p = was->pairs; p; p = p->next) {
                         if (!p->key || !p->key[0]) continue;
                         reg_pair *np = calloc(1, sizeof(*np));
@@ -665,12 +954,27 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
                         np->key = (char *)p->key;
                         if (strcmp(p->key, "model") == 0) { np->value = path; has_model = true; }
                         else if (strcmp(p->key, "rev") == 0) { np->value = rev; has_rev = true; }
-                        else np->value = p->value;
-                        if (strcmp(p->key, "vision") == 0 && p->value && p->value[0]) has_vis = true;
-                        if (strcmp(p->key, "mtp_model") == 0 && p->value && p->value[0]) has_sup = true;
-                        if (strcmp(p->key, "dflash") == 0 && p->value && p->value[0]) has_df = true;
-                        if (strcmp(p->key, "dspark") == 0 && p->value && p->value[0]) has_ds = true;
-                        if (strcmp(p->key, "mtp") == 0 && p->value && p->value[0]) has_mtp = true;
+                        else if (strcmp(p->key, "vision") == 0 && p->value &&
+                                 package_replaces_file(item_id, "vision", p->value)) {
+                            snprintf(old_vision, sizeof(old_vision), "%s", base_name(p->value));
+                            np->value = vision[0] ? vision : (char *)"";
+                            has_vis = vision[0] != '\0';
+                        } else if (strcmp(p->key, "mtp_model") == 0 && replacing_support) {
+                            snprintf(old_support, sizeof(old_support), "%s", base_name(p->value));
+                            np->value = support[0] ? support : (char *)"";
+                            has_sup = support[0] != '\0';
+                        } else if (strcmp(p->key, "dflash") == 0 && replacing_support) {
+                            np->value = (support[0] && support_dflash) ? (char *)"true" : (char *)"";
+                            has_df = true;
+                        } else if (strcmp(p->key, "dspark") == 0 && replacing_support) {
+                            np->value = (meta_dspark && support[0]) ? (char *)"true" : (char *)"";
+                            has_ds = true;
+                        } else np->value = p->value;
+                        if (strcmp(p->key, "vision") == 0 && np->value && np->value[0]) has_vis = true;
+                        if (strcmp(p->key, "mtp_model") == 0 && np->value && np->value[0]) has_sup = true;
+                        if (strcmp(p->key, "dflash") == 0 && np->value && np->value[0]) has_df = true;
+                        if (strcmp(p->key, "dspark") == 0 && np->value && np->value[0]) has_ds = true;
+                        if (strcmp(p->key, "mtp") == 0 && np->value && np->value[0]) has_mtp = true;
                         tail->next = np;
                         tail = np;
                     }
@@ -702,7 +1006,13 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
         }
         if (!complete) code = -2;
     }
+    char replace_after[256] = "";
+    bool cleanup_companions = false;
     pthread_mutex_lock(&g_dl.mu);
+    snprintf(replace_after, sizeof(replace_after), "%s", g_dl.replace_after_file);
+    cleanup_companions = g_dl.replace_cleanup_companions;
+    g_dl.replace_after_file[0] = '\0';
+    g_dl.replace_cleanup_companions = false;
     g_dl.active = false;
     g_dl.exit_code = cancelled ? -1 : code;
     g_dl.registered = registered;
@@ -718,6 +1028,21 @@ static void finish_download(const char *id, int code, bool cancelled, bool adopt
         else snprintf(g_dl.error, sizeof(g_dl.error), "The download stopped before it finished.");
     }
     pthread_mutex_unlock(&g_dl.mu);
+    if (code == 0 && !cancelled && registered && (replace_after[0] || cleanup_companions)) {
+        char dwhy[256] = "";
+        if (replace_after[0]) {
+            if (replaced_file_delete_local(replace_after, NULL, dwhy, sizeof(dwhy)) != 409)
+                replaced_file_cleanup_peers_for(replace_after, id);
+        }
+        if (old_vision[0]) {
+            if (replaced_file_delete_local(old_vision, NULL, dwhy, sizeof(dwhy)) != 409)
+                replaced_file_cleanup_peers_for(old_vision, id);
+        }
+        if (old_support[0]) {
+            if (replaced_file_delete_local(old_support, NULL, dwhy, sizeof(dwhy)) != 409)
+                replaced_file_cleanup_peers_for(old_support, id);
+        }
+    }
     log_line("fetching %s %s", id, cancelled ? "cancelled" : code == 0 ? "finished" : "failed");
 }
 
@@ -1205,6 +1530,28 @@ static int start_download_locked(const char *id, const char *req_body, bool over
     }
     close(fds[1]); job->pid = pid;
     split_handoff_clear();
+    char replace_after_file[256] = "";
+    bool replace_cleanup_companions = false;
+    if (req_body && req_body[0]) {
+        char rep_mode[32] = "", rep_file[256] = "";
+        json_top_field(req_body, "replaceOld", rep_mode, sizeof(rep_mode));
+        json_top_field(req_body, "oldFile", rep_file, sizeof(rep_file));
+        if (strcmp(rep_mode, "before") == 0 || strcmp(rep_mode, "after") == 0)
+            replace_cleanup_companions = true;
+        if (strcmp(rep_mode, "after") == 0) {
+            if (rep_file[0] && package_replaces_file(id, "model", rep_file)) {
+                snprintf(replace_after_file, sizeof(replace_after_file), "%s", base_name(rep_file));
+            } else {
+                registry rreg;
+                if (registry_load(&rreg, g_cfg.registry)) {
+                    const reg_entry *re = registry_get(&rreg, id);
+                    if (re && package_replaces_file(id, "model", kv(re, "model")))
+                        snprintf(replace_after_file, sizeof(replace_after_file), "%s", base_name(kv(re, "model")));
+                    registry_free(&rreg);
+                }
+            }
+        }
+    }
     pthread_mutex_lock(&g_dl.mu);
     snprintf(g_dl.id, sizeof(g_dl.id), "%s", id);
     snprintf(g_dl.label, sizeof(g_dl.label), "%s", job->meta ? job->meta->name : id);
@@ -1217,6 +1564,8 @@ static int start_download_locked(const char *id, const char *req_body, bool over
     g_dl.split = false; g_dl.paused = false; g_dl.cancel = false;
     g_dl.waiting_for[0] = '\0'; g_dl.split_summary[0] = '\0';
     g_dl.split_have = 0; g_dl.split_total = 0;
+    snprintf(g_dl.replace_after_file, sizeof(g_dl.replace_after_file), "%s", replace_after_file);
+    g_dl.replace_cleanup_companions = replace_cleanup_companions;
     snprintf(g_dl.stage, sizeof(g_dl.stage), "starting");
     pthread_mutex_unlock(&g_dl.mu);
     int *out = malloc(sizeof(*out));
@@ -2975,6 +3324,8 @@ typedef struct {
     int self_idx;
     char mode[16];
     char tp_shares[128];
+    char replace_after_file[256];
+    bool replace_cleanup_companions;
 } split_job;
 
 static void split_target_free(split_target *t) {
@@ -3059,6 +3410,126 @@ static unsigned long long split_disk_floor_here(bool synthetic) {
     struct statfs fs;
     if (statfs(g_cfg.models_dir, &fs) != 0) return 0;
     return slice_disk_floor(&fs);
+}
+
+unsigned long long models_disk_free_here(bool *synthetic) {
+    return split_disk_free_here(synthetic);
+}
+
+unsigned long long models_disk_floor_here(bool synthetic) {
+    return split_disk_floor_here(synthetic);
+}
+
+static int update_preflight_remote(const char *repo, const char *rev, const char *remote,
+                                   char *why, size_t why_cap) {
+    if (!repo || !repo[0] || !remote || !remote[0]) {
+        snprintf(why, why_cap, "Missing remote repository or filename for preflight check.");
+        return 422;
+    }
+    const char *base = getenv("JUCEE_HF_BASE_URL");
+    if (!base || !base[0]) base = "https://huggingface.co";
+    char url[1024];
+    snprintf(url, sizeof(url), "%s/%s/resolve/%s/%s",
+             base, repo, (rev && rev[0]) ? rev : "main", remote);
+    char hf_token[512] = "";
+    const bool have_token = hf_token_read(hf_token, sizeof(hf_token));
+    int out_pipe[2] = {-1, -1};
+    int in_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        snprintf(why, why_cap, "Could not start the preflight check.");
+        return 500;
+    }
+    if (have_token && pipe(in_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        snprintf(why, why_cap, "Could not start the preflight check.");
+        return 500;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (have_token) { close(in_pipe[0]); close(in_pipe[1]); }
+        snprintf(why, why_cap, "Could not start the preflight check.");
+        return 500;
+    }
+    if (pid == 0) {
+        if (have_token) {
+            dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]); close(in_pipe[1]);
+        } else {
+            const int q = open("/dev/null", O_RDONLY);
+            if (q >= 0) { dup2(q, STDIN_FILENO); if (q != STDIN_FILENO) close(q); }
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        const int errnull = open("/dev/null", O_WRONLY);
+        if (errnull >= 0) { dup2(errnull, STDERR_FILENO); if (errnull != STDERR_FILENO) close(errnull); }
+        close(out_pipe[0]); close(out_pipe[1]);
+        close_extra_fds();
+        char *argv[24];
+        int n = 0;
+        argv[n++] = "/usr/bin/curl";
+        argv[n++] = "-sSLI";
+        argv[n++] = "--connect-timeout";
+        argv[n++] = "10";
+        argv[n++] = "--max-time";
+        argv[n++] = "20";
+        argv[n++] = "-o";
+        argv[n++] = "/dev/null";
+        argv[n++] = "-w";
+        argv[n++] = "%{http_code}";
+        if (strncmp(url, "https://", 8) == 0) {
+            argv[n++] = "--proto";
+            argv[n++] = "=https";
+            argv[n++] = "--proto-redir";
+            argv[n++] = "=https";
+        }
+        if (have_token) {
+            argv[n++] = "-K";
+            argv[n++] = "-";
+        }
+        argv[n++] = url;
+        argv[n] = NULL;
+        execv("/usr/bin/curl", argv);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    if (have_token) {
+        close(in_pipe[0]);
+        char cfg[640];
+        const int n = snprintf(cfg, sizeof(cfg), "header = \"Authorization: Bearer %s\"\n", hf_token);
+        if (n > 0) (void)send_all(in_pipe[1], cfg, (size_t)n);
+        close(in_pipe[1]);
+    }
+    char code_buf[32] = "";
+    size_t got_total = 0;
+    for (;;) {
+        const ssize_t r = read(out_pipe[0], code_buf + got_total, sizeof(code_buf) - 1 - got_total);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got_total += (size_t)r;
+        if (got_total + 1 >= sizeof(code_buf)) break;
+    }
+    code_buf[got_total] = '\0';
+    close(out_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    const int http_code = atoi(code_buf);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && http_code >= 200 && http_code < 400)
+        return 0;
+    if (http_code == 401 || http_code == 403) {
+        snprintf(why, why_cap,
+                 "Hugging Face refused access to the new file (HTTP %d). Check your HF token before replacing the old file.",
+                 http_code);
+        return 401;
+    }
+    if (http_code > 0) {
+        snprintf(why, why_cap,
+                 "Could not reach the new model file on Hugging Face (HTTP %d). Your current file was not deleted.",
+                 http_code);
+        return 502;
+    }
+    snprintf(why, why_cap,
+             "Could not reach Hugging Face to verify the new download. Check your connection; your current file was not deleted.");
+    return 502;
 }
 
 static unsigned long long split_peer_disk_free(const peer *p, unsigned long long *mem_out,
@@ -4118,7 +4589,11 @@ static int split_collect_missing_ranges(const slice_manifest *m, const slice_ran
     return n;
 }
 
-static bool split_register_model(const char *id, const char *dest) {
+static bool split_register_model(const char *id, const char *dest,
+                                 char *old_vision_out, size_t old_vision_cap,
+                                 char *old_support_out, size_t old_support_cap) {
+    if (old_vision_out && old_vision_cap) old_vision_out[0] = '\0';
+    if (old_support_out && old_support_cap) old_support_out[0] = '\0';
     char vision[512] = "", support[512] = "", extra_args[512] = "";
     int meta_ctx = 0;
     bool meta_mtp = false, meta_dspark = false, has_meta = false;
@@ -4191,6 +4666,8 @@ static bool split_register_model(const char *id, const char *dest) {
         reg_pair head = {NULL, NULL, NULL};
         reg_pair *tail = &head;
         bool has_model = false, has_rev = false, has_vis = false, has_sup = false, has_df = false, has_ds = false, has_mtp = false;
+        const bool replacing_support = kv(was, "mtp_model")[0] &&
+            package_replaces_file(id, "support", kv(was, "mtp_model"));
         for (const reg_pair *p = was->pairs; p; p = p->next) {
             if (!p->key || !p->key[0]) continue;
             reg_pair *np = calloc(1, sizeof(*np));
@@ -4198,12 +4675,29 @@ static bool split_register_model(const char *id, const char *dest) {
             np->key = (char *)p->key;
             if (strcmp(p->key, "model") == 0) { np->value = (char *)dest; has_model = true; }
             else if (strcmp(p->key, "rev") == 0) { np->value = rev; has_rev = true; }
-            else np->value = p->value;
-            if (strcmp(p->key, "vision") == 0 && p->value && p->value[0]) has_vis = true;
-            if (strcmp(p->key, "mtp_model") == 0 && p->value && p->value[0]) has_sup = true;
-            if (strcmp(p->key, "dflash") == 0 && p->value && p->value[0]) has_df = true;
-            if (strcmp(p->key, "dspark") == 0 && p->value && p->value[0]) has_ds = true;
-            if (strcmp(p->key, "mtp") == 0 && p->value && p->value[0]) has_mtp = true;
+            else if (strcmp(p->key, "vision") == 0 && p->value &&
+                     package_replaces_file(id, "vision", p->value)) {
+                if (old_vision_out && old_vision_cap)
+                    snprintf(old_vision_out, old_vision_cap, "%s", base_name(p->value));
+                np->value = vision[0] ? vision : (char *)"";
+                has_vis = vision[0] != '\0';
+            } else if (strcmp(p->key, "mtp_model") == 0 && replacing_support) {
+                if (old_support_out && old_support_cap)
+                    snprintf(old_support_out, old_support_cap, "%s", base_name(p->value));
+                np->value = support[0] ? support : (char *)"";
+                has_sup = support[0] != '\0';
+            } else if (strcmp(p->key, "dflash") == 0 && replacing_support) {
+                np->value = (support[0] && support_dflash) ? (char *)"true" : (char *)"";
+                has_df = true;
+            } else if (strcmp(p->key, "dspark") == 0 && replacing_support) {
+                np->value = (meta_dspark && support[0]) ? (char *)"true" : (char *)"";
+                has_ds = true;
+            } else np->value = p->value;
+            if (strcmp(p->key, "vision") == 0 && np->value && np->value[0]) has_vis = true;
+            if (strcmp(p->key, "mtp_model") == 0 && np->value && np->value[0]) has_sup = true;
+            if (strcmp(p->key, "dflash") == 0 && np->value && np->value[0]) has_df = true;
+            if (strcmp(p->key, "dspark") == 0 && np->value && np->value[0]) has_ds = true;
+            if (strcmp(p->key, "mtp") == 0 && np->value && np->value[0]) has_mtp = true;
             tail->next = np;
             tail = np;
         }
@@ -4573,7 +5067,7 @@ void serve_split_finish(int fd, const char *body) {
         respond_error(fd, 404, "missing_slice", "No model files found on this Mac.");
         return;
     }
-    if (!split_register_model(id, dest)) {
+    if (!split_register_model(id, dest, NULL, 0, NULL, 0)) {
         respond_error(fd, 500, "register_failed", "Could not add this model to the library.");
         return;
     }
@@ -6459,8 +6953,10 @@ static void *split_download_worker(void *arg) {
         }
     }
 
+    char split_old_vision[256] = "", split_old_support[256] = "";
     if (job->self_idx >= 0) {
-        if (!split_register_model(job->target.id, dest)) {
+        if (!split_register_model(job->target.id, dest, split_old_vision, sizeof(split_old_vision),
+                                  split_old_support, sizeof(split_old_support))) {
             snprintf(err, sizeof(err), "Could not add this model to the library.");
             goto finish;
         }
@@ -6533,6 +7029,31 @@ static void *split_download_worker(void *arg) {
         char spath[MAX_PATH_LEN];
         split_state_path(job->target.output, spath, sizeof(spath));
         unlink(spath);
+    }
+    if (job->replace_after_file[0] || job->replace_cleanup_companions) {
+        char dwhy[256] = "";
+        if (job->replace_after_file[0]) {
+            if (replaced_file_delete_local(job->replace_after_file, NULL, dwhy, sizeof(dwhy)) != 409)
+                replaced_file_cleanup_peers_for(job->replace_after_file, job->target.id);
+        }
+        if (split_old_vision[0]) {
+            if (replaced_file_delete_local(split_old_vision, NULL, dwhy, sizeof(dwhy)) != 409)
+                replaced_file_cleanup_peers_for(split_old_vision, job->target.id);
+        } else if (job->self_idx < 0) {
+            char rv[8][256];
+            const int nrv = package_replaces_for(job->target.id, "vision", rv, 8);
+            for (int r = 0; r < nrv; r++)
+                replaced_file_cleanup_peers_for(rv[r], job->target.id);
+        }
+        if (split_old_support[0]) {
+            if (replaced_file_delete_local(split_old_support, NULL, dwhy, sizeof(dwhy)) != 409)
+                replaced_file_cleanup_peers_for(split_old_support, job->target.id);
+        } else if (job->self_idx < 0) {
+            char rs[8][256];
+            const int nrs = package_replaces_for(job->target.id, "support", rs, 8);
+            for (int r = 0; r < nrs; r++)
+                replaced_file_cleanup_peers_for(rs[r], job->target.id);
+        }
     }
     ok = true;
 
@@ -6689,7 +7210,8 @@ static bool split_has_local_download_files(const split_target *t) {
 
 static void split_forward_fields(buf *fwd, const char *id, bool override, bool force_split,
                                  const char *mode, const char *tp_shares, const char *shares_json,
-                                 const char (*members)[64], int n_members) {
+                                 const char (*members)[64], int n_members,
+                                 const char *replace_mode, const char *replace_file) {
     buf_puts(fwd, "{\"id\":");
     json_escape(fwd, id);
     if (override) buf_puts(fwd, ",\"allowDuringInference\":true");
@@ -6706,6 +7228,13 @@ static void split_forward_fields(buf *fwd, const char *id, bool override, bool f
     if (shares_json && shares_json[0]) {
         buf_puts(fwd, ",\"shares\":");
         buf_puts(fwd, shares_json);
+    }
+    if (replace_mode && strcmp(replace_mode, "after") == 0) {
+        buf_puts(fwd, ",\"replaceOld\":\"after\"");
+        if (replace_file && replace_file[0]) {
+            buf_puts(fwd, ",\"oldFile\":");
+            json_escape(fwd, replace_file);
+        }
     }
     if (n_members > 0) {
         buf_puts(fwd, ",\"members\":[");
@@ -6833,6 +7362,53 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
         }
     }
 
+    char replace_mode[32] = "", replace_file[256] = "";
+    if (eff_body && eff_body[0]) {
+        json_top_field(eff_body, "replaceOld", replace_mode, sizeof(replace_mode));
+        json_top_field(eff_body, "oldFile", replace_file, sizeof(replace_file));
+    }
+    if (replace_mode[0] && strcmp(replace_mode, "before") != 0 &&
+        strcmp(replace_mode, "after") != 0 && strcmp(replace_mode, "keep") != 0) {
+        buf_free(&shares_raw);
+        snprintf(why, why_cap, "Invalid replaceOld value.");
+        return 400;
+    }
+    const bool replace_before = strcmp(replace_mode, "before") == 0;
+    const bool replace_after = strcmp(replace_mode, "after") == 0;
+    if (replace_before || replace_after) {
+        if (replace_file[0]) {
+            if (!package_replaces_file(id, "model", replace_file)) {
+                buf_free(&shares_raw);
+                snprintf(why, why_cap, "%s is not a retired file for %s.", replace_file, id);
+                return 400;
+            }
+            char tmp_base[256];
+            snprintf(tmp_base, sizeof(tmp_base), "%s", base_name(replace_file));
+            snprintf(replace_file, sizeof(replace_file), "%s", tmp_base);
+        } else {
+            registry rreg;
+            if (registry_load(&rreg, g_cfg.registry)) {
+                const reg_entry *re = registry_get(&rreg, id);
+                if (re && package_replaces_file(id, "model", kv(re, "model")))
+                    snprintf(replace_file, sizeof(replace_file), "%s", base_name(kv(re, "model")));
+                registry_free(&rreg);
+            }
+            if (!replace_file[0]) {
+                char retired[16][256];
+                const int nr = package_replaces_for(id, "model", retired, 16);
+                for (int ri = 0; ri < nr; ri++) {
+                    char rp[MAX_PATH_LEN];
+                    path_join(rp, sizeof(rp), g_cfg.models_dir, retired[ri]);
+                    struct stat rst;
+                    if (stat(rp, &rst) == 0) {
+                        snprintf(replace_file, sizeof(replace_file), "%s", retired[ri]);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     bool must_queue = false;
     const bool held = !override && download_model_loaded() && download_is_large(id);
     pthread_mutex_lock(&g_dl.mu);
@@ -6840,10 +7416,43 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
     pthread_mutex_unlock(&g_dl.mu);
     if (must_queue) {
         buf_free(&shares_raw);
+        if (replace_before) {
+            snprintf(why, why_cap,
+                     held ? "Stop the running model before replacing the old file."
+                          : "Wait for the active download to finish before replacing the old file.");
+            return 409;
+        }
         pthread_mutex_lock(&g_download_start_mu);
         const int qr = start_download_locked(id, eff_body, override, why, why_cap);
         pthread_mutex_unlock(&g_download_start_mu);
         return qr;
+    }
+
+    unsigned long long local_reclaim = 0;
+    bool replace_was_sliced = false;
+    if (replace_before) {
+        if (!replace_file[0]) {
+            buf_free(&shares_raw);
+            snprintf(why, why_cap, "No older model file was found on this Mac to replace.");
+            return 404;
+        }
+        char old_path[MAX_PATH_LEN];
+        path_join(old_path, sizeof(old_path), g_cfg.models_dir, replace_file);
+        struct stat ost;
+        if (stat(old_path, &ost) != 0) {
+            buf_free(&shares_raw);
+            snprintf(why, why_cap, "The older model file (%s) is not on this Mac.", replace_file);
+            return 404;
+        }
+        if (replaced_file_in_use(old_path, replace_file)) {
+            buf_free(&shares_raw);
+            snprintf(why, why_cap, "Stop %s before replacing its file.", id);
+            return 409;
+        }
+        replace_was_sliced = slice_present(old_path);
+        local_reclaim = replace_was_sliced
+            ? (unsigned long long)ost.st_blocks * 512ULL
+            : (unsigned long long)ost.st_size;
     }
 
     split_target target;
@@ -6852,7 +7461,7 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
     const bool can_split = have_manifest && blocks_complete && (target.n_arts == 1 || target.joined_bytes > 0);
     const unsigned long long whole_need = have_manifest ? split_whole_need_bytes(id, &target) : 0;
 
-    if (!force_split && have_manifest && split_has_local_download_files(&target)) {
+    if (!force_split && !replace_before && have_manifest && split_has_local_download_files(&target)) {
         buf_free(&shares_raw);
         split_target_free(&target);
         pthread_mutex_lock(&g_download_start_mu);
@@ -6863,13 +7472,137 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
 
     bool synthetic = false;
     const unsigned long long self_free = split_disk_free_here(&synthetic);
-    if (!force_split && (!have_manifest || whole_need == 0 || self_free >= whole_need)) {
+    const unsigned long long self_floor = split_disk_floor_here(synthetic);
+    const unsigned long long self_usable = self_free > self_floor ? self_free - self_floor : 0;
+    unsigned long long replace_need = whole_need;
+    if (replace_before && replace_need == 0) {
+        const package_meta *rmeta = package_for(id);
+        if (rmeta && rmeta->file_gib > 0.0)
+            replace_need = (unsigned long long)((rmeta->file_gib + (rmeta->join_gib > 0.0 ? rmeta->join_gib : 0.0)) * 1073741824.0);
+        int ccount = 0;
+        const catalog_item *citems = catalog_lock(&ccount);
+        const catalog_item *cit = catalog_find(citems, ccount, id);
+        if (replace_need == 0 && cit) {
+            const long long hb = human_bytes(cit->size);
+            if (hb > 0) replace_need = (unsigned long long)hb;
+        }
+        if (rmeta) {
+            const char *bids[2] = { rmeta->companion, rmeta->support };
+            for (int bi = 0; bi < 2; bi++) {
+                if (!bids[bi] || !bids[bi][0]) continue;
+                const catalog_item *side = catalog_find(citems, ccount, bids[bi]);
+                if (!side || !side->model[0]) continue;
+                char sp[MAX_PATH_LEN];
+                path_join(sp, sizeof(sp), g_cfg.models_dir, side->model);
+                struct stat sst;
+                if (stat(sp, &sst) != 0) {
+                    const long long sb = human_bytes(side->size);
+                    if (sb > 0) replace_need += (unsigned long long)sb;
+                }
+            }
+        }
+        catalog_unlock();
+    }
+    const bool fits_whole = replace_before
+        ? (replace_need == 0 || self_usable + local_reclaim >= replace_need)
+        : (!have_manifest || whole_need == 0 || self_usable >= whole_need);
+    if (!force_split && fits_whole) {
+        if (replace_before) {
+            if (replaced_file_referenced_except(replace_file, id)) {
+                buf_free(&shares_raw);
+                split_target_free(&target);
+                snprintf(why, why_cap,
+                         "Another model entry still uses %s. Update or remove that entry first.",
+                         replace_file);
+                return 409;
+            }
+            if (have_manifest && target.repo[0] && target.n_arts > 0) {
+                for (int ai = 0; ai < target.n_arts; ai++) {
+                    if (!target.arts[ai].remote[0]) continue;
+                    const int pre_st = update_preflight_remote(target.repo, "main", target.arts[ai].remote, why, why_cap);
+                    if (pre_st != 0) {
+                        buf_free(&shares_raw);
+                        split_target_free(&target);
+                        return pre_st;
+                    }
+                }
+            } else {
+                const package_meta *pm = package_for(id);
+                if (pm && pm->join_gib > 0.0) {
+                    buf_free(&shares_raw);
+                    split_target_free(&target);
+                    snprintf(why, why_cap, "Cannot verify sharded download before removing %s without block manifest.", replace_file);
+                    return 422;
+                }
+                char pre_repo[256] = "", pre_remote[512] = "";
+                int ccount = 0;
+                const catalog_item *citems = catalog_lock(&ccount);
+                const catalog_item *cit = catalog_find(citems, ccount, id);
+                if (cit) {
+                    snprintf(pre_repo, sizeof(pre_repo), "%s", cit->repo);
+                    snprintf(pre_remote, sizeof(pre_remote), "%s", cit->model);
+                }
+                catalog_unlock();
+                const int pre_st = update_preflight_remote(pre_repo, "main", pre_remote, why, why_cap);
+                if (pre_st != 0) {
+                    buf_free(&shares_raw);
+                    split_target_free(&target);
+                    return pre_st;
+                }
+            }
+            {
+                const package_meta *pm = package_for(id);
+                if (pm) {
+                    const char *sides[2] = { pm->companion, pm->support };
+                    for (int si = 0; si < 2; si++) {
+                        if (!sides[si] || !sides[si][0]) continue;
+                        char srepo[256] = "", sfile[256] = "";
+                        int ccount = 0;
+                        const catalog_item *citems = catalog_lock(&ccount);
+                        const catalog_item *sit = catalog_find(citems, ccount, sides[si]);
+                        if (sit && sit->repo[0] && sit->model[0]) {
+                            snprintf(srepo, sizeof(srepo), "%s", sit->repo);
+                            snprintf(sfile, sizeof(sfile), "%s", sit->model);
+                        }
+                        catalog_unlock();
+                        if (!sfile[0]) continue;
+                        char sp[MAX_PATH_LEN];
+                        struct stat sst;
+                        path_join(sp, sizeof(sp), g_cfg.models_dir, sfile);
+                        if (stat(sp, &sst) == 0) continue;
+                        const int pre_st = update_preflight_remote(srepo, "main", sfile, why, why_cap);
+                        if (pre_st != 0) {
+                            buf_free(&shares_raw);
+                            split_target_free(&target);
+                            return pre_st;
+                        }
+                    }
+                }
+            }
+            long long freed = 0;
+            const int del_st = replaced_file_delete_internal(replace_file, true, id, &freed, why, why_cap);
+            if (del_st != 200) {
+                buf_free(&shares_raw);
+                split_target_free(&target);
+                return del_st;
+            }
+            if (replace_was_sliced) replaced_file_cleanup_peers_for(replace_file, id);
+        }
         buf_free(&shares_raw);
         split_target_free(&target);
         pthread_mutex_lock(&g_download_start_mu);
         const int lr = start_download_locked(id, eff_body, override, why, why_cap);
         pthread_mutex_unlock(&g_download_start_mu);
         return lr;
+    }
+    if (replace_before) {
+        buf_free(&shares_raw);
+        split_target_free(&target);
+        snprintf(why, why_cap,
+                 "Even after removing %s, this Mac still needs %.1f GiB of free disk space (%.1f GiB would be free).",
+                 replace_file, (double)replace_need / 1073741824.0,
+                 (double)(self_usable + local_reclaim) / 1073741824.0);
+        return 422;
     }
 
     int pcount = 0;
@@ -6890,7 +7623,7 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
         if (best_whole >= 0) {
             const peer *p = &snap[best_whole];
             buf fwd = {0}, reply = {0};
-            split_forward_fields(&fwd, id, override, false, mode_req, tp_shares_req, shares_raw.ptr, members, n_members);
+            split_forward_fields(&fwd, id, override, false, mode_req, tp_shares_req, shares_raw.ptr, members, n_members, replace_mode, replace_file);
             const int st = peer_post(p->host, p->port, "/models/download", fwd.ptr, &reply);
             buf_free(&fwd);
             if (st == 202) {
@@ -6942,6 +7675,10 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
     job->target = target;
     snprintf(job->mode, sizeof(job->mode), "%s", strcmp(mode_req, "pipeline") == 0 ? "pipeline" : "tensor");
     snprintf(job->tp_shares, sizeof(job->tp_shares), "%s", tp_shares_req);
+    if (replace_after && replace_file[0])
+        snprintf(job->replace_after_file, sizeof(job->replace_after_file), "%s", replace_file);
+    if (replace_after || replace_before)
+        job->replace_cleanup_companions = true;
 
     if (n_members > 0) {
         for (int mi = 0; mi < n_members && job->n_nodes < SPLIT_PEERS_MAX; mi++) {
@@ -7073,7 +7810,7 @@ int start_download_body(const char *id, const char *req_body, char *why, size_t 
             if (best_relay >= 0) {
                 const split_node *rn = &job->nodes[best_relay];
                 buf fwd = {0}, reply = {0};
-                split_forward_fields(&fwd, id, override, true, job->mode, job->tp_shares, shares_raw.ptr, members, n_members);
+                split_forward_fields(&fwd, id, override, true, job->mode, job->tp_shares, shares_raw.ptr, members, n_members, replace_mode, replace_file);
                 const int st = peer_post(rn->host, rn->port, "/models/download", fwd.ptr, &reply);
                 buf_free(&fwd);
                 if (st == 202) {

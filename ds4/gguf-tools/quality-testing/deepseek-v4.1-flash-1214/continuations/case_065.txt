@@ -1,0 +1,7 @@
+# Piano breve per testare il chunking di prompt lunghi
+
+## 1. Obiettivo
+Verificare che un prompt lungo venga suddiviso correttamente in chunk gestibili senza perdita di contesto o informazioni.
+
+## 2. Preparazione dei dati di test
+- Creare 

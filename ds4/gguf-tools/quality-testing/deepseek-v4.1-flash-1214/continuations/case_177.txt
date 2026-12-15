@@ -1,0 +1,10 @@
+# Bounded Work Queue vs. Thread-Per-Request
+
+## Thread-Per-Request Model
+
+In this approach, each incoming request spawns a brand-new thread that handles the request and then terminates.
+
+```
+Request 1 → new Thread → handle → die
+Request 2 → new Thread → handle → die
+Request

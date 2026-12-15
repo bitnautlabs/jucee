@@ -1,0 +1,9 @@
+# Adjacent Pairs Generator
+
+Here's a memory-efficient generator that yields adjacent pairs from any iterable:
+
+```python
+def adjacent_pairs(iterable):
+    """Yield consecutive pairs (a, b) from an iterable.
+    
+    Uses only O(1) extra memory, regardless of the iterable

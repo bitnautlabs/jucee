@@ -1,0 +1,9 @@
+## Bounds Bug Analysis
+
+The bug is in the guard condition:
+
+```c
+if (index > n) return -1;   // ❌ wrong
+```
+
+For an array `a` with `n` elements, valid indices are `0` through `n-1`. The condition `index > n

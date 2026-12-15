@@ -1,0 +1,3 @@
+# Why a Monotonic Clock Is Preferable for Request Timeouts
+
+A **monotonic clock** only ever moves forward at a steady rate — it's unaffected by adjustments to the system's wall-clock time. A **wall clock** (realtime clock) represents calendar time and can jump backward or forward

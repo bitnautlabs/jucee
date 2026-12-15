@@ -15,8 +15,8 @@ list() {
     printf 'tiny-deep\tModel whose writer is a grandchild\t2 KB\ttests/tiny\ttiny-deep.gguf\t\t1\n'
     printf 'ds4f-q2\tDeepSeek V4 Flash Q2_K\t81 GiB\tantirez/deepseek-v4-gguf\tdeepseek-q2.gguf\t\t1\n'
     printf 'ds4f-dspark\tDeepSeek V4 Flash DSpark support\t5.6 GiB\tantirez/deepseek-v4-gguf\tdspark-support.gguf\t\t0\n'
-    printf 'ds41f-q2\tDeepSeek V4.1 Flash 1017 calibrated Q2\t341 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf\t\t1\n'
-    printf 'ds41f-vision\tMatching V4.1 Flash vision encoder\t0.9 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-Vision.gguf\t\t0\n'
+    printf 'ds41f-q2\tDeepSeek V4.1 Flash 1214 calibrated Q2\t341 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf\t\t1\n'
+    printf 'ds41f-vision\tMatching V4.1 Flash vision encoder\t0.9 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-1214-Vision.gguf\t\t0\n'
     printf 'ds41f-dfly2\tDeepSeek V4.1 Flash DFly2 drafter (MXFP4 + Q8_0 attention, Apache 2.0)\t7.5 GiB\tjucee/DeepSeek-V4.1-Flash-DFly2\tDeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf\t\t0\n'
     printf 'muse-spark-iq2xxs\tMuse Spark Open 816B-A42B, Unsloth UD-IQ2_XXS routed experts\t210 GiB\tjucee/Muse-Spark-Open-GGUF\tmuse-spark-iq2xxs.gguf\t\t1\n'
     printf 'muse-spark-dflash2\tMuse Spark Open DFlash 2 drafter\t4.4 GiB\tjucee/Muse-Spark-Open-DFlash2\tMuse-Spark-Open-DFlash2-Q8_0.gguf\t\t0\n'
@@ -225,11 +225,11 @@ case "$target" in
         echo "Done."
         ;;
     ds41f-q2)
-        write_file DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf 700
+        write_file DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf 700
         echo "Done."
         ;;
     ds41f-vision)
-        write_file DeepSeek-V4.1-Flash-Vision.gguf 100
+        write_file DeepSeek-V4.1-Flash-1214-Vision.gguf 100
         echo "Done."
         ;;
     ds41f-dfly2)

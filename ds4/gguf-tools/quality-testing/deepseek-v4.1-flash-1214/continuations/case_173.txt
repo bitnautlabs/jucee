@@ -1,0 +1,5 @@
+# How an HTTP Client Distinguishes Content-Length from Close-Delimited Responses
+
+The HTTP specification defines a strict precedence for determining message boundaries. The client applies these rules in order, and the **presence or absence of `Content-Length`** is what determines which framing mechanism is used.
+
+## The Decision

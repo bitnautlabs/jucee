@@ -12,11 +12,11 @@ QWEN38_MMPROJ_REPO="jucee/Qwen3.8-Flash-Next-GGUF"
 DEFAULT_REPO="antirez/deepseek-v4-gguf"
 REPO="$DEFAULT_REPO"
 DS41_REPO="jucee/DeepSeek-V4.1-Flash-GGUF"
-DS41_Q2_FILE="DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
-DS41_MXFP4_BASE="DeepSeek-V4.1-Flash-1017-MXFP4-experts"
+DS41_Q2_FILE="DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
+DS41_MXFP4_BASE="DeepSeek-V4.1-Flash-1214-MXFP4-experts"
 DS41_MXFP4_FILE="$DS41_MXFP4_BASE.gguf"
 DS41_MXFP4_SHARDS=9
-DS41_VISION_FILE="DeepSeek-V4.1-Flash-Vision.gguf"
+DS41_VISION_FILE="DeepSeek-V4.1-Flash-1214-Vision.gguf"
 DS41_DFLY2_REPO="jucee/DeepSeek-V4.1-Flash-DFly2"
 DS41_DFLY2_FILE="DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf"
 DS4F_Q2_FILE="DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
@@ -145,7 +145,7 @@ Usage:
 Targets:
 
   ds41f-q2
-       DeepSeek V4.1 Flash 1017 calibrated Q2, about 341 GiB on disk. Main weights
+       DeepSeek V4.1 Flash 1214 calibrated Q2, about 341 GiB on disk. Main weights
        occupy 152 GiB; Engram tables stay on disk. Use SSD streaming
        on one 128 GB Mac, tensor parallelism on two, or a larger resident Mac.
 
@@ -160,7 +160,7 @@ Targets:
        not update ./ds4flash.gguf.
 
   ds41f-mxfp4
-       DeepSeek V4.1 Flash 1017 with MXFP4 routed experts, about 467 GiB on
+       DeepSeek V4.1 Flash 1214 with MXFP4 routed experts, about 467 GiB on
        disk. Main weights occupy 278 GiB; Engram tables stay on disk. The
        released MXFP4 experts are kept as they are, not requantized. Runs on
        a 256 GB + 128 GB pair with tensor parallelism or as a pipeline, or
@@ -1145,47 +1145,47 @@ artifact_identity() {
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528
-            expected_sha=5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a
+            expected_sha=f311ee9443e845fc2d468fc3d8b5a0bbd26f3a584a1964577c94eecc643aab32
             ;;
         "$DS41_MXFP4_BASE-00001-of-00009.gguf")
-            expected_bytes=49353784544
-            expected_sha=636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8
+            expected_bytes=41953345536
+            expected_sha=13629e5caeca60461419b8fdb50462631a84550a1a904ffa5154d9f39beb9bbe
             ;;
         "$DS41_MXFP4_BASE-00002-of-00009.gguf")
-            expected_bytes=49412635712
-            expected_sha=b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96
+            expected_bytes=42012180480
+            expected_sha=6c1ab492f0d5ea591616de5338fd7be93f7303a3d9336a37f6664fd6e3bdd1a2
             ;;
         "$DS41_MXFP4_BASE-00003-of-00009.gguf")
-            expected_bytes=49582960352
-            expected_sha=20c7fe7adb0578336d8a5e5f9eed521aeb88e8c119ba46e0916cdaab28931c80
+            expected_bytes=42182344704
+            expected_sha=51097ee017ff6359633b6bb1c8e2e4c487c0dfd91c6b0c6171cd5df99f9b10fe
             ;;
         "$DS41_MXFP4_BASE-00004-of-00009.gguf")
-            expected_bytes=49418206432
-            expected_sha=67592ba15870c4292a615666adcc2736b53cc345b2cccb1c36710a0a6caf15b4
+            expected_bytes=42006937600
+            expected_sha=1f559b71b4cc8873946bada94f16eb15cba9453e7ad4bbeaa1f838e92964e404
             ;;
         "$DS41_MXFP4_BASE-00005-of-00009.gguf")
-            expected_bytes=49412829632
-            expected_sha=ecd04e0aa71bfab8cfe79ea7fef7f35b6be0b6772455139e2081d6ce1dcc18ed
+            expected_bytes=42012344320
+            expected_sha=c788f1b6fb95e90cd04bdde95489e4f5330b30f7584cf7e33923c4ec2ac73ebf
             ;;
         "$DS41_MXFP4_BASE-00006-of-00009.gguf")
-            expected_bytes=49257603776
-            expected_sha=88214e0cc80fbae578b80c114527e6ce725199684e0b6849475c7d00b3d0f54c
+            expected_bytes=44355551232
+            expected_sha=f45fe5cbd1658bbbcbce9f9b18b2d2e1fded3bf8799539122d672aa1f072d806
             ;;
         "$DS41_MXFP4_BASE-00007-of-00009.gguf")
-            expected_bytes=2406482112
-            expected_sha=38939faf3e4258f3ae333f0fa1954ce89515b75ceee90d37bf4ebe5fafe285e6
+            expected_bytes=44328435712
+            expected_sha=8fc2626dadc824aa3810d6e32cf9f076054e0e76154540f44d167a82ecf0c096
             ;;
         "$DS41_MXFP4_BASE-00008-of-00009.gguf")
-            expected_bytes=101377628544
-            expected_sha=a9d1634da2ac57459a64b10b69ddedfadda7dcde0e71ca6e55bea7c293c4a9f0
+            expected_bytes=101377654784
+            expected_sha=a92ec835a74d3dcde7fe6f737ca629e824e01934fcbb0ecf5a8cd6d9cf676881
             ;;
         "$DS41_MXFP4_BASE-00009-of-00009.gguf")
-            expected_bytes=101380404256
-            expected_sha=b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285
+            expected_bytes=101380423680
+            expected_sha=7b19e3b4c191ee5aa1d65a2ef3ad00224ae6aab05ec18c2f07fb19ee2370b3d4
             ;;
         "$DS41_VISION_FILE")
             expected_bytes=970555552
-            expected_sha=cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15
+            expected_sha=b7d1c614d43b558406db57487271e3c821d0fa80fdd5ad519b5d07d69d23a53c
             ;;
         "$DS41_DFLY2_FILE")
             expected_bytes=8089815872
@@ -1846,25 +1846,35 @@ download_joined_split() {
         fi
     fi
     total_need=0
+    max_shard=0
     i=1
     while [ "$i" -le "$split_count" ]; do
         if [ "$i" -gt "$consumed" ]; then
             shard_remote="$split_remote-$(printf '%05d' "$i")-of-$split_of.gguf"
             shard_out="$OUT_DIR/$(local_download_name "$shard_remote")"
-            if [ ! -s "$shard_out" ] && artifact_identity "$shard_remote"; then
-                shard_have=0
-                if [ -s "$shard_out.part" ]; then
-                    shard_have=$(wc -c < "$shard_out.part" | tr -d ' ')
+            if artifact_identity "$shard_remote"; then
+                if [ "$expected_bytes" -gt "$max_shard" ]; then
+                    max_shard=$expected_bytes
                 fi
-                if [ "$shard_have" -lt "$expected_bytes" ]; then
-                    total_need=$((total_need + expected_bytes - shard_have))
+                if [ ! -s "$shard_out" ]; then
+                    shard_have=0
+                    if [ -s "$shard_out.part" ]; then
+                        shard_have=$(wc -c < "$shard_out.part" | tr -d ' ')
+                    fi
+                    if [ "$shard_have" -lt "$expected_bytes" ]; then
+                        total_need=$((total_need + expected_bytes - shard_have))
+                    fi
                 fi
             fi
         fi
         i=$((i + 1))
     done
     if [ "$total_need" -gt 0 ]; then
-        require_disk_space "$4" "$total_need"
+        join_extra=$max_shard
+        if [ "$max_shard" -ge 1073741824 ]; then
+            join_extra=$((max_shard + 1073741824))
+        fi
+        require_disk_space "$4" "$((total_need + join_extra))"
     fi
     i=1
     while [ "$i" -le "$split_count" ]; do

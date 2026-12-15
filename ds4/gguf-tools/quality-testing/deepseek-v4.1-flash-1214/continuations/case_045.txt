@@ -1,0 +1,6 @@
+# Top-p vs Temperatura zero: pro e contro
+
+## Cosa sono
+
+- **Temperatura = 0**: decoding greedy, sceglie sempre il token con probabilità massima. Deterministico.
+- **Top-p (nucleus sampling)**: campiona tra i token la cui prob

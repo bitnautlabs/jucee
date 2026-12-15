@@ -1,0 +1,3 @@
+# Organizzare una coda di richieste con priorità alle più vecchie (FIFO)
+
+Per gestire una coda di richieste dando precedenza a quelle più vecchie, si utilizza una struttura dati **FIFO (First In, First Out)**. Ecco come organizzarla

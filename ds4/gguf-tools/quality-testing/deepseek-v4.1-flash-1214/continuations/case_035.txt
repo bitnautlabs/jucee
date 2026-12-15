@@ -1,0 +1,7 @@
+# Tradeoffs: Top-p Sampling vs. Temperature Zero (Greedy) Decoding
+
+These two approaches sit at opposite ends of the determinism–diversity spectrum, so the tradeoffs fall roughly along that axis.
+
+## Temperature Zero (Greedy Decoding)
+
+**How it works:** Always pick the single

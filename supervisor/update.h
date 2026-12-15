@@ -21,6 +21,16 @@ void *download_queue_worker(void *unused);
 void adopt_running_download(void);
 int start_download(const char *id, bool override, char *why, size_t why_cap);
 int start_download_body(const char *id, const char *req_body, char *why, size_t why_cap);
+unsigned long long models_disk_free_here(bool *synthetic);
+unsigned long long models_disk_floor_here(bool synthetic);
+int models_switch_update(const char *id, const char *target_id, bool remove_old,
+                         buf *out, char *why, size_t why_cap);
+int replaced_file_delete_local(const char *filename, long long *freed_out,
+                               char *why, size_t why_cap);
+int replaced_file_delete_peer(const char *filename, const char *skip_id,
+                              long long *freed_out, char *why, size_t why_cap);
+void replaced_file_cleanup_peers(const char *filename);
+void replaced_file_cleanup_peers_for(const char *filename, const char *for_id);
 bool split_target_can_split(const char *id, unsigned long long *whole_need_out);
 bool split_slice_incomplete(const char *path);
 bool split_handoff_payload(buf *b);

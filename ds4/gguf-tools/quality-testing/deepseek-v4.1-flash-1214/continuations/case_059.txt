@@ -1,0 +1,3 @@
+# Ricerca binaria del punto di inserimento
+
+Data una **lista ordinata** (crescente) e un valore `x`, la ricerca binaria del punto di inserimento trova l'indice in cui `x` dovrebbe essere inserito per mantenere l'ordinamento. È l'algorit

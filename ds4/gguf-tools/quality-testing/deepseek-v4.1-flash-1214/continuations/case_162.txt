@@ -1,0 +1,14 @@
+# Floating-Point Addition Is Not Associative
+
+Consider these three double-precision numbers:
+
+```
+a = 1e16
+b = -1e16
+c = 1.0
+```
+
+## Left association: (a + b) + c
+
+```
+a + b     = 0.0

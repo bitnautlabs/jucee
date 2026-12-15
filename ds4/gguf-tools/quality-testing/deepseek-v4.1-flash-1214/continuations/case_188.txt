@@ -1,0 +1,12 @@
+Alright, let's go through it step-by-step.  
+
+---
+
+**Step 1: Understand the given information**  
+- 6 servings → 450 grams of flour  
+We need to find how much flour is needed for **14 servings**.  
+
+---
+
+**Step 2: Find flour per serving**  
+We divide

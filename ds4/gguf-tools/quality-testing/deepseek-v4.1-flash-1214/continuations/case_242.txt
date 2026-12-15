@@ -1,0 +1,7 @@
+# Context Isolation Test: Interleaved Conversations on a Shared Model
+
+## Objective
+Verify that when two conversations (A and B) are interleaved through a single model instance, information from conversation A does not leak into conversation B's context (and vice versa).
+
+## Test Setup
+- **Two conversations:** A

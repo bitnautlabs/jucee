@@ -1,0 +1,4 @@
+The correlation between ice cream sales and drowning rates is a classic example of **spurious correlation**—a statistical relationship that exists but is not causal. Here's why it doesn't establish that ice cream causes drowning:
+
+## 1. **Confounding by a Third Variable (Temperature/Season)**
+Both ice cream sales

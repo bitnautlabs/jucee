@@ -1,6 +1,6 @@
 # The Supervisor
 
-Single-binary C HTTP server (`jucee-supervisor`) owning model registry, engine lifecycle, clustering, planning, benchmarks, telemetry, and serving the static console. Built with `make -C supervisor` and verified end-to-end with `make -C supervisor test` (`SUP_TEST_ONLY='<section words>'`, `RERUN=failed`; filtered runs skip `tests/node_loss_e2e.sh` and `tests/app_update_e2e.sh`).
+Single-binary C HTTP server (`jucee-supervisor`) owning model registry, engine lifecycle, clustering, planning, benchmarks, telemetry, and serving the static console. Built with `make -C supervisor` and verified end-to-end with `make -C supervisor test` (`SUP_TEST_JOBS=4` shards by default, `SUP_TEST_JOBS=1` for one process; `SUP_TEST_ONLY='<section words>'`, `RERUN=failed`; filtered runs skip `tests/node_loss_e2e.sh` and `tests/app_update_e2e.sh`).
 
 ## Ownership & Authority Docs
 

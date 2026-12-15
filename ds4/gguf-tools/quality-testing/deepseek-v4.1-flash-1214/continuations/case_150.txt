@@ -1,0 +1,7 @@
+# Group Array by Category
+
+```javascript
+/**
+ * Groups an array of objects by their `category` property.
+ * @param {Array<Object>} items - Array of objects with a `category` property
+ * @returns {Object} Object keyed by category, each value being an array of matching items

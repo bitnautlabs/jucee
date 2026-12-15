@@ -1,0 +1,7 @@
+# Checklist: Revisione Lifetime di Memoria in una PR
+
+## Rust / C++ / linguaggi con ownership manuale
+
+### 🔍 Ownership e Borrowing
+- [ ] Le nuove struct contengono riferimenti (`&T`, `&mut T`)? Hanno lifetime espliciti?
+- [ ]

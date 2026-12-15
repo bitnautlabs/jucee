@@ -1,0 +1,9 @@
+## Comparing two model quantizations without relying on a single answer
+
+The goal is to make a judgment that survives disagreement between benchmarks, prompts, and judges. Treat each comparison as an evidence-gathering problem, not a leaderboard lookup.
+
+### 1. Define the decision first
+
+Before running anything, specify:
+
+- **

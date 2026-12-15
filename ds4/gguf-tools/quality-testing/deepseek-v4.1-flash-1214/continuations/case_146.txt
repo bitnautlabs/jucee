@@ -1,0 +1,12 @@
+# Safe `size_t` Addition Overflow Check
+
+```c
+#include <stddef.h>
+#include <stdbool.h>
+#include <limits.h>
+
+/**
+ * Check whether (a + b) would overflow size_t.
+ *
+ * Returns true if the addition a + b would overflow, false otherwise.
+ * Does not perform

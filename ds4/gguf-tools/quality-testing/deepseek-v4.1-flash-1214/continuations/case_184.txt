@@ -1,0 +1,11 @@
+Alright, let's go through it step-by-step.
+
+---
+
+**Step 1: Determine total possible outcomes**
+
+When you toss a fair coin 4 times, each toss has 2 possible outcomes (Heads or Tails).  
+So the total number of possible outcomes is:
+
+\[
+2^4 = 16

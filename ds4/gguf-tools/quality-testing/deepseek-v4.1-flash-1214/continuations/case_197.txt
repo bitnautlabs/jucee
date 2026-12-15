@@ -1,0 +1,7 @@
+Here's the beginner-friendly explanation:
+
+## The short answer
+
+A moving bicycle basically keeps "catching itself." When the bike starts to lean, the wheels steer slightly into the lean on their own, which pushes the bike back upright. Standing still, nothing corrects the lean, so it just tips over.
+
+## The

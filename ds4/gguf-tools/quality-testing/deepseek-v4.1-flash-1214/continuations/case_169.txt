@@ -1,0 +1,7 @@
+# Why Blindly Retrying a Payment After a Timeout Can Double-Charge
+
+A timeout is **ambiguous**: it tells you that you didn't receive a response, not that the operation didn't happen. That ambiguity is the root of the double-charge problem.
+
+## The core failure mode
+
+1. Your client

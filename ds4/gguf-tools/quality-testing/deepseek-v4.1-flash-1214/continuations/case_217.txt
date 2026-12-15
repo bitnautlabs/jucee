@@ -1,0 +1,3 @@
+# Perché la media dei tempi di risposta può nascondere richieste molto lente
+
+La media aritmetica è un indicatore **aggregato** che comprime tutta la distribuzione in un unico numero. Questo la rende vulnerabile a diversi fenomeni che mascherano le

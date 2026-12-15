@@ -1,0 +1,6 @@
+# Checklist per Validare un Modello Quantizzato sul Seguire le Istruzioni
+
+## 1. Preparazione del Test
+
+- [ ] Definire il **modello base** (FP16/BF16) come riferimento per il confronto
+- [ ] Documentare la **configurazione di quant

@@ -34,6 +34,10 @@ int entry_files(const registry *reg, const reg_entry *e, entry_file *out,
 bool package_memory_for(const char *id, int *macs, int *gb);
 const package_meta *package_for(const char *id);
 const package_meta *package_at(size_t i);
+bool package_replaces_file(const char *id, const char *role, const char *filename);
+const char *package_replaced_by(const char *role, const char *filename, char *id_out, size_t id_cap);
+int package_replaces_for(const char *id, const char *role, char out[][256], int cap);
+bool package_is_replaced_file(const char *filename);
 const catalog_item *catalog_find(const catalog_item *items, int count, const char *id);
 const catalog_item *catalog_lock(int *count);
 const catalog_item *catalog_lock_with_parked(int *count);

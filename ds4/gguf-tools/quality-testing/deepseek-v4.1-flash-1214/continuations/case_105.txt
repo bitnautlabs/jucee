@@ -1,0 +1,3 @@
+# Testare un parser da riga di comando con casi limite
+
+Testare un parser CLI significa verificare che l'input dell'utente venga trasformato correttamente in strutture dati interne, gestendo input validi, invalidi e ambigui. Ecco una guida strutt

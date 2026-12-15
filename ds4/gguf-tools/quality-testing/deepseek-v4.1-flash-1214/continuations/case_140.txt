@@ -1,0 +1,1 @@
+Era una mattina tranquilla al magazzino quando Luca, il tecnico di turno, decise di controllare il registro delle spedizioni. Scorrendo le voci, notò qualcosa di strano: alla riga 0777 mancava la dicitura "status checked",

@@ -1,0 +1,8 @@
+# Calcolo dell'aumento percentuale
+
+**Dati:**
+- Prezzo iniziale: 80 €
+- Prezzo finale: 92 €
+
+**Formula:**
+$$\text{Aumento \%} = \frac{\text{Valore finale} - \text{Valore iniziale}}{\

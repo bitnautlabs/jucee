@@ -1,0 +1,5 @@
+Here are three useful server metrics:
+
+1. **CPU Utilization** — The percentage of CPU capacity being used over time. High or sustained CPU usage can indicate overloaded processes, runaway applications, or the need to scale resources. It's one of the most fundamental indicators of server health.
+
+2. **Memory Usage** —

@@ -1,0 +1,12 @@
+# Timing Side-Channel in Naive Password Comparison
+
+## The basic idea
+
+Consider a naive string comparison function like this:
+
+```
+function check_password(input, stored):
+    if length(input) != length(stored):
+        return false
+    for i in range(length(stored)):
+        if input[i] != stored[i

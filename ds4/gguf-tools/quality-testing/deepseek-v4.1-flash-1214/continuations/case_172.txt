@@ -1,0 +1,9 @@
+# Deleting from a List While Iterating
+
+## The Bug
+
+When you delete items from a list while iterating over it, the indices shift and you can skip elements.
+
+```python
+# BUGGY
+numbers = [1, 2, 2, 3, 2, 4,

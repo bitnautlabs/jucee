@@ -1,0 +1,7 @@
+# Safe Format for Storing a Model Checkpoint Header
+
+A checkpoint header should be **self-describing, bounded, and validated before any payload is touched**. Here's a robust design.
+
+## Design Principles
+
+1. **Parse without executing** — never unpickle. Use JSON or a binary struct with explicit field sizes

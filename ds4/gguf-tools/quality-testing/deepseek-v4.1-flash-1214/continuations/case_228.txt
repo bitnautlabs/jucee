@@ -1,0 +1,11 @@
+Here's a Python function that computes the longest common prefix of a list of strings, including handling the empty input list case:
+
+```python
+def longest_common_prefix(strings):
+    """
+    Compute the longest common prefix of a list of strings.
+    
+    Args:
+        strings: List of strings
+        
+    Returns:

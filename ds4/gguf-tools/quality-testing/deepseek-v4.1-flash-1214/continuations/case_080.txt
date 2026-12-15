@@ -1,0 +1,3 @@
+# Perché piccole differenze nei logit possono cambiare una continuazione greedy
+
+La risposta breve: **la generazione greedy è una funzione a gradino (discontinua) dei logit**. Non è continua, non è lineare, e non è stabile rispetto a perturbazioni anche minime

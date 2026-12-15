@@ -1,0 +1,6 @@
+# Formato sicuro per salvare l'header di un checkpoint di modello
+
+Ecco un formato robusto e sicuro per serializzare l'header di un checkpoint (metadati + configurazione), senza includere i pesi tensoriali.
+
+## 1. Struttura consigliata
+

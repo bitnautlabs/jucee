@@ -200,6 +200,34 @@ class TestGgufSplitFile(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gguf_split_file.build_split_plan(src, 4, "Synth-DenseQ8", 1024)
 
+    def test_allow_oversized_single_tensor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            specs = [
+                ("token_embd.weight", [256, 64], 0),
+                ("blk.0.attn_qkv.weight", [256, 32], 8),
+                ("blk.1.attn_qkv.weight", [256, 32], 8),
+                ("blk.2.attn_qkv.weight", [256, 32], 8),
+                ("blk.3.attn_qkv.weight", [256, 32], 8),
+                ("blk.1.engram_embd.weight", [1024, 256], 0),
+                ("blk.14.engram_embd.weight", [1024, 256], 0),
+            ]
+            src = root / "Synth-Engram.gguf"
+            make_synthetic_gguf(src, 32, specs)
+            cap = 200000
+            with self.assertRaises(SystemExit):
+                gguf_split_file.build_split_plan(src, 4, "Synth-Engram", cap)
+            plan = gguf_split_file.build_split_plan(
+                src, 4, "Synth-Engram", cap, allow_oversized_single=True
+            )
+            self.assertEqual(len(plan["shards"]), 4)
+            self.assertLessEqual(plan["shards"][0]["bytes"], cap)
+            self.assertLessEqual(plan["shards"][1]["bytes"], cap)
+            self.assertEqual(plan["shards"][2]["tensor_count"], 1)
+            self.assertEqual(plan["shards"][2]["first_tensor"], "blk.1.engram_embd.weight")
+            self.assertEqual(plan["shards"][3]["tensor_count"], 1)
+            self.assertEqual(plan["shards"][3]["first_tensor"], "blk.14.engram_embd.weight")
+
 
 if __name__ == "__main__":
     unittest.main()

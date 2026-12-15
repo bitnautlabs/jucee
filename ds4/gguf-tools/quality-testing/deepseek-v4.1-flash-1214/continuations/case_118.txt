@@ -1,0 +1,9 @@
+# How Hash Tables Handle Collisions
+
+A collision occurs when two different keys hash to the same index in the underlying array. Hash tables handle this in several ways:
+
+## 1. Separate Chaining
+
+Each array slot holds a **linked list** (or another structure) of entries.
+
+- On collision, append the

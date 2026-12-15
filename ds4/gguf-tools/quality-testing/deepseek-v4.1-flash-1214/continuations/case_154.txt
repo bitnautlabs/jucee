@@ -1,0 +1,8 @@
+# C Pseudocode: Retry `read()` on EINTR
+
+```c
+/*
+ * read_all - read up to `len` bytes from fd, retrying on EINTR.
+ *
+ * Returns:
+ *   > 0  : number of bytes read (may be < len on short read /

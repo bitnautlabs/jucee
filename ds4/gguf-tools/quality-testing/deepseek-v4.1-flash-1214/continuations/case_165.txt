@@ -1,0 +1,3 @@
+# Why Reference Counting Leaks on Cycles
+
+Reference counting frees an object when its count drops to zero. But a **cycle** creates a situation where every object in the loop keeps at least one reference to another object in the loop, so no count ever reaches zero — even though the whole cycle is unreachable from

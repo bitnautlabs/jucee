@@ -1,0 +1,3 @@
+# Testare che un `mmap` su file non venga rimappato ripetutamente
+
+Il problema tipico: hai una funzione che apre/mappa un file e vuoi verificare che **non** venga chiamata `mmap()` più volte dello stretto necessario (es. per ogni

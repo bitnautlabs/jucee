@@ -1,0 +1,6 @@
+# Shallow Copy vs Deep Copy
+
+## The Key Difference
+
+- **Shallow copy**: Creates a new outer container, but the inner objects are **shared** (references are copied, not the objects themselves).
+- **Deep copy**: Recursively creates new copies of **all** nested objects — no shared references

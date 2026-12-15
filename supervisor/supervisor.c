@@ -680,6 +680,29 @@ static void *client_thread(void *arg) {
             respond_json(fd, 200, &b);
             buf_free(&b);
         }
+    } else if (strcmp(path, "/models/switch") == 0) {
+        if (strcmp(method, "POST") != 0) {
+            respond_error(fd, 405, "method", "Switching takes a POST request.");
+        } else if (!g_cfg.allow_control) {
+            respond_error(fd, 403, "read_only", "This Jucee is read-only.");
+        } else {
+            char id[128] = "", target_id[128] = "", why[512] = "";
+            json_top_field(body, "id", id, sizeof(id));
+            json_top_field(body, "targetId", target_id, sizeof(target_id));
+            const bool remove_old = json_top_bool(body, "removeOld") == 1;
+            if (!id[0] && target_id[0]) snprintf(id, sizeof(id), "%s", target_id);
+            if (!target_id[0] && id[0]) snprintf(target_id, sizeof(target_id), "%s", id);
+            buf b = {0};
+            const int st = models_switch_update(id, target_id, remove_old, &b, why, sizeof(why));
+            if (st == 200) {
+                respond_json(fd, 200, &b);
+            } else {
+                respond_error(fd, st,
+                              st == 409 ? "model_running" : st == 404 ? "not_found" : "switch_refused",
+                              why[0] ? why : "Could not switch to the newer model version.");
+            }
+            buf_free(&b);
+        }
     } else if (strcmp(path, "/models/download/pause") == 0) {
         if (strcmp(method, "POST") != 0) {
             respond_error(fd, 405, "method", "Pausing takes a POST request.");
@@ -1248,12 +1271,22 @@ static void *client_thread(void *arg) {
             if (!g_cfg.allow_control) {
                 respond_error(fd, 403, "read_only", "This Jucee is read-only.");
             } else {
-                char model[256] = "", layers[256] = "", ident_raw[SLICE_IDENTITY_SIZE * 2] = "", ident[SLICE_IDENTITY_SIZE] = "", why[512] = "";
-                query_value(query, "model", model, sizeof(model));
+                char model_raw[512] = "", model[256] = "", layers[256] = "", ident_raw[SLICE_IDENTITY_SIZE * 2] = "", ident[SLICE_IDENTITY_SIZE] = "", rep_raw[16] = "", peer_raw[16] = "", for_raw[160] = "", for_id[128] = "", why[512] = "";
+                query_value(query, "model", model_raw, sizeof(model_raw));
+                query_decode(model_raw, model, sizeof(model));
                 query_value(query, "layers", layers, sizeof(layers));
                 query_value(query, "identity", ident_raw, sizeof(ident_raw));
+                query_value(query, "replaced", rep_raw, sizeof(rep_raw));
+                query_value(query, "peer", peer_raw, sizeof(peer_raw));
+                query_value(query, "for", for_raw, sizeof(for_raw));
+                query_decode(for_raw, for_id, sizeof(for_id));
                 query_decode(ident_raw, ident, sizeof(ident));
-                const int st = slices_delete_identity(model, layers, ident, why, sizeof(why));
+                const bool replaced_only = strcmp(rep_raw, "1") == 0 || strcmp(rep_raw, "true") == 0;
+                const bool from_peer = strcmp(peer_raw, "1") == 0 || strcmp(peer_raw, "true") == 0;
+                const int st = replaced_only
+                    ? (from_peer ? replaced_file_delete_peer(model, for_id[0] ? for_id : NULL, NULL, why, sizeof(why))
+                                 : replaced_file_delete_local(model, NULL, why, sizeof(why)))
+                    : slices_delete_identity(model, layers, ident, why, sizeof(why));
                 if (st == 200) {
                     buf b = {0};
                     payload_slices(&b);

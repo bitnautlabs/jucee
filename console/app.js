@@ -882,7 +882,7 @@ async function pollOnce() {
   const quiet = ui.live === 'noapi';
   const supish = knownSup || (!sup && !quiet);
   const downloading = !!(dl && (dl.active || dl.state === 'queued' || (Array.isArray(dl.queue) && dl.queue.length > 0)));
-  const wantsDl = knownSup && !quiet && (downloading || ui.tab === 'models' || setup.step === 'download');
+  const wantsDl = knownSup && !quiet && (downloading || !!ui.pendingUpdateLaunch || ui.tab === 'models' || setup.step === 'download');
   const wantsPeers = !quiet && !peersAbsent;
   const wantsModels = supish && !quiet &&
     (ui.tab === 'models' || ui.tab === 'bench' || ui.pickerOpen || !!ui.selected || !!setup.step);
@@ -1048,22 +1048,6 @@ async function tick() {
     ingestPoll(next);
     planWorldAt = Date.now();
 
-    if (state && next.state && typeof next.state.seq === 'number'
-        && next.state.seq === ui.lastSeq
-        && ui.live === 'live' && !setup.step && ui.tab !== 'models' && ui.tab !== 'topology'
-        && ui.tab !== 'metrics' && ui.tab !== 'requests' && ui.tab !== 'bench') {
-      ui.lastPollAt = Date.now();
-      setLive('live');
-      renderRunElapsed();
-      renderChips();
-      renderModelPicker();
-      renderLaunchNote();
-      renderBanner();
-      if (ui.tab === 'logs') renderLogs();
-      if (ui.tab === 'chat') renderChatMeta();
-      return;
-    }
-    state = next.state;
     if (next.download) {
       const staleIdle = dlOptimisticAt && dl && dl.active
         && next.download.state === 'idle' && next.download.stage !== 'cancelled'
@@ -1084,7 +1068,25 @@ async function tick() {
         invalidateFetch();
       }
       dlWasActive = dl;
+      maybeTriggerPendingUpdateLaunch();
     }
+
+    if (state && next.state && typeof next.state.seq === 'number'
+        && next.state.seq === ui.lastSeq
+        && ui.live === 'live' && !setup.step && ui.tab !== 'models' && ui.tab !== 'topology'
+        && ui.tab !== 'metrics' && ui.tab !== 'requests' && ui.tab !== 'bench') {
+      ui.lastPollAt = Date.now();
+      setLive('live');
+      renderRunElapsed();
+      renderChips();
+      renderModelPicker();
+      renderLaunchNote();
+      renderBanner();
+      if (ui.tab === 'logs') renderLogs();
+      if (ui.tab === 'chat') renderChatMeta();
+      return;
+    }
+    state = next.state;
     ui.lastSeq = next.state && typeof next.state.seq === 'number' ? next.state.seq : 0;
     ui.lastPollAt = Date.now();
     ui.error = null;
@@ -1574,6 +1576,15 @@ function renderBanner() {
     text = failedLaunchText(inst);
     title = (inst.modelId || 'The model') + ' stopped. Its output is in the Logs tab.';
     go = 'logs';
+  } else if (dl && dl.active && !failedAction && ui.tab !== 'models') {
+    severity = 'warn';
+    const dlName = dl.label || dl.id || 'model';
+    const pct = typeof dl.percent === 'number' && dl.havePercent !== false
+      ? ' \u00b7 ' + Math.round(dl.percent) + '%' : '';
+    const willLaunch = !!(ui.pendingUpdateLaunch && ui.pendingUpdateLaunch.targetId === dl.id);
+    text = 'Downloading ' + dlName + pct + (willLaunch ? ' \u00b7 will launch when ready' : '');
+    title = 'Open the Models screen for download progress.';
+    go = 'models';
   } else if (moving.length && !failedAction && ui.tab !== 'models') {
     severity = 'warn';
     text = transferNotice(moving);
@@ -2245,7 +2256,8 @@ function renderModelPicker() {
            + (((blend.machines || []).length || 1) === 1 ? ' machine' : ' machines')]
            .filter(Boolean).join(' \u00b7 ')
       : null;
-    sub.textContent = [chromeSize,
+    sub.textContent = [blend ? null : modelCheckpointTag(row),
+                       chromeSize,
                        blend ? blendNamesLine : entryTag(row),
                        kind !== 'chat' && kind !== 'blend' ? KIND_LABEL[kind] : null,
                        blend ? 'blend' : null,
@@ -2476,6 +2488,7 @@ function renderPickerList() {
   const runsNow = clusterRuns();
   const pickerNodes = planNodes();
   const pickerMode = shownPlacement();
+  const pickerAuto = pickerRowsAuto();
   const shown = all.filter((m) => {
     if (needle) {
       const target = m.blend ? (modelRows().find((x) => !x.blend && x.id === m.blend) || null) : m;
@@ -2484,6 +2497,7 @@ function renderPickerList() {
         ? (Array.isArray(m.machines) ? m.machines.map((x) => x.name).join(' ') : '')
         : entryHolders(m).map((h) => h.name || h.nodeId).join(' ');
       return (m.id + ' ' + modelLabel(m) + ' ' + (m.label || '') + ' ' + (m.file || '') + ' '
+              + (rowFile(m) || '') + ' '
               + ((m.gguf || {}).arch || '') + ' ' + (tier ? tier.name + ' ' + tier.sub : '')
               + ' ' + (m.blend ? 'blend ' + (target ? modelLabel(target) : m.blend) : '')
               + ' ' + holders).toLowerCase().indexOf(needle) >= 0;
@@ -2596,8 +2610,10 @@ function renderPickerList() {
     const colKey = tier ? (title.name + '\0' + tier.key + '\0' + (title.suffix || '')) : '';
     const needsId = !tier || (collisionCounts.get(colKey) || 0) > 1;
     main.append(nameLine);
+    const ckpt = modelCheckpointTag(m);
     const metaBits = [
       needsId ? m.id : null,
+      ckpt,
       size,
       kind !== 'chat' ? KIND_LABEL[kind] : null,
     ].filter(Boolean);
@@ -2613,9 +2629,11 @@ function renderPickerList() {
     const holders = entryHolders(m);
     const missingEverywhere = away && holders.length === 0 && !isSlicedOnlyRow(m);
     const planRefused = verdicts.get(m.id) === false;
-    const modeAllowsStream = pickerMode !== 'helper'
-      && (pickerMode !== 'pipeline' || m.pipelineStreamsOffered !== false)
-      && (!isSlicedOnlyRow(m) || (pickerMode === 'pipeline' && m.pipelineStreamsOffered === true));
+    const modeAllowsStream = pickerAuto
+      ? (!isSlicedOnlyRow(m) || m.pipelineStreamsOffered === true)
+      : (pickerMode !== 'helper'
+        && (pickerMode !== 'pipeline' || m.pipelineStreamsOffered !== false)
+        && (!isSlicedOnlyRow(m) || (pickerMode === 'pipeline' && m.pipelineStreamsOffered === true)));
     const streamCat = planRefused && !m.ssdStreaming && streamsOffered(m) && !missingEverywhere && modeAllowsStream
       ? catalogItemForModel(m) : null;
     const streamMinGb = streamCat ? catalogStreamGb(streamCat.memory) : 0;
@@ -3164,6 +3182,17 @@ function entryTag(m) {
   return modelLabel(m) === m.id ? '' : m.id;
 }
 
+function modelCheckpointTag(m) {
+  if (!m || m.blend) return null;
+  const file = rowFile(m);
+  if (!file) return null;
+  const arch = String((m.gguf && m.gguf.arch) || '').toLowerCase();
+  if (arch !== 'deepseek41' && arch !== 'deepseek4' && !/^DeepSeek-V4/i.test(file)) return null;
+  const base = String(file).replace(/\.gguf$/i, '');
+  const match = base.match(/(?:^|[-_])((?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))(?=$|[-_])/);
+  return match ? match[1] : null;
+}
+
 function modelNameById(id) {
   if (!id) return '';
   const row = modelRows().find((r) => r.id === id) || findEntry(id);
@@ -3388,6 +3417,8 @@ function modelRow(m, canControl) {
     return node;
   };
   if (!m.configured && m.file) fact(el('span', 'model-entry', m.file));
+  const ckpt = m.configured ? modelCheckpointTag(m) : null;
+  if (ckpt) fact(el('span', 'model-entry', ckpt));
   if (kind !== 'chat') {
     const k = el('span', 'model-kind' + (kind === 'companion' ? '' : ' is-warn'), KIND_LABEL[kind]);
     k.title = kind === 'projector'
@@ -3437,6 +3468,18 @@ function modelRow(m, canControl) {
     fact(stateDot('warn', 'Settings differ on ' + (c.name || c.nodeId),
       'Written differently on ' + (c.name || c.nodeId) + ' before your machines shared one registry. '
       + 'Open its settings to choose which to keep.'));
+  }
+  const upd = kind === 'chat' ? updateInfoForModel(m) : null;
+  if (upd) {
+    const badge = el('button', 'model-update-badge', 'Newer version');
+    badge.type = 'button';
+    badge.dataset.action = 'open-update';
+    badge.dataset.id = m.id || '';
+    badge.dataset.target = upd.targetId || '';
+    badge.title = upd.state === 'switch'
+      ? 'A newer version is already on disk. Click to switch in Downloads.'
+      : 'A newer version of this model is available. Click to view in Downloads.';
+    fact(badge);
   }
   main.append(meta);
   tr.append(main);
@@ -6008,7 +6051,8 @@ function renderFetchPanel() {
   const peerKeys = [];
   for (const g of groups) {
     for (const it of g.items) {
-      const peer = (it.present || it.weightsPresent) ? { holders: [], split: false } : catalogPeerPresence(it);
+      const peer = (it.present || it.weightsPresent || it.updateAvailable)
+        ? { holders: [], split: false } : catalogPeerPresence(it);
       const onPeer = peer.holders.length > 0 || peer.split;
       if (onPeer) {
         peerById.set(it.id, peer);
@@ -6124,6 +6168,14 @@ function renderFetchPanel() {
       top.append(el('span', 'package-hardware',
         (fit.minTotalGb >= 384 ? fit.minTotalGb + ' GB+ total' : fit.minTotalGb + ' GB')));
     }
+    const upd = it.updateAvailable || null;
+    if (upd) {
+      const badge = el('span', 'model-update-badge', 'Newer version');
+      badge.title = upd.state === 'switch'
+        ? 'The newer version is already on disk and ready to switch.'
+        : 'Replaces ' + (upd.currentFile || 'the older version') + ' on this Mac.';
+      top.append(badge);
+    }
     if (top.childNodes.length) mid.append(top);
     if (fit) {
       const verdict = el('span', 'dl-fit', fit.text);
@@ -6143,6 +6195,12 @@ function renderFetchPanel() {
     }
     if (sub.childNodes.length) mid.append(sub);
     const placement = placementById.get(it.id) || null;
+    if (upd) {
+      mid.append(el('p', 'dl-update-note',
+        upd.state === 'switch'
+          ? 'Ready to switch from the older version on this Mac'
+          : 'Replaces the older version on this Mac'));
+    }
     if (placement && placement.text) {
       mid.append(el('p', placement.warn ? 'dl-warn' : 'dl-placement', placement.text));
     }
@@ -6181,7 +6239,24 @@ function renderFetchPanel() {
     row.append(mid);
 
     const act = el('div', 'dl-tier-act');
-    if (it.present) {
+    if (upd && upd.state === 'switch') {
+      const btn = el('button', 'btn btn-primary', 'Switch');
+      btn.type = 'button';
+      btn.dataset.action = 'switch-update';
+      btn.dataset.id = it.id;
+      btn.disabled = ui.busyAction !== null || !canFetch;
+      btn.title = 'Switch to the newer version already on disk.';
+      act.append(btn);
+    } else if (upd && upd.state === 'download') {
+      const state = fetchState(it.id);
+      const btn = fetchButton(it.id, 'Update', true);
+      if (!state) btn.dataset.action = 'update-fetch';
+      if (placement && placement.blockSplit && upd.spaceMode !== 'replace_first') {
+        btn.disabled = true;
+        btn.title = placement.text;
+      }
+      act.append(btn);
+    } else if (it.present) {
       const here = el('span', 'package-size on-disk', '\u2713 On disk');
       if (it.size) here.title = 'On disk · ' + it.size;
       act.append(here);
@@ -6726,6 +6801,8 @@ function pendingRemoteStart(row, lead) {
 async function doRun(id, opts) {
   if (ui.busyAction) return;
   opts = opts || {};
+  const askedId = id;
+  if (!opts.fromPendingUpdate) ui.pendingUpdateLaunch = null;
   const blend = modelRows().find((r) => r.blend && r.id === id) || null;
   if (blend) {
     const target = (blend.blend
@@ -6736,6 +6813,21 @@ async function doRun(id, opts) {
       return;
     }
     id = target.id;
+  }
+  if (!opts.skipUpdatePrompt && !opts.pulled && registry && registry.canControl && registry.canDownload) {
+    const rowUpd = modelRows().find((r) => r.id === id) || null;
+    const upd = updateInfoForModel(rowUpd);
+    if (upd && !updatePromptSuppressed(id, upd)) {
+      askModelUpdate({
+        id,
+        launchId: askedId,
+        targetId: upd.targetId || id,
+        row: rowUpd,
+        upd,
+        launchAfter: true,
+      });
+      return;
+    }
   }
   if (!opts.pulled) {
     const row0 = modelRows().find((r) => r.id === id) || null;
@@ -6827,7 +6919,8 @@ function within(promise, ms, message) {
   ]);
 }
 
-async function doStop(runTarget) {
+async function doStop(runTarget, opts) {
+  if (!(opts && opts.keepPendingUpdate)) ui.pendingUpdateLaunch = null;
   ui.busyAction = 'stop';
   setActionError(null);
   renderModelPicker();
@@ -6998,6 +7091,306 @@ function askPullWeights(job) {
   }
   openDialog($('pull-weights-dialog'));
   $('pull-weights-cancel').focus();
+}
+
+const UPDATE_PROMPT_KEY = 'ds4-model-update-prompt-v1';
+const UPDATE_SNOOZE_FIRST_MS = 3 * 86400 * 1000;
+const UPDATE_SNOOZE_NEXT_MS = 7 * 86400 * 1000;
+
+function readUpdatePrefs() {
+  try {
+    const raw = localStorage.getItem(UPDATE_PROMPT_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function writeUpdatePrefs(map) {
+  try {
+    localStorage.setItem(UPDATE_PROMPT_KEY, JSON.stringify(map || {}));
+  } catch (e) {}
+}
+
+function updatePromptKey(modelId, upd) {
+  return String(modelId || '') + ':' + String((upd && upd.newFile) || '');
+}
+
+function updatePromptSuppressed(modelId, upd) {
+  if (!modelId || !upd || !upd.newFile) return false;
+  const entry = readUpdatePrefs()[updatePromptKey(modelId, upd)];
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.skip === true) return true;
+  return typeof entry.until === 'number' && Date.now() < entry.until;
+}
+
+function recordUpdateSnooze(modelId, upd) {
+  if (!modelId || !upd || !upd.newFile) return;
+  const map = readUpdatePrefs();
+  const key = updatePromptKey(modelId, upd);
+  const prev = map[key] && typeof map[key] === 'object' ? map[key] : {};
+  const count = (typeof prev.count === 'number' ? prev.count : 0) + 1;
+  const delay = count <= 1 ? UPDATE_SNOOZE_FIRST_MS : UPDATE_SNOOZE_NEXT_MS;
+  map[key] = { count, until: Date.now() + delay, skip: false };
+  writeUpdatePrefs(map);
+}
+
+function recordUpdateSkip(modelId, upd) {
+  if (!modelId || !upd || !upd.newFile) return;
+  const map = readUpdatePrefs();
+  map[updatePromptKey(modelId, upd)] = { skip: true, count: 0, until: 0 };
+  writeUpdatePrefs(map);
+}
+
+function updateInfoForModel(m) {
+  if (!m || m.blend) return null;
+  if (m.updateAvailable && typeof m.updateAvailable === 'object') return m.updateAvailable;
+  const item = catalogItemForModel(m);
+  if (item && item.updateAvailable && typeof item.updateAvailable === 'object') {
+    const f = rowFile(m).toLowerCase();
+    const cf = String(item.updateAvailable.currentFile || '').toLowerCase();
+    if (!f || !cf || f === cf) return item.updateAvailable;
+  }
+  return null;
+}
+
+function openModelUpdateInDownloads(targetId) {
+  ui.fetchOpen = true;
+  ui.blendsOpen = false;
+  ui.addOpen = false;
+  ui.modelsSearch = '';
+  const search = $('models-search');
+  if (search) search.value = '';
+  if (ui.tab !== 'models') selectTab('models');
+  else renderModels();
+  if (targetId) {
+    requestAnimationFrame(() => {
+      const row = $('models-fetch-list') && $('models-fetch-list').querySelector('.dl-variant[data-variant="' + targetId + '"]');
+      if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'center' });
+    });
+  }
+}
+
+function closeModelUpdate() {
+  ui.modelUpdate = null;
+  closeDialog($('model-update-dialog'));
+}
+
+function syncModelUpdateLabels() {
+  const job = ui.modelUpdate;
+  if (!job) return;
+  const later = $('model-update-later');
+  const skip = $('model-update-skip');
+  if (!job.launchAfter) {
+    later.textContent = 'Cancel';
+  } else {
+    later.textContent = skip && skip.checked ? 'Launch current' : 'Remind me later';
+  }
+}
+
+function askModelUpdate(job) {
+  ui.modelUpdate = job;
+  const upd = job.upd || {};
+  const catItem = ((catalog && Array.isArray(catalog.items)) ? catalog.items : []).find((i) => i.id === job.targetId) || null;
+  const label = (job.row && entryTitle(job.row).name)
+    || (catItem && catItem.packageName)
+    || job.targetId || job.id;
+  const isSwitch = upd.state === 'switch';
+  const mode = upd.spaceMode || 'alongside';
+  const nodes = clusterNodes();
+  const selfNode = nodes.find((n) => n.self) || null;
+  const rawDiskFree = measured(sup && sup.host ? (sup.host.modelsDiskFreeBytes ?? sup.host.diskFreeBytes) : null);
+  const diskFloor = measured(sup && sup.host ? sup.host.modelsDiskFloorBytes : null) || 0;
+  const usableDiskFree = rawDiskFree !== null ? Math.max(0, rawDiskFree - diskFloor) : null;
+  const dp = catItem ? downloadPlacement(catItem, planNodes(), usableDiskFree, selfNode) : null;
+  const clusterCanUpdate = !isSwitch && mode === 'insufficient'
+    && dp && (dp.mode === 'split' || dp.mode === 'delegate');
+  job.clusterUpdate = !!clusterCanUpdate;
+  const title = $('model-update-title');
+  const note = $('model-update-note');
+  const space = $('model-update-space');
+  const rmWrap = $('model-update-remove-wrap');
+  const rmBox = $('model-update-remove');
+  const skipWrap = $('model-update-skip-wrap');
+  const skipBox = $('model-update-skip');
+  const goBtn = $('model-update-go');
+
+  title.textContent = isSwitch ? 'Newer version ready to switch' : 'Newer version available';
+  note.textContent = isSwitch
+    ? 'A newer version of ' + label + ' is already on disk. Switch to use it instead of '
+      + (upd.currentFile || 'the older file') + '.'
+    : 'A newer version of ' + label + ' is available.'
+      + (upd.newBytes ? ' Download size: ' + fmtBytes(upd.newBytes) + '.' : '');
+
+  space.className = 'model-update-space';
+  if (isSwitch) {
+    space.hidden = false;
+    space.textContent = 'No download needed. Switches your saved model settings over to the new file.';
+    rmWrap.hidden = false;
+    rmBox.checked = true;
+    goBtn.disabled = false;
+    goBtn.textContent = job.launchAfter ? 'Switch & launch' : 'Switch';
+  } else if (mode === 'alongside') {
+    space.hidden = false;
+    space.textContent = 'Downloads the new version alongside your current one, switches over, then removes the old file'
+      + (upd.currentBytes ? ' (' + fmtBytes(upd.currentBytes) + ')' : '') + ' once verified.';
+    rmWrap.hidden = false;
+    rmBox.checked = true;
+    goBtn.disabled = false;
+    goBtn.textContent = job.launchAfter ? 'Update & launch' : 'Update';
+  } else if (mode === 'replace_first') {
+    space.hidden = false;
+    space.classList.add('is-warn');
+    space.textContent = 'Not enough free space to keep both'
+      + (upd.needBytes && upd.freeBytes >= 0
+        ? ' (need ' + fmtBytes(upd.needBytes) + ', ' + fmtBytes(upd.freeBytes) + ' free)' : '')
+      + '. Updating will remove the old file'
+      + (upd.currentBytes ? ' (' + fmtBytes(upd.currentBytes) + ')' : '')
+      + ' first so the new download fits.';
+    rmWrap.hidden = true;
+    rmBox.checked = true;
+    goBtn.disabled = false;
+    goBtn.textContent = job.launchAfter ? 'Replace & launch' : 'Replace';
+  } else if (clusterCanUpdate) {
+    space.hidden = false;
+    space.textContent = dp.mode === 'delegate'
+      ? 'Downloads the new version onto another Mac in your cluster that has space, then cleans up the older file.'
+      : 'Splits the new version across your Macs with free disk space, then removes the older file once verified.';
+    rmWrap.hidden = false;
+    rmBox.checked = true;
+    goBtn.disabled = false;
+    goBtn.textContent = job.launchAfter ? 'Update & launch' : 'Update across Macs';
+  } else {
+    space.hidden = false;
+    space.classList.add('is-err');
+    const shortBy = Math.max(0, (upd.needBytes || 0) - ((upd.freeBytes || 0) + (upd.currentBytes || 0)));
+    space.textContent = 'Not enough free disk space even after removing the old file.'
+      + (shortBy > 0 ? ' Free at least ' + fmtBytes(shortBy) + ' more to update.' : '');
+    rmWrap.hidden = true;
+    goBtn.disabled = true;
+    goBtn.textContent = job.launchAfter ? 'Update & launch' : 'Update';
+  }
+
+  skipWrap.hidden = !job.launchAfter;
+  skipBox.checked = false;
+  syncModelUpdateLabels();
+  openDialog($('model-update-dialog'));
+  if (!goBtn.disabled) goBtn.focus();
+  else $('model-update-later').focus();
+}
+
+async function waitForModelUnload(maxMs) {
+  const end = Date.now() + (maxMs || 15000);
+  while (Date.now() < end) {
+    const sp = await getJSON('supervisor').catch(() => null);
+    if (sp) {
+      sup = sp;
+      if (!thisMachineRunning()) return true;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return !thisMachineRunning();
+}
+
+async function doSwitchUpdate(id, targetId, removeOld) {
+  ui.busyAction = 'switch:' + id;
+  ui.fetchNote = '';
+  setActionError(null);
+  renderModels();
+  try {
+    await postJSON('models/switch', { id, targetId, removeOld: !!removeOld });
+    catalog = null;
+    catalogPlan = null;
+    catalogPlanKey = '';
+    scan = null;
+    invalidateRegistry();
+    await refreshControlPlane();
+    return true;
+  } catch (e) {
+    ui.fetchNote = e.message;
+    setActionError(e.message);
+    return false;
+  } finally {
+    ui.busyAction = null;
+    invalidateFetch();
+    renderModelPicker();
+    renderModels();
+  }
+}
+
+async function confirmModelUpdate() {
+  const job = ui.modelUpdate;
+  if (!job) return;
+  const upd = job.upd || {};
+  const removeOld = $('model-update-remove') ? $('model-update-remove').checked : true;
+  closeModelUpdate();
+
+  if (upd.state === 'switch') {
+    if (thisMachineRunning() && sup && sup.instance && sup.instance.modelId === job.id) {
+      await doStop(null, { keepPendingUpdate: true });
+      const unloaded = await waitForModelUnload(10000);
+      if (!unloaded) {
+        setActionError('Could not stop the running model before switching to the newer version.');
+        return;
+      }
+    }
+    const ok = await doSwitchUpdate(job.id, job.targetId, removeOld);
+    if (ok && job.launchAfter) doRun(job.launchId || job.id, { skipUpdatePrompt: true });
+    return;
+  }
+
+  const replaceOld = (!job.clusterUpdate && upd.spaceMode === 'replace_first')
+    ? 'before'
+    : (removeOld ? 'after' : 'keep');
+
+  if (thisMachineRunning()) {
+    await doStop(null, { keepPendingUpdate: true });
+    const unloaded = await waitForModelUnload(12000);
+    if (!unloaded && replaceOld === 'before') {
+      ui.pendingUpdateLaunch = null;
+      setActionError('Could not stop the running model before replacing the old file.');
+      return;
+    }
+  }
+  const ok = await doFetch(job.targetId, { replaceOld, oldFile: upd.currentFile || '' });
+  if (ok && job.launchAfter) {
+    ui.pendingUpdateLaunch = {
+      id: job.launchId || job.id,
+      modelId: job.id,
+      targetId: job.targetId,
+      startedAt: Date.now(),
+    };
+  } else if (!ok) {
+    ui.pendingUpdateLaunch = null;
+    if (ui.fetchNote) setActionError(ui.fetchNote);
+  }
+  renderBanner();
+}
+
+function maybeTriggerPendingUpdateLaunch() {
+  const pending = ui.pendingUpdateLaunch;
+  if (!pending || !dl || dl.active) return;
+  if (dl.id === pending.targetId) {
+    if (dl.state === 'complete' && dl.registered) {
+      ui.pendingUpdateLaunch = null;
+      refreshControlPlane().then(() => {
+        const row = (registry && Array.isArray(registry.models))
+          ? registry.models.find((m) => m.id === pending.id) : null;
+        const launchTarget = (pending.targetId && pending.id !== pending.targetId
+          && !(row && row.blend && row.blend === pending.targetId))
+          ? pending.targetId : pending.id;
+        doRun(launchTarget, { skipUpdatePrompt: true, fromPendingUpdate: true });
+      });
+    } else if (dl.state === 'complete' || dl.state === 'failed'
+      || dl.state === 'idle' || dl.stage === 'cancelled') {
+      ui.pendingUpdateLaunch = null;
+    }
+  } else if (dl.state === 'idle'
+    && !(Array.isArray(dl.queue) && dl.queue.includes(pending.targetId))
+    && Date.now() - pending.startedAt > 10000) {
+    ui.pendingUpdateLaunch = null;
+  }
 }
 
 const WIZARD_STEPS = [['contact', 'Log in'], ['copy', 'Copy this build'], ['install', 'Install'],
@@ -7879,6 +8272,10 @@ function catalogItemForId(id) {
 function catalogItemForModel(m) {
   if (!m || m.blend) return null;
   const items = (catalog && Array.isArray(catalog.items)) ? catalog.items : [];
+  if (m.updateAvailable && m.updateAvailable.targetId) {
+    const byUpd = items.find((i) => i.runnable !== false && i.id === m.updateAvailable.targetId);
+    if (byUpd) return byUpd;
+  }
   if (m.id) {
     const byId = items.find((i) => i.runnable !== false && i.id === m.id);
     if (byId) return byId;
@@ -8570,13 +8967,16 @@ async function doFetch(id, opts = false) {
   ui.fetchNote = '';
   setActionError(null);
   renderModels();
+  let ok = false;
   try {
     const body = o.allowDuringInference ? { id, allowDuringInference: true } : { id };
+    if (o.replaceOld) body.replaceOld = o.replaceOld;
+    if (o.oldFile) body.oldFile = o.oldFile;
     if (o.forceSplit) {
       body.forceSplit = true;
       if (Array.isArray(o.members) && o.members.length >= 2) body.members = o.members;
       if (o.mode === 'pipeline' || o.mode === 'tensor') body.mode = o.mode;
-    } else {
+    } else if (o.replaceOld !== 'before') {
       const allNodes = clusterNodes();
       const planned = planNodes();
       const selfNode = allNodes.find((n) => n.self) || null;
@@ -8585,7 +8985,7 @@ async function doFetch(id, opts = false) {
       const pl = item ? downloadPlacement(item, planned, diskFree, selfNode) : null;
       if (pl && pl.blockSplit) {
         ui.fetchNote = pl.text;
-        return;
+        return false;
       }
       const sp = downloadSplitPlan(item, planned);
       if (pl && pl.mode === 'split' && Array.isArray(pl.members) && pl.members.length >= 2) {
@@ -8609,6 +9009,7 @@ async function doFetch(id, opts = false) {
       dl = { state: 'running', active: true, id, percent: null, stage: 'starting' };
     }
     dlOptimisticAt = Date.now();
+    ok = true;
   } catch (e) {
     ui.fetchNote = e.message;
   } finally {
@@ -8616,9 +9017,11 @@ async function doFetch(id, opts = false) {
     renderModelPicker();
     renderModels();
   }
+  return ok;
 }
 
 async function doDropFetch(id) {
+  if (ui.pendingUpdateLaunch && ui.pendingUpdateLaunch.targetId === id) ui.pendingUpdateLaunch = null;
   ui.busyAction = 'drop-fetch:' + id;
   ui.fetchNote = '';
   renderModels();
@@ -8636,6 +9039,7 @@ async function doDropFetch(id) {
 
 async function doPauseFetch() {
   const pausing = !(dl && dl.paused === true);
+  if (pausing) ui.pendingUpdateLaunch = null;
   ui.busyAction = 'pause-fetch';
   ui.fetchNote = '';
   renderModels();
@@ -8652,6 +9056,7 @@ async function doPauseFetch() {
 }
 
 async function doCancelFetch() {
+  ui.pendingUpdateLaunch = null;
   ui.busyAction = 'cancel-fetch';
   ui.fetchNote = '';
   renderModels();
@@ -12149,7 +12554,7 @@ function renderTopoSide(m, plan, links, byId, runs) {
   const others = inRun ? mine.machines.filter((x) => x.id !== m.id).map(runMachineName) : [];
   const role = inRun
     ? {
-      main: inRun.inst.tensorParallel ? 'Tensor \u00b7 its share of every layer'
+      main: inRun.inst.tensorParallel ? 'Tensor parallel'
         : (inRun.inst.role
           ? (inRun.inst.layers ? sentenceCase(sliceLayerWords(inRun.inst.layers)) : 'Running')
           : (stopping ? 'Stopping' : (starting ? 'Starting' : 'Running the full model'))),
@@ -14025,7 +14430,7 @@ function renderChatRun() {
     const status = el('span', 'chat-machine-state', m.inst.awaited ? 'not joined' : m.inst.state);
     status.dataset.state = m.inst.state;
     row.append(status);
-    const role = m.inst.tensorParallel ? 'Its share of every layer'
+    const role = m.inst.tensorParallel ? 'Tensor parallel'
       : m.inst.role ? (sentenceCase(sliceLayerWords(m.inst.layers)) || 'Running') : 'Full model';
     row.append(el('span', 'chat-machine-role', role));
     list.append(row);
@@ -16069,9 +16474,10 @@ function benchBarState({ row, answer, plan, lead, machines, tests, live }) {
     if (result) {
       const at = result.finishedAt || result.startedAt;
       const same = row && result.modelId === row.id;
+      const up = (result.upload && result.upload.state) ? result.upload : benchUploadOf(result.id);
       return { kind: 'ok', mark: '✓', head: 'Finished ' + fmtAgo(Date.now() / 1000 - at),
                detail: same ? null : benchModelInfo(result).full,
-               link: 'Open the report', open: result.id };
+               link: 'Open the report', open: result.id, upload: up };
     }
   }
   const names = machines.map((m) => m.name);
@@ -16099,16 +16505,41 @@ function renderBenchBar(active, status, prepared) {
     box.className = 'bench-runbar-status' + (st ? ' is-' + st.kind : '');
     $('bench-runbar-head').textContent = st ? st.head : '';
     $('bench-runbar-mark').textContent = st ? st.mark : '';
-    clear(detail);
-    if (st && st.detail) detail.append(document.createTextNode(st.detail));
-    if (st && st.link) {
-      const a = el('button', 'bench-runbar-link', st.link);
-      a.type = 'button';
-      a.addEventListener('click', st.open ? () => benchOpenReport([st.open]) : () => {
-        const planBox = $('topo-plan');
-        if (planBox) planBox.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      });
-      detail.append(a);
+    const up = st && st.upload && st.upload.state ? st.upload : null;
+    const upBar = up && (up.state === 'published' || up.state === 'queued' || up.state === 'review')
+      ? [up.state, up.state === 'published' && up.link ? up.link : ''] : null;
+    const detailKey = JSON.stringify([st && st.detail || '', st && st.link || '', st && st.open || '', upBar]);
+    if (detail.dataset.detailKey !== detailKey) {
+      detail.dataset.detailKey = detailKey;
+      clear(detail);
+      if (st && st.detail) detail.append(document.createTextNode(st.detail));
+      if (st && st.link) {
+        if (st.detail) detail.append(' \u00b7 ');
+        const a = el('button', 'bench-runbar-link', st.link);
+        a.type = 'button';
+        a.addEventListener('click', st.open ? () => benchOpenReport([st.open]) : () => {
+          const planBox = $('topo-plan');
+          if (planBox) planBox.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+        detail.append(a);
+      }
+      if (upBar) {
+        if (detail.childNodes.length) detail.append(' \u00b7 ');
+        if (upBar[0] === 'published' && upBar[1]) {
+          const link = el('a', 'bench-runbar-link', 'Published');
+          link.href = upBar[1];
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.title = 'Open on Community Benchmarks';
+          detail.append(link);
+        } else if (upBar[0] === 'published') {
+          detail.append(document.createTextNode('Published'));
+        } else if (upBar[0] === 'queued') {
+          detail.append(document.createTextNode('Uploading\u2026'));
+        } else if (upBar[0] === 'review') {
+          detail.append(document.createTextNode('In review'));
+        }
+      }
     }
   };
   const run = $('bench-run');
@@ -16643,6 +17074,18 @@ function renderBenchLatest(r) {
     bars.append(row);
   }
   bars.hidden = !bars.childNodes.length;
+  const uploadBox = $('bench-latest-upload');
+  if (uploadBox) {
+    const up = (r.upload && r.upload.state) ? r.upload : benchUploadOf(r.id);
+    const upKey = up ? JSON.stringify([up.state, up.message || '', up.link || '']) : '';
+    if (uploadBox.dataset.uploadKey !== upKey) {
+      uploadBox.dataset.uploadKey = upKey;
+      clear(uploadBox);
+      const upload = benchUploadEl(up);
+      if (upload) uploadBox.append(upload);
+      uploadBox.hidden = !upload;
+    }
+  }
 }
 
 const BENCH_PAGE = 10;
@@ -17549,7 +17992,7 @@ function drawBenchReport(box) {
       });
       actions.append(keep);
     }
-    const shareWrap = el('div', 'export-menu');
+    const shareWrap = el('div', 'export-menu share-menu');
     const share = el('button', 'btn btn-icon export-toggle');
     share.type = 'button';
     share.id = 'bench-report-share';
@@ -17568,7 +18011,7 @@ function drawBenchReport(box) {
     const refused = benchShareRefusal(s);
     const uploaded = benchUploadOf(s.id);
     const onBoard = uploaded && uploaded.state === 'published' && uploaded.link ? uploaded.link : '';
-    for (const [fmt, label] of [['picture', 'Picture'],
+    for (const [fmt, label] of [['picture', 'PNG'],
                                 ['community', onBoard ? 'Open on Community Benchmarks' : 'Community benchmarks']]) {
       const opt = el('button', null, label);
       opt.type = 'button';
@@ -18675,8 +19118,14 @@ function planPending(kind) {
   return !!ask && !ask.answer;
 }
 
+function pickerRowsAuto() {
+  const run = ui.tab === 'bench' || launchBesideRuns() || freeNodes().length ? null : liveRun();
+  return !run && !ui.blend && (!selectedRow() || (ui.placementAuto && ui.tab !== 'bench'));
+}
+
 function planAnswer(kind, extra) {
-  const choice = planChoice(kind === 'main' ? Object.assign({ rows: pickerRowIds() }, extra) : extra);
+  const choice = planChoice(kind === 'main'
+    ? Object.assign({ rows: pickerRowIds(), rowsAuto: pickerRowsAuto() }, extra) : extra);
   const key = kind + '|' + JSON.stringify(choice);
   const used = Date.now();
   let ask = planAsks.get(key);
@@ -19486,6 +19935,28 @@ function wire() {
     else if (btn.dataset.action === 'remove-blend') askRemoveBlend(btn.dataset.id);
     else if (btn.dataset.action === 'remove-model') askRemoveModel(btn.dataset.id);
     else if (btn.dataset.action === 'fetch') doFetch(btn.dataset.id);
+    else if (btn.dataset.action === 'open-update') {
+      openModelUpdateInDownloads(btn.dataset.target || btn.dataset.id);
+    }
+    else if (btn.dataset.action === 'update-fetch' || btn.dataset.action === 'switch-update') {
+      const catItem = ((catalog && Array.isArray(catalog.items)) ? catalog.items : [])
+        .find((i) => i.id === btn.dataset.id) || null;
+      const upd = catItem && catItem.updateAvailable ? catItem.updateAvailable : null;
+      const row = modelRows().find((r) => !r.blend && (r.id === btn.dataset.id
+        || (upd && upd.currentFile && rowFile(r).toLowerCase() === upd.currentFile.toLowerCase()))) || null;
+      if (upd) {
+        askModelUpdate({
+          id: (row && row.id) || btn.dataset.id,
+          launchId: (row && row.id) || btn.dataset.id,
+          targetId: upd.targetId || btn.dataset.id,
+          row,
+          upd,
+          launchAfter: false,
+        });
+      } else {
+        doFetch(btn.dataset.id);
+      }
+    }
     else if (btn.dataset.action === 'force-fetch') doFetch(btn.dataset.id, true);
     else if (btn.dataset.action === 'cancel-fetch') doCancelFetch();
     else if (btn.dataset.action === 'cancel-pull') doCancelPull(btn);
@@ -19586,6 +20057,21 @@ function wire() {
     if (e.target === $('pull-weights-dialog')) closePullWeights();
   });
   $('pull-weights-dialog').addEventListener('close', () => { ui.pullWeights = null; });
+  $('model-update-go').addEventListener('click', () => { confirmModelUpdate(); });
+  $('model-update-later').addEventListener('click', () => {
+    const job = ui.modelUpdate;
+    const skip = $('model-update-skip') && $('model-update-skip').checked;
+    closeModelUpdate();
+    if (!job || !job.launchAfter) return;
+    if (skip) recordUpdateSkip(job.id, job.upd);
+    else recordUpdateSnooze(job.id, job.upd);
+    doRun(job.launchId || job.id, { skipUpdatePrompt: true });
+  });
+  $('model-update-skip').addEventListener('change', syncModelUpdateLabels);
+  $('model-update-dialog').addEventListener('click', (e) => {
+    if (e.target === $('model-update-dialog')) closeModelUpdate();
+  });
+  $('model-update-dialog').addEventListener('close', () => { ui.modelUpdate = null; });
   $('topo-add-machines').hidden = !(MOCK || pageIsOwnWindow());
   $('topo-add-machines').addEventListener('click', () => { openAddMachines($('topo-add-machines')); });
   $('add-machines-close').addEventListener('click', closeAddMachines);

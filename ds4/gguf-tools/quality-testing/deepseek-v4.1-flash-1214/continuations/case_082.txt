@@ -1,0 +1,16 @@
+# Schema JSON minimo per una tool call
+
+```json
+{
+  "name": "nome_della_tool",
+  "arguments": {
+    "chiave": "valore"
+  }
+}
+```
+
+## Variante con ID (stile OpenAI/Anthropic)
+
+```json
+{
+  "id

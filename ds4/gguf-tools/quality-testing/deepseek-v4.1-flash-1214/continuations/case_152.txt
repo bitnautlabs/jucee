@@ -1,0 +1,7 @@
+# Queue Using Two Stacks
+
+## The Idea
+
+A queue needs **FIFO** (first-in, first-out), but a stack is **LIFO** (last-in, first-out). We simulate FIFO using two stacks:
+
+- **`in_stack`** — new elements are pushed here (

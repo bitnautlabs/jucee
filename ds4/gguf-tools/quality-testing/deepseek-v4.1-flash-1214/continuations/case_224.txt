@@ -1,0 +1,1 @@
+A test that only checks the first output token cannot validate a complete text-generation implementation because it never exercises the parts of the system that produce all subsequent tokens. Text generation is an iterative process: after the first token is produced, the model must feed that token back as input, update its state (e.g., KV cache

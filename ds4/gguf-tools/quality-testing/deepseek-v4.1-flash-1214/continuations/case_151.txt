@@ -1,0 +1,7 @@
+# TCP Sender Write Succeeds, Receiver Crashes Before Processing
+
+This is a classic demonstration that **TCP delivery guarantees are only end-to-end success, not application processing**. Here's the sequence of events:
+
+## 1. What "write succeeds" actually means
+
+When the sender's application calls `write

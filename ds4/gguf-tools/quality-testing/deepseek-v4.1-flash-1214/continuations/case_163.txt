@@ -1,0 +1,5 @@
+# Handling Clients That Send Valid Headers but Never Finish the Request Body
+
+This is a classic **slowloris-style / slow body** attack pattern, and also occurs naturally with flaky mobile clients. A robust server must handle it without tying up resources indefinitely. Here's how a well-designed server should behave.
+
+##

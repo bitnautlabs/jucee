@@ -1,0 +1,11 @@
+# Customers Without Orders
+
+Here are several SQL approaches to find customers who have no orders:
+
+## Option 1: `LEFT JOIN` with `IS NULL` (most common)
+
+```sql
+SELECT c.id
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+WHERE o.customer

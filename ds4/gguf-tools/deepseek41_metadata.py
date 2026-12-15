@@ -78,7 +78,7 @@ def engram_layout(config, tokenizer):
                 primes=primes, multipliers=multipliers)
 
 
-def metadata(hf_dir, revision):
+def metadata(hf_dir, revision, source_url="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"):
     from tokenizers import Tokenizer
 
     with open(os.path.join(hf_dir, "config.json"), "rb") as fp:
@@ -100,7 +100,7 @@ def metadata(hf_dir, revision):
     records = [
         kv_string("general.architecture", "deepseek41"),
         kv_string("general.name", "DeepSeek V4.1 Flash"),
-        kv_string("general.source.url", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"),
+        kv_string("general.source.url", source_url),
         kv_string("general.source.revision", revision),
         kv_u32("general.alignment", GGUF_ALIGNMENT),
         kv_string("deepseek41.config", json.dumps(config, sort_keys=True, separators=(",", ":"))),

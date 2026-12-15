@@ -1236,6 +1236,7 @@ static int cmp_ceiling_desc_id(const pw *w, int a, int b, const void *ctx) {
     return strcmp(w->nodes[a].id, w->nodes[b].id);
 }
 
+static bool node_holds_slice_of(const pw *w, const prow *row, const pnode *n);
 static bool row_sliced_only(const pw *w, const prow *row);
 
 static int best_leader_for(const pw *w, const prow *row) {
@@ -1246,8 +1247,19 @@ static int best_leader_for(const pw *w, const prow *row) {
         if (!leader_lacks_weights(w, row, &w->nodes[plan.idx[i]])) holders[nh++] = plan.idx[i];
     if (row && !nh && !row_sliced_only(w, row)) return -1;
     int pool[MAXN], np = 0;
-    if (nh) { memcpy(pool, holders, sizeof(int) * (size_t)nh); np = nh; }
-    else { memcpy(pool, plan.idx, sizeof(int) * (size_t)plan.n); np = plan.n; }
+    if (nh) {
+        memcpy(pool, holders, sizeof(int) * (size_t)nh);
+        np = nh;
+    } else if (row && row_sliced_only(w, row)) {
+        int sholders[MAXN], nsh = 0;
+        for (int i = 0; i < plan.n; i++)
+            if (node_holds_slice_of(w, row, &w->nodes[plan.idx[i]])) sholders[nsh++] = plan.idx[i];
+        if (nsh) { memcpy(pool, sholders, sizeof(int) * (size_t)nsh); np = nsh; }
+        else { memcpy(pool, plan.idx, sizeof(int) * (size_t)plan.n); np = plan.n; }
+    } else {
+        memcpy(pool, plan.idx, sizeof(int) * (size_t)plan.n);
+        np = plan.n;
+    }
     int open[MAXN], no = 0;
     for (int i = 0; i < np; i++) if (!instance_of(w, pool[i])) open[no++] = pool[i];
     int *pick = no ? open : pool;
@@ -4866,11 +4878,71 @@ static psender weights_sender(pw *w, const prow *row, int lead) {
     return s;
 }
 
+static bool row_orphan_slice(const pw *w, const prow *row) {
+    if (!row_sliced_only(w, row)) return false;
+    bool any = false;
+    if (jv_is_true(RG(row, "sliced"))) {
+        any = true;
+        if (!jv_is_false(RG(row, "slicePinned"))) return false;
+    }
+    const jv *sh = RG(row, "slicedHolders");
+    for (int i = 0; i < jv_len(sh); i++) {
+        const jv *x = jv_at(sh, i);
+        if (!jv_truthy(jv_get(x, "nodeId"))) continue;
+        any = true;
+        if (!jv_is_false(jv_get(x, "pinned"))) return false;
+    }
+    return any;
+}
+
+static void append_slice_holder_names(const pw *w, const prow *row, ptext *t) {
+    int k = 0;
+    if (w && w->n > 0 && w->nodes[0].self && jv_is_true(RG(row, "sliced"))) {
+        tx_catf(t, "%s", w->nodes[0].name[0] ? w->nodes[0].name : "this machine");
+        k++;
+    }
+    const jv *sh = RG(row, "slicedHolders");
+    for (int i = 0; i < jv_len(sh); i++) {
+        const jv *x = jv_at(sh, i);
+        if (!jv_truthy(jv_get(x, "nodeId"))) continue;
+        const char *name = jv_str(jv_get(x, "name"));
+        tx_catf(t, "%s%s", k++ ? ", " : "", name && name[0] ? name : jv_s(jv_get(x, "nodeId")));
+    }
+    if (!k && w) {
+        for (int i = 0; i < w->n; i++) {
+            if (!node_holds_slice_of(w, row, &w->nodes[i])) continue;
+            const char *name = w->nodes[i].self
+                ? (w->nodes[i].name[0] ? w->nodes[i].name : "this machine")
+                : (w->nodes[i].name[0] ? w->nodes[i].name : NODE_LABEL(w, w->nodes[i].id));
+            tx_catf(t, "%s%s", k++ ? ", " : "", name);
+        }
+    }
+    if (!k) tx_cat(t, "another Mac");
+}
+
 static void weights_refusal_for(pw *w, const prow *row, int lead, ptext *t) {
     t->s[0] = '\0';
     if (lead < 0 || !leader_lacks_weights(w, row, &w->nodes[lead]) || weights_sender(w, row, lead).ok) return;
     if (row_sliced_only(w, row)) {
-        if (!strcmp(w->c.placement, "tensor") || !strcmp(w->c.placement, "pipeline")) return;
+        const pnode *L = &w->nodes[lead];
+        const char *file = base_name(row->model);
+        const char *name = file[0] ? file : row->id;
+        if (row_orphan_slice(w, row)) {
+            tx_catf(t, "%s is missing its full weights; only an incomplete part remains on ", name);
+            append_slice_holder_names(w, row, t);
+            tx_cat(t, ". Download it again to run.");
+            return;
+        }
+        if (!strcmp(w->c.placement, "tensor") || !strcmp(w->c.placement, "pipeline")) {
+            if (!node_holds_slice_of(w, row, L)) {
+                const char *who = L->self ? "this machine" : (L->name[0] ? L->name : NODE_LABEL(w, L->id));
+                tx_catf(t, "%s isn't on %s; only parts of it are on ", name, who);
+                append_slice_holder_names(w, row, t);
+                tx_cat(t, ". Download it again, or start from a Mac that holds part of it.");
+                return;
+            }
+            return;
+        }
         tx_catf(t, "%s needs the whole model on one Mac, and this model is split across Macs.",
                 !strcmp(w->c.placement, "helper") ? "Co-Prefill" : "Single");
         return;
@@ -6239,7 +6311,7 @@ static void slice_layers_overlap(const char *held_layers, int blocks, int from, 
     }
 }
 
-static void disk_short_issues(pw *w, const prow *row, const nlist *nodes, const pplan *plan, bool streamed, pissues *is) {
+static void disk_short_issues(pw *w, const prow *row, const nlist *nodes, int lead, const pplan *plan, bool streamed, pissues *is) {
     if (!row) return;
     const double fileBytes = M(jv_get(row->gguf, "fileBytes"));
     if (isnan(fileBytes) || !fileBytes) return;
@@ -6248,6 +6320,7 @@ static void disk_short_issues(pw *w, const prow *row, const nlist *nodes, const 
     const bool tensor_mode = plan && !strcmp(plan->mode, "tensor");
     const bool sliced_only = row_sliced_only(w, row);
     if (sliced_only && !pipe_mode && !tensor_mode) return;
+    if (sliced_only && (row_orphan_slice(w, row) || lead < 0 || lead >= w->n || !node_holds_slice_of(w, row, &w->nodes[lead]))) return;
     const bool whole_needed = streamed && !pipe_mode;
     for (int i = 0; i < nodes->n; i++) {
         const pnode *n = &w->nodes[nodes->idx[i]];
@@ -6853,7 +6926,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
         }
         const nlist one = { .idx = { where }, .n = 1 };
         if (!streamed && sizeOver > 0) single_aggressive_hint(w, where, bytes, buffers, is);
-        disk_short_issues(w, row, &one, P, streamed, is);
+        disk_short_issues(w, row, &one, leadIdx, P, streamed, is);
         P->ok = !issues_have(is, "error");
         return;
     }
@@ -6989,7 +7062,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             }
         }
         free(model);
-        disk_short_issues(w, row, &nodes, P, streamed, is);
+        disk_short_issues(w, row, &nodes, lead, P, streamed, is);
         P->ok = !issues_have(is, "error");
         return;
     }
@@ -7043,7 +7116,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             scpy(e.layers, sizeof(e.layers), slice);
             per_set(P, &e);
         }
-        disk_short_issues(w, row, &nodes, P, streamed, is);
+        disk_short_issues(w, row, &nodes, lead, P, streamed, is);
         P->ok = !issues_have(is, "error");
         return;
     }
@@ -7125,7 +7198,7 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
     if (!streamed && ((split.ok && split.has_short) || anyOver))
         tensor_aggressive_hint(w, &nodes, row, lead, bytes, expertBytes, ctxTok, buffers, workerBuffers,
                                transport, &split, P, is);
-    disk_short_issues(w, row, &nodes, P, streamed, is);
+    disk_short_issues(w, row, &nodes, lead, P, streamed, is);
     P->ok = !issues_have(is, "error");
     #undef ROOM
 }
@@ -9248,10 +9321,16 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
         }
     }
     const jv *rows = jv_get(req, "rows");
+    const bool rows_auto = jv_is_true(jv_get(req, "rowsAuto"));
     if (jv_is_arr(rows)) {
         jb_puts(&b, ",\"rows\":[");
         int k = 0;
         const pchoice asked = w->c;
+        const bool prev_skip = w->skip_way_out;
+        const bool prev_probing = w->probing_ctx;
+        const bool prev_probe_skip = w->tensor_probe_skip;
+        w->skip_way_out = true;
+        if (rows_auto) w->probing_ctx = true;
         for (int i = 0; i < jv_len(rows); i++) {
             const char *id = jv_str(jv_at(rows, i));
             prow rr;
@@ -9261,10 +9340,21 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
             scpy(w->c.selected, sizeof(w->c.selected), id);
             w->c.blend[0] = '\0';
             w->c.streamRun = -1;
-            const bool prev_skip = w->skip_way_out;
-            w->skip_way_out = true;
-            topo_plan(w, shown, &rr, 0, R);
-            w->skip_way_out = prev_skip;
+            const char *row_mode = shown;
+            char pm[16], pl[ID_CAP];
+            if (rows_auto) {
+                w->c.ctxRun = 0;
+                w->tensor_probe_skip = false;
+                if (preselect_strategy(w, pm, sizeof(pm), pl, sizeof(pl)) && pm[0]) {
+                    row_mode = pm;
+                    scpy(w->c.placement, sizeof(w->c.placement), pm);
+                    if (!strcmp(pm, "single") && pl[0]) {
+                        scpy(w->c.node, sizeof(w->c.node), pl);
+                        w->c.leaderPicked = true;
+                    }
+                }
+            }
+            topo_plan(w, row_mode, &rr, 0, R);
             bool runnable = !R->streamRefusal.s[0] && (strcmp(R->mode, "pipeline") != 0 || R->nper > 0);
             for (int x = 0; x < R->issues.n && runnable; x++)
                 if (R->issues.it[x].admission ||
@@ -9278,6 +9368,9 @@ char *planner_answer(const jv *req, const jv *world, const planner_hooks *hooks)
             jb_str(&b, id);
             jb_printf(&b, ",\"runnable\":%s}", runnable ? "true" : "false");
         }
+        w->skip_way_out = prev_skip;
+        w->probing_ctx = prev_probing;
+        w->tensor_probe_skip = prev_probe_skip;
         jb_putc(&b, ']');
     }
     jb_puts(&b, ",\"tensorAsks\":[");

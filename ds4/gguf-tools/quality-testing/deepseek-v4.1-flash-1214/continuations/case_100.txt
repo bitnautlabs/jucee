@@ -1,0 +1,5 @@
+# Perché gli array ordinati rendono più veloce la ricerca di appartenenza
+
+## Il problema: ricerca in un array non ordinato
+
+In un array **non ordinato**, per verificare se un elemento `x` è presente devi scorrere tutti gli elementi uno per uno (ricerca

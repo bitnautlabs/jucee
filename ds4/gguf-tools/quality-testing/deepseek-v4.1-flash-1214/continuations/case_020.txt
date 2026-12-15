@@ -1,0 +1,3 @@
+# Bounds Bug Analysis
+
+The bug is in the condition `if (index > n)`. Since arrays in C are **zero-indexed**, valid indices for an array of length `n` are `0` through `n - 1`. The current check allows `index == n`, which is **one

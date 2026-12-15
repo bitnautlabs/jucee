@@ -1,0 +1,5 @@
+# Why GPU Prefill Can Be Faster Than Single-Token Decode
+
+This is counterintuitive at first: prefill processes *many* tokens while decode processes *one*, yet per-token throughput during prefill is often dramatically higher. The reasons come down to arithmetic intensity, parallelism, and memory bandwidth.
+
+##

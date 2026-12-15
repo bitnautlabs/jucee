@@ -1,0 +1,4 @@
+UTF-8 text cannot generally be truncated safely at an arbitrary byte offset because UTF-8 is a variable-width encoding where a single Unicode code point can occupy anywhere from 1 to 4 bytes. Cutting the byte stream at an arbitrary position can split a multi-byte character, producing invalid UTF-8.
+
+Specifically:
+

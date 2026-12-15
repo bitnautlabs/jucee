@@ -1,0 +1,5 @@
+A successful checksum tells you that the received data matches the checksum that was provided. It does **not** tell you *who* provided that checksum or whether the data came from the claimed sender. Here's why:
+
+## What a checksum actually verifies
+
+A checksum (or hash) is a

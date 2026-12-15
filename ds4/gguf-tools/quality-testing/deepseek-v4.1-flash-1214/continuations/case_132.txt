@@ -1,0 +1,3 @@
+# Bounds Bug Analysis
+
+The bug is in the condition `if (index > n)`. Since valid array indices for an array of length `n` are `0` through `n-1`, the check `index > n` allows `index == n`, which is **one past the end** of

@@ -1,0 +1,7 @@
+# TCP Echo Server Design (Slow-Client Safe)
+
+## Goals
+Echo bytes back to each client without letting slow readers block the accept loop or other clients. Bounded memory per connection.
+
+## Architecture
+**Single event loop (epoll/kqueue) + non-blocking sockets.** One thread, no per-client

@@ -113,6 +113,7 @@ def can_partition_with_cap(
     alignment: int,
     shard_count: int,
     cap: int,
+    allow_oversized_single: bool = False,
 ) -> list[tuple[int, int]] | None:
     total_t = len(spans)
     ranges: list[tuple[int, int]] = []
@@ -136,7 +137,9 @@ def can_partition_with_cap(
             cur_entries = cand_entries
             end += 1
         if end == pos:
-            return None
+            if not allow_oversized_single:
+                return None
+            end = pos + 1
         ranges.append((pos, end))
         pos = end
     if pos != total_t:
@@ -148,6 +151,8 @@ def partition_tensors(
     src: dict,
     spans: list[int],
     shard_count: int,
+    allow_oversized_single: bool = False,
+    max_shard_bytes: int | None = None,
 ) -> list[tuple[int, int]]:
     tensors = src["tensors"]
     total_t = len(tensors)
@@ -162,15 +167,29 @@ def partition_tensors(
     kv_len_first = sum(len(kv[3]) for kv in kvs_first)
     kv_len_rest = sum(len(kv[3]) for kv in kvs_rest)
 
-    lo = max(
+    single_sizes = [
         gguf_join_split.align_up(24 + (kv_len_first if i == 0 else kv_len_rest) + entry_sizes[i], alignment) + spans[i]
         for i in range(total_t)
-    )
+    ]
+    if allow_oversized_single:
+        normal_sizes = [sz for sz in single_sizes if max_shard_bytes is None or sz <= max_shard_bytes]
+        lo = max(normal_sizes) if normal_sizes else min(single_sizes)
+    else:
+        lo = max(single_sizes)
     hi = gguf_join_split.align_up(24 + kv_len_first + sum(entry_sizes), alignment) + sum(spans)
     best: list[tuple[int, int]] | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
-        cand = can_partition_with_cap(spans, entry_sizes, kv_len_first, kv_len_rest, alignment, shard_count, mid)
+        cand = can_partition_with_cap(
+            spans,
+            entry_sizes,
+            kv_len_first,
+            kv_len_rest,
+            alignment,
+            shard_count,
+            mid,
+            allow_oversized_single=allow_oversized_single,
+        )
         if cand is not None:
             best = cand
             hi = mid - 1
@@ -186,11 +205,18 @@ def build_split_plan(
     shard_count: int,
     prefix: str,
     max_shard_bytes: int,
+    allow_oversized_single: bool = False,
 ) -> dict:
     input_path = Path(input_path).resolve()
     src = gguf_join_split.read_shard(str(input_path))
     spans = validate_input_shard(src)
-    ranges = partition_tensors(src, spans, shard_count)
+    ranges = partition_tensors(
+        src,
+        spans,
+        shard_count,
+        allow_oversized_single=allow_oversized_single,
+        max_shard_bytes=max_shard_bytes,
+    )
     tensors = src["tensors"]
     total_t = len(tensors)
     alignment = src["alignment"]
@@ -223,7 +249,7 @@ def build_split_plan(
         data_start = gguf_join_split.align_up(len(hdr), alignment)
         shard_size = data_start + block_len
         remote = shard_filename(prefix, idx + 1, shard_count)
-        if shard_size > max_shard_bytes:
+        if shard_size > max_shard_bytes and not (allow_oversized_single and len(shard_tensors) == 1):
             fail(
                 f"{remote}: planned size {shard_size} ({shard_size / (1 << 30):.2f} GiB) "
                 f"exceeds max {max_shard_bytes} ({max_shard_bytes / (1 << 30):.2f} GiB)"
@@ -453,6 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--shards", required=True, type=int, help="Number of output shards")
     ap.add_argument("--prefix", default=None, help="Output shard filename prefix (default: input stem)")
     ap.add_argument("--max-shard-gib", type=float, default=DEFAULT_MAX_SHARD_GIB, help="Maximum shard size in GiB")
+    ap.add_argument(
+        "--allow-oversized-single-tensor",
+        action="store_true",
+        help="Allow an indivisible single tensor larger than --max-shard-gib to occupy its own 1-tensor shard",
+    )
     ap.add_argument("--block-bytes", type=int, default=DEFAULT_BLOCK_BYTES, help="Block hash stride in bytes")
     ap.add_argument("--plan-only", action="store_true", help="Compute and print partition plan without emitting shards")
     ap.add_argument("--plan-json", default=None, help="Optional path to write partition plan JSON")
@@ -479,7 +510,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.plan_only and args.emit_shard is not None:
         fail("--plan-only cannot be combined with --emit-shard")
 
-    plan = build_split_plan(input_path, args.shards, prefix, max_shard_bytes)
+    plan = build_split_plan(
+        input_path,
+        args.shards,
+        prefix,
+        max_shard_bytes,
+        allow_oversized_single=args.allow_oversized_single_tensor,
+    )
     if args.plan_json:
         atomic_write_json(Path(args.plan_json), public_plan(plan))
     if args.plan_only or args.emit_shard is None:

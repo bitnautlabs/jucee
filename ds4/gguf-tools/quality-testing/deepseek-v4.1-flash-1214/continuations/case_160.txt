@@ -1,0 +1,7 @@
+# TOCTOU Race in Access Permission Checks
+
+This is a classic **Time-of-Check to Time-of-Use (TOCTOU)** vulnerability. The problem is that checking permissions and then opening a path are two separate operations on a name, not on the underlying object.
+
+## The core issue
+
+The common pattern

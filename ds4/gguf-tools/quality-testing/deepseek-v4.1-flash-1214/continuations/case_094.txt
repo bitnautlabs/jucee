@@ -1,0 +1,3 @@
+# How a Trie Represents a Set of Strings
+
+A **trie** (also called a prefix tree) is a tree data structure that represents a set of strings by storing them **character by character along root-to-node paths**. Each node corresponds to a *prefix* returned by following the edges from the root to

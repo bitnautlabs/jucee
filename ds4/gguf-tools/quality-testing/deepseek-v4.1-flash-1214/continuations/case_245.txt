@@ -1,0 +1,3 @@
+## Unsafe function: `checked_get`
+
+Every `limit_*` function is a pure, side-effect-free clamp on an `int` parameter — no pointers, no indexing, no memory access. They're memory-safe (the only caveat is the usual `INT_MIN`/`INT_MAX` values just

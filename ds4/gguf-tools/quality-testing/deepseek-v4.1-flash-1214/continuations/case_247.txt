@@ -1,0 +1,5 @@
+- Record 17: owner R323, bin 629, revision 4.
+- Record 128: owner R438, bin 772, revision 3.
+- Record 253: owner R819, bin 442, revision 2.
+
+Located by matching the requested record numbers directly to the corresponding numbered entries

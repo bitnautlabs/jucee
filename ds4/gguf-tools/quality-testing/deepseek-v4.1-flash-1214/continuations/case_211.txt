@@ -1,0 +1,3 @@
+# Perché un programma non deve ignorare il valore restituito da una scrittura su file
+
+Ignorare il valore restituito da una scrittura su file (es. `write()`, `fwrite()`, `fprintf()`, `File.WriteAllText()`, ecc.) è

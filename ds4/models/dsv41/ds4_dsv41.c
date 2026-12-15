@@ -10305,6 +10305,11 @@ static int ds41_family_verify(ds4_session *s, int first_token, int max_tokens, i
 #endif
 #endif
 static void ds41_family_vision_bind(ds4_engine *e) {
+    ds4_str variant = {0};
+    if (!model_get_string(&e->vision_model, "deepseek4-vision.checkpoint_variant", &variant) ||
+        !ds4_streq(variant, "v4.1-flash")) {
+        ds4_die("DeepSeek V4.1 vision sidecar does not match the language checkpoint");
+    }
     v4_family_vision_bind(e);
     e->vision_start_token = e->vision_image_token = e->vision_end_token = 129264;
 }

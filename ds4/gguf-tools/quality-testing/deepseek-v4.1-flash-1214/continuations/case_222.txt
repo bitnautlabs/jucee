@@ -1,0 +1,3 @@
+# Perché la modalità append non rende atomiche le operazioni composte
+
+La modalità append (`O_APPEND` in POSIX, `"a"` in C/Python) garantisce **solo** che la scrittura di ciascuna `write()` avvenga alla

@@ -1,0 +1,8 @@
+"""Merge two sorted iterators into a single sorted iterator, lazily."""
+
+
+def merge_sorted(iter_a, iter_b):
+    """Yield items from two sorted iterators in sorted order.
+
+    Only one item from each iterator is buffered at a time, so memory
+    usage is O(1)

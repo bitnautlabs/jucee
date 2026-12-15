@@ -1,0 +1,5 @@
+# B-Tree Insertion
+
+A B-tree of order *m* (also called minimum degree *t*) is a self-balancing search tree where every node holds multiple keys. Insertion keeps the tree balanced by **preemptively splitting full nodes** as the search descends.
+
+## The Rules (order *

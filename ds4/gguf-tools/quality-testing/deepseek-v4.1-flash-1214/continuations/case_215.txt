@@ -1,0 +1,7 @@
+Calcoliamo l'orario di arrivo.
+
+**Passaggio 1: sommare i minuti**
+- Orario di partenza: 18:47
+- Durata: 2 ore e 38 minuti
+
+Partiamo dai minuti: 47 + 38 = 85 minuti.

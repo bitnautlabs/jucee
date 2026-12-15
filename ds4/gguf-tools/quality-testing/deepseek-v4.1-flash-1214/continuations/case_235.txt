@@ -1,0 +1,11 @@
+# Testing Worker & Memory Release on Cancellation
+
+A simple approach: **measure concurrent workers and memory before, during, and after cancellation** in a loop.
+
+## Minimal Test Pattern
+
+```python
+import asyncio, psutil, gc, os, tracemalloc
+
+async def worker(i):
+    # All

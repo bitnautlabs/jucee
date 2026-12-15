@@ -717,12 +717,29 @@ dialog#remove-model-dialog, dialog#login-dialog {
   box-shadow:0 1.8182rem 4.5455rem #0008;
 }
 dialog#remove-model-dialog::backdrop, dialog#login-dialog::backdrop { background:#0008; }
-dialog#pull-weights-dialog {
+dialog#pull-weights-dialog, dialog#model-update-dialog {
   width:min(40.9091rem,calc(100vw - 2.4242rem)); padding:0; border:1px solid var(--border-strong);
   border-radius:0.7576rem; background:var(--surface); color:var(--text);
   box-shadow:0 1.8182rem 4.5455rem #0008;
 }
-dialog#pull-weights-dialog::backdrop { background:#0008; }
+dialog#pull-weights-dialog::backdrop, dialog#model-update-dialog::backdrop { background:#0008; }
+.model-update-space { margin:0.6061rem 0 0; color:var(--text); font-size:0.8712rem; line-height:1.45; }
+.model-update-space.is-warn { color:var(--warn); }
+.model-update-space.is-err { color:var(--err); }
+.model-update-opts { display:grid; gap:0.4545rem; padding:0 1.5152rem 0.9091rem; }
+.model-update-opts:empty { display:none; }
+.model-update-opt { display:flex; align-items:center; gap:0.5303rem; color:var(--text-2); font-size:0.8712rem; cursor:pointer; }
+.model-update-opt input { width:1.1364rem; height:1.1364rem; margin:0; accent-color:var(--accent); flex:none; cursor:pointer; }
+.model-update-actions { flex-wrap:wrap; }
+.model-update-badge {
+  display:inline-flex; align-items:center; gap:0.303rem; padding:0.0758rem 0.4545rem;
+  border-radius:999px; border:1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  background:color-mix(in srgb, var(--warn) 12%, transparent); color:var(--warn);
+  font:500 0.7576rem/1.35 inherit; white-space:nowrap;
+}
+button.model-update-badge { cursor:pointer; }
+button.model-update-badge:hover { background:color-mix(in srgb, var(--warn) 20%, transparent); }
+.dl-update-note { margin:0.2273rem 0 0; font-size:0.8333rem; color:var(--warn); }
 .remove-model-head { padding: 1.2121rem 1.5152rem 0.9091rem; }
 .remove-model-title { margin: 0 0 0.303rem; font-size: 1.0606rem; font-weight:600; overflow-wrap:anywhere; }
 .remove-model-title code { font: 600 0.9848rem var(--mono, ui-monospace, 'SF Mono', Menlo, monospace); color:var(--text); }
@@ -2785,7 +2802,8 @@ input[type="number"]::-webkit-inner-spin-button {
 .bench-report-vs, .bench-report-sep { color: var(--text-3); font-weight: 500; }
 .bench-pick-tier { display: inline-flex; align-items: center; flex: none; }
 .bench-pick-tier svg { width: 0.875rem; height: 0.875rem; flex: none; }
-.bench-report-actions { margin-left: auto; display: flex; gap: 0.5rem; }
+.bench-report-actions { position: relative; margin-left: auto; display: flex; gap: 0.5rem; }
+.bench-report-actions .share-menu { position: static; }
 .bench-report-body { display: flex; flex-direction: column; gap: 1rem; }
 .bench-report-body > .plan-msg { margin: 0; }
 .bench-runs { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr)); gap: 0.75rem; }
@@ -2877,7 +2895,10 @@ input[type="number"]::-webkit-inner-spin-button {
 @container bench-latest (max-width: 17.5rem) {
   .bench-tiles { grid-template-columns: minmax(0, 1fr); }
 }
-.bench-tiles[hidden], .bench-bars[hidden] { display: none; }
+.bench-tiles[hidden], .bench-bars[hidden], .bench-latest-upload[hidden] { display: none; }
+.bench-latest-upload { font-size: var(--fs-md); color: var(--text-2); }
+.bench-latest-upload .bench-run-upload { display: block; }
+.bench-latest-upload .bench-run-upload.is-off { color: var(--warn); }
 .bench-tile { background: var(--surface-2); border-radius: 0.5rem; padding: 0.625rem 0.75rem; min-width: 0; }
 .bench-tile-k, .bench-tile-f { color: var(--text-3); font-size: var(--fs-sm); }
 .bench-tile-v { font-family: var(--mono); font-size: 1.5rem; font-weight: 600; letter-spacing: -0.02em; margin: 0.125rem 0; }
@@ -2987,7 +3008,7 @@ td.bench-row-act .btn + .btn { margin-left: 0.375rem; }
   text-overflow: ellipsis; max-width: 28rem; }
 .bench-runbar-detail:empty { display: none; }
 .bench-runbar-detail .bench-runbar-link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit;
-  cursor: pointer; }
+  cursor: pointer; text-decoration: none; }
 .bench-runbar-detail .bench-runbar-link:hover { text-decoration: underline; }
 .bench-runbar-mark { width: 1.375rem; height: 1.375rem; border-radius: 50%; flex: none; display: inline-flex;
   align-items: center; justify-content: center; font-size: 0.75rem; font-weight: 700; }

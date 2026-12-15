@@ -1,0 +1,9 @@
+# Checking Whether Two Fractions Are Equal (Without Decimals)
+
+There are two main approaches, both exact and requiring no decimal conversion.
+
+## Method 1: Cross-Multiplication
+
+Given fractions **a/b** and **c/d** (with b, d ≠ 0), they are equal exactly when:
+
+$$\frac{a

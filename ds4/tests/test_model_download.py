@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "gguf-tools" / "tests"))
 import gguf_fixture as fx  # noqa: E402
 
-Q2 = "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
-VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
+Q2 = "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
+VISION = "DeepSeek-V4.1-Flash-1214-Vision.gguf"
 DS41_DFLY2 = "DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf"
 GLM53_Q2 = "GLM-5.3-Flash-Q2.gguf"
 GLM53_Q4 = "GLM-5.3-Flash-Q4_K-AttnQ8.gguf"
@@ -37,8 +37,8 @@ ARTIFACTS = {
     GLM53_FP8: (327209059584, "59275e79a5246835226230616b3865fb599c661f242c38316b1cf82869bd14c9"),
     GLM53_VISION: (1127280960, "ae23e14c6979e889051b2e4a39351abcdafb161e18e606fae4d8c40095a4bf3a"),
     HY4_VISION: (1044397440, "8c33a48ef57480abf4854126964058a2015b5da3b773b14c847c995cf8899bda"),
-    Q2: (365713686528, "5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a"),
-    VISION: (970555552, "cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15"),
+    Q2: (365713686528, "f311ee9443e845fc2d468fc3d8b5a0bbd26f3a584a1964577c94eecc643aab32"),
+    VISION: (970555552, "b7d1c614d43b558406db57487271e3c821d0fa80fdd5ad519b5d07d69d23a53c"),
     DS41_DFLY2: (8089815872, "f00d475c93a5f1ca9f9e7df647c3c2d01e3d2eb488296f31fa019c908972b499"),
     GLM53_DFLY2: (5875173568, "996cd15615e832e1bd2aa647e10c3369851a5b9d45bb6916904d7e8829686673"),
 }
@@ -136,19 +136,19 @@ ARTIFACTS.update({
     MUSE_MX_SHARDS[9]: (41070641152, "4717aa67f4c0fcf03a82a6bcdf5e5446397605031c1db403c0305cf42de94799"),
 })
 
-MX_BASE = "DeepSeek-V4.1-Flash-1017-MXFP4-experts"
+MX_BASE = "DeepSeek-V4.1-Flash-1214-MXFP4-experts"
 MX = MX_BASE + ".gguf"
 MX_SHARDS = [f"{MX_BASE}-{i:05d}-of-00009.gguf" for i in range(1, 10)]
 ARTIFACTS.update({
-    MX_SHARDS[0]: (49353784544, "636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8"),
-    MX_SHARDS[1]: (49412635712, "b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96"),
-    MX_SHARDS[2]: (49582960352, "20c7fe7adb0578336d8a5e5f9eed521aeb88e8c119ba46e0916cdaab28931c80"),
-    MX_SHARDS[3]: (49418206432, "67592ba15870c4292a615666adcc2736b53cc345b2cccb1c36710a0a6caf15b4"),
-    MX_SHARDS[4]: (49412829632, "ecd04e0aa71bfab8cfe79ea7fef7f35b6be0b6772455139e2081d6ce1dcc18ed"),
-    MX_SHARDS[5]: (49257603776, "88214e0cc80fbae578b80c114527e6ce725199684e0b6849475c7d00b3d0f54c"),
-    MX_SHARDS[6]: (2406482112, "38939faf3e4258f3ae333f0fa1954ce89515b75ceee90d37bf4ebe5fafe285e6"),
-    MX_SHARDS[7]: (101377628544, "a9d1634da2ac57459a64b10b69ddedfadda7dcde0e71ca6e55bea7c293c4a9f0"),
-    MX_SHARDS[8]: (101380404256, "b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285"),
+    MX_SHARDS[0]: (41953345536, "13629e5caeca60461419b8fdb50462631a84550a1a904ffa5154d9f39beb9bbe"),
+    MX_SHARDS[1]: (42012180480, "6c1ab492f0d5ea591616de5338fd7be93f7303a3d9336a37f6664fd6e3bdd1a2"),
+    MX_SHARDS[2]: (42182344704, "51097ee017ff6359633b6bb1c8e2e4c487c0dfd91c6b0c6171cd5df99f9b10fe"),
+    MX_SHARDS[3]: (42006937600, "1f559b71b4cc8873946bada94f16eb15cba9453e7ad4bbeaa1f838e92964e404"),
+    MX_SHARDS[4]: (42012344320, "c788f1b6fb95e90cd04bdde95489e4f5330b30f7584cf7e33923c4ec2ac73ebf"),
+    MX_SHARDS[5]: (44355551232, "f45fe5cbd1658bbbcbce9f9b18b2d2e1fded3bf8799539122d672aa1f072d806"),
+    MX_SHARDS[6]: (44328435712, "8fc2626dadc824aa3810d6e32cf9f076054e0e76154540f44d167a82ecf0c096"),
+    MX_SHARDS[7]: (101377654784, "a92ec835a74d3dcde7fe6f737ca629e824e01934fcbb0ecf5a8cd6d9cf676881"),
+    MX_SHARDS[8]: (101380423680, "7b19e3b4c191ee5aa1d65a2ef3ad00224ae6aab05ec18c2f07fb19ee2370b3d4"),
 })
 
 Q8_BASE = "Muse-Spark-Open-816B-A42B-Q8_0"
@@ -289,7 +289,7 @@ if os.environ.get('FAIL_DOWNLOAD'):
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
 (out / args[2]).parent.mkdir(parents=True, exist_ok=True)
-if args[2].startswith(('UD-IQ2_XXS/', 'MXFP4/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Ergo-IQ2_XXS-MXFP4-DenseQ8-', 'Ergo-IQ2_XXS-Q2_K-DenseQ8-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
+if args[2].startswith(('UD-IQ2_XXS/', 'MXFP4/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1214-MXFP4', 'Ergo-MXFP4-', 'Ergo-IQ2_XXS-MXFP4-DenseQ8-', 'Ergo-IQ2_XXS-Q2_K-DenseQ8-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
     (out / args[2]).write_bytes((Path(os.environ['MUSE_REMOTE']) / Path(args[2]).name).read_bytes())
 else:
     (out / args[2]).write_bytes((args[2] + '\\n').encode())
@@ -335,7 +335,7 @@ expected_repo = ('jucee/Qwen3.8-Flash-Next-GGUF' if file_path.startswith(('Qwen'
                  else 'jucee/Amazon-Ergo-GGUF' if file_path.startswith('Ergo-')
                  else 'jucee/DeepSeek-V4.1-Flash-GGUF')
 assert repo == expected_repo, (repo, expected_repo, file_path)
-if file_path.startswith(('UD-IQ2_XXS/', 'MXFP4/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1017-MXFP4', 'Ergo-MXFP4-', 'Ergo-IQ2_XXS-MXFP4-DenseQ8-', 'Ergo-IQ2_XXS-Q2_K-DenseQ8-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
+if file_path.startswith(('UD-IQ2_XXS/', 'MXFP4/', 'Muse-Spark-Open-816B-A42B-Q8_0', 'DeepSeek-V4.1-Flash-1214-MXFP4', 'Ergo-MXFP4-', 'Ergo-IQ2_XXS-MXFP4-DenseQ8-', 'Ergo-IQ2_XXS-Q2_K-DenseQ8-', 'Hy4-flash-Q4_K_M-', 'Hy4-flash-Q8_0-')):
     data = (Path(os.environ['MUSE_REMOTE']) / Path(file_path).name).read_bytes()
 else:
     data = (file_path + '\\n').encode()

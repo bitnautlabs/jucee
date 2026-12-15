@@ -1,0 +1,1 @@
+A TCP server must preserve a partially written reply when a client reads slowly because TCP is a byte-stream protocol with flow control: the server may write a reply that is larger than the client's current receive window or socket buffer, so the kernel can accept only part of the data and return a short write (or block/

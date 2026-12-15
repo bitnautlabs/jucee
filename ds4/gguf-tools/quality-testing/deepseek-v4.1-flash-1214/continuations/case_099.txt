@@ -1,0 +1,8 @@
+# Mediana di tre numeri in Python
+
+Ecco una funzione semplice e chiara per calcolare la mediana di tre numeri:
+
+```python
+def mediana_tre(a, b, c):
+    """Restituisce la mediana di tre numeri."""
+    return sorted([a, b,

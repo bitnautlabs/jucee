@@ -1,0 +1,8 @@
+```python
+def sono_anagrammi(parola1: str, parola2: str) -> bool:
+    """
+    Verifica se due parole sono anagrammi, ignorando spazi e maiuscole.
+    
+    Args:
+        parola1: Prima parola da confrontare
+       

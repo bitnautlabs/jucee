@@ -38,12 +38,20 @@ HDRS := common.h shared.h supervisor.h engine.h registry.h \
 $(BIN): $(SRCS) $(HDRS) $(HEAD_STAMP)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
 
-RECORD := ../tests/out/supervisor-failed.txt
+RECORD := $(or $(SUP_TEST_RECORD),../tests/out/supervisor-failed.txt)
 E2E := node_loss_e2e.sh app_update_e2e.sh
 
 test: $(BIN)
-	@if [ "$${RERUN:-}" = failed ]; then e2e=$$(sed -n 's/^e2e://p' $(RECORD) 2>/dev/null); \
-	elif [ -z "$${SUP_TEST_ONLY:-}" ]; then e2e="$(E2E)"; else e2e=; fi; \
+	@jobs=$${SUP_TEST_JOBS:-}; \
+	if [ "$${RERUN:-}" = failed ] || [ -n "$${SUP_TEST_ONLY:-}" ] || [ -n "$${SUP_TEST_SHARD:-}" ]; then \
+	  if [ -n "$$jobs" ] && [ "$$jobs" != 1 ]; then echo "supervisor suite: SUP_TEST_JOBS=$$jobs is for a whole run; this one runs in one process"; fi; \
+	  jobs=1; \
+	fi; \
+	if [ "$${jobs:-4}" != 1 ]; then exec bash ../tests/supervisor_parallel.sh ./$(BIN) "$${jobs:-4}"; fi; \
+	if [ "$${RERUN:-}" = failed ]; then e2e=$$(sed -n 's/^e2e://p' $(RECORD) 2>/dev/null); \
+	elif [ -n "$${SUP_TEST_ONLY:-}" ]; then e2e=; \
+	elif [ -n "$${SUP_TEST_SHARD:-}" ] && [ "$${SUP_TEST_SHARD%%/*}" != "$${SUP_TEST_SHARD#*/}" ]; then e2e=; \
+	else e2e="$(E2E)"; fi; \
 	sh ../tests/supervisor_c_test.sh ./$(BIN); rc=$$?; \
 	for s in $$e2e; do \
 	  if [ $$rc = 0 ]; then sh ../tests/$$s ./$(BIN) && continue; rc=1; fi; \

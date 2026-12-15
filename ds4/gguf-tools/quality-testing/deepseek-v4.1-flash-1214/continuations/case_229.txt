@@ -1,0 +1,7 @@
+# Rounding Intermediate Results vs. Final Results
+
+## The Core Distinction
+
+- **Round only the final result**: Keep full precision through every intermediate calculation, then round once at the end.
+- **Round intermediate results**: Round after one or more steps, then continue calculating with the rounded (less precise) values.
+

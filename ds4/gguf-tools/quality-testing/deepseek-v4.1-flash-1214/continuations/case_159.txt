@@ -1,0 +1,7 @@
+# SQL Query: Newest Event per Account with Deterministic Tie-Break
+
+Using a window function (`ROW_NUMBER`) with a `PARTITION BY` on account and an `ORDER BY` that breaks ties deterministically on `event_id`:
+
+```sql
+WITH ranked_events AS (
+    SELECT

@@ -1,0 +1,5 @@
+La decodifica speculativa può mantenere l'output esatto perché **non modifica il risultato finale del modello target**: lo accelera solo introducendo un modello “bozza” più veloce e verificando poi le sue proposte con il modello target.
+
+In sintesi:
+
+1.

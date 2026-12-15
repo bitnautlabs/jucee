@@ -82,7 +82,7 @@ GGUF_TYPE_LAYOUT = {
 }
 
 PINNED_REVISIONS = {
-    "jucee/DeepSeek-V4.1-Flash-GGUF": "a932d85d2e23c1699cd05f64d97fef409f9b157f",
+    "jucee/DeepSeek-V4.1-Flash-GGUF": "0ea8a3cfbc8acfed36324f6271e328b95d574081",
     "jucee/GLM-5.3-Flash-GGUF": "56ba77a847eac1941dce28d7ddf6570ceb8a8968",
     "jucee/Qwen3.8-Flash-Next-GGUF": "6dffb980a4bd9e82fd3c6baa22b8af81cc41d301",
     "jucee/Hy4-flash-GGUF": "82e845b2f35e68c6e2b975c97584e7354a03ff22",
@@ -91,7 +91,7 @@ PINNED_REVISIONS = {
 }
 
 SHARDED_SPECS = {
-    "ds41f-mxfp4": ("DeepSeek-V4.1-Flash-1017-MXFP4-experts", 9),
+    "ds41f-mxfp4": ("DeepSeek-V4.1-Flash-1214-MXFP4-experts", 9),
     "hy4-flash-q4km": ("Hy4-flash-Q4_K_M", 2),
     "hy4-flash-q8": ("Hy4-flash-Q8_0", 2),
     "muse-spark-iq2xxs": ("UD-IQ2_XXS/Muse-Spark-Open-816B-A42B-UD-IQ2_XXS", 6),

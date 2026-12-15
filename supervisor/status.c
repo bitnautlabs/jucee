@@ -1697,6 +1697,235 @@ void registry_default_drafts(void) {
     registry_free(&reg);
 }
 
+static bool catalog_item_weights_here(const catalog_item *it, const registry *reg,
+                                      slice_manifest *sm, long long *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!it || !it->model[0]) return false;
+    char path[MAX_PATH_LEN];
+    path_join(path, sizeof(path), g_cfg.models_dir, it->model);
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (!slice_present(path)) {
+        if (bytes_out) *bytes_out = (long long)st.st_size;
+        return true;
+    }
+    if (!split_slice_incomplete(path) && sm && slice_load(path, sm) &&
+        slice_identity_is_content(sm->identity)) {
+        bool has_data = false, has_staging = false;
+        for (int r = 0; r < sm->count; r++) {
+            if (strcmp(sm->r[r].label, "staging") == 0) has_staging = true;
+            else if (strcmp(sm->r[r].label, "header") != 0) has_data = true;
+        }
+        bool reg_match = false;
+        const char *bn = base_name(path);
+        for (int ri = 0; reg && ri < reg->count && !reg_match; ri++) {
+            const char *mp = kv(&reg->entries[ri], "model");
+            if (mp[0] && (strcmp(mp, path) == 0 || strcmp(base_name(mp), bn) == 0))
+                reg_match = true;
+        }
+        if (has_data && !has_staging && reg_match) {
+            if (bytes_out) *bytes_out = (long long)st.st_size;
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    bool available;
+    char state[16];
+    char target_id[128];
+    char current_file[256];
+    long long current_bytes;
+    bool current_sliced;
+    bool current_on_peer;
+    char new_file[256];
+    long long new_bytes;
+    long long join_bytes;
+    long long free_bytes;
+    long long need_bytes;
+    char space_mode[24];
+    bool companion_update;
+    bool support_update;
+} catalog_update_info;
+
+static bool catalog_update_detect(const catalog_item *it, const catalog_item *items, int count,
+                                  const registry *reg, const reg_entry *entry,
+                                  slice_manifest *sm, catalog_update_info *out) {
+    memset(out, 0, sizeof(*out));
+    if (!it || !it->runnable || !it->model[0]) return false;
+    char retired[16][256];
+    const int n_ret = package_replaces_for(it->id, "model", retired, 16);
+    if (n_ret <= 0) return false;
+
+    const reg_entry *e = entry ? entry : (reg ? registry_get(reg, it->id) : NULL);
+    const char *new_base = base_name(it->model);
+    const bool new_here = catalog_item_weights_here(it, reg, sm, NULL);
+
+    if (e) {
+        const char *em = base_name(kv(e, "model"));
+        if (em[0] && strcmp(em, new_base) == 0 && new_here) return false;
+    }
+
+    char cur_file[256] = "";
+    long long cur_bytes = 0;
+    bool cur_sliced = false;
+    bool cur_peer = false;
+    bool found_old = false;
+
+    if (e && kv(e, "model")[0] && package_replaces_file(it->id, "model", kv(e, "model"))) {
+        snprintf(cur_file, sizeof(cur_file), "%s", base_name(kv(e, "model")));
+        char where[MAX_PATH_LEN];
+        entry_file_path(kv(e, "model"), where, sizeof(where));
+        struct stat st;
+        if (stat(where, &st) == 0) {
+            if (slice_present(where)) {
+                cur_sliced = true;
+                cur_bytes = (long long)st.st_blocks * 512LL;
+            } else {
+                cur_bytes = (long long)st.st_size;
+            }
+        } else {
+            cur_peer = peers_hold_model_whole(e->id);
+        }
+        found_old = true;
+    } else if (!entry) {
+        for (int ri = 0; reg && ri < reg->count && !found_old; ri++) {
+            const reg_entry *re = &reg->entries[ri];
+            if (blend_entry_p(re)) continue;
+            const char *rm = kv(re, "model");
+            if (!rm[0] || !package_replaces_file(it->id, "model", rm)) continue;
+            snprintf(cur_file, sizeof(cur_file), "%s", base_name(rm));
+            char where[MAX_PATH_LEN];
+            entry_file_path(rm, where, sizeof(where));
+            struct stat st;
+            if (stat(where, &st) == 0) {
+                if (slice_present(where)) {
+                    cur_sliced = true;
+                    cur_bytes = (long long)st.st_blocks * 512LL;
+                } else {
+                    cur_bytes = (long long)st.st_size;
+                }
+            } else {
+                cur_peer = peers_hold_model_whole(re->id);
+            }
+            e = re;
+            found_old = true;
+        }
+        for (int k = 0; k < n_ret && !found_old && !new_here; k++) {
+            char where[MAX_PATH_LEN];
+            path_join(where, sizeof(where), g_cfg.models_dir, retired[k]);
+            struct stat st;
+            if (stat(where, &st) != 0) continue;
+            snprintf(cur_file, sizeof(cur_file), "%s", retired[k]);
+            if (slice_present(where)) {
+                cur_sliced = true;
+                cur_bytes = (long long)st.st_blocks * 512LL;
+            } else {
+                cur_bytes = (long long)st.st_size;
+            }
+            found_old = true;
+        }
+    }
+    if (!found_old) return false;
+
+    const package_meta *meta = package_for(it->id);
+    const catalog_item *companion = meta && meta->companion[0] ? catalog_find(items, count, meta->companion) : NULL;
+    const catalog_item *support = meta && meta->support[0] ? catalog_find(items, count, meta->support) : NULL;
+    const catalog_item *beside[] = { companion, support };
+
+    const bool companion_update = e && companion && companion->model[0] && kv(e, "vision")[0] &&
+        strcmp(base_name(kv(e, "vision")), base_name(companion->model)) != 0 &&
+        package_replaces_file(it->id, "vision", kv(e, "vision"));
+    const bool support_update = e && support && support->model[0] && kv(e, "mtp_model")[0] &&
+        strcmp(base_name(kv(e, "mtp_model")), base_name(support->model)) != 0 &&
+        package_replaces_file(it->id, "support", kv(e, "mtp_model"));
+    bool side_missing = false;
+    if (companion_update && companion && companion->model[0]) {
+        char cp[MAX_PATH_LEN];
+        struct stat cst;
+        path_join(cp, sizeof(cp), g_cfg.models_dir, companion->model);
+        if (stat(cp, &cst) != 0) side_missing = true;
+    }
+    if (support_update && support && support->model[0]) {
+        char sp[MAX_PATH_LEN];
+        struct stat sst;
+        path_join(sp, sizeof(sp), g_cfg.models_dir, support->model);
+        if (stat(sp, &sst) != 0) side_missing = true;
+    }
+    const bool can_switch = new_here && !side_missing;
+
+    long long new_bytes = 0;
+    long long join_bytes = 0;
+    if (!new_here) {
+        new_bytes = (meta && meta->file_gib > 0.0)
+            ? (long long)(meta->file_gib * 1073741824.0) : human_bytes(it->size);
+        join_bytes = (meta && meta->join_gib > 0.0)
+            ? (long long)(meta->join_gib * 1073741824.0) : 0;
+    }
+    for (int p = 0; p < 2; p++) {
+        if (!beside[p] || !beside[p]->model[0]) continue;
+        char extra[MAX_PATH_LEN];
+        path_join(extra, sizeof(extra), g_cfg.models_dir, beside[p]->model);
+        struct stat st;
+        if (stat(extra, &st) != 0) new_bytes += human_bytes(beside[p]->size);
+    }
+
+    bool synthetic = false;
+    const unsigned long long raw_free = models_disk_free_here(&synthetic);
+    const unsigned long long floor_b = models_disk_floor_here(synthetic);
+    const long long free_bytes = raw_free > floor_b ? (long long)(raw_free - floor_b) : 0;
+    const long long need_bytes = new_bytes + join_bytes;
+
+    out->available = true;
+    snprintf(out->state, sizeof(out->state), "%s", can_switch ? "switch" : "download");
+    snprintf(out->target_id, sizeof(out->target_id), "%s", it->id);
+    snprintf(out->current_file, sizeof(out->current_file), "%s", cur_file);
+    out->current_bytes = cur_bytes;
+    out->current_sliced = cur_sliced;
+    out->current_on_peer = cur_peer;
+    snprintf(out->new_file, sizeof(out->new_file), "%s", new_base);
+    out->new_bytes = new_bytes;
+    out->join_bytes = join_bytes;
+    out->free_bytes = free_bytes;
+    out->need_bytes = need_bytes;
+    if (can_switch) {
+        snprintf(out->space_mode, sizeof(out->space_mode), "alongside");
+    } else if (free_bytes >= need_bytes) {
+        snprintf(out->space_mode, sizeof(out->space_mode), "alongside");
+    } else if (cur_bytes > 0 && free_bytes + cur_bytes >= need_bytes) {
+        snprintf(out->space_mode, sizeof(out->space_mode), "replace_first");
+    } else {
+        snprintf(out->space_mode, sizeof(out->space_mode), "insufficient");
+    }
+    out->companion_update = companion_update;
+    out->support_update = support_update;
+    return true;
+}
+
+static void catalog_update_json(buf *b, const catalog_update_info *u) {
+    if (!u || !u->available) return;
+    buf_puts(b, ",\"updateAvailable\":{\"state\":");
+    json_escape(b, u->state);
+    buf_puts(b, ",\"targetId\":");
+    json_escape(b, u->target_id);
+    buf_puts(b, ",\"currentFile\":");
+    json_escape(b, u->current_file);
+    buf_printf(b, ",\"currentBytes\":%lld,\"currentSliced\":%s,\"currentOnPeer\":%s",
+               u->current_bytes,
+               u->current_sliced ? "true" : "false",
+               u->current_on_peer ? "true" : "false");
+    buf_puts(b, ",\"newFile\":");
+    json_escape(b, u->new_file);
+    buf_printf(b, ",\"newBytes\":%lld,\"joinBytes\":%lld,\"freeBytes\":%lld,\"needBytes\":%lld",
+               u->new_bytes, u->join_bytes, u->free_bytes, u->need_bytes);
+    buf_puts(b, ",\"spaceMode\":");
+    json_escape(b, u->space_mode);
+    buf_printf(b, ",\"companionUpdate\":%s,\"supportUpdate\":%s}",
+               u->companion_update ? "true" : "false",
+               u->support_update ? "true" : "false");
+}
+
 void payload_models(buf *b) {
     registry_default_drafts();
     registry_default_vision();
@@ -1774,6 +2003,7 @@ void payload_models(buf *b) {
             buf_printf(b, ",\"sliced\":true,\"sliceBytes\":%lld", (long long)st.st_blocks * 512LL);
             if (!sm) sm = calloc(1, sizeof(*sm));
             if (sm && slice_load(where, sm)) {
+                buf_printf(b, ",\"slicePinned\":%s", slice_identity_is_content(sm->identity) ? "true" : "false");
                 buf sl = {0};
                 slice_layers_text(sm, &sl);
                 if (sl.ptr && sl.ptr[0]) {
@@ -1832,6 +2062,21 @@ void payload_models(buf *b) {
         if (kv(e, "vision")[0]) {
             buf_puts(b, ",\"visionGguf\":");
             entry_gguf_json(b, kv(e, "vision"));
+        }
+        {
+            char target_id[128] = "";
+            if (model[0] && package_replaced_by("model", model, target_id, sizeof(target_id)) && target_id[0]) {
+                int cat_count = 0;
+                const catalog_item *cat_items = catalog_lock(&cat_count);
+                const catalog_item *cat_it = catalog_find(cat_items, cat_count, target_id);
+                if (cat_it) {
+                    if (!sm) sm = calloc(1, sizeof(*sm));
+                    catalog_update_info upd;
+                    if (catalog_update_detect(cat_it, cat_items, cat_count, &reg, e, sm, &upd))
+                        catalog_update_json(b, &upd);
+                }
+                catalog_unlock();
+            }
         }
         buf_puts(b, "}");
     }
@@ -1896,6 +2141,13 @@ void payload_scan(buf *b) {
         buf_printf(b, ",\"bytes\":%lld,\"modifiedAt\":%lld,\"registeredId\":",
                    (long long)st.st_size, (long long)st.st_mtime);
         if (registered) json_escape(b, registered); else buf_puts(b, "null");
+        {
+            char rep_id[128] = "";
+            if (package_replaced_by("model", names[i], rep_id, sizeof(rep_id)) && rep_id[0]) {
+                buf_puts(b, ",\"replacedBy\":");
+                json_escape(b, rep_id);
+            }
+        }
         buf_puts(b, ",\"gguf\":");
         gguf_json(b, &g);
         buf_puts(b, "}");
@@ -2073,6 +2325,11 @@ void payload_catalog(buf *b) {
             buf_puts(b, ",\"supportFile\":"); json_escape(b, support->model);
             buf_puts(b, ",\"supportSize\":"); json_escape(b, support->size);
             buf_puts(b, ",\"supportId\":"); json_escape(b, support->id);
+        }
+        {
+            catalog_update_info upd;
+            if (catalog_update_detect(it, items, count, &reg, NULL, sm, &upd))
+                catalog_update_json(b, &upd);
         }
         buf_puts(b, ",\"files\":[");
         bool first = true;
@@ -2751,6 +3008,8 @@ void registry_here_json(buf *b) {
         first = false;
         buf_puts(b, "{\"id\":");
         json_escape(b, e->id);
+        buf_puts(b, ",\"model\":");
+        json_escape(b, base_name(registry_value(e, "model")));
         buf_puts(b, ",\"gguf\":");
         if (g) {
             gguf_read_cached(where, g);
@@ -2789,9 +3048,12 @@ void registry_here_json(buf *b) {
         first = false;
         buf_puts(b, "{\"id\":");
         json_escape(b, e->id);
+        buf_puts(b, ",\"model\":");
+        json_escape(b, base_name(registry_value(e, "model")));
         buf_printf(b, ",\"bytes\":%lld", (long long)st.st_blocks * 512LL);
         if (!sm) sm = calloc(1, sizeof(*sm));
         if (sm && slice_load(where, sm)) {
+            buf_printf(b, ",\"pinned\":%s", slice_identity_is_content(sm->identity) ? "true" : "false");
             buf sl = {0};
             slice_layers_text(sm, &sl);
             if (sl.ptr && sl.ptr[0]) {
@@ -2984,6 +3246,17 @@ static void here_row_string(const char *row, const char *row_end, const char *na
     out[len] = '\0';
 }
 
+static int here_row_bool(const char *row, const char *row_end, const char *name) {
+    const char *v = json_top_value(row, name, NULL);
+    const char *end = v && v < row_end ? json_value_end(v) : NULL;
+    if (!end || end > row_end) return -1;
+    while (end > v && isspace((unsigned char)end[-1])) end--;
+    const size_t len = (size_t)(end - v);
+    if (len == 4 && strncmp(v, "true", 4) == 0) return 1;
+    if (len == 5 && strncmp(v, "false", 5) == 0) return 0;
+    return -1;
+}
+
 bool peers_hold_model_whole(const char *id) {
     if (!id || !id[0]) return false;
     int peerc = 0;
@@ -3072,6 +3345,8 @@ static void here_holders_json(buf *b, const char *id, char **gguf, const reg_ent
                 buf_puts(&sh, ",\"layers\":");
                 json_escape(&sh, slayers);
             }
+            const int spinned = here_row_bool(srow, srow_end, "pinned");
+            if (spinned >= 0) buf_printf(&sh, ",\"pinned\":%s", spinned ? "true" : "false");
             buf_puts(&sh, "}");
             if (!sheader) sheader = sg;
             if (!sdraft && rev[0]) {

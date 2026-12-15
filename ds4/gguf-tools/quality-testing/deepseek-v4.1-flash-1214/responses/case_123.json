@@ -1,0 +1,227 @@
+{
+  "id": "678003d8-6d84-4d86-acf1-7780535aabac",
+  "object": "chat.completion",
+  "created": 1797314679,
+  "model": "deepseek-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Tokyo"
+      },
+      "logprobs": {
+        "content": [
+          {
+            "token": "Tokyo",
+            "logprob": -9.417091e-05,
+            "bytes": [
+              84,
+              111,
+              107,
+              121,
+              111
+            ],
+            "top_logprobs": [
+              {
+                "token": "Tokyo",
+                "logprob": -9.417091e-05,
+                "bytes": [
+                  84,
+                  111,
+                  107,
+                  121,
+                  111
+                ]
+              },
+              {
+                "token": "The",
+                "logprob": -9.319789,
+                "bytes": [
+                  84,
+                  104,
+                  101
+                ]
+              },
+              {
+                "token": "Tok",
+                "logprob": -12.593179,
+                "bytes": [
+                  84,
+                  111,
+                  107
+                ]
+              },
+              {
+                "token": " Tokyo",
+                "logprob": -14.048272,
+                "bytes": [
+                  32,
+                  84,
+                  111,
+                  107,
+                  121,
+                  111
+                ]
+              },
+              {
+                "token": "东京",
+                "logprob": -16.053955,
+                "bytes": [
+                  228,
+                  184,
+                  156,
+                  228,
+                  186,
+                  172
+                ]
+              },
+              {
+                "token": "**",
+                "logprob": -16.86391,
+                "bytes": [
+                  42,
+                  42
+                ]
+              },
+              {
+                "token": "tok",
+                "logprob": -17.179487,
+                "bytes": [
+                  116,
+                  111,
+                  107
+                ]
+              },
+              {
+                "token": "TO",
+                "logprob": -17.343409,
+                "bytes": [
+                  84,
+                  79
+                ]
+              },
+              {
+                "token": "What",
+                "logprob": -17.735397,
+                "bytes": [
+                  87,
+                  104,
+                  97,
+                  116
+                ]
+              },
+              {
+                "token": "Toy",
+                "logprob": -18.28433,
+                "bytes": [
+                  84,
+                  111,
+                  121
+                ]
+              },
+              {
+                "token": "東京",
+                "logprob": -18.683947,
+                "bytes": [
+                  230,
+                  157,
+                  177,
+                  228,
+                  186,
+                  172
+                ]
+              },
+              {
+                "token": "It",
+                "logprob": -18.897161,
+                "bytes": [
+                  73,
+                  116
+                ]
+              },
+              {
+                "token": "Japan",
+                "logprob": -19.050789,
+                "bytes": [
+                  74,
+                  97,
+                  112,
+                  97,
+                  110
+                ]
+              },
+              {
+                "token": "##",
+                "logprob": -19.840786,
+                "bytes": [
+                  35,
+                  35
+                ]
+              },
+              {
+                "token": "A",
+                "logprob": -19.942533,
+                "bytes": [
+                  65
+                ]
+              },
+              {
+                "token": "T",
+                "logprob": -19.943203,
+                "bytes": [
+                  84
+                ]
+              },
+              {
+                "token": "Paris",
+                "logprob": -20.066763,
+                "bytes": [
+                  80,
+                  97,
+                  114,
+                  105,
+                  115
+                ]
+              },
+              {
+                "token": "To",
+                "logprob": -20.413267,
+                "bytes": [
+                  84,
+                  111
+                ]
+              },
+              {
+                "token": "#",
+                "logprob": -20.615507,
+                "bytes": [
+                  35
+                ]
+              },
+              {
+                "token": "*",
+                "logprob": -20.61961,
+                "bytes": [
+                  42
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 16,
+    "completion_tokens": 1,
+    "total_tokens": 17,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 16
+  },
+  "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397"
+}

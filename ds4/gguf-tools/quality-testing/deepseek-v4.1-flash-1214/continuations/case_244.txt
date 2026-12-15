@@ -1,0 +1,7 @@
+Based on the archive:
+
+- Record 17: owner R323, bin 629
+- Record 48: owner R912, bin 785
+- Record 93: owner R770, bin 468
+
+I located them by matching the record numbers directly to the corresponding entries in the list (each record line
