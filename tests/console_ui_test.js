@@ -13659,29 +13659,63 @@ async function modelUpdateSuite() {
     const dlg = $('#model-update-dialog');
     const goBtn = $('#model-update-go');
     const laterBtn = $('#model-update-later');
+    const closeBtn = $('#model-update-close');
     const rmWrap = $('#model-update-remove-wrap');
+    const rmBox = $('#model-update-remove');
     const skipBox = $('#model-update-skip');
-    ok('Launch opens update dialog in alongside mode with Update & launch and Remove old checkbox',
-      dlg && dlg.open && goBtn.textContent === 'Update & launch' && !rmWrap.hidden
-        && $('#model-update-remove').checked && laterBtn.textContent === 'Remind me later',
-      JSON.stringify({ open: dlg && dlg.open, go: goBtn && goBtn.textContent, later: laterBtn && laterBtn.textContent, rmHidden: rmWrap && rmWrap.hidden }));
+    const spaceEl = $('#model-update-space');
+    ok('Launch opens update dialog in alongside mode with Update & launch, Launch current, close button, and Remove old checkbox',
+      dlg && dlg.open && goBtn.textContent === 'Update & launch' && goBtn.classList.contains('btn-primary')
+        && !rmWrap.hidden && rmBox.checked && laterBtn.textContent === 'Launch current'
+        && !laterBtn.classList.contains('btn-primary') && !!closeBtn
+        && /removes the old file/i.test(spaceEl.textContent),
+      JSON.stringify({
+        open: dlg && dlg.open, go: goBtn && goBtn.textContent, goPrimary: goBtn && goBtn.classList.contains('btn-primary'),
+        later: laterBtn && laterBtn.textContent, laterPrimary: laterBtn && laterBtn.classList.contains('btn-primary'),
+        rmHidden: rmWrap && rmWrap.hidden, space: spaceEl && spaceEl.textContent,
+      }));
+
+    rmBox.checked = false;
+    rmBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const keepCopyOk = /keeping the old file/i.test(spaceEl.textContent);
+    rmBox.checked = true;
+    rmBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const removeCopyBack = /removes the old file/i.test(spaceEl.textContent);
+    ok('Toggling Remove old file after update updates storage copy live',
+      keepCopyOk && removeCopyBack,
+      JSON.stringify({ keepCopyOk, removeCopyBack, space: spaceEl && spaceEl.textContent }));
 
     skipBox.checked = true;
     skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
-    const labelFlipped = laterBtn.textContent === 'Launch current';
+    const skipStateOk = rmBox.disabled && rmWrap.classList.contains('is-dim')
+      && goBtn.disabled && !goBtn.classList.contains('btn-primary')
+      && laterBtn.classList.contains('btn-primary') && laterBtn.textContent === 'Launch current';
     skipBox.checked = false;
     skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
-    ok('Checking Don\u2019t ask again flips secondary button label to Launch current',
-      labelFlipped && laterBtn.textContent === 'Remind me later',
-      JSON.stringify({ labelFlipped, back: laterBtn.textContent }));
+    const skipRestoredOk = !rmBox.disabled && !rmWrap.classList.contains('is-dim')
+      && !goBtn.disabled && goBtn.classList.contains('btn-primary')
+      && !laterBtn.classList.contains('btn-primary') && laterBtn.textContent === 'Launch current';
+    ok('Checking Don\u2019t ask again dims Remove old + Update and promotes Launch current to primary',
+      skipStateOk && skipRestoredOk,
+      JSON.stringify({ skipStateOk, skipRestoredOk }));
 
+    closeBtn.click();
+    await sleep(200);
+    const closedClean = !dlg.open && fixture.instance.state === 'off'
+      && !win.localStorage.getItem('ds4-model-update-prompt-v1');
+    ok('Close button dismisses update dialog without launching or recording snooze',
+      closedClean,
+      JSON.stringify({ open: dlg.open, instState: fixture.instance.state, stored: win.localStorage.getItem('ds4-model-update-prompt-v1') }));
+
+    $('#model-launch').click();
+    await sleep(300);
     laterBtn.click();
     await sleep(600);
     const snoozeRaw = JSON.parse(win.localStorage.getItem('ds4-model-update-prompt-v1') || '{}');
     const snoozeKey = 'ds41f-q2:DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf';
     const snoozeEntry = snoozeRaw[snoozeKey];
     const snoozeDays = snoozeEntry ? (snoozeEntry.until - Date.now()) / 86400000 : 0;
-    ok('Remind me later closes dialog, records ~3-day first snooze, and launches current model',
+    ok('Launch current closes dialog, records ~3-day first snooze, and launches current model',
       !dlg.open && snoozeEntry && snoozeEntry.count === 1 && snoozeDays > 2.8 && snoozeDays < 3.1,
       JSON.stringify({ open: dlg.open, snoozeEntry, snoozeDays }));
 
@@ -13698,7 +13732,7 @@ async function modelUpdateSuite() {
     await sleep(500);
     const snoozeRaw2 = JSON.parse(win.localStorage.getItem('ds4-model-update-prompt-v1') || '{}');
     const snoozeDays2 = snoozeRaw2[snoozeKey] ? (snoozeRaw2[snoozeKey].until - Date.now()) / 86400000 : 0;
-    ok('Second Remind me later escalates snooze to ~7 days',
+    ok('Second Launch current escalates snooze to ~7 days',
       reopenedAfterExpiry && snoozeRaw2[snoozeKey]?.count === 2 && snoozeDays2 > 6.8 && snoozeDays2 < 7.1,
       JSON.stringify({ reopenedAfterExpiry, btnText: $('#model-launch').textContent, btnDisabled: $('#model-launch').disabled, picked: $('#model-picker-label').textContent, entry: snoozeRaw2[snoozeKey], snoozeDays2 }));
 
@@ -13714,7 +13748,7 @@ async function modelUpdateSuite() {
     $('#model-launch').click();
     await sleep(300);
     const replaceLabelOk = dlg.open && goBtn.textContent === 'Replace & launch' && rmWrap.hidden
-      && /remove the old file/i.test($('#model-update-space').textContent);
+      && /removes the old file/i.test($('#model-update-space').textContent);
     fixture.dlHold = true;
     goBtn.click();
     await sleep(600);
@@ -13746,12 +13780,20 @@ async function modelUpdateSuite() {
     await sleep(900);
     $('#model-launch').click();
     await sleep(300);
-    const insuffOk = dlg.open && goBtn.disabled && /Not enough free disk space/i.test($('#model-update-space').textContent);
+    const insuffOk = dlg.open && goBtn.disabled && !goBtn.classList.contains('btn-primary')
+      && laterBtn.classList.contains('btn-primary')
+      && /Not enough free disk space/i.test($('#model-update-space').textContent);
+    skipBox.checked = true;
+    skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    skipBox.checked = false;
+    skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const insuffStaysDisabled = goBtn.disabled && !goBtn.classList.contains('btn-primary')
+      && laterBtn.classList.contains('btn-primary');
     if (dlg.open) dlg.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
     await sleep(250);
-    ok('Insufficient space disables Update button and backdrop click closes without launching',
-      insuffOk && !dlg.open && fixture.instance.state === 'off',
-      JSON.stringify({ insuffOk, open: dlg.open, instState: fixture.instance.state }));
+    ok('Insufficient space disables Update button, promotes Launch current, and backdrop click closes without launching',
+      insuffOk && insuffStaysDisabled && !dlg.open && fixture.instance.state === 'off',
+      JSON.stringify({ insuffOk, insuffStaysDisabled, open: dlg.open, instState: fixture.instance.state }));
 
     const savedHostSplit = fixture.host ? JSON.parse(JSON.stringify(fixture.host)) : undefined;
     const savedPeersSplit = fixture.peers ? JSON.parse(JSON.stringify(fixture.peers)) : null;
@@ -13807,7 +13849,8 @@ async function modelUpdateSuite() {
     const swBtnOk = !!swBtn && swBtn.textContent === 'Switch';
     if (swBtn) swBtn.click();
     await sleep(300);
-    const swDlgOk = dlg.open && goBtn.textContent === 'Switch';
+    const swDlgOk = dlg.open && goBtn.textContent === 'Switch' && goBtn.classList.contains('btn-primary')
+      && laterBtn.textContent === 'Cancel' && $('#model-update-skip-wrap').hidden;
     if (dlg.open) goBtn.click();
     await sleep(500);
     ok('Switch state renders Switch button and calls POST /models/switch with removeOld',

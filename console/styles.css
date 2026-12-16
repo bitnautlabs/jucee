@@ -723,14 +723,23 @@ dialog#pull-weights-dialog, dialog#model-update-dialog {
   box-shadow:0 1.8182rem 4.5455rem #0008;
 }
 dialog#pull-weights-dialog::backdrop, dialog#model-update-dialog::backdrop { background:#0008; }
+.model-update-head { position:relative; padding-right:2.7273rem; }
+.model-update-x { position:absolute; top:0.7576rem; right:0.7576rem; }
 .model-update-space { margin:0.6061rem 0 0; color:var(--text); font-size:0.8712rem; line-height:1.45; }
 .model-update-space.is-warn { color:var(--warn); }
 .model-update-space.is-err { color:var(--err); }
 .model-update-opts { display:grid; gap:0.4545rem; padding:0 1.5152rem 0.9091rem; }
-.model-update-opts:empty { display:none; }
-.model-update-opt { display:flex; align-items:center; gap:0.5303rem; color:var(--text-2); font-size:0.8712rem; cursor:pointer; }
+.model-update-opts[hidden] { display:none; }
+.model-update-opt { display:inline-flex; align-items:center; gap:0.5303rem; color:var(--text-2); font-size:0.8712rem; cursor:pointer; width:fit-content; transition:opacity var(--t); }
 .model-update-opt input { width:1.1364rem; height:1.1364rem; margin:0; accent-color:var(--accent); flex:none; cursor:pointer; }
+.model-update-opt.is-dim { opacity:0.42; cursor:default; }
+.model-update-opt.is-dim input { cursor:not-allowed; }
 .model-update-actions { flex-wrap:wrap; }
+.model-update-skip { margin-right:auto; display:inline-flex; align-items:center; gap:0.4545rem; color:var(--text-3); font-size:0.8333rem; cursor:pointer; user-select:none; }
+.model-update-skip:hover { color:var(--text-2); }
+.model-update-skip[hidden] { display:none; }
+.model-update-skip input { width:1rem; height:1rem; margin:0; accent-color:var(--accent); flex:none; cursor:pointer; }
+.model-update-btns { display:inline-flex; align-items:center; gap:0.6061rem; flex-wrap:wrap; margin-left:auto; }
 .model-update-badge {
   display:inline-flex; align-items:center; gap:0.303rem; padding:0.0758rem 0.4545rem;
   border-radius:999px; border:1px solid color-mix(in srgb, var(--warn) 45%, var(--border));

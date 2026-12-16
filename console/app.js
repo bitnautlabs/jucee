@@ -7177,16 +7177,68 @@ function closeModelUpdate() {
   closeDialog($('model-update-dialog'));
 }
 
-function syncModelUpdateLabels() {
+function syncModelUpdateState() {
   const job = ui.modelUpdate;
   if (!job) return;
-  const later = $('model-update-later');
+  const upd = job.upd || {};
+  const space = $('model-update-space');
+  const opts = $('model-update-opts');
+  const rmWrap = $('model-update-remove-wrap');
+  const rmBox = $('model-update-remove');
+  const skipWrap = $('model-update-skip-wrap');
   const skip = $('model-update-skip');
-  if (!job.launchAfter) {
-    later.textContent = 'Cancel';
+  const later = $('model-update-later');
+  const goBtn = $('model-update-go');
+
+  const removeOld = !!(rmBox && rmBox.checked);
+  const oldSize = upd.currentBytes ? ' (' + fmtBytes(upd.currentBytes) + ')' : '';
+  space.className = 'model-update-space';
+  space.hidden = false;
+
+  if (job.isSwitch) {
+    space.textContent = removeOld
+      ? 'No download needed. Switches your saved model settings over to the new file, then removes the old file' + oldSize + '.'
+      : 'No download needed. Switches your saved model settings over to the new file, keeping the old file' + oldSize + ' on disk.';
+  } else if (job.spaceMode === 'alongside') {
+    space.textContent = removeOld
+      ? 'Downloads alongside your current version, switches over, then removes the old file' + oldSize + ' once verified.'
+      : 'Downloads alongside your current version and switches over, keeping the old file' + oldSize + ' on disk.';
+  } else if (job.spaceMode === 'replace_first') {
+    space.classList.add('is-warn');
+    space.textContent = 'Not enough free space to keep both'
+      + (upd.needBytes && upd.freeBytes >= 0
+        ? ' (need ' + fmtBytes(upd.needBytes) + ', ' + fmtBytes(upd.freeBytes) + ' free)' : '')
+      + '. Updating removes the old file' + oldSize + ' first so the new download fits.';
+  } else if (job.clusterUpdate) {
+    if (job.dpMode === 'delegate') {
+      space.textContent = removeOld
+        ? 'Downloads the new version onto another Mac in your cluster that has space, then removes the older file once verified.'
+        : 'Downloads the new version onto another Mac in your cluster that has space, keeping the older file on disk.';
+    } else {
+      space.textContent = removeOld
+        ? 'Splits the new version across your Macs with free disk space, then removes the older file once verified.'
+        : 'Splits the new version across your Macs with free disk space, keeping the older file on disk.';
+    }
   } else {
-    later.textContent = skip && skip.checked ? 'Launch current' : 'Remind me later';
+    space.classList.add('is-err');
+    const shortBy = Math.max(0, (upd.needBytes || 0) - ((upd.freeBytes || 0) + (upd.currentBytes || 0)));
+    space.textContent = 'Not enough free disk space even after removing the old file.'
+      + (shortBy > 0 ? ' Free at least ' + fmtBytes(shortBy) + ' more to update.' : '');
   }
+
+  rmWrap.hidden = !job.showRemoveOpt;
+  opts.hidden = !job.showRemoveOpt;
+  skipWrap.hidden = !job.launchAfter;
+
+  const skipOn = !!(job.launchAfter && skip && skip.checked);
+  rmBox.disabled = skipOn;
+  rmWrap.classList.toggle('is-dim', skipOn);
+  goBtn.disabled = !job.canUpdate || skipOn;
+
+  later.textContent = job.launchAfter ? 'Launch current' : 'Cancel';
+  const primaryOnLater = !!(job.launchAfter && (skipOn || !job.canUpdate));
+  goBtn.classList.toggle('btn-primary', !primaryOnLater);
+  later.classList.toggle('btn-primary', primaryOnLater);
 }
 
 function askModelUpdate(job) {
@@ -7206,13 +7258,16 @@ function askModelUpdate(job) {
   const dp = catItem ? downloadPlacement(catItem, planNodes(), usableDiskFree, selfNode) : null;
   const clusterCanUpdate = !isSwitch && mode === 'insufficient'
     && dp && (dp.mode === 'split' || dp.mode === 'delegate');
+  job.isSwitch = isSwitch;
+  job.spaceMode = mode;
   job.clusterUpdate = !!clusterCanUpdate;
+  job.dpMode = dp ? dp.mode : '';
+  job.canUpdate = isSwitch || mode === 'alongside' || mode === 'replace_first' || !!clusterCanUpdate;
+  job.showRemoveOpt = isSwitch || mode === 'alongside' || !!clusterCanUpdate;
+
   const title = $('model-update-title');
   const note = $('model-update-note');
-  const space = $('model-update-space');
-  const rmWrap = $('model-update-remove-wrap');
   const rmBox = $('model-update-remove');
-  const skipWrap = $('model-update-skip-wrap');
   const skipBox = $('model-update-skip');
   const goBtn = $('model-update-go');
 
@@ -7220,61 +7275,25 @@ function askModelUpdate(job) {
   note.textContent = isSwitch
     ? 'A newer version of ' + label + ' is already on disk. Switch to use it instead of '
       + (upd.currentFile || 'the older file') + '.'
-    : 'A newer version of ' + label + ' is available.'
-      + (upd.newBytes ? ' Download size: ' + fmtBytes(upd.newBytes) + '.' : '');
+    : 'A newer version of ' + label + ' is available'
+      + (upd.newBytes ? ' (' + fmtBytes(upd.newBytes) + ')' : '') + '.';
 
-  space.className = 'model-update-space';
+  rmBox.checked = true;
+  skipBox.checked = false;
+
   if (isSwitch) {
-    space.hidden = false;
-    space.textContent = 'No download needed. Switches your saved model settings over to the new file.';
-    rmWrap.hidden = false;
-    rmBox.checked = true;
-    goBtn.disabled = false;
     goBtn.textContent = job.launchAfter ? 'Switch & launch' : 'Switch';
   } else if (mode === 'alongside') {
-    space.hidden = false;
-    space.textContent = 'Downloads the new version alongside your current one, switches over, then removes the old file'
-      + (upd.currentBytes ? ' (' + fmtBytes(upd.currentBytes) + ')' : '') + ' once verified.';
-    rmWrap.hidden = false;
-    rmBox.checked = true;
-    goBtn.disabled = false;
     goBtn.textContent = job.launchAfter ? 'Update & launch' : 'Update';
   } else if (mode === 'replace_first') {
-    space.hidden = false;
-    space.classList.add('is-warn');
-    space.textContent = 'Not enough free space to keep both'
-      + (upd.needBytes && upd.freeBytes >= 0
-        ? ' (need ' + fmtBytes(upd.needBytes) + ', ' + fmtBytes(upd.freeBytes) + ' free)' : '')
-      + '. Updating will remove the old file'
-      + (upd.currentBytes ? ' (' + fmtBytes(upd.currentBytes) + ')' : '')
-      + ' first so the new download fits.';
-    rmWrap.hidden = true;
-    rmBox.checked = true;
-    goBtn.disabled = false;
     goBtn.textContent = job.launchAfter ? 'Replace & launch' : 'Replace';
   } else if (clusterCanUpdate) {
-    space.hidden = false;
-    space.textContent = dp.mode === 'delegate'
-      ? 'Downloads the new version onto another Mac in your cluster that has space, then cleans up the older file.'
-      : 'Splits the new version across your Macs with free disk space, then removes the older file once verified.';
-    rmWrap.hidden = false;
-    rmBox.checked = true;
-    goBtn.disabled = false;
     goBtn.textContent = job.launchAfter ? 'Update & launch' : 'Update across Macs';
   } else {
-    space.hidden = false;
-    space.classList.add('is-err');
-    const shortBy = Math.max(0, (upd.needBytes || 0) - ((upd.freeBytes || 0) + (upd.currentBytes || 0)));
-    space.textContent = 'Not enough free disk space even after removing the old file.'
-      + (shortBy > 0 ? ' Free at least ' + fmtBytes(shortBy) + ' more to update.' : '');
-    rmWrap.hidden = true;
-    goBtn.disabled = true;
     goBtn.textContent = job.launchAfter ? 'Update & launch' : 'Update';
   }
 
-  skipWrap.hidden = !job.launchAfter;
-  skipBox.checked = false;
-  syncModelUpdateLabels();
+  syncModelUpdateState();
   openDialog($('model-update-dialog'));
   if (!goBtn.disabled) goBtn.focus();
   else $('model-update-later').focus();
@@ -7321,7 +7340,7 @@ async function doSwitchUpdate(id, targetId, removeOld) {
 
 async function confirmModelUpdate() {
   const job = ui.modelUpdate;
-  if (!job) return;
+  if (!job || $('model-update-go').disabled) return;
   const upd = job.upd || {};
   const removeOld = $('model-update-remove') ? $('model-update-remove').checked : true;
   closeModelUpdate();
@@ -20057,6 +20076,7 @@ function wire() {
     if (e.target === $('pull-weights-dialog')) closePullWeights();
   });
   $('pull-weights-dialog').addEventListener('close', () => { ui.pullWeights = null; });
+  $('model-update-close').addEventListener('click', closeModelUpdate);
   $('model-update-go').addEventListener('click', () => { confirmModelUpdate(); });
   $('model-update-later').addEventListener('click', () => {
     const job = ui.modelUpdate;
@@ -20067,7 +20087,8 @@ function wire() {
     else recordUpdateSnooze(job.id, job.upd);
     doRun(job.launchId || job.id, { skipUpdatePrompt: true });
   });
-  $('model-update-skip').addEventListener('change', syncModelUpdateLabels);
+  $('model-update-remove').addEventListener('change', syncModelUpdateState);
+  $('model-update-skip').addEventListener('change', syncModelUpdateState);
   $('model-update-dialog').addEventListener('click', (e) => {
     if (e.target === $('model-update-dialog')) closeModelUpdate();
   });
