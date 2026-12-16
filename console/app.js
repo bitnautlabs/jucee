@@ -3182,15 +3182,18 @@ function entryTag(m) {
   return modelLabel(m) === m.id ? '' : m.id;
 }
 
-function modelCheckpointTag(m) {
-  if (!m || m.blend) return null;
-  const file = rowFile(m);
+function fileCheckpointTag(file, arch) {
   if (!file) return null;
-  const arch = String((m.gguf && m.gguf.arch) || '').toLowerCase();
-  if (arch !== 'deepseek41' && arch !== 'deepseek4' && !/^DeepSeek-V4/i.test(file)) return null;
+  const a = String(arch || '').toLowerCase();
+  if (a !== 'deepseek41' && a !== 'deepseek4' && !/^DeepSeek-V4/i.test(file)) return null;
   const base = String(file).replace(/\.gguf$/i, '');
   const match = base.match(/(?:^|[-_])((?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))(?=$|[-_])/);
   return match ? match[1] : null;
+}
+
+function modelCheckpointTag(m) {
+  if (!m || m.blend) return null;
+  return fileCheckpointTag(rowFile(m), m.gguf && m.gguf.arch);
 }
 
 function modelNameById(id) {
@@ -7177,63 +7180,64 @@ function closeModelUpdate() {
   closeDialog($('model-update-dialog'));
 }
 
+function setCompareValue(elNode, bytes, tag) {
+  elNode.replaceChildren();
+  const hasBytes = typeof bytes === 'number' && bytes > 0;
+  if (hasBytes) {
+    elNode.append(document.createTextNode(fmtBytes(bytes)));
+    if (tag) elNode.append(el('span', 'model-update-compare-tag', '\u00b7 ' + tag));
+  } else if (tag) {
+    elNode.append(document.createTextNode(tag));
+  }
+}
+
 function syncModelUpdateState() {
   const job = ui.modelUpdate;
   if (!job) return;
   const upd = job.upd || {};
   const space = $('model-update-space');
   const opts = $('model-update-opts');
-  const rmWrap = $('model-update-remove-wrap');
-  const rmBox = $('model-update-remove');
+  const keepWrap = $('model-update-keep-wrap');
+  const keepBox = $('model-update-keep');
   const skipWrap = $('model-update-skip-wrap');
-  const skip = $('model-update-skip');
+  const skipBox = $('model-update-skip');
   const later = $('model-update-later');
   const goBtn = $('model-update-go');
 
-  const removeOld = !!(rmBox && rmBox.checked);
-  const oldSize = upd.currentBytes ? ' (' + fmtBytes(upd.currentBytes) + ')' : '';
+  const keepOn = !!(job.showKeepOpt && keepBox && keepBox.checked);
+  const skipOn = !keepOn && !!(job.launchAfter && skipBox && skipBox.checked);
   space.className = 'model-update-space';
-  space.hidden = false;
+  let spaceText = '';
 
-  if (job.isSwitch) {
-    space.textContent = removeOld
-      ? 'No download needed. Switches your saved model settings over to the new file, then removes the old file' + oldSize + '.'
-      : 'No download needed. Switches your saved model settings over to the new file, keeping the old file' + oldSize + ' on disk.';
-  } else if (job.spaceMode === 'alongside') {
-    space.textContent = removeOld
-      ? 'Downloads alongside your current version, switches over, then removes the old file' + oldSize + ' once verified.'
-      : 'Downloads alongside your current version and switches over, keeping the old file' + oldSize + ' on disk.';
-  } else if (job.spaceMode === 'replace_first') {
+  if (!job.isSwitch && job.spaceMode === 'replace_first') {
     space.classList.add('is-warn');
-    space.textContent = 'Not enough free space to keep both'
-      + (upd.needBytes && upd.freeBytes >= 0
-        ? ' (need ' + fmtBytes(upd.needBytes) + ', ' + fmtBytes(upd.freeBytes) + ' free)' : '')
-      + '. Updating removes the old file' + oldSize + ' first so the new download fits.';
+    spaceText = 'Not enough free space to hold both'
+      + (upd.freeBytes >= 0 ? ' (' + fmtBytes(upd.freeBytes) + ' free)' : '')
+      + '. Updating removes the old file first.';
   } else if (job.clusterUpdate) {
-    if (job.dpMode === 'delegate') {
-      space.textContent = removeOld
-        ? 'Downloads the new version onto another Mac in your cluster that has space, then removes the older file once verified.'
-        : 'Downloads the new version onto another Mac in your cluster that has space, keeping the older file on disk.';
-    } else {
-      space.textContent = removeOld
-        ? 'Splits the new version across your Macs with free disk space, then removes the older file once verified.'
-        : 'Splits the new version across your Macs with free disk space, keeping the older file on disk.';
-    }
-  } else {
+    spaceText = job.dpMode === 'delegate'
+      ? 'Downloads to another Mac in your cluster with free space.'
+      : 'Splits the download across your Macs with free space.';
+  } else if (!job.canUpdate) {
     space.classList.add('is-err');
     const shortBy = Math.max(0, (upd.needBytes || 0) - ((upd.freeBytes || 0) + (upd.currentBytes || 0)));
-    space.textContent = 'Not enough free disk space even after removing the old file.'
-      + (shortBy > 0 ? ' Free at least ' + fmtBytes(shortBy) + ' more to update.' : '');
+    spaceText = 'Not enough free disk space to update.'
+      + (shortBy > 0 ? ' Free up at least ' + fmtBytes(shortBy) + ' more.' : '');
   }
+  space.textContent = spaceText;
+  space.hidden = !spaceText;
 
-  rmWrap.hidden = !job.showRemoveOpt;
-  opts.hidden = !job.showRemoveOpt;
+  keepWrap.hidden = !job.showKeepOpt;
+  opts.hidden = !job.showKeepOpt;
   skipWrap.hidden = !job.launchAfter;
 
-  const skipOn = !!(job.launchAfter && skip && skip.checked);
-  rmBox.disabled = skipOn;
-  rmWrap.classList.toggle('is-dim', skipOn);
+  keepBox.disabled = skipOn;
+  keepWrap.classList.toggle('is-dim', skipOn);
+  skipBox.disabled = keepOn;
+  skipWrap.classList.toggle('is-dim', keepOn);
+
   goBtn.disabled = !job.canUpdate || skipOn;
+  later.disabled = !!(job.launchAfter && keepOn);
 
   later.textContent = job.launchAfter ? 'Launch current' : 'Cancel';
   const primaryOnLater = !!(job.launchAfter && (skipOn || !job.canUpdate));
@@ -7263,22 +7267,39 @@ function askModelUpdate(job) {
   job.clusterUpdate = !!clusterCanUpdate;
   job.dpMode = dp ? dp.mode : '';
   job.canUpdate = isSwitch || mode === 'alongside' || mode === 'replace_first' || !!clusterCanUpdate;
-  job.showRemoveOpt = isSwitch || mode === 'alongside' || !!clusterCanUpdate;
+  job.showKeepOpt = isSwitch || mode === 'alongside' || !!clusterCanUpdate;
 
   const title = $('model-update-title');
   const note = $('model-update-note');
-  const rmBox = $('model-update-remove');
+  const compare = $('model-update-compare');
+  const curEl = $('model-update-cur');
+  const newEl = $('model-update-new');
+  const newLabel = $('model-update-new-label');
+  const keepBox = $('model-update-keep');
   const skipBox = $('model-update-skip');
   const goBtn = $('model-update-go');
 
-  title.textContent = isSwitch ? 'Newer version ready to switch' : 'Newer version available';
+  title.textContent = isSwitch ? 'Newer version ready' : 'Newer version available';
   note.textContent = isSwitch
-    ? 'A newer version of ' + label + ' is already on disk. Switch to use it instead of '
-      + (upd.currentFile || 'the older file') + '.'
-    : 'A newer version of ' + label + ' is available'
-      + (upd.newBytes ? ' (' + fmtBytes(upd.newBytes) + ')' : '') + '.';
+    ? 'A newer version of ' + label + ' is already on this Mac.'
+    : 'A newer version of ' + label + ' is available.';
 
-  rmBox.checked = true;
+  const arch = job.row && job.row.gguf && job.row.gguf.arch;
+  const curBytes = (upd.currentBytes > 0 ? upd.currentBytes : null)
+    || measured(job.row && job.row.gguf ? job.row.gguf.fileBytes : null);
+  const newBytes = (upd.newBytes > 0 ? upd.newBytes : null)
+    || (catItem && catItem.bytes > 0 ? catItem.bytes : null);
+  const curTag = fileCheckpointTag(upd.currentFile || (job.row && rowFile(job.row)), arch);
+  const newTag = fileCheckpointTag(upd.newFile || (catItem && catItem.file), arch);
+  const showCompare = !!(curBytes || curTag) && !!(newBytes || newTag);
+  compare.hidden = !showCompare;
+  if (showCompare) {
+    newLabel.textContent = isSwitch ? 'Ready on disk' : 'Available update';
+    setCompareValue(curEl, curBytes, curTag);
+    setCompareValue(newEl, newBytes, newTag);
+  }
+
+  keepBox.checked = false;
   skipBox.checked = false;
 
   if (isSwitch) {
@@ -7342,7 +7363,8 @@ async function confirmModelUpdate() {
   const job = ui.modelUpdate;
   if (!job || $('model-update-go').disabled) return;
   const upd = job.upd || {};
-  const removeOld = $('model-update-remove') ? $('model-update-remove').checked : true;
+  const keepOld = !!(job.showKeepOpt && $('model-update-keep') && $('model-update-keep').checked);
+  const removeOld = !keepOld;
   closeModelUpdate();
 
   if (upd.state === 'switch') {
@@ -20079,6 +20101,7 @@ function wire() {
   $('model-update-close').addEventListener('click', closeModelUpdate);
   $('model-update-go').addEventListener('click', () => { confirmModelUpdate(); });
   $('model-update-later').addEventListener('click', () => {
+    if ($('model-update-later').disabled) return;
     const job = ui.modelUpdate;
     const skip = $('model-update-skip') && $('model-update-skip').checked;
     closeModelUpdate();
@@ -20087,7 +20110,7 @@ function wire() {
     else recordUpdateSnooze(job.id, job.upd);
     doRun(job.launchId || job.id, { skipUpdatePrompt: true });
   });
-  $('model-update-remove').addEventListener('change', syncModelUpdateState);
+  $('model-update-keep').addEventListener('change', syncModelUpdateState);
   $('model-update-skip').addEventListener('change', syncModelUpdateState);
   $('model-update-dialog').addEventListener('click', (e) => {
     if (e.target === $('model-update-dialog')) closeModelUpdate();

@@ -13660,42 +13660,55 @@ async function modelUpdateSuite() {
     const goBtn = $('#model-update-go');
     const laterBtn = $('#model-update-later');
     const closeBtn = $('#model-update-close');
-    const rmWrap = $('#model-update-remove-wrap');
-    const rmBox = $('#model-update-remove');
+    const compareEl = $('#model-update-compare');
+    const curEl = $('#model-update-cur');
+    const newEl = $('#model-update-new');
+    const keepWrap = $('#model-update-keep-wrap');
+    const keepBox = $('#model-update-keep');
+    const skipWrap = $('#model-update-skip-wrap');
     const skipBox = $('#model-update-skip');
     const spaceEl = $('#model-update-space');
-    ok('Launch opens update dialog in alongside mode with Update & launch, Launch current, close button, and Remove old checkbox',
+    ok('Launch opens update dialog with comparison card, unchecked Keep old, Launch current, Update & launch, and close button',
       dlg && dlg.open && goBtn.textContent === 'Update & launch' && goBtn.classList.contains('btn-primary')
-        && !rmWrap.hidden && rmBox.checked && laterBtn.textContent === 'Launch current'
-        && !laterBtn.classList.contains('btn-primary') && !!closeBtn
-        && /removes the old file/i.test(spaceEl.textContent),
+        && !compareEl.hidden && /\b1017\b/.test(curEl.textContent) && /\b1214\b/.test(newEl.textContent)
+        && !keepWrap.hidden && !keepBox.checked && laterBtn.textContent === 'Launch current'
+        && !laterBtn.disabled && !laterBtn.classList.contains('btn-primary') && !!closeBtn
+        && spaceEl.hidden,
       JSON.stringify({
         open: dlg && dlg.open, go: goBtn && goBtn.textContent, goPrimary: goBtn && goBtn.classList.contains('btn-primary'),
-        later: laterBtn && laterBtn.textContent, laterPrimary: laterBtn && laterBtn.classList.contains('btn-primary'),
-        rmHidden: rmWrap && rmWrap.hidden, space: spaceEl && spaceEl.textContent,
+        later: laterBtn && laterBtn.textContent, laterDisabled: laterBtn && laterBtn.disabled,
+        cur: curEl && curEl.textContent, next: newEl && newEl.textContent,
+        keepHidden: keepWrap && keepWrap.hidden, keepChecked: keepBox && keepBox.checked,
+        spaceHidden: spaceEl && spaceEl.hidden, space: spaceEl && spaceEl.textContent,
       }));
 
-    rmBox.checked = false;
-    rmBox.dispatchEvent(new win.Event('change', { bubbles: true }));
-    const keepCopyOk = /keeping the old file/i.test(spaceEl.textContent);
-    rmBox.checked = true;
-    rmBox.dispatchEvent(new win.Event('change', { bubbles: true }));
-    const removeCopyBack = /removes the old file/i.test(spaceEl.textContent);
-    ok('Toggling Remove old file after update updates storage copy live',
-      keepCopyOk && removeCopyBack,
-      JSON.stringify({ keepCopyOk, removeCopyBack, space: spaceEl && spaceEl.textContent }));
+    keepBox.checked = true;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const keepStateOk = spaceEl.hidden
+      && skipBox.disabled && skipWrap.classList.contains('is-dim')
+      && laterBtn.disabled && !goBtn.disabled && goBtn.classList.contains('btn-primary');
+    keepBox.checked = false;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const keepRestoredOk = spaceEl.hidden
+      && !skipBox.disabled && !skipWrap.classList.contains('is-dim')
+      && !laterBtn.disabled && !goBtn.disabled && goBtn.classList.contains('btn-primary');
+    ok('Checking Keep old file disables Launch current + Don\u2019t ask again while keeping space note hidden',
+      keepStateOk && keepRestoredOk,
+      JSON.stringify({ keepStateOk, keepRestoredOk, spaceHidden: spaceEl && spaceEl.hidden }));
 
     skipBox.checked = true;
     skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
-    const skipStateOk = rmBox.disabled && rmWrap.classList.contains('is-dim')
+    const skipStateOk = keepBox.disabled && keepWrap.classList.contains('is-dim')
       && goBtn.disabled && !goBtn.classList.contains('btn-primary')
-      && laterBtn.classList.contains('btn-primary') && laterBtn.textContent === 'Launch current';
+      && !laterBtn.disabled && laterBtn.classList.contains('btn-primary')
+      && laterBtn.textContent === 'Launch current';
     skipBox.checked = false;
     skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
-    const skipRestoredOk = !rmBox.disabled && !rmWrap.classList.contains('is-dim')
+    const skipRestoredOk = !keepBox.disabled && !keepWrap.classList.contains('is-dim')
       && !goBtn.disabled && goBtn.classList.contains('btn-primary')
-      && !laterBtn.classList.contains('btn-primary') && laterBtn.textContent === 'Launch current';
-    ok('Checking Don\u2019t ask again dims Remove old + Update and promotes Launch current to primary',
+      && !laterBtn.disabled && !laterBtn.classList.contains('btn-primary')
+      && laterBtn.textContent === 'Launch current';
+    ok('Checking Don\u2019t ask again dims Keep old + Update and promotes Launch current to primary',
       skipStateOk && skipRestoredOk,
       JSON.stringify({ skipStateOk, skipRestoredOk }));
 
@@ -13747,8 +13760,8 @@ async function modelUpdateSuite() {
     await sleep(900);
     $('#model-launch').click();
     await sleep(300);
-    const replaceLabelOk = dlg.open && goBtn.textContent === 'Replace & launch' && rmWrap.hidden
-      && /removes the old file/i.test($('#model-update-space').textContent);
+    const replaceLabelOk = dlg.open && goBtn.textContent === 'Replace & launch' && keepWrap.hidden
+      && /removes the old file first/i.test($('#model-update-space').textContent);
     fixture.dlHold = true;
     goBtn.click();
     await sleep(600);
@@ -13825,7 +13838,7 @@ async function modelUpdateSuite() {
     fixture.localBuild = savedBuildDp;
     $('#model-launch').click();
     await sleep(300);
-    const splitUpdOk = dlg.open && !goBtn.disabled && /Splits the new version across your Macs/i.test($('#model-update-space').textContent);
+    const splitUpdOk = dlg.open && !goBtn.disabled && /Splits the download across your Macs/i.test($('#model-update-space').textContent);
     if (dlg.open) dlg.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
     await sleep(250);
     if (savedHostSplit === undefined) delete fixture.host;
@@ -13849,8 +13862,13 @@ async function modelUpdateSuite() {
     const swBtnOk = !!swBtn && swBtn.textContent === 'Switch';
     if (swBtn) swBtn.click();
     await sleep(300);
+    keepBox.checked = true;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const directCancelStaysEnabled = !laterBtn.disabled && laterBtn.textContent === 'Cancel';
+    keepBox.checked = false;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
     const swDlgOk = dlg.open && goBtn.textContent === 'Switch' && goBtn.classList.contains('btn-primary')
-      && laterBtn.textContent === 'Cancel' && $('#model-update-skip-wrap').hidden;
+      && directCancelStaysEnabled && $('#model-update-skip-wrap').hidden;
     if (dlg.open) goBtn.click();
     await sleep(500);
     ok('Switch state renders Switch button and calls POST /models/switch with removeOld',

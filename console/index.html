@@ -1002,12 +1002,22 @@
     <div class="remove-model-title" id="model-update-title">Newer version available</div>
     <button class="btn btn-icon model-update-x" type="button" id="model-update-close" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     <p class="remove-model-note" id="model-update-note"></p>
+    <div class="model-update-compare" id="model-update-compare" hidden>
+      <div class="model-update-compare-col">
+        <span class="model-update-compare-label">Installed now</span>
+        <span class="model-update-compare-val" id="model-update-cur"></span>
+      </div>
+      <div class="model-update-compare-col">
+        <span class="model-update-compare-label" id="model-update-new-label">Available update</span>
+        <span class="model-update-compare-val is-new" id="model-update-new"></span>
+      </div>
+    </div>
     <p class="model-update-space" id="model-update-space" hidden></p>
   </div>
   <div class="model-update-opts" id="model-update-opts" hidden>
-    <label class="model-update-opt" id="model-update-remove-wrap" hidden>
-      <input type="checkbox" id="model-update-remove" checked>
-      <span>Remove old file after update</span>
+    <label class="model-update-opt" id="model-update-keep-wrap" hidden>
+      <input type="checkbox" id="model-update-keep">
+      <span>Keep old file after update</span>
     </label>
   </div>
   <div class="remove-model-actions model-update-actions">
