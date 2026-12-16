@@ -1,0 +1,7 @@
+# Merging Overlapping Intervals
+
+## Approach
+
+1. **Sort** the intervals by their start value (already sorted here: [1,4], [3,6], [8,10]).
+2. **Iterate** through the sorted list, maintaining a "current" merged interval.
+3.

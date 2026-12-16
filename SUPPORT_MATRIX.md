@@ -79,8 +79,8 @@ under `jucee/*`.
 | `ds4f-vision-q2` | DeepSeek V4 Flash Vision Exp | `IQ2_XXS` · `Q2_K` | as `ds4f-q2` | 81 | | 81 |
 | `ds4f-vision-q2-q4` | DeepSeek V4 Flash Vision Exp | Layers 37–42 `Q4_K`; others `IQ2_XXS` · `Q2_K` | as `ds4f-q2` | 91 | 90.89 | 91 |
 | `ds4f-vision-mxfp4` | DeepSeek V4 Flash Vision Exp | `MXFP4` as released | as `ds4f-q4` | 145 | | 145 |
-| `ds41f-q2` | DeepSeek V4.1 Flash | `IQ2_XXS` · `Q2_K`, imatrix | `Q8_0` attention, shared, output; 189 GiB FP8 Engram rows on disk | 341 | | 152 |
-| `ds41f-mxfp4` | DeepSeek V4.1 Flash 1017 | `MXFP4` as released, not requantized | as `ds41f-q2` | 467 | | 278 |
+| `ds41f-q2` | DeepSeek V4.1 Flash 1214 | `IQ2_XXS` · `Q2_K`, imatrix | `Q8_0` attention, shared, output; 189 GiB FP8 Engram rows on disk | 341 | | 152 |
+| `ds41f-mxfp4` | DeepSeek V4.1 Flash 1214 | `MXFP4` as released, not requantized | as `ds41f-q2` | 467 | | 278 |
 | `pro-q2-imatrix` | DeepSeek V4 PRO 0813 | `IQ2_XXS` · `Q2_K`, imatrix | `Q8_0` attention, shared, output; **parked: not offered in the app this release**, downloads by hand | 433 | | 433 |
 | `pro-q4-split` | DeepSeek V4 PRO | `Q4_K`, in two files: layers 0–30 (426) and 31–output (412) | **parked: not offered in the app this release**, downloads by hand | 838 | | 838 |
 | `glm-antirez-iq2xxs` | GLM 5.2 | `IQ2_XXS`; block 78 `Q2_K` | Unsloth UD-IQ2_XXS; **parked: not offered in the app this release**, downloads by hand | 197 | | 197 |
@@ -118,8 +118,8 @@ These are loaded beside a main model and never update `ds4flash.gguf`.
 | `ds4f-dspark` | DeepSeek V4 Flash 0731 | DSpark drafter (`--dspark --mtp-model`) | 5.6 | 5.58 |
 | `ds4f-vision-dspark` | DeepSeek V4 Flash Vision Exp | DSpark drafter; not compatible with 0731 | 5.6 | 5.58 |
 | `ds4f-vision-encoder` | DeepSeek V4 Flash Vision Exp | Vision encoder | 0.9 | 0.87 |
-| `ds41f-dfly2` | DeepSeek V4.1 Flash 1017 | DFly2 drafter, `MXFP4` experts + `Q8_0` attention (`DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf`, Apache 2.0, from `jucee/DeepSeek-V4.1-Flash-DFly2` / `AngelSlim/DS-V4.1-Flash-DFly2-B6`) | 7.5 | 7.53 |
-| `ds41f-vision` | DeepSeek V4.1 Flash | Vision encoder (from `jucee/DeepSeek-V4.1-Flash-GGUF`); V4 encoders do not work here | 0.9 | 0.90 |
+| `ds41f-dfly2` | DeepSeek V4.1 Flash | DFly2 drafter, `MXFP4` experts + `Q8_0` attention (`DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf`, Apache 2.0, from `jucee/DeepSeek-V4.1-Flash-DFly2` / `AngelSlim/DS-V4.1-Flash-DFly2-B6`) | 7.5 | 7.53 |
+| `ds41f-vision` | DeepSeek V4.1 Flash 1214 | Vision encoder (`DeepSeek-V4.1-Flash-1214-Vision.gguf`, from `jucee/DeepSeek-V4.1-Flash-GGUF`); V4 and 1017 encoders do not work with 1214 | 0.9 | 0.90 |
 | `glm53-vision` | GLM 5.3 Flash | Vision encoder (from `jucee/GLM-5.3-Flash-GGUF`) | 1.1 | 1.05 |
 | `glm53-dfly2` | GLM 5.3 Flash | DFly2 drafter, `Q4_K` experts + `Q8_0` attention, from `AngelSlim/GLM-5.3-Flash-DFly2-B6` (Apache 2.0, `jucee/GLM-5.3-Flash-DFly2`) | 5.5 | 5.47 |
 | `glm53full-dflash2` | GLM 5.3 | DFlash 2 drafter, `Q8_0`, converted locally from `incoai/GLM-5.3-DFlash2` (same licence); not offered in the app this release, with its model | 2.3 | 2.50 |

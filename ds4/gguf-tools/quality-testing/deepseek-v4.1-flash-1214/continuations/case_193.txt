@@ -1,0 +1,7 @@
+# The Inverse Fallacy: P(E|H) vs. P(H|E)
+
+These two quantities are **not the same thing**, and confusing them is one of the most common errors in probabilistic reasoning (sometimes called the "transposed conditional" or "prosecutor's fallacy").
+
+## The Distinction
+
+-

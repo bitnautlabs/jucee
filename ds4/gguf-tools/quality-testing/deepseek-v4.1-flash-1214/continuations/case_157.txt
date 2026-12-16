@@ -1,0 +1,8 @@
+# The Problem: Unsigned Integer Underflow
+
+```c
+unsigned n = 0;
+if (n - 1 < 10) puts("small");
+```
+
+**The bug:** When `n` is `0`, the expression `n - 1` **underflows**. Because `n` is `

@@ -1,0 +1,13 @@
+Let's solve step by step.
+
+---
+
+**Step 1: Convert time to hours**  
+90 minutes = \( 90 \div 60 = 1.5 \) hours.
+
+---
+
+**Step 2: Distance covered by each train**  
+
+- Train 1 speed = 45 km/h  
+Distance = speed

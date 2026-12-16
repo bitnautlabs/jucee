@@ -1,0 +1,4 @@
+# Pull Request Checklist: Memory Lifetimes
+
+- [ ] **Ownership is explicit** — New references/pointers have a documented owner and a clear lifetime bound (scope, RAII guard, arena, etc.).
+- [ ] **No dangling returns** — Functions don't return references/pointers/view-types to

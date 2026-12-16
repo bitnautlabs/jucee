@@ -6085,10 +6085,19 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         const jv *models = jv_get(inventory, "models");
         const jv *row = peer_model_row(models, id);
         const bool full = jv_is_true(jv_get(row, "onDisk"));
+        const bool held_peer = full || jv_is_true(jv_get(row, "sliced"));
         const bool keep_main = need || full;
-        if ((!need && full && strcmp(name, base_name(jv_s(jv_get(row, "model")))) != 0) ||
-            (!keep_main && !missing_main &&
-             (!jv_is_arr(models) || (row && !jv_is_false(jv_get(row, "onDisk")))))) {
+        if (!need && held_peer && strcmp(name, base_name(jv_s(jv_get(row, "model")))) != 0) {
+            if (refused && refused_cap > 0 && !refused[0])
+                snprintf(refused, refused_cap,
+                         "%s is set to %s instead of %s. Update or resolve the model settings conflict before running across Macs.",
+                         host, base_name(jv_s(jv_get(row, "model"))), name);
+            jv_free(inventory);
+            free(need);
+            return TRANSFER_REFUSED;
+        }
+        if (!keep_main && !missing_main &&
+            (!jv_is_arr(models) || (row && !jv_is_false(jv_get(row, "onDisk"))))) {
             jv_free(inventory);
             free(need);
             return TRANSFER_REFUSED;

@@ -1,0 +1,7 @@
+# Pseudocodice: Inserimento in un Heap Binario (Min-Heap)
+
+## Idea
+
+In un min-heap binario, ogni nodo è minore o uguale ai suoi figli. L'inserimento avviene in due fasi:
+
+1. **Inserimento in fondo

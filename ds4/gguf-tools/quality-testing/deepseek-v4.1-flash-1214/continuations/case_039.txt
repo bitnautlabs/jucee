@@ -1,0 +1,6 @@
+# Inserimento in un B-tree
+
+## Caratteristiche generali
+
+Un B-tree di ordine *m* (o con grado minimo *t*) è un albero di ricerca bilanciato in cui:
+- Ogni nodo contiene al più *m-1* chiavi (o *

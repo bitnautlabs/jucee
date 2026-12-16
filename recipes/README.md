@@ -15,6 +15,8 @@ Reproducible shell scripts that build model and drafter GGUFs from upstream weig
 - `ergo-iq2-mxfp4/ergo-iq2-mxfp4.sh` - Amazon Ergo Fresh tier (`ergo-iq2-mxfp4`): IQ2_XXS up + lossless native MXFP4 down routed experts with Q8_0 dense projections (10 shards, 428.92 GiB joined).
 - `ergo-q2-dense-q8.sh` - Amazon Ergo Squeezed tier (`ergo-q2`): IQ2_XXS/Q2_K with Q8_0 attention, shared-expert and leading dense projections (326.54 GiB).
 - `ergo-dspark/ergo-dspark-q8.sh` — Amazon Ergo DSpark Q8_0 drafter (`ergo-dspark`).
+- `ds41f-collect-imatrix.sh` - DeepSeek V4.1 Flash stratified multi-domain imatrix collector (`--metal --ssd-streaming`).
+- `ds41f-mxfp4-to-q2.sh` - DeepSeek V4.1 Flash native MXFP4 GGUF to calibrated `IQ2_XXS`/`Q2_K` (`ds41f-q2`) converter.
 
 ## Experimental / Candidate Recipes
 

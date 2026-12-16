@@ -1,0 +1,11 @@
+# Remove Duplicate Strings Preserving Order
+
+Here's a Python function that removes duplicate strings while preserving the order of their first occurrence:
+
+```python
+def remove_duplicates(strings):
+    """
+    Remove duplicate strings while preserving first-occurrence order.
+    
+    Args:
+        strings: An iterable of strings (

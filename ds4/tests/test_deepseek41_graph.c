@@ -3014,7 +3014,7 @@ static int check_vision_encoder(const char *path, const char *image, const char 
     g_ds4_shape = DS4_SHAPE_FLASH41;
     g_ds4_family = ds4_family_for_shape(&g_ds4_shape);
     model_open(&e->vision_model, path, true, false);
-    deepseek4_vision_weights_bind(&e->deepseek4_vision_weights, &e->vision_model);
+    deepseek4_vision_weights_bind_for(&e->deepseek4_vision_weights, &e->vision_model, NULL);
     ds4_vision_embedding first = {0}, second = {0};
     FILE *fp = NULL;
     char error[256] = {0};

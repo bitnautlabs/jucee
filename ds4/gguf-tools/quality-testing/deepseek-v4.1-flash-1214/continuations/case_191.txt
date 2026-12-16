@@ -1,0 +1,5 @@
+An absent result in a small experiment does not prove that an effect is impossible because “no statistically significant result” is not the same as “no effect.” A small experiment often has low statistical power: it may be too small to reliably detect a real effect, especially if the effect is modest.
+
+Key reasons:
+
+1.

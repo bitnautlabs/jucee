@@ -1,0 +1,17 @@
+# Simple SQL Query: Count Rows per Category
+
+```sql
+SELECT
+    category,
+    COUNT(*) AS row_count
+FROM
+    your_table_name
+GROUP BY
+    category
+ORDER BY
+    row_count DESC;
+```
+
+## Explanation
+
+- **`SELECT category, COUNT(*)`** — Returns each

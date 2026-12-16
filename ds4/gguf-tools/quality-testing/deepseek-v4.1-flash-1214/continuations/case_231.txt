@@ -1,0 +1,11 @@
+```c
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    char buf[] = "abcdefghij";
+
+    /* Move "cdef" left by 2 bytes: overlapping regions.
+       Using memmove is safe here; memcpy would be undefined. */
+    memmove(buf,

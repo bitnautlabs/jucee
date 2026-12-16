@@ -1,0 +1,6 @@
+The average of two percentages can be misleading when their denominators differ because a simple arithmetic mean treats the two percentages as equally weighted, even though they may represent very different numbers of observations or amounts.
+
+For example, suppose:
+
+- Group A: 1 out of 10 succeeds → 10%
+- Group B: 90

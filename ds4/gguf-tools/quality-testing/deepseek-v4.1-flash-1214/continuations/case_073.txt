@@ -1,0 +1,6 @@
+# Testing that a file-backed `mmap` is not repeatedly remapped
+
+"Repeatedly remapped" usually means one of these anti-patterns:
+
+1. **Remapping on every access** — calling `mmap()` in a hot path instead of reusing the mapping.
+2. **Remapping

@@ -1,0 +1,4 @@
+# Differenza tra errore di sintassi ed errore logico
+
+## Errore di sintassi
+È un errore **grammaticale**: il codice è scritto in modo che il linguaggio di programmazione non riesce a interpretarlo. Il programma **non parte proprio** (o non

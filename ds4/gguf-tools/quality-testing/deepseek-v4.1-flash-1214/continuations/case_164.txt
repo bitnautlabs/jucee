@@ -1,0 +1,10 @@
+# Safe String Copy with Truncation Reporting
+
+Here's a C function that safely copies a string into a fixed buffer, always null-terminates the destination when possible, and explicitly reports whether truncation occurred.
+
+```c
+#include <stddef.h>
+#include <string.h>
+
+/**
+ * Result codes for copy_string.

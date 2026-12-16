@@ -1,0 +1,6 @@
+# Handling Oversized Request Bodies in an HTTP Server
+
+When a request's declared body length (via `Content-Length` or `Transfer-Encoding: chunked`) exceeds the server's configured maximum, the server should:
+
+## 1. Reject the Request Early
+- **Do not read the full body.**

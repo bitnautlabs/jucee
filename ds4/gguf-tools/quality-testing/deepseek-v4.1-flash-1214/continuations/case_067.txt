@@ -1,0 +1,5 @@
+# Perché raggruppare gli esperti MoE accelera il prefill
+
+## 1. Il contesto: cosa succede nel prefill di un MoE
+
+In un modello Mixture-of-Experts, ogni layer ha N esperti e un router che, per ogni token, se

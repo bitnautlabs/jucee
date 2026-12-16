@@ -1,0 +1,7 @@
+# Why Quantization Error Hurts Rare Experts More Than Common Experts
+
+This is a well-known phenomenon in Mixture-of-Experts (MoE) models and in parameter-efficient compression more broadly. The core reasons fall into a few categories:
+
+## 1. Statistical under-sampling of rare experts
+
+Quantization (especially

@@ -1,0 +1,3 @@
+# Ruolo del Router in un Layer Mixture-of-Experts (MoE)
+
+Il **router** (o *gating network*) è il componente che decide **quali esperti attivare** per ciascun token in input. È il meccanismo che rende gli MoE efficienti:

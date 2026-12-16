@@ -1,0 +1,3 @@
+# Raw KV Rows vs. Compressed KV Rows
+
+In key-value storage systems (e.g., LSM-tree engines like RocksDB, PebbleDB, or TiKV), **raw KV rows** and **compressed KV rows** describe two representations of the same logical data. The distinction matters for how

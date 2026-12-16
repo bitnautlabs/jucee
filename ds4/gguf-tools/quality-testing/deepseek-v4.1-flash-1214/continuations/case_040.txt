@@ -1,0 +1,4 @@
+# Progetto: Server TCP Echo con Gestione Client Lenti
+
+## 1. Obiettivo
+Realizzare un server TCP echo che gestisca correttamente client lenti (che leggono lentamente o non leggono affatto), evitando blocchi del server, esaurimento della memoria e starvation

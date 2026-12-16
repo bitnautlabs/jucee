@@ -1,0 +1,10 @@
+```python
+def rotate_right(seq, k):
+    """
+    Rotate a sequence to the right by k positions.
+
+    Args:
+        seq: Any sequence supporting len() and slicing (list, tuple, str, etc.)
+        k: Number of positions to rotate right. Negative values rotate left.
+
+    Returns

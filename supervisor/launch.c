@@ -155,7 +155,7 @@ sup_g_pipe_link g_pipe_link;
 
 sup_g_dl g_dl = {PTHREAD_MUTEX_INITIALIZER, "idle", false, "", "", "", "", "", 0, false, 0, 0, 0, 0, false, 0, 0,
           {0}, {0}, 0, 0, 0, 0, 0, {{0}, 0},
-          false, false, false, "", "", 0, 0};
+          false, false, false, "", "", 0, 0, "", false};
 
 #define SLICE_READ_SLOTS 32
 typedef struct {
@@ -4085,12 +4085,72 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
         held = load_held_locked(why, why_cap);
         pthread_mutex_unlock(&g_load_hold_mu);
     }
+    char entry_model_base[256] = "";
+    char entry_vision_base[256] = "";
+    bool entry_vision_mismatch = false;
+    char local_vision_base[256] = "";
     if (!held && !source && !cancelled && g_cfg.allow_control && strstr(body, "\"entry\"")) {
         const size_t cap = strlen(body) + 1;
         char *entry = malloc(cap);
         if (entry) {
             json_field(body, "entry", entry, cap);
             if (entry[0]) {
+                const char *mod_at = strstr(entry, "\nmodel = ");
+                if (mod_at) {
+                    char raw_mod[MAX_PATH_LEN] = "";
+                    size_t j = 0;
+                    for (const char *p = mod_at + 9; *p && *p != '\n' && *p != '\r' && j + 1 < sizeof(raw_mod); p++)
+                        raw_mod[j++] = *p;
+                    raw_mod[j] = '\0';
+                    if (raw_mod[0])
+                        snprintf(entry_model_base, sizeof(entry_model_base), "%s", base_name(raw_mod));
+                }
+                const char *vis_at = strstr(entry, "\nvision = ");
+                if (vis_at) {
+                    char raw_vis[MAX_PATH_LEN] = "";
+                    size_t j = 0;
+                    for (const char *p = vis_at + 10; *p && *p != '\n' && *p != '\r' && j + 1 < sizeof(raw_vis); p++)
+                        raw_vis[j++] = *p;
+                    raw_vis[j] = '\0';
+                    if (raw_vis[0] && strcmp(raw_vis, "false") != 0)
+                        snprintf(entry_vision_base, sizeof(entry_vision_base), "%s", base_name(raw_vis));
+                }
+                bool skip_merge_conflict = false;
+                if (id[0] && (entry_model_base[0] || entry_vision_base[0])) {
+                    registry pre_reg;
+                    if (registry_load(&pre_reg, g_cfg.registry)) {
+                        const reg_entry *pe = registry_get(&pre_reg, id);
+                        if (pe) {
+                            const char *pm = kv(pe, "model");
+                            if (entry_model_base[0] && pm[0] &&
+                                strcmp(entry_model_base, base_name(pm)) != 0) {
+                                char pm_path[MAX_PATH_LEN] = "";
+                                struct stat pm_st;
+                                entry_file_path(pm, pm_path, sizeof(pm_path));
+                                if (pm_path[0] && stat(pm_path, &pm_st) == 0)
+                                    skip_merge_conflict = true;
+                            }
+                            const char *pv = kv(pe, "vision");
+                            if (!skip_merge_conflict && pv[0] &&
+                                strcmp(pv, "false") != 0 &&
+                                ((entry_vision_base[0] &&
+                                  strcmp(entry_vision_base, base_name(pv)) != 0 &&
+                                  (package_replaces_file(id, "vision", pv) ||
+                                   package_replaces_file(id, "vision", entry_vision_base))) ||
+                                 (!entry_vision_base[0] && package_replaces_file(id, "vision", pv)))) {
+                                char pv_path[MAX_PATH_LEN] = "";
+                                struct stat pv_st;
+                                entry_file_path(pv, pv_path, sizeof(pv_path));
+                                if (pv_path[0] && stat(pv_path, &pv_st) == 0) {
+                                    skip_merge_conflict = true;
+                                    entry_vision_mismatch = true;
+                                    snprintf(local_vision_base, sizeof(local_vision_base), "%s", base_name(pv));
+                                }
+                            }
+                        }
+                        registry_free(&pre_reg);
+                    }
+                }
                 char from[64] = "";
                 const char *rev_at = strstr(entry, "\nrev = ");
                 if (rev_at) {
@@ -4099,7 +4159,8 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
                     if (dash) for (dash++; *dash && *dash != '\n' && j + 1 < sizeof(from); dash++) from[j++] = *dash;
                     from[j] = '\0';
                 }
-                registry_merge(entry, from, "the leader", false);
+                if (!skip_merge_conflict)
+                    registry_merge(entry, from, "the leader", false);
             }
             free(entry);
         }
@@ -4169,6 +4230,16 @@ static int instance_launch_impl(const char *body_in, const char *from_ip, const 
         status = 409;
     } else if (source_main[0] && (!e || strcmp(source_main, base_name(model_path)) != 0)) {
         snprintf(why, why_cap, "The local model changed before its companion transfer started.");
+        status = 409;
+    } else if (entry_model_base[0] && e && model_path[0] && strcmp(entry_model_base, base_name(model_path)) != 0) {
+        snprintf(why, why_cap,
+                 "This Mac is set to %s while the other Mac is launching %s. Update or resolve the model settings conflict first.",
+                 base_name(model_path), entry_model_base);
+        status = 409;
+    } else if (entry_vision_mismatch) {
+        snprintf(why, why_cap,
+                 "This Mac has vision encoder %s while the other Mac is launching %s. Update or resolve the model settings conflict first.",
+                 local_vision_base, entry_vision_base[0] ? entry_vision_base : "without it");
         status = 409;
     } else if (id[0] && !e) {
         snprintf(why, why_cap, "No model named %s.", id);

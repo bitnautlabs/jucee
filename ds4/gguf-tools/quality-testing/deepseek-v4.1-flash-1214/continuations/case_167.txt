@@ -1,0 +1,9 @@
+# Terminating a Process vs. Reaping an Exited Child
+
+These are two distinct phases in a process's lifecycle, and confusing them is a common source of bugs (especially zombie processes).
+
+## Terminating a Process
+
+**Terminating** means asking a running process to stop executing.
+
+- **Mechanism:**

@@ -1,0 +1,3 @@
+# Ring Buffer (Buffer Circolare)
+
+Un **ring buffer** è una struttura dati di dimensione fissa che funziona come una coda circolare: quando si raggiunge la fine dell'array, si riparte dall'inizio. È usato in ambito embedded, networking, audio, IPC

@@ -1,0 +1,4 @@
+Per confrontare due quantizzazioni senza fidarsi di una sola risposta, puoi usare un approccio di **convergenza di misure multiple e indipendenti**. Ecco una procedura pratica:
+
+## 1. Definisci prima i criteri, non dopo
+Stabilisci

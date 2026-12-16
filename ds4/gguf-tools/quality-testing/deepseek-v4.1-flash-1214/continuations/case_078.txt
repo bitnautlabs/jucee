@@ -1,0 +1,1 @@
+Evaluating 50 prompts is more informative than relying on one favorite prompt because it reduces the risk of drawing conclusions from a narrow, unrepresentative sample. A single prompt—even a carefully chosen one—can only reveal how a system behaves under one specific set of conditions. It cannot tell you whether that behavior is typical

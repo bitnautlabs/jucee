@@ -11,12 +11,49 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint-and-fast:
-    runs-on: macos-15
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      macos_fast: ${{ steps.filter.outputs.macos_fast }}
+      supervisor: ${{ steps.filter.outputs.supervisor }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
+
+      - name: Decide which macOS jobs this change needs
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "macos_fast=true" >> "$GITHUB_OUTPUT"
+            echo "supervisor=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="origin/${GITHUB_BASE_REF}"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          changed=$(mktemp)
+          trap 'rm -f "$changed"' EXIT
+          git diff --name-only "${base}...HEAD" > "$changed"
+          if [ ! -s "$changed" ] || grep -qvE '(\.md$|^docs/)' "$changed"; then
+            echo "macos_fast=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos_fast=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qE '^(supervisor/|tests/(supervisor|node_loss_e2e|app_update_e2e|fake_model_server|make_fake_gguf|status_say|fake_downloader\.sh|legacy_server\.py|slow_file_server\.py|v1m_server\.py|fixtures/|.*_graph_bytes\.json)|ds4/(download_model\.sh|gguf-tools/|.*\.h$)|launcher/Sources/Jucee/Resources/installer/jucee-install-update\.sh$|bench/|console/(mock/|index\.html$|app\.js$|styles\.css$|favicon\.png$|jucee-mark\.png$)|scripts/log-text-guard\.sh$|docs/STATES\.md$|Makefile$|\.github/workflows/ci\.yml$)' "$changed"; then
+            echo "supervisor=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "supervisor=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux-fast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Repo lints and guards
         run: make lint
@@ -26,17 +63,18 @@ jobs:
         run: |
           set -euo pipefail
           base="origin/${GITHUB_BASE_REF}"
-          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "${GITHUB_BASE_REF}"
-          bad_files=$(git diff --name-only --diff-filter=ACMR "${base}...HEAD" | grep -E '^(reference/|.*/Users/)' || true)
-          if [ -n "$bad_files" ]; then
-            echo "::error::PR stages disallowed private or personal paths:"
-            printf '%s\n' "$bad_files"
+          git rev-parse --verify "$base" >/dev/null 2>&1 || git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+          names=$(mktemp)
+          patch=$(mktemp)
+          trap 'rm -f "$names" "$patch"' EXIT
+          git diff --name-only --diff-filter=ACMR "${base}...HEAD" > "$names"
+          git diff --no-ext-diff -U0 "${base}...HEAD" > "$patch"
+          if grep -E '^(reference/|.*/Users/)' "$names"; then
+            echo "::error::PR stages disallowed private or personal paths (listed above)"
             exit 1
           fi
-          bad_lines=$(git diff --no-ext-diff -U0 "${base}...HEAD" | grep -E '^\+[^+]' | grep -E '/Users/[A-Za-z0-9_.-]+/' || true)
-          if [ -n "$bad_lines" ]; then
-            echo "::error::PR adds a macOS home path:"
-            printf '%s\n' "$bad_lines"
+          if grep -E '^\+[^+]' "$patch" | grep -E '/Users/[A-Za-z0-9_.-]+/'; then
+            echo "::error::PR adds a macOS home path (lines listed above)"
             exit 1
           fi
 
@@ -46,6 +84,13 @@ jobs:
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n ds4/download_model.sh
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n launcher/Sources/Jucee/Resources/installer/jucee-install-update.sh
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash -n launcher/Sources/Jucee/Resources/installer/jucee-thunderbolt-setup.sh
+
+  macos-fast:
+    needs: [changes]
+    if: needs.changes.outputs.macos_fast == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Launcher contract tests
         run: make -C launcher test
@@ -62,7 +107,39 @@ jobs:
       - name: Downloader and GGUF joiner unit suite
         run: make -C ds4 test-download-model
 
-  supervisor-e2e:
+  lint-and-fast:
+    runs-on: ubuntu-latest
+    needs: [changes, linux-fast, macos-fast]
+    if: always()
+    steps:
+      - name: Verify lint and fast-test results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          LINUX_RESULT: ${{ needs.linux-fast.result }}
+          MACOS_NEEDED: ${{ needs.changes.outputs.macos_fast }}
+          MACOS_RESULT: ${{ needs.macos-fast.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes result: $CHANGES_RESULT"
+            exit 1
+          fi
+          if [ "$LINUX_RESULT" != "success" ]; then
+            echo "linux-fast result: $LINUX_RESULT"
+            exit 1
+          fi
+          if [ "$MACOS_NEEDED" != "true" ]; then
+            echo "macos-fast skipped: PR only touches Markdown or docs/"
+            exit 0
+          fi
+          if [ "$MACOS_RESULT" != "success" ]; then
+            echo "macos-fast result: $MACOS_RESULT"
+            exit 1
+          fi
+
+  supervisor-e2e-run:
+    needs: [changes]
+    if: needs.changes.outputs.supervisor == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -70,5 +147,32 @@ jobs:
       - name: Build supervisor
         run: make -C supervisor
 
-      - name: Supervisor E2E suite
+      - name: Supervisor E2E suite (2 shards and the E2E scripts at once on 3 vCPUs)
+        env:
+          SUP_TEST_JOBS: "2"
         run: make -C supervisor test
+
+  supervisor-e2e:
+    runs-on: ubuntu-latest
+    needs: [changes, supervisor-e2e-run]
+    if: always()
+    steps:
+      - name: Verify supervisor E2E result
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          SUPERVISOR_NEEDED: ${{ needs.changes.outputs.supervisor }}
+          SUPERVISOR_RESULT: ${{ needs.supervisor-e2e-run.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes result: $CHANGES_RESULT"
+            exit 1
+          fi
+          if [ "$SUPERVISOR_NEEDED" != "true" ]; then
+            echo "supervisor-e2e skipped: PR does not touch supervisor or supervisor E2E inputs"
+            exit 0
+          fi
+          if [ "$SUPERVISOR_RESULT" != "success" ]; then
+            echo "supervisor-e2e-run result: $SUPERVISOR_RESULT"
+            exit 1
+          fi

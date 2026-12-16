@@ -214,6 +214,23 @@ static void check_model_layout(const char *path) {
     puts("V4.1 complete model layout: PASS");
 }
 
+static void check_vision_revision_matching(void) {
+    const ds4_str rev_1214 = { "1589ebaad349c28fa53ee02584ff0b48c1728522", 40 };
+    const ds4_str rev_1017_lang = { "1bae0e1088993b9b82de08f59de5be5a34e42170", 40 };
+    const ds4_str rev_1017_vis = { "df42c109f1defefcbfcedbe7d905718a12266e40", 40 };
+    const ds4_str rev_v4_exp = { "e46e16bf6035c6f317eb2ac7458eb0362926d402", 40 };
+    const ds4_str rev_bad = { "not-a-sha", 9 };
+    assert(deepseek4_vision_revision_matches(true, rev_1214, &rev_1214));
+    assert(deepseek4_vision_revision_matches(true, rev_1017_vis, &rev_1017_lang));
+    assert(deepseek4_vision_revision_matches(true, rev_1017_vis, &rev_1017_vis));
+    assert(!deepseek4_vision_revision_matches(true, rev_1017_vis, &rev_1214));
+    assert(!deepseek4_vision_revision_matches(true, rev_1214, &rev_1017_lang));
+    assert(deepseek4_vision_revision_matches(true, rev_1214, NULL));
+    assert(!deepseek4_vision_revision_matches(true, rev_bad, NULL));
+    assert(deepseek4_vision_revision_matches(false, rev_v4_exp, &rev_1214));
+    assert(!deepseek4_vision_revision_matches(false, rev_1214, &rev_1214));
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         check_model_layout(argv[1]);
@@ -222,6 +239,7 @@ int main(int argc, char **argv) {
     assert(argc == 1);
     check_tensor_byte_counts();
     check_quant_tensor_extents();
+    check_vision_revision_matching();
     run_fixture(0);
     run_fixture(1);
     puts("V4.1 disk-only GGUF extent: PASS");

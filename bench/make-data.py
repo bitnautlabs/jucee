@@ -26,9 +26,7 @@ SETS = [
     ("gsm8k", "GSM8K", "openai/gsm8k", "main", "test", 0),
 ]
 
-V41_COLLECTIONS = ["deepseek-v4.1-flash-20260910", "deepseek-v4.1-flash-20260910-batch",
-                   "deepseek-v4.1-flash-20260910-general", "deepseek-v4.1-flash-20260911-extended",
-                   "deepseek-v4.1-flash-20260911-long", "deepseek-v4.1-flash-20260919-router"]
+V41_COLLECTIONS = ["deepseek-v4.1-flash-1214"]
 
 SCORE_SETS = [
     ("v41-official", "V4.1 Flash official", "deepseek41", V41_COLLECTIONS, None),

@@ -1,0 +1,11 @@
+# Binary Heap Push (Insert) Operation
+
+```
+function push(heap, value):
+    // Append the new element at the end of the array
+    heap.append(value)
+    
+    // Get the index of the newly inserted element
+    i = heap.size - 1
+    
+    // Bubble up: restore the heap

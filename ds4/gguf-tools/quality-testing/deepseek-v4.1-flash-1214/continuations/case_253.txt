@@ -1,0 +1,7 @@
+Based only on the archive records:
+
+- **Record 17:** owner **R323**, bin **629**
+- **Record 450:** owner **R574**, bin **794**
+- **Record 897:** owner **R094**, bin **486**
+
+I located each by matching the requested record number to the corresponding

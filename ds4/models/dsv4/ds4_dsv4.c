@@ -25,6 +25,10 @@ static void dspark_weights_validate_block_layout(
         const ds4_layer_weights *l);
 static void dspark_weights_validate_layout(ds4_dspark_weights *dw);
 static void config_validate_deepseek4_model(const ds4_model *m);
+static bool deepseek4_vision_revision_matches(
+        bool v41,
+        ds4_str vision_rev,
+        const ds4_str *lang_rev);
 #ifndef DS4_NO_GPU
 static ds4_tensor *deepseek4_vision_required_tensor(
         const ds4_model *m,
@@ -32,9 +36,10 @@ static ds4_tensor *deepseek4_vision_required_tensor(
         uint32_t type,
         uint32_t ndim,
         const uint64_t *dims);
-static void deepseek4_vision_weights_bind(
+static void deepseek4_vision_weights_bind_for(
         ds4_deepseek4_vision_weights *w,
-        const ds4_model *m);
+        const ds4_model *m,
+        const ds4_model *lang);
 #endif
 static void weights_bind_deepseek4_output(
         ds4_weights     *w,
@@ -2165,20 +2170,51 @@ uint64_t deepseek4_vision_required_offset(
             m, name, type, ndim, dims)->abs_offset;
 }
 
-static void deepseek4_vision_weights_bind(
+#endif
+static bool deepseek4_is_hex_sha1(ds4_str s) {
+    if (s.len != 40u || !s.ptr) return false;
+    for (uint64_t i = 0; i < 40u; i++) {
+        const unsigned char c = (unsigned char)s.ptr[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+static bool deepseek4_vision_revision_matches(
+        bool v41,
+        ds4_str vision_rev,
+        const ds4_str *lang_rev) {
+    if (!v41) {
+        return ds4_streq(vision_rev, "e46e16bf6035c6f317eb2ac7458eb0362926d402");
+    }
+    if (!deepseek4_is_hex_sha1(vision_rev)) return false;
+    if (!lang_rev || !lang_rev->ptr || lang_rev->len == 0) return true;
+    if (vision_rev.len == lang_rev->len &&
+        memcmp(vision_rev.ptr, lang_rev->ptr, (size_t)vision_rev.len) == 0) {
+        return true;
+    }
+    if (ds4_streq(vision_rev, "df42c109f1defefcbfcedbe7d905718a12266e40") &&
+        ds4_streq(*lang_rev, "1bae0e1088993b9b82de08f59de5be5a34e42170")) {
+        return true;
+    }
+    return false;
+}
+
+#ifndef DS4_NO_GPU
+static void deepseek4_vision_weights_bind_for(
         ds4_deepseek4_vision_weights *w,
-        const ds4_model *m) {
+        const ds4_model *m,
+        const ds4_model *lang) {
     const bool v41 = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
-    const char *revision = v41 ? "df42c109f1defefcbfcedbe7d905718a12266e40" :
-                                "e46e16bf6035c6f317eb2ac7458eb0362926d402";
     const uint32_t projection = v41 ? 5120u : 4096u;
-    ds4_str arch = {0}, source_revision = {0}, variant = {0};
+    ds4_str arch = {0}, source_revision = {0}, variant = {0}, lang_revision = {0};
+    const bool has_lang_rev = lang && model_get_string(lang, "general.source.revision", &lang_revision);
     if (!model_get_string(m, "general.architecture", &arch) ||
         !ds4_streq(arch, "deepseek4-vision")) {
         ds4_die("--vision file is not a DeepSeek V4 vision encoder GGUF");
     }
     if (!model_get_string(m, "general.source.revision", &source_revision) ||
-        !ds4_streq(source_revision, revision) ||
+        !deepseek4_vision_revision_matches(v41, source_revision, has_lang_rev ? &lang_revision : NULL) ||
         !model_get_string(m, "deepseek4-vision.checkpoint_variant", &variant) ||
         !ds4_streq(variant, v41 ? "v4.1-flash" : "vision-exp")) {
         ds4_die("DeepSeek vision sidecar does not match the language checkpoint");
@@ -31143,8 +31179,8 @@ static bool v4_family_vision_supported(void) {
 }
 #ifndef DS4_NO_GPU
 void v4_family_vision_bind(ds4_engine *e) {
-    deepseek4_vision_weights_bind(
-            &e->deepseek4_vision_weights, &e->vision_model);
+    deepseek4_vision_weights_bind_for(
+            &e->deepseek4_vision_weights, &e->vision_model, &e->model);
     e->vision_start_token = DS4_N_VOCAB +
                             DS4_DEEPSEEK4_IMAGE_START;
     e->vision_image_token = DS4_N_VOCAB +

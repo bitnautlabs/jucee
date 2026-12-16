@@ -1,0 +1,3 @@
+# Cinque misure iniziali per decode lento a contesto lungo
+
+1. **Profilare la fase di decode** — Misurare latenza per token, throughput e tempo speso in attention vs. MLP vs. KV-cache. Separare prefill e decode per capire dove si

@@ -1,0 +1,9 @@
+Here's a Python function that returns the index of the first value greater than a threshold in a sorted list:
+
+```python
+def first_greater_than(sorted_list, threshold):
+    """
+    Returns the index of the first value greater than the threshold in a sorted list.
+    
+    Args:
+        sorted_list:

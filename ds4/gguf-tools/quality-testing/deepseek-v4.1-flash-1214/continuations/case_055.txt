@@ -1,0 +1,5 @@
+# Plan: Testing Long-Context Prompt Chunking
+
+## 1. Define Scope & Success Criteria
+- Identify target context limits (e.g., 4K, 32K, 128K tokens) and the chunking strategy under test (fixed-size, semantic, recursive, sliding window).
+- Define

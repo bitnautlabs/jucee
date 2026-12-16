@@ -1,0 +1,8 @@
+# Completing the C Comment
+
+The phrase "/* This lock protects..." is a common idiom in C code comments. Since I don't have the surrounding code, here are the most common completions depending on context:
+
+## Typical completions
+
+```c
+/* This lock protects the shared counter from concurrent access. */

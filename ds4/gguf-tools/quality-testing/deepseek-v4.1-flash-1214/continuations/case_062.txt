@@ -1,0 +1,3 @@
+# Backpressure in un server di rete
+
+Il **backpressure** (contropressione) è un meccanismo di controllo del flusso che permette a un sistema di **rallentare o rifiutare il lavoro in ingresso quando non riesce a smaltirlo** alla stessa

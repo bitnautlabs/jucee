@@ -1,0 +1,3 @@
+Here are the first five measurements to take, in priority order:
+
+1. **Time-to-first-token (TTFT) vs. per-token latency (TPOT) breakdown** — Separate prefill time from decode time. Slowness at long context is usually prefill-bound (quadratic attention) or KV

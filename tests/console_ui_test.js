@@ -1044,6 +1044,23 @@ function fixtureFetch(url, opts) {
       state: i === 0 ? 'done' : 'login', said: i === 0 ? '' : 'This login was refused there.' })) };
     return send(202, fixture.tbStatus);
   }
+  if (p === 'models/switch' && method === 'POST') {
+    const body = JSON.parse(opts.body || '{}');
+    fixture.lastSwitchBody = body;
+    const item = fixture.catalog.items.find((x) => x.id === (body.targetId || body.id));
+    if (item && item.updateAvailable) {
+      const nextFile = item.updateAvailable.newFile || 'new.gguf';
+      item.present = true;
+      item.weightsPresent = true;
+      delete item.updateAvailable;
+      const row = fixture.models.models.find((m) => m.id === (body.id || body.targetId));
+      if (row) {
+        row.model = '/Volumes/Models/gguf/' + nextFile;
+        delete row.updateAvailable;
+      }
+    }
+    return send(200, { switched: true, id: body.id, deletedOld: body.removeOld === true, freedBytes: 365713686528 });
+  }
   if (p === 'models/download' && method === 'POST') {
     fixture.lastDownloadBody = JSON.parse(opts.body || '{}');
     const body = JSON.parse(opts.body || '{}');
@@ -8439,6 +8456,44 @@ async function topologySuite() {
             singleSeg + ' | ' + singleMarks + ' || ' + pipeSeg + ' | ' + pipeMarks);
 
           {
+            const savedModelsAuto = fixture.models;
+            const glm53Cluster = Object.assign({}, glm53, {
+              id: 'glm53-cluster',
+              gguf: Object.assign({}, glm53.gguf,
+                { name: 'GLM Cluster', fileBytes: 45000000000, residentBytes: 45000000000 }),
+            });
+            fixture.models = Object.assign({}, savedModelsAuto,
+              { models: [glm53Tiny, glm53Cluster, glm53Giant].concat(savedModels.models) });
+            await sleep(1200);
+            if ($('#model-picker').hidden) {
+              $('#model-picker-toggle').dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+              await sleep(600);
+            }
+            const tinyAutoRow = rowOf('glm53-tiny');
+            if (tinyAutoRow) tinyAutoRow.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+            await sleep(1600);
+            await openPicker();
+            const autoClusterNotRed = !red('glm53-cluster');
+            const autoGiantStillRed = red('glm53-giant');
+            const autoMarks = marks();
+            $('#model-picker-toggle').dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+            await sleep(400);
+            const singleBtn = $('#placement [data-placement="single"]');
+            if (singleBtn) singleBtn.click();
+            await sleep(1200);
+            await openPicker();
+            const explicitSingleRed = red('glm53-cluster') && red('glm53-giant');
+            const explicitSingleMarks = marks();
+            ok('under Auto (even when the current model uses Single), the picker evaluates each model by its auto-selected strategy so cluster models are not falsely red, while explicit Single still flags them red',
+              autoClusterNotRed && autoGiantStillRed && explicitSingleRed,
+              'auto=' + autoMarks + ' || explicitSingle=' + explicitSingleMarks);
+            fixture.models = savedModelsAuto;
+            setPlacement('single');
+            await sleep(1200);
+            await openPicker();
+          }
+
+          {
             const savedCatStream = fixture.catalog;
             const savedBuildStream = fixture.localBuild;
             const savedModelsStream = fixture.models;
@@ -10767,7 +10822,9 @@ const ONLY = (() => {
   const names = inline ? inline.slice('--only='.length) : (at >= 0 ? process.argv[at + 1] : '');
   return String(names || '').split(',').map((n) => n.trim().toLowerCase()).filter(Boolean);
 })();
+const EXACT = String(process.env.CONSOLE_TEST_SUITES || '').split(',').filter(Boolean);
 function wanted(name) {
+  if (EXACT.length) return EXACT.includes(name);
   if (!ONLY.length) return true;
   return ONLY.some((only) => name.toLowerCase().indexOf(only) >= 0);
 }
@@ -10780,6 +10837,13 @@ async function run(name, suiteFn) {
 }
 
 function dialogOpensSuite() {
+  if (process.env.CONSOLE_TEST_DIALOGS) {
+    fs.writeFileSync(process.env.CONSOLE_TEST_DIALOGS, JSON.stringify(dialogOpens));
+    return;
+  }
+  checkDialogOpens(dialogOpens);
+}
+function checkDialogOpens(dialogOpens) {
   console.log('\n== every dialog the page opened could be seen ==');
   const blind = dialogOpens.filter((d) => d.behind);
   ok('no dialog was opened inside a hidden view', blind.length === 0,
@@ -11184,7 +11248,9 @@ async function benchSuite() {
     let releaseLaunch, unfreeze;
     const launch = new Promise((resolve) => { releaseLaunch = resolve; });
     const frozen = new Promise((resolve) => { unfreeze = resolve; });
-    let launchAsked = false, pause = false, transfersRead = false, cleanupTick = false;
+    let launchAsked = false, pause = false, transfersRead = false, cleanupTick = false, bgInFlight = 0;
+    const isBgRead = (path, options) => (!options?.method || options.method === 'GET')
+      && path !== '/mock/peers' && path !== '/mock/models/pull' && path !== '/mock/plan';
     win.fetch = (url, options) => {
       const path = new URL(url).pathname;
       if (options?.method === 'POST' && (path === '/mock/cluster/launch' || path === '/mock/instance')) {
@@ -11192,16 +11258,21 @@ async function benchSuite() {
         return launch;
       }
       if (pause && path === '/mock/peers') transfersRead = true;
-      if (pause && (path === '/mock/supervisor.json' || path === '/mock/peers.json')) {
+      if (pause && isBgRead(path, options)) {
         if (transfersRead && path === '/mock/supervisor.json') cleanupTick = true;
         return frozen.then(() => fetch(url, options));
       }
       const response = fetch(url, options);
+      if (isBgRead(path, options)) {
+        bgInFlight++;
+        response.finally(() => { bgInFlight--; }).catch(() => {});
+      }
       return path === '/mock/plan' ? response.then((reply) => pause ? frozen.then(() => reply) : reply) : response;
     };
     const refuseLaunch = () => releaseLaunch({ ok: false, status: 503,
       text: async () => '{"error":{"message":"Launch did not start"}}' });
     let stalePressBlocked = false;
+    let staleDetail = null;
     try {
       $('#tab-topology').click();
       $('#model-picker-toggle').click();
@@ -11214,12 +11285,16 @@ async function benchSuite() {
         $('#tab-bench').click();
         if (await untilReal(() => ready(3), 5000)) {
           pause = true;
+          await untilReal(() => bgInFlight === 0, 5000);
+          await sleep(50);
           fixture.peers = { ...savedPeers, peers: aliases.map((p) => p === realWorker ? { ...p, member: false } : p) };
           refuseLaunch();
           const currentRoster = await untilReal(() => cleanupTick, 5000);
           const stillArmed = ready(3);
           $('#bench-run').click();
-          stalePressBlocked = currentRoster && stillArmed && pending() && !fixture.lastBenchBody;
+          const pendingAfter = pending();
+          staleDetail = { currentRoster, stillArmed, pendingAfter };
+          stalePressBlocked = currentRoster && stillArmed && pendingAfter && !fixture.lastBenchBody;
         }
       }
     } finally {
@@ -11234,7 +11309,8 @@ async function benchSuite() {
     const results = { allReady, vanished, afterVanished, restored, aliasReady,
       stalePressBlocked, afterNonmember, afterRestore };
     ok('a Benchmark waits for a replacement plan when a worker vanishes or its last live member endpoint is lost',
-      Object.values(results).every(Boolean) && !fixture.lastBenchBody, JSON.stringify(results) + ' | ' + bar());
+      Object.values(results).every(Boolean) && !fixture.lastBenchBody,
+      JSON.stringify({ ...results, staleDetail }) + ' | ' + bar());
   }
   const miniRing = ringFor('Mac mini');
   if (miniRing) miniRing.dispatchEvent(new win.MouseEvent('click', { bubbles: true, shiftKey: true }));
@@ -11890,10 +11966,10 @@ async function benchSuite() {
       await sleep(100);
     };
 
-    ok('the share glyph is a menu of a picture and Community benchmarks, named Share this result',
+    ok('the share glyph is a menu of PNG and Community benchmarks, named Share this result',
       !!shareGlyph() && shareGlyph().getAttribute('aria-label') === 'Share this result'
         && shareGlyph().getAttribute('aria-haspopup') === 'menu'
-        && shareItems().map((b) => b.textContent).join('|') === 'Picture|Community benchmarks'
+        && shareItems().map((b) => b.textContent).join('|') === 'PNG|Community benchmarks'
         && shareItems().every((b) => !b.disabled),
       shareItems().map((b) => b.textContent + (b.disabled ? ' (off)' : '')).join('|'));
 
@@ -12140,6 +12216,11 @@ async function benchSuite() {
       await sleep(300);
       $('#tab-bench').click();
       await sleep(1200);
+      const latestBox = $('#bench-latest-upload');
+      const latestLine = latestBox && !latestBox.hidden ? latestBox.querySelector('.bench-run-upload') : null;
+      const latestLink = latestLine && latestLine.querySelector('a');
+      const barDetail = $('#bench-runbar-detail');
+      const barLink = barDetail && barDetail.querySelector('a.bench-runbar-link');
       const row = historyRows().find((r) => r.dataset.id === id);
       if (row) row.click();
       await sleep(900);
@@ -12150,7 +12231,13 @@ async function benchSuite() {
       const item = $('#bench-report-share-menu [data-format="community"]');
       const link = line && line.querySelector('a');
       const got = { text: line ? line.textContent : null, off: !!line && line.classList.contains('is-off'),
-                    link: link ? link.getAttribute('href') : null, item: item ? item.textContent : null };
+                    link: link ? link.getAttribute('href') : null, item: item ? item.textContent : null,
+                    latestText: latestLine ? latestLine.textContent : null,
+                    latestOff: !!latestLine && latestLine.classList.contains('is-off'),
+                    latestLink: latestLink ? latestLink.getAttribute('href') : null,
+                    latestHidden: !!latestBox && latestBox.hidden,
+                    barText: barDetail ? barDetail.textContent : null,
+                    barLink: barLink ? barLink.getAttribute('href') : null };
       $('#bench-report-back').click();
       await sleep(400);
       return got;
@@ -12162,10 +12249,22 @@ async function benchSuite() {
     ok('a finished run says how its automatic upload went: published with a link, waiting to try again, or refused with the server\u2019s reason',
       published.text === 'On Community Benchmarks. Open' && published.link === 'https://jucee.ai/benchmarks/#run=abcdefgh23'
         && !published.off && published.item === 'Open on Community Benchmarks'
+        && published.latestText === 'On Community Benchmarks. Open'
+        && published.latestLink === 'https://jucee.ai/benchmarks/#run=abcdefgh23'
+        && !published.latestOff && !published.latestHidden
+        && /Open the report · Published$/.test(published.barText || '')
+        && published.barLink === 'https://jucee.ai/benchmarks/#run=abcdefgh23'
         && waiting.text === "Not on Community Benchmarks yet. Couldn't reach Community Benchmarks. Jucee tries again on its own."
         && !waiting.off && waiting.item === 'Community benchmarks'
+        && waiting.latestText === "Not on Community Benchmarks yet. Couldn't reach Community Benchmarks. Jucee tries again on its own."
+        && !waiting.latestOff && !waiting.latestHidden
+        && !waiting.barLink
         && refused.text === 'Community Benchmarks refused this run: These numbers cannot come from a Jucee run.' && refused.off
-        && older.text === null && older.item === 'Community benchmarks',
+        && refused.latestText === 'Community Benchmarks refused this run: These numbers cannot come from a Jucee run.'
+        && refused.latestOff && !refused.latestHidden
+        && !refused.barLink
+        && older.text === null && older.item === 'Community benchmarks'
+        && older.latestText === null && older.latestHidden && !older.barLink,
       JSON.stringify({ published, waiting, refused, older }));
     fixture.benchResults = listed;
   }
@@ -13448,7 +13547,527 @@ async function contextComboboxSuite() {
   }
 }
 
+async function modelUpdateSuite() {
+  if (LIVE) return;
+  console.log('\n== Model update badges, launch dialog, and switch ==');
+  const savedModels = JSON.parse(JSON.stringify(fixture.models));
+  const savedCatalog = JSON.parse(JSON.stringify(fixture.catalog));
+  const savedDl = JSON.parse(JSON.stringify(fixture.dl));
+  const savedInst = JSON.parse(JSON.stringify(fixture.instance));
+  const savedPeers = JSON.parse(JSON.stringify(fixture.peers));
+  const pickModel = async (id) => {
+    $('#model-picker-toggle').dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    await sleep(150);
+    const item = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === id);
+    if (item) item.click();
+    await sleep(250);
+  };
+  try {
+    try { win.localStorage.removeItem('ds4-model-update-prompt-v1'); } catch (e) {}
+    fixture.peers = { peers: [] };
+    const updAlongside = {
+      state: 'download',
+      targetId: 'ds41f-q2',
+      currentFile: 'DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf',
+      currentBytes: 365713686528,
+      currentSliced: false,
+      currentOnPeer: false,
+      newFile: 'DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf',
+      newBytes: 365713686528,
+      joinBytes: 0,
+      freeBytes: 800000000000,
+      needBytes: 365713686528,
+      spaceMode: 'alongside',
+      companionUpdate: false,
+      supportUpdate: true,
+    };
+    fixture.instance = Object.assign({}, savedInst, { state: 'off', modelId: '' });
+    const baseModels = JSON.parse(JSON.stringify(savedModels));
+    baseModels.models.forEach((m) => { m.running = false; });
+    baseModels.models = baseModels.models.filter((m) => m.id !== 'ds41f-q2').concat([{
+      id: 'ds41f-q2',
+      streamsOffered: true,
+      model: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf',
+      ctx: 65536,
+      running: false,
+      onDisk: true,
+      updateAvailable: Object.assign({}, updAlongside),
+      gguf: { readable: true, arch: 'deepseek41', name: 'DeepSeek V4.1 Flash', blockCount: 61, contextLength: 163840, fileBytes: 23622320128, ds4Family: true },
+    }]);
+    const baseCatalog = JSON.parse(JSON.stringify(savedCatalog));
+    const catDs = baseCatalog.items.find((i) => i.id === 'ds41f-q2');
+    if (catDs) {
+      catDs.present = false;
+      catDs.weightsPresent = false;
+      catDs.updateAvailable = Object.assign({}, updAlongside);
+    } else {
+      baseCatalog.items.push({
+        id: 'ds41f-q2', label: 'DeepSeek V4.1 Flash', packageName: 'DeepSeek V4.1 Flash',
+        quant: 'Q2', size: '340.6 GiB', repo: 'jucee/DeepSeek-V4.1-Flash-GGUF',
+        path: '/Volumes/Models/gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf',
+        runnable: true, present: false, weightsPresent: false, canSplit: true, bytes: null,
+        rank: 4, residentBytes: 162951069696, fileBytes: 365713686528, joinBytes: 0,
+        files: ['DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf'],
+        updateAvailable: Object.assign({}, updAlongside),
+      });
+    }
+    fixture.models = baseModels;
+    fixture.catalog = baseCatalog;
+    const savedBuildStart = fixture.localBuild;
+    fixture.localBuild = Object.assign({}, savedBuildStart, { git: 'model-update-start-build' });
+    $('#tab-models').click();
+    await sleep(900);
+    fixture.localBuild = savedBuildStart;
+    if ($('#models-installed-toggle')) $('#models-installed-toggle').click();
+    await sleep(500);
+
+    const instRow = rowWith('ds41f-q2');
+    const instBadge = instRow && instRow.querySelector('.model-update-badge');
+    const instMeta = instRow && instRow.querySelector('.model-meta');
+    ok('Installed row displays Newer version badge for outdated model',
+      !!instBadge && /Newer version/.test(instBadge.textContent),
+      JSON.stringify({ hasRow: !!instRow, badge: instBadge && instBadge.textContent }));
+    ok('Installed row meta surfaces checkpoint tag 1017 from on-disk filename',
+      !!instMeta && /\b1017\b/.test(instMeta.textContent),
+      JSON.stringify({ meta: instMeta && instMeta.textContent }));
+    $('#model-picker-toggle').click();
+    await sleep(300);
+    const pickRow1017 = $('#model-picker-list') && $('#model-picker-list').querySelector('.picker-row[data-id="ds41f-q2"]');
+    const pickMeta1017 = pickRow1017 && pickRow1017.querySelector('.picker-meta');
+    ok('Top-bar picker meta surfaces checkpoint tag 1017 from on-disk filename',
+      !!pickMeta1017 && /\b1017\b/.test(pickMeta1017.textContent),
+      JSON.stringify({ pickMeta: pickMeta1017 && pickMeta1017.textContent }));
+    $('#model-picker-toggle').click();
+    await sleep(200);
+    const instBadgeNow = rowWith('ds41f-q2') && rowWith('ds41f-q2').querySelector('.model-update-badge');
+
+    if (instBadgeNow) instBadgeNow.click();
+    await sleep(500);
+    const dlRow = $('#models-fetch-list') && $('#models-fetch-list').querySelector('.dl-variant[data-variant="ds41f-q2"]');
+    const dlBadge = dlRow && dlRow.querySelector('.model-update-badge');
+    const dlBtn = dlRow && dlRow.querySelector('.dl-tier-act button');
+    const dlNote = dlRow && dlRow.querySelector('.dl-update-note');
+    ok('Clicking Installed badge opens Downloads with single row, Newer version badge, and Update button',
+      !$('#models-fetch').hidden && !!dlBadge && !!dlBtn && dlBtn.textContent === 'Update'
+        && !!dlNote && /Replaces the older version/.test(dlNote.textContent),
+      JSON.stringify({ fetchHidden: $('#models-fetch').hidden, dlBtn: dlBtn && dlBtn.textContent, dlNote: dlNote && dlNote.textContent }));
+
+    await pickModel('ds41f-q2');
+    $('#model-launch').click();
+    await sleep(300);
+
+    const dlg = $('#model-update-dialog');
+    const goBtn = $('#model-update-go');
+    const laterBtn = $('#model-update-later');
+    const closeBtn = $('#model-update-close');
+    const compareEl = $('#model-update-compare');
+    const curEl = $('#model-update-cur');
+    const newEl = $('#model-update-new');
+    const keepWrap = $('#model-update-keep-wrap');
+    const keepBox = $('#model-update-keep');
+    const skipWrap = $('#model-update-skip-wrap');
+    const skipBox = $('#model-update-skip');
+    const spaceEl = $('#model-update-space');
+    ok('Launch opens update dialog with comparison card, unchecked Keep old, Launch current, Update & launch, and close button',
+      dlg && dlg.open && goBtn.textContent === 'Update & launch' && goBtn.classList.contains('btn-primary')
+        && !compareEl.hidden && /\b1017\b/.test(curEl.textContent) && /\b1214\b/.test(newEl.textContent)
+        && !keepWrap.hidden && !keepBox.checked && laterBtn.textContent === 'Launch current'
+        && !laterBtn.disabled && !laterBtn.classList.contains('btn-primary') && !!closeBtn
+        && spaceEl.hidden,
+      JSON.stringify({
+        open: dlg && dlg.open, go: goBtn && goBtn.textContent, goPrimary: goBtn && goBtn.classList.contains('btn-primary'),
+        later: laterBtn && laterBtn.textContent, laterDisabled: laterBtn && laterBtn.disabled,
+        cur: curEl && curEl.textContent, next: newEl && newEl.textContent,
+        keepHidden: keepWrap && keepWrap.hidden, keepChecked: keepBox && keepBox.checked,
+        spaceHidden: spaceEl && spaceEl.hidden, space: spaceEl && spaceEl.textContent,
+      }));
+
+    keepBox.checked = true;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const keepStateOk = spaceEl.hidden
+      && skipBox.disabled && skipWrap.classList.contains('is-dim')
+      && laterBtn.disabled && !goBtn.disabled && goBtn.classList.contains('btn-primary');
+    keepBox.checked = false;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const keepRestoredOk = spaceEl.hidden
+      && !skipBox.disabled && !skipWrap.classList.contains('is-dim')
+      && !laterBtn.disabled && !goBtn.disabled && goBtn.classList.contains('btn-primary');
+    ok('Checking Keep old file disables Launch current + Don\u2019t ask again while keeping space note hidden',
+      keepStateOk && keepRestoredOk,
+      JSON.stringify({ keepStateOk, keepRestoredOk, spaceHidden: spaceEl && spaceEl.hidden }));
+
+    skipBox.checked = true;
+    skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const skipStateOk = keepBox.disabled && keepWrap.classList.contains('is-dim')
+      && goBtn.disabled && !goBtn.classList.contains('btn-primary')
+      && !laterBtn.disabled && laterBtn.classList.contains('btn-primary')
+      && laterBtn.textContent === 'Launch current';
+    skipBox.checked = false;
+    skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const skipRestoredOk = !keepBox.disabled && !keepWrap.classList.contains('is-dim')
+      && !goBtn.disabled && goBtn.classList.contains('btn-primary')
+      && !laterBtn.disabled && !laterBtn.classList.contains('btn-primary')
+      && laterBtn.textContent === 'Launch current';
+    ok('Checking Don\u2019t ask again dims Keep old + Update and promotes Launch current to primary',
+      skipStateOk && skipRestoredOk,
+      JSON.stringify({ skipStateOk, skipRestoredOk }));
+
+    closeBtn.click();
+    await sleep(200);
+    const closedClean = !dlg.open && fixture.instance.state === 'off'
+      && !win.localStorage.getItem('ds4-model-update-prompt-v1');
+    ok('Close button dismisses update dialog without launching or recording snooze',
+      closedClean,
+      JSON.stringify({ open: dlg.open, instState: fixture.instance.state, stored: win.localStorage.getItem('ds4-model-update-prompt-v1') }));
+
+    $('#model-launch').click();
+    await sleep(300);
+    laterBtn.click();
+    await sleep(600);
+    const snoozeRaw = JSON.parse(win.localStorage.getItem('ds4-model-update-prompt-v1') || '{}');
+    const snoozeKey = 'ds41f-q2:DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf';
+    const snoozeEntry = snoozeRaw[snoozeKey];
+    const snoozeDays = snoozeEntry ? (snoozeEntry.until - Date.now()) / 86400000 : 0;
+    ok('Launch current closes dialog, records ~3-day first snooze, and launches current model',
+      !dlg.open && snoozeEntry && snoozeEntry.count === 1 && snoozeDays > 2.8 && snoozeDays < 3.1,
+      JSON.stringify({ open: dlg.open, snoozeEntry, snoozeDays }));
+
+    snoozeRaw[snoozeKey] = { count: 1, until: Date.now() - 1000, skip: false };
+    win.localStorage.setItem('ds4-model-update-prompt-v1', JSON.stringify(snoozeRaw));
+    fixture.instance = Object.assign({}, savedInst, { state: 'off', modelId: '' });
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').running = false;
+    $('#tab-models').click();
+    await sleep(900);
+    $('#model-launch').click();
+    await sleep(300);
+    const reopenedAfterExpiry = dlg.open;
+    if (dlg.open) laterBtn.click();
+    await sleep(500);
+    const snoozeRaw2 = JSON.parse(win.localStorage.getItem('ds4-model-update-prompt-v1') || '{}');
+    const snoozeDays2 = snoozeRaw2[snoozeKey] ? (snoozeRaw2[snoozeKey].until - Date.now()) / 86400000 : 0;
+    ok('Second Launch current escalates snooze to ~7 days',
+      reopenedAfterExpiry && snoozeRaw2[snoozeKey]?.count === 2 && snoozeDays2 > 6.8 && snoozeDays2 < 7.1,
+      JSON.stringify({ reopenedAfterExpiry, btnText: $('#model-launch').textContent, btnDisabled: $('#model-launch').disabled, picked: $('#model-picker-label').textContent, entry: snoozeRaw2[snoozeKey], snoozeDays2 }));
+
+    win.localStorage.removeItem('ds4-model-update-prompt-v1');
+    const updTight = Object.assign({}, updAlongside, { freeBytes: 150000000000, spaceMode: 'replace_first' });
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').running = false;
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').updateAvailable = updTight;
+    fixture.catalog.items.find((i) => i.id === 'ds41f-q2').updateAvailable = updTight;
+    fixture.instance = Object.assign({}, savedInst, { state: 'off', modelId: '' });
+    fixture.lastDownloadBody = null;
+    $('#tab-models').click();
+    await sleep(900);
+    $('#model-launch').click();
+    await sleep(300);
+    const replaceLabelOk = dlg.open && goBtn.textContent === 'Replace & launch' && keepWrap.hidden
+      && /removes the old file first/i.test($('#model-update-space').textContent);
+    fixture.dlHold = true;
+    goBtn.click();
+    await sleep(600);
+    const sentBefore = fixture.lastDownloadBody && fixture.lastDownloadBody.id === 'ds41f-q2'
+      && fixture.lastDownloadBody.replaceOld === 'before';
+    $('#tab-chat').click();
+    await sleep(500);
+    const bannerEl = $('#banner');
+    const bannerShowsDl = bannerEl && !bannerEl.hidden && /Downloading/.test(bannerEl.textContent)
+      && /will launch when ready/.test(bannerEl.textContent);
+    ok('Replace & launch closes dialog, sends replaceOld=before, and shows active download banner on other tabs',
+      replaceLabelOk && !dlg.open && sentBefore && bannerShowsDl,
+      JSON.stringify({ replaceLabelOk, open: dlg.open, body: fixture.lastDownloadBody, banner: bannerEl && bannerEl.textContent }));
+
+    fixture.dlHold = false;
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').updateAvailable = null;
+    fixture.catalog.items.find((i) => i.id === 'ds41f-q2').updateAvailable = null;
+    fixture.dl = Object.assign({}, fixture.dl, { active: false, state: 'complete', stage: 'complete', registered: true, id: 'ds41f-q2', percent: 100 });
+    await sleep(1600);
+    ok('Completing update download auto-launches the updated model',
+      fixture.instance && fixture.instance.modelId === 'ds41f-q2',
+      JSON.stringify({ modelId: fixture.instance && fixture.instance.modelId, state: fixture.instance && fixture.instance.state, lastInst: fixture.lastInstanceBody, banner: $('#banner') && $('#banner').textContent, dl: fixture.dl }));
+
+    const updShort = Object.assign({}, updAlongside, { freeBytes: 1000000000, currentBytes: 1000000000, spaceMode: 'insufficient' });
+    fixture.instance = Object.assign({}, savedInst, { state: 'off', modelId: '' });
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').running = false;
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').updateAvailable = updShort;
+    $('#tab-models').click();
+    await sleep(900);
+    $('#model-launch').click();
+    await sleep(300);
+    const insuffOk = dlg.open && goBtn.disabled && !goBtn.classList.contains('btn-primary')
+      && laterBtn.classList.contains('btn-primary')
+      && /Not enough free disk space/i.test($('#model-update-space').textContent);
+    skipBox.checked = true;
+    skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    skipBox.checked = false;
+    skipBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const insuffStaysDisabled = goBtn.disabled && !goBtn.classList.contains('btn-primary')
+      && laterBtn.classList.contains('btn-primary');
+    if (dlg.open) dlg.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    await sleep(250);
+    ok('Insufficient space disables Update button, promotes Launch current, and backdrop click closes without launching',
+      insuffOk && insuffStaysDisabled && !dlg.open && fixture.instance.state === 'off',
+      JSON.stringify({ insuffOk, insuffStaysDisabled, open: dlg.open, instState: fixture.instance.state }));
+
+    const savedHostSplit = fixture.host ? JSON.parse(JSON.stringify(fixture.host)) : undefined;
+    const savedPeersSplit = fixture.peers ? JSON.parse(JSON.stringify(fixture.peers)) : null;
+    const GIB_UPD = 1073741824;
+    fixture.host = Object.assign({}, fixture.host || {}, {
+      diskFreeBytes: 300 * GIB_UPD,
+      modelsDiskFreeBytes: 300 * GIB_UPD,
+      modelsDiskFloorBytes: 20 * GIB_UPD,
+    });
+    fixture.peers = {
+      peers: [{
+        id: 'studio-b', nodeId: 'studio-b', name: 'Studio B', host: '10.0.0.2', port: 18080,
+        self: false, offline: false,
+        probe: {
+          answered: true,
+          supervisor: {
+            host: {
+              memoryPhysicalBytes: 256 * GIB_UPD, memoryAvailableBytes: 220 * GIB_UPD,
+              gpuBudgetBytes: 200 * GIB_UPD,
+              diskFreeBytes: 280 * GIB_UPD, modelsDiskFreeBytes: 280 * GIB_UPD, modelsDiskFloorBytes: 0,
+            },
+          },
+        },
+      }],
+    };
+    const savedBuildDp = fixture.localBuild;
+    fixture.localBuild = Object.assign({}, savedBuildDp, { git: 'split-upd-refresh-build' });
+    await sleep(1500);
+    fixture.localBuild = savedBuildDp;
+    $('#model-launch').click();
+    await sleep(300);
+    const splitUpdOk = dlg.open && !goBtn.disabled && /Splits the download across your Macs/i.test($('#model-update-space').textContent);
+    if (dlg.open) dlg.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+    await sleep(250);
+    if (savedHostSplit === undefined) delete fixture.host;
+    else fixture.host = savedHostSplit;
+    fixture.peers = savedPeersSplit;
+    ok('Cluster split placement keeps Update enabled when single-Mac spaceMode is insufficient',
+      splitUpdOk && !dlg.open,
+      JSON.stringify({ splitUpdOk, open: dlg.open, spaceText: $('#model-update-space') && $('#model-update-space').textContent }));
+
+    const updSwitch = Object.assign({}, updAlongside, { state: 'switch' });
+    fixture.models.models.find((m) => m.id === 'ds41f-q2').updateAvailable = updSwitch;
+    fixture.catalog.items.find((i) => i.id === 'ds41f-q2').updateAvailable = updSwitch;
+    fixture.lastSwitchBody = null;
+    const savedBuild = fixture.localBuild;
+    fixture.localBuild = Object.assign({}, savedBuild, { git: 'switch-refresh-build' });
+    await sleep(900);
+    fixture.localBuild = savedBuild;
+    if ($('#models-fetch-toggle')) $('#models-fetch-toggle').click();
+    await sleep(900);
+    const swBtn = $('#models-fetch-list .dl-variant[data-variant="ds41f-q2"] .dl-tier-act button');
+    const swBtnOk = !!swBtn && swBtn.textContent === 'Switch';
+    if (swBtn) swBtn.click();
+    await sleep(300);
+    keepBox.checked = true;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const directCancelStaysEnabled = !laterBtn.disabled && laterBtn.textContent === 'Cancel';
+    keepBox.checked = false;
+    keepBox.dispatchEvent(new win.Event('change', { bubbles: true }));
+    const swDlgOk = dlg.open && goBtn.textContent === 'Switch' && goBtn.classList.contains('btn-primary')
+      && directCancelStaysEnabled && $('#model-update-skip-wrap').hidden;
+    if (dlg.open) goBtn.click();
+    await sleep(500);
+    ok('Switch state renders Switch button and calls POST /models/switch with removeOld',
+      swBtnOk && swDlgOk && fixture.lastSwitchBody && fixture.lastSwitchBody.id === 'ds41f-q2'
+        && fixture.lastSwitchBody.removeOld === true,
+      JSON.stringify({ swBtnOk, swDlgOk, body: fixture.lastSwitchBody }));
+  } finally {
+    fixture.dlHold = false;
+    try { win.localStorage.removeItem('ds4-model-update-prompt-v1'); } catch (e) {}
+    fixture.models = savedModels;
+    fixture.catalog = savedCatalog;
+    fixture.dl = savedDl;
+    fixture.instance = savedInst;
+    fixture.peers = savedPeers;
+    fixture.lastDownloadBody = null;
+    fixture.lastSwitchBody = null;
+    $('#tab-models').click();
+    await until(() => !rowWith('ds41f-q2') && !!rowWith('deepseek-v4-flash'), 4000);
+    await pickModel(savedInst && savedInst.modelId ? savedInst.modelId : 'deepseek-v4-flash');
+    $('#tab-topology').click();
+    await sleep(400);
+  }
+}
+
+function mainSuites() {
+  return [
+    LEGACY ? ['legacy', legacySuite]
+      : PLAIN ? ['plain', plainSuite]
+      : READONLY ? ['readonly', readonlySuite]
+      : ['supervisor', supervisorSuite],
+    ['chromenav', chromeNavSuite],
+    ['blends', blendsSuite],
+    ['wizard', wizardSuite],
+    ['setup', setupSuite],
+    ['login', loginSuite],
+    ['port', portSuite],
+    ['peers', peersSuite],
+    ['topology', topologySuite],
+    ['context-combobox', contextComboboxSuite],
+    ['update', updateDirectionSuite],
+    ['model-update', modelUpdateSuite],
+    ['transfers', transfersSuite],
+    ['bench', benchSuite],
+    ['bench-score', benchScoreSuite],
+    ['metrics', metricsSuite],
+    ['requests', requestsSuite],
+    ['logs', logsSuite],
+    ['css', cssVariablesSuite],
+    ['rail', railSuite],
+  ];
+}
+
+function jobsWanted() {
+  const at = process.argv.indexOf('--jobs');
+  const inline = process.argv.find((a) => a.startsWith('--jobs='));
+  const given = !!inline || at >= 0;
+  const text = inline ? inline.slice('--jobs='.length)
+    : at >= 0 ? process.argv[at + 1] : process.env.CONSOLE_TEST_JOBS;
+  const whole = MODE === '--fixtures' && !ONLY.length && !EXACT.length;
+  if (given && (text === undefined || text === '' || text.startsWith('--'))) {
+    console.error('console ui: --jobs wants a whole number from 1 up');
+    process.exit(2);
+  }
+  if (text === undefined || text === '') return whole ? 4 : 1;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1) {
+    console.error('console ui: --jobs wants a whole number from 1 up, not ' + JSON.stringify(text));
+    process.exit(2);
+  }
+  if (n > 1 && !whole) {
+    console.log('(--jobs ' + n + ' splits only a whole --fixtures run; this one runs in one process)');
+    return 1;
+  }
+  return n;
+}
+
+const SUITE_SECONDS = {
+  supervisor: 26, chromenav: 1, blends: 6, wizard: 8, setup: 2, login: 2, port: 1, peers: 36, topology: 59,
+  'context-combobox': 4, update: 1, 'model-update': 2, transfers: 5, bench: 17, 'bench-score': 4,
+  metrics: 2, requests: 1, logs: 2, css: 1, rail: 1,
+};
+
+function splitSuites(names, n) {
+  const w = names.map((name) => SUITE_SECONDS[name] || 10);
+  const k = Math.min(n, names.length);
+  const sum = (a, b) => w.slice(a, b).reduce((s, x) => s + x, 0);
+  const best = Array.from({ length: k + 1 }, () => new Array(names.length + 1).fill(Infinity));
+  const cut = Array.from({ length: k + 1 }, () => new Array(names.length + 1).fill(0));
+  best[0][0] = 0;
+  for (let j = 1; j <= k; j++) {
+    for (let i = j; i <= names.length; i++) {
+      for (let c = j - 1; c < i; c++) {
+        const load = Math.max(best[j - 1][c], sum(c, i));
+        if (load < best[j][i]) { best[j][i] = load; cut[j][i] = c; }
+      }
+    }
+  }
+  const shards = [];
+  for (let j = k, i = names.length; j > 0; i = cut[j][i], j--) shards.unshift(names.slice(cut[j][i], i));
+  return shards;
+}
+
+function readDialogs(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
+}
+
+async function runSharded(jobs) {
+  const { spawn, spawnSync } = require('child_process');
+  const env = Object.assign({}, process.env);
+  if (!env.DS4_PLANNER_BIN) {
+    const sup = path.join(__dirname, '..', 'supervisor');
+    const made = spawnSync('make', ['-s', '-C', sup], { stdio: ['ignore', 2, 2] });
+    if (made.status !== 0) {
+      console.error('console ui: the supervisor did not build');
+      process.exit(2);
+    }
+    env.DS4_PLANNER_BIN = path.join(sup, 'jucee-supervisor');
+  }
+  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ds4-console-shards.'));
+  for (const f of fs.existsSync(path.join(__dirname, 'out')) ? fs.readdirSync(path.join(__dirname, 'out')) : []) {
+    if (/^console-fixtures-shard.*\.log$/.test(f)) fs.rmSync(path.join(__dirname, 'out', f), { force: true });
+  }
+  const shards = splitSuites(mainSuites().map(([name]) => name), jobs);
+  const children = new Set();
+  const stop = (code) => {
+    for (const c of children) { try { c.kill('SIGTERM'); } catch (e) { } }
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { }
+    process.exit(code);
+  };
+  process.on('SIGINT', () => stop(130));
+  process.on('SIGTERM', () => stop(143));
+  const t0 = Date.now();
+  console.log('against the ?mock=1 fixtures, in ' + shards.length + ' processes at once');
+  const results = await Promise.all(shards.map((suites, i) => new Promise((resolve) => {
+    const label = 'shard ' + (i + 1) + '/' + shards.length;
+    const record = path.join(tmp, 'record' + i);
+    const dialogs = path.join(tmp, 'dialogs' + i + '.json');
+    const child = spawn(process.execPath, [__filename, '--fixtures', '--jobs', '1'], {
+      env: Object.assign({}, env, {
+        CONSOLE_TEST_SUITES: suites.join(','), CONSOLE_TEST_DIALOGS: dialogs, CONSOLE_UI_RECORD: record,
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.add(child);
+    let out = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { out += c; });
+    const started = Date.now();
+    child.on('close', (code, signal) => {
+      children.delete(child);
+      const m = [...out.matchAll(/^(\d+) passed, (\d+) failed$/gm)].pop();
+      const r = {
+        label, suites, out, code: code === null ? 1 : code, signal,
+        pass: m ? Number(m[1]) : 0, fail: m ? Number(m[2]) : 0,
+        secs: (Date.now() - started) / 1000,
+        record: fs.existsSync(record) ? fs.readFileSync(record, 'utf8') : '',
+        dialogs: readDialogs(dialogs),
+      };
+      if (r.code !== 0 && !r.fail) r.fail = 1;
+      console.log('  ' + label + '  ' + String(r.pass).padStart(4) + ' passed, ' + r.fail + ' failed  '
+        + r.secs.toFixed(1) + 's  ' + (r.code === 0 ? 'ok' : 'FAILED (' + (signal || 'exit ' + code) + ')')
+        + '  [' + suites.join(', ') + ']');
+      resolve(r);
+    });
+  })));
+
+  const recordFile = process.env.CONSOLE_UI_RECORD;
+  for (const r of results) {
+    pass += r.pass;
+    fail += r.fail;
+    if (recordFile && r.code !== 0) {
+      fs.appendFileSync(recordFile, r.record || r.suites.map((s) => 'fixtures ' + s + '\n').join(''));
+    }
+    if (r.code === 0) continue;
+    const keep = path.join(__dirname, 'out', 'console-fixtures-shard' + r.label.replace(/\D+/g, '-').replace(/^-|-$/g, '') + '.log');
+    try { fs.mkdirSync(path.dirname(keep), { recursive: true }); fs.writeFileSync(keep, r.out); } catch (e) { }
+    console.log('\n==== ' + r.label + ' failed; its whole output: ' + keep);
+    let section = '', shown = '';
+    for (const line of r.out.split('\n')) {
+      if (/^== .* ==$/.test(line)) section = line;
+      else if (/^  FAIL  |^harness failed/.test(line)) {
+        if (section !== shown) { console.log(section); shown = section; }
+        console.log(line);
+      }
+    }
+    console.log('---- its last lines:\n' + r.out.trimEnd().split('\n').slice(-15).join('\n'));
+  }
+  const seen = results.filter((r) => r.dialogs);
+  if (seen.length === results.length) checkDialogOpens([].concat(...seen.map((r) => r.dialogs)));
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { }
+  console.log('\n(' + shards.length + ' processes, ' + ((Date.now() - t0) / 1000).toFixed(1) + 's wall)');
+  finish();
+}
+
 (async () => {
+  const jobs = jobsWanted();
+  if (jobs > 1) return runSharded(jobs);
+  process.on('SIGINT', () => process.exit(130));
+  process.on('SIGTERM', () => process.exit(143));
   if (!LIVE) await startPlanner();
   await boot();
   console.log(LEGACY ? 'against a server without the contract at ' + LIVE
@@ -13461,28 +14080,7 @@ async function contextComboboxSuite() {
     dialogOpensSuite();
     finish();
   }
-  if (LEGACY) await run('legacy', legacySuite);
-  else if (PLAIN) await run('plain', plainSuite);
-  else if (READONLY) await run('readonly', readonlySuite);
-  else await run('supervisor', supervisorSuite);
-  await run('chromenav', chromeNavSuite);
-  await run('blends', blendsSuite);
-  await run('wizard', wizardSuite);
-  await run('setup', setupSuite);
-  await run('login', loginSuite);
-  await run('port', portSuite);
-  await run('peers', peersSuite);
-  await run('topology', topologySuite);
-  await run('context-combobox', contextComboboxSuite);
-  await run('update', updateDirectionSuite);
-  await run('transfers', transfersSuite);
-  await run('bench', benchSuite);
-  await run('bench-score', benchScoreSuite);
-  await run('metrics', metricsSuite);
-  await run('requests', requestsSuite);
-  await run('logs', logsSuite);
-  await run('css', cssVariablesSuite);
-  await run('rail', railSuite);
+  for (const [name, suiteFn] of mainSuites()) await run(name, suiteFn);
   dialogOpensSuite();
   finish();
 })().catch((e) => { console.error('harness failed:', e); recordFailed(['*']); process.exit(2); });

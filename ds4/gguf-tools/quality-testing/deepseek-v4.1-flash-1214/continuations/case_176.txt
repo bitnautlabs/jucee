@@ -1,0 +1,13 @@
+Here's a safe linked list freeing loop that avoids use-after-free errors:
+
+```c
+while (head != NULL) {
+    struct Node *next = head->next;  // Save next pointer BEFORE freeing
+    free(head);
+    head = next;
+}
+```
+
+**Key points:**
+
+1. **Save `next

@@ -1,0 +1,5 @@
+# Perché la KV cache su disco aiuta nelle sessioni agentiche
+
+Nelle sessioni agentiche (coding agent, assistenti multi-step, tool-use loops) c'è un pattern ricorrente che rende la KV cache su disco particolarmente preziosa. Vediamo perché.
+
+## 1

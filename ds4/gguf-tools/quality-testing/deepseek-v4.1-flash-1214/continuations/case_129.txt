@@ -1,0 +1,3 @@
+# Bounds Bug Analysis
+
+**The bug:** The condition `if (index > n) return -1;` allows `index == n`, which is **out of bounds**. For an array of `n` elements, valid indices are `0` through `n-1`. Accessing `a[n]

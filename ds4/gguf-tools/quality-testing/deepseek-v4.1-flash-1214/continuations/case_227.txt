@@ -1,0 +1,7 @@
+An LRU (Least Recently Used) cache performs poorly on a sequential scan much larger than the cache because of **cache thrashing**: every access evicts an entry that will never be used again before it would ever have been useful.
+
+Here's the mechanics:
+
+## The core problem
+
+An LRU cache evict

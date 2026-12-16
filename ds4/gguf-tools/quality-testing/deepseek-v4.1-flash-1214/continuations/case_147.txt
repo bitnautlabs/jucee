@@ -1,0 +1,7 @@
+# Bug: Mutable Default Argument
+
+The bug is that `items=[]` creates a **single list object** when the function is defined, not each time it's called. That same list is reused across all calls, so items accumulate unexpectedly:
+
+```python
+def append_item(x, items=[]):
+   

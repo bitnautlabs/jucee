@@ -1,0 +1,7 @@
+# Confronto: `mmap` dei pesi vs copia completa dei pesi su macOS
+
+## Contesto
+
+Quando carichi un modello (es. file `.safetensors`, `.gguf`, `.bin`) su macOS, hai due strategie principali:
+
+1. **`mmap`

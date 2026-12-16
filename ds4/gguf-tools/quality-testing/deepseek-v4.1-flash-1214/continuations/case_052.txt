@@ -1,0 +1,5 @@
+# Backpressure in Network Servers
+
+**Backpressure** is a flow-control mechanism where a system signals upstream producers to slow down when it can't keep up with incoming work. Think of it as a "slow down, I'm full" signal rather than silently dropping data or letting memory blow up.
+
+## The Core

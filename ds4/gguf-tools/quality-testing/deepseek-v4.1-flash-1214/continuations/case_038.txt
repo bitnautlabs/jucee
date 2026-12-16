@@ -1,0 +1,3 @@
+# Three Invariants for a Tokenizer Special-Token Table
+
+A "special-token table" maps string literals (e.g. `<|endoftext|>`, `<bos>`, `<pad>`) to integer IDs that are reserved and handled outside the normal BPE/WordPiece vocabulary. Below

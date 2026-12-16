@@ -1,0 +1,3 @@
+# Why Grouped MoE Expert Execution Improves Prefill
+
+Mixture-of-Experts models route each token to a small subset of experts (commonly top-2 of 64–256). During **prefill**, many tokens are processed at once, so each expert receives a *variable, often large* batch

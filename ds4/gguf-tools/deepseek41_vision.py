@@ -72,7 +72,7 @@ def build_plan(db):
     return plan
 
 
-def sidecar_metadata(hf_dir):
+def sidecar_metadata(hf_dir, source_url=SOURCE_URL, source_revision=SOURCE_REVISION):
     config = json.loads((Path(hf_dir) / "config.json").read_text())
     if config.get("model_type") != "deepseek_v41" or config.get("image_token_id") != 129264:
         raise ValueError("expected the DeepSeek V4.1 Flash checkpoint")
@@ -91,8 +91,8 @@ def sidecar_metadata(hf_dir):
         kv_string("general.architecture", prefix),
         kv_string("general.name", "DeepSeek V4.1 Flash Vision Encoder"),
         kv_u32("general.alignment", GGUF_ALIGNMENT),
-        kv_string("general.source.url", SOURCE_URL),
-        kv_string("general.source.revision", SOURCE_REVISION),
+        kv_string("general.source.url", source_url),
+        kv_string("general.source.revision", source_revision),
         kv_string(f"{prefix}.checkpoint_variant", "v4.1-flash"),
         kv_f32(f"{prefix}.rope.freq_base", 10000),
         kv_f32(f"{prefix}.attention.layer_norm_rms_epsilon", 1e-6),
@@ -111,6 +111,8 @@ def sidecar_metadata(hf_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hf", required=True, help="official V4.1 Flash snapshot")
+    parser.add_argument("--source-url", default=SOURCE_URL)
+    parser.add_argument("--source-revision", default=SOURCE_REVISION)
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--out", help="write this vision GGUF")
     output.add_argument("--validate", metavar="GGUF")
@@ -120,7 +122,7 @@ def main():
     args = parser.parse_args()
     if (args.verify_payload or args.expected_sha256) and not args.validate:
         parser.error("--verify-payload and --expected-sha256 require --validate")
-    records = sidecar_metadata(args.hf)
+    records = sidecar_metadata(args.hf, source_url=args.source_url, source_revision=args.source_revision)
     db = SourceDB(args.hf, validate_inventory, lambda _: None)
     try:
         plan = build_plan(db)

@@ -1,0 +1,3 @@
+# Why Order Matters for Equal-Scored Items in Deterministic Selection
+
+When a selection algorithm must pick *k* items from a larger pool and multiple candidates share the same score, the choice among tied items is decided by something other than the score itself. In a deterministic algorithm, that "something else" is almost

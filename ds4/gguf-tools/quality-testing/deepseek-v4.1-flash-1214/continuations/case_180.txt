@@ -1,0 +1,8 @@
+Let’s walk through this step by step.
+
+Suppose the original price is \( P \).
+
+**Step 1: Raise by 20%**  
+New price = \( P + 0.20P = 1.20P \)
+
+**Step 2: Lower the result by 20%**  

@@ -1,0 +1,3 @@
+# Differenza tra righe KV raw e righe KV compresse
+
+Nel contesto dei database vettoriali e dei sistemi RAG (Retrieval-Augmented Generation), le **righe KV** (Key-Value) rappresentano coppie chiave-valore memorizzate in un ind

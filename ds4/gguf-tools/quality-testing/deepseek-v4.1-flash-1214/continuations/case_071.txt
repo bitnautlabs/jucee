@@ -1,0 +1,11 @@
+# Online Softmax in Attention (Simplified)
+
+## The Problem
+
+Standard attention computes, for each query, a softmax over **all** keys at once:
+
+```
+softmax(x_i) = exp(x_i) / Σ_j exp(x_j)
+```
+
+This requires seeing all keys first → you can't stream keys

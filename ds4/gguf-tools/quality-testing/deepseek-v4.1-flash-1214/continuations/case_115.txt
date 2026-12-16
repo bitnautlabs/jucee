@@ -1,0 +1,1 @@
+A checksum catches accidental corruption because it compresses the entire message into a short fixed-size value that is highly sensitive to the message's contents: the sender computes the checksum over the original data and transmits it alongside, and the receiver recomputes the same function on what arrived and compares. Any random bit flip,

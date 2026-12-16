@@ -1,0 +1,12 @@
+Let's look at the sequence:
+
+2, 6, 12, 20, 30
+
+First, check the differences:
+
+6 − 2 = 4  
+12 − 6 = 6  
+20 − 12 = 8  
+30 − 20 = 10
+
+The differences are increasing by

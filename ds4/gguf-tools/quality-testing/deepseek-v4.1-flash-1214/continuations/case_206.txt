@@ -1,0 +1,5 @@
+A map’s scale matters because it tells you how distances on the map correspond to real-world distances. Without knowing the scale, you can’t convert a measured map distance into an actual distance between two towns.
+
+For example, if two towns are 4 cm apart on a map:
+
+- At a scale of 

@@ -69,6 +69,9 @@ static uint64_t g_tp_kick_first, g_tp_kick_last;
 static int ds4_gpu_tp_pending_block(void);
 static void ds4_gpu_tp_release_note(void);
 static void ds4_gpu_tp_commit_note(void);
+static void ds4_gpu_tp_abort_coherent_waits(void);
+static void ds4_gpu_tp_fail_and_abort(void);
+static uint32_t ds4_gpu_tp_coherent_timed_out_seq(int *is_batch);
 
 static int ds4_gpu_held_refuses(const char *what) {
     if (!g_held_encoding) return 0;
@@ -724,17 +727,83 @@ static id<MTLBlitCommandEncoder> ds4_gpu_blit_encoder(id<MTLCommandBuffer> cb, c
 
 static void ds4_gpu_parallel_ffn_reset_state(BOOL close_encoder);
 static NSMutableArray<id<MTLCommandBuffer>> *g_pending_cbs;
-enum { DS4_RECENT_CBS = 16 };
+enum { DS4_RECENT_CBS = 16, DS4_RECENT_DESCS = 64 };
 static id<MTLCommandBuffer> g_recent_cbs[DS4_RECENT_CBS];
 static const char *g_recent_what[DS4_RECENT_CBS];
 static uint32_t g_recent_next;
+static uintptr_t g_recent_desc_ptrs[DS4_RECENT_DESCS];
+static char g_recent_desc[DS4_RECENT_DESCS][64];
+static uint32_t g_recent_desc_next;
 static pthread_mutex_t g_recent_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void ds4_gpu_note_commit(id<MTLCommandBuffer> cb, const char *what) {
+static uint32_t g_batch_tp_count;
+static uint32_t g_batch_tp_first_layer, g_batch_tp_first_gate;
+static uint32_t g_batch_tp_last_layer, g_batch_tp_last_gate;
+static uint64_t g_batch_tp_first_seq, g_batch_tp_last_seq;
+
+static void ds4_gpu_note_batch_tp_gate(uint32_t layer, uint32_t gate, uint64_t seq) {
+    if (g_batch_tp_count == 0u) {
+        g_batch_tp_first_layer = layer;
+        g_batch_tp_first_gate = gate;
+        g_batch_tp_first_seq = seq;
+    }
+    g_batch_tp_last_layer = layer;
+    g_batch_tp_last_gate = gate;
+    g_batch_tp_last_seq = seq;
+    g_batch_tp_count++;
+}
+
+static void ds4_gpu_note_commit_desc(id<MTLCommandBuffer> cb, const char *what, const char *desc) {
     if (!cb) return;
     pthread_mutex_lock(&g_recent_mutex);
-    g_recent_cbs[g_recent_next % DS4_RECENT_CBS] = cb;
-    g_recent_what[g_recent_next % DS4_RECENT_CBS] = what;
+    const uint32_t slot = g_recent_next % DS4_RECENT_CBS;
+    g_recent_cbs[slot] = cb;
+    g_recent_what[slot] = what;
     g_recent_next++;
+    const uint32_t dslot = g_recent_desc_next % DS4_RECENT_DESCS;
+    g_recent_desc_ptrs[dslot] = (uintptr_t)(__bridge void *)cb;
+    if (desc && desc[0]) snprintf(g_recent_desc[dslot], sizeof(g_recent_desc[dslot]), "%s", desc);
+    else g_recent_desc[dslot][0] = '\0';
+    g_recent_desc_next++;
+    pthread_mutex_unlock(&g_recent_mutex);
+}
+
+static void ds4_gpu_note_commit(id<MTLCommandBuffer> cb, const char *what) {
+    ds4_gpu_note_commit_desc(cb, what, NULL);
+}
+
+static void ds4_gpu_note_batch_commit(id<MTLCommandBuffer> cb, const char *what) {
+    char desc[64] = "";
+    if (g_batch_tp_count > 0u) {
+        if (g_batch_tp_count == 1u) {
+            snprintf(desc, sizeof(desc), "tp L%uG%u seq=%llu",
+                     g_batch_tp_first_layer, g_batch_tp_first_gate,
+                     (unsigned long long)g_batch_tp_first_seq);
+        } else {
+            snprintf(desc, sizeof(desc), "tp L%uG%u..L%uG%u seq=%llu..%llu",
+                     g_batch_tp_first_layer, g_batch_tp_first_gate,
+                     g_batch_tp_last_layer, g_batch_tp_last_gate,
+                     (unsigned long long)g_batch_tp_first_seq,
+                     (unsigned long long)g_batch_tp_last_seq);
+        }
+        g_batch_tp_count = 0u;
+    }
+    ds4_gpu_note_commit_desc(cb, what, desc);
+}
+
+static void ds4_gpu_recent_desc_for_cb(id<MTLCommandBuffer> cb, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!cb) return;
+    const uintptr_t ptr = (uintptr_t)(__bridge void *)cb;
+    pthread_mutex_lock(&g_recent_mutex);
+    const uint32_t total = g_recent_desc_next < DS4_RECENT_DESCS ? g_recent_desc_next : DS4_RECENT_DESCS;
+    for (uint32_t k = 0; k < total; k++) {
+        const uint32_t idx = (g_recent_desc_next - 1u - k) % DS4_RECENT_DESCS;
+        if (g_recent_desc_ptrs[idx] == ptr) {
+            if (g_recent_desc[idx][0]) snprintf(out, cap, "%s", g_recent_desc[idx]);
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_recent_mutex);
 }
 static id<MTLSharedEvent> g_selected_readback_event;
@@ -1705,9 +1774,12 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
             n_ran++;
         }
         pthread_mutex_unlock(&g_recent_mutex);
+        char cb_desc[64] = "";
+        ds4_gpu_recent_desc_for_cb(cb, cb_desc, sizeof(cb_desc));
+        const char *cb_name = cb.label ? cb.label.UTF8String : (cb_desc[0] ? cb_desc : "unlabelled");
         fprintf(stderr, "ds4: waited %.1f ms on '%s' (%s): GPU %+.1f .. %+.1f ms from the wait's start; "
                         "before it this process ran %s\n",
-                wait_s * 1e3, cb.label ? cb.label.UTF8String : "unlabelled", label ? label : "?",
+                wait_s * 1e3, cb_name, label ? label : "?",
                 (cb.GPUStartTime - wait_t0) * 1e3, (cb.GPUEndTime - wait_t0) * 1e3, n_ran ? ran : "nothing");
     }
     if (!was_done && cb.GPUEndTime > cb.GPUStartTime) {
@@ -1756,8 +1828,16 @@ static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *labe
         }
     }
     if (cb.status == MTLCommandBufferStatusError) {
-        fprintf(stderr, "ds4: Metal %s failed: %s\n",
-                label, [[cb.error localizedDescription] UTF8String]);
+        char cb_desc[64] = "";
+        ds4_gpu_recent_desc_for_cb(cb, cb_desc, sizeof(cb_desc));
+        const char *cb_name = cb.label ? cb.label.UTF8String : (cb_desc[0] ? cb_desc : NULL);
+        if (cb_name)
+            fprintf(stderr, "ds4: Metal %s [%s] failed: %s\n",
+                    label, cb_name, [[cb.error localizedDescription] UTF8String]);
+        else
+            fprintf(stderr, "ds4: Metal %s failed: %s\n",
+                    label, [[cb.error localizedDescription] UTF8String]);
+        ds4_gpu_tp_fail_and_abort();
         ds4_gpu_invalidate_completion_counters();
         return 0;
     }
@@ -2005,7 +2085,7 @@ static void ds4_gpu_configure_queue_priority(id<MTLCommandQueue> queue, int log_
     if (!queue) return;
     const char *dis = getenv("DS4_METAL_DISABLE_HIGH_PRIORITY_QUEUE");
     if (dis && dis[0] && strcmp(dis, "0") != 0) return;
-    NSUInteger target = 0u;
+    NSUInteger target = 1u;
     const char *prio_env = getenv("DS4_METAL_GPU_PRIORITY");
     if (prio_env && prio_env[0]) {
         if (strcmp(prio_env, "default") == 0 || strcmp(prio_env, "off") == 0) return;
@@ -2020,7 +2100,7 @@ static void ds4_gpu_configure_queue_priority(id<MTLCommandQueue> queue, int log_
     const BOOL has_get = [obj respondsToSelector:@selector(getGPUPriority)];
     const BOOL has_bg = [obj respondsToSelector:@selector(getBackgroundGPUPriority)];
     const NSUInteger before = has_get ? [obj getGPUPriority] : 1u;
-    const BOOL ok = [obj setGPUPriority:target];
+    const BOOL ok = target == before ? YES : [obj setGPUPriority:target];
     const NSUInteger after = has_get ? [obj getGPUPriority] : (ok ? target : before);
     const NSUInteger bg = has_bg ? [obj getBackgroundGPUPriority] : 2u;
     if (log_result) {
@@ -2086,6 +2166,7 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     const double t_commit_host = (double)mach_absolute_time() * (double)tb_cb.numer / (double)tb_cb.denom * 1e-9;
     [cb commit];
     g_engine_commits++;
+    ds4_gpu_note_batch_commit(cb, label ? label : "batch");
     const double t_commit_return = (double)mach_absolute_time() * (double)tb_cb.numer / (double)tb_cb.denom * 1e-9;
     const NSUInteger pending_at_commit = g_pending_cbs.count;
     int ok = ds4_gpu_wait_pending_command_buffers(label);
@@ -7113,6 +7194,7 @@ int ds4_gpu_begin_commands(void) {
     g_batch_cb_created_ms = ds4_gpu_now_ms();
     g_batch_cb = ds4_gpu_new_command_buffer();
     g_batch_has_work = NO;
+    g_batch_tp_count = 0u;
     if (g_batch_cb) ds4_gpu_stream_expert_cache_note_batch_created();
     ds4_gpu_timeline_attach(g_batch_cb);
     return g_batch_cb != nil;
@@ -7148,12 +7230,13 @@ int ds4_gpu_flush_commands(void) {
     g_engine_commits++;
     ds4_gpu_tp_commit_note();
     ds4_gpu_track_pending_cb(cb);
-    ds4_gpu_note_commit(cb, "batch");
+    ds4_gpu_note_batch_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
 
     g_batch_cb_created_ms = ds4_gpu_now_ms();
     g_batch_cb = ds4_gpu_new_command_buffer();
     g_batch_has_work = NO;
+    g_batch_tp_count = 0u;
     if (g_batch_cb) ds4_gpu_stream_expert_cache_note_batch_created();
     ds4_gpu_timeline_attach(g_batch_cb);
     if (!g_batch_cb) {
@@ -7186,7 +7269,7 @@ int ds4_gpu_flush_commands_drain_prior(void) {
     g_engine_commits++;
     ds4_gpu_tp_commit_note();
     ds4_gpu_track_pending_cb(cb);
-    ds4_gpu_note_commit(cb, "batch");
+    ds4_gpu_note_batch_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
 
     int ok = 1;
@@ -7220,6 +7303,7 @@ int ds4_gpu_flush_commands_drain_prior(void) {
     g_batch_cb_created_ms = ds4_gpu_now_ms();
     g_batch_cb = ds4_gpu_new_command_buffer();
     g_batch_has_work = NO;
+    g_batch_tp_count = 0u;
     if (g_batch_cb) ds4_gpu_stream_expert_cache_note_batch_created();
     ds4_gpu_timeline_attach(g_batch_cb);
     if (!g_batch_cb) {
@@ -7246,7 +7330,7 @@ int ds4_gpu_end_commands_overlapped(void) {
     [cb commit];
     ds4_gpu_track_pending_cb(cb);
     ds4_gpu_tp_commit_note();
-    ds4_gpu_note_commit(cb, "batch");
+    ds4_gpu_note_batch_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
     if (!g_inflight_transient_buffers) g_inflight_transient_buffers = [NSMutableArray array];
     [g_inflight_transient_buffers addObjectsFromArray:g_transient_buffers];
@@ -7451,13 +7535,13 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         [cb commit];
         g_engine_commits++;
         ds4_gpu_tp_commit_note();
+        ds4_gpu_note_batch_commit(cb, "selected-id overlap");
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const char *what = label ? label : "selected-id overlap";
         const BOOL signaled =
             [g_selected_readback_event waitUntilSignaledValue:event_value timeoutMS:60000];
         ds4_gpu_track_pending_cb(cb);
-        ds4_gpu_note_commit(cb, "selected-id overlap");
         if (!signaled) {
             fprintf(stderr, "ds4: timeout waiting for Metal shared event in %s\n", what);
             (void)ds4_gpu_wait_pending_command_buffers(what);
@@ -7852,9 +7936,12 @@ int ds4_gpu_tp_gate_prefetch_on(void) {
 static uint64_t ds4_gpu_buffer_address(id<MTLBuffer> buffer, NSUInteger inner);
 
 static bool g_tp_coherent_default;
+static uint32_t g_tp_coherent_max_spins;
+static uint32_t g_tp_coherent_calibrated_spins;
 
 static int g_tp_idle_keepalive;
 static int g_tp_idle_keepalive_waiting;
+static int g_tp_idle_keepalive_inflight;
 static uint64_t g_tp_idle_keepalive_wait_ns;
 static id<MTLBuffer> g_tp_idle_keepalive_stop_buffer;
 static uint32_t *g_tp_idle_keepalive_stop;
@@ -7868,6 +7955,9 @@ void ds4_gpu_tp_keepalive_idle(int waiting) {
     } else {
         __atomic_store_n(&g_tp_idle_keepalive_waiting, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(g_tp_idle_keepalive_stop, 1u, __ATOMIC_SEQ_CST);
+        for (int tries = 0; tries < 6000 && __atomic_load_n(&g_tp_idle_keepalive_inflight, __ATOMIC_ACQUIRE); tries++) {
+            usleep(50);
+        }
     }
 }
 
@@ -7957,9 +8047,11 @@ void ds4_gpu_tp_shutdown(void) {
         g_tp_keepalive_queue = nil;
         g_tp_keepalive_buffer = nil;
         g_tp_idle_keepalive = 0;
+        __atomic_store_n(&g_tp_idle_keepalive_inflight, 0, __ATOMIC_SEQ_CST);
         g_tp_idle_keepalive_stop = NULL;
         g_tp_idle_keepalive_stop_buffer = nil;
     }
+    g_tp_coherent_max_spins = 0;
     g_tp_exchange_fn = NULL;
     g_tp_batch_exchange_fn = NULL;
     ds4_gpu_tp_set_agree_min(NULL, NULL);
@@ -8217,7 +8309,7 @@ static int ds4_gpu_tp_release_wait(uint64_t seq) {
     const double t0 = ds4_gpu_now_ms();
     for (;;) {
         if (g_tp_batch_cpu_event.signaledValue >= seq) return 1;
-        if (g_tp_failed_flag || g_tp_shutdown) return 0;
+        if (__atomic_load_n(&g_tp_failed_flag, __ATOMIC_ACQUIRE) || g_tp_shutdown) return 0;
         const double left = (double)DS4_TP_PREFILL_GATE_WAIT_MS - (ds4_gpu_now_ms() - t0);
         if (left <= 0.0) break;
         const uint64_t slice = left < 20.0 ? (uint64_t)(left + 1.0) : 20u;
@@ -8325,7 +8417,19 @@ static void ds4_gpu_queue_keepalive_stop_thread(void) {
 }
 
 int ds4_gpu_tp_failed(void) {
-    return g_tp_failed_flag;
+    if (__atomic_load_n(&g_tp_failed_flag, __ATOMIC_ACQUIRE)) return 1;
+    if (g_tp_thread_running && !g_tp_shutdown) {
+        int is_batch = 0;
+        const uint32_t seq = ds4_gpu_tp_coherent_timed_out_seq(&is_batch);
+        if (seq) {
+            if (!__atomic_exchange_n(&g_tp_failed_flag, 1, __ATOMIC_SEQ_CST))
+                fprintf(stderr, "ds4: TP coherent %sgate wait timed out (seq %u)\n",
+                        is_batch ? "batch " : "", seq);
+            ds4_gpu_tp_abort_coherent_waits();
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const char *label) {
@@ -8484,7 +8588,8 @@ int ds4_gpu_segments_flush(void) {
         [g_seg_cb[k] commit];
         g_engine_commits++;
         ds4_gpu_track_pending_cb(g_seg_cb[k]);
-        ds4_gpu_note_commit(g_seg_cb[k], "segment");
+        if (k == 0u) ds4_gpu_note_batch_commit(g_seg_cb[k], "segment");
+        else ds4_gpu_note_commit(g_seg_cb[k], "segment");
         g_seg_cb[k] = ds4_gpu_segment_new_cb(k);
         g_seg_has_work[k] = NO;
         if (!g_seg_cb[k]) ok = 0;
@@ -8517,7 +8622,8 @@ int ds4_gpu_segments_end(void) {
         [g_seg_cb[k] commit];
         g_engine_commits++;
         ds4_gpu_track_pending_cb(g_seg_cb[k]);
-        ds4_gpu_note_commit(g_seg_cb[k], "segment");
+        if (k == 0u) ds4_gpu_note_batch_commit(g_seg_cb[k], "segment");
+        else ds4_gpu_note_commit(g_seg_cb[k], "segment");
         g_seg_cb[k] = nil;
     }
     ds4_gpu_tp_commit_note();
@@ -8538,6 +8644,7 @@ void ds4_gpu_segments_abort(void) {
     ds4_gpu_close_batch_encoder();
     for (uint32_t k = 1; k < g_seg_n; k++) g_seg_cb[k] = nil;
     g_seg_cb[0] = nil;
+    g_batch_tp_count = 0u;
     g_seg_n = 0;
     g_seg_cur = 0;
     g_seg_base += DS4_GPU_SEGMENT_END_STEP + 1u;
@@ -8573,7 +8680,7 @@ int ds4_gpu_batch_hold_end(int wait) {
     g_engine_commits++;
     ds4_gpu_track_pending_cb(cb);
     ds4_gpu_tp_commit_note();
-    ds4_gpu_note_commit(cb, "batch");
+    ds4_gpu_note_batch_commit(cb, "batch");
     ds4_gpu_stream_expert_cache_note_batch_committed();
     g_batch_nowait_outstanding = YES;
     return 1;
@@ -8805,6 +8912,18 @@ void ds4_gpu_cleanup(void) {
         g_transient_buffers = nil;
         g_inflight_transient_buffers = nil;
         g_pending_cbs = nil;
+        pthread_mutex_lock(&g_recent_mutex);
+        for (uint32_t i = 0; i < DS4_RECENT_CBS; i++) {
+            g_recent_cbs[i] = nil;
+            g_recent_what[i] = NULL;
+        }
+        g_recent_next = 0;
+        memset(g_recent_desc_ptrs, 0, sizeof(g_recent_desc_ptrs));
+        memset(g_recent_desc, 0, sizeof(g_recent_desc));
+        g_recent_desc_next = 0;
+        pthread_mutex_unlock(&g_recent_mutex);
+        g_batch_tp_count = 0u;
+        g_tp_coherent_calibrated_spins = 0;
         g_library = nil;
         g_queue = nil;
         g_device = nil;

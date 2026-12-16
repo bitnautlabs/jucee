@@ -42,6 +42,7 @@ QTYPE_Q8_K = 15
 QTYPE_IQ2_XXS = 16
 QTYPE_I8 = 24
 QTYPE_BF16 = 30
+QTYPE_MXFP4 = 39
 
 QTYPE_NAMES = {
     QTYPE_F32: "F32",
@@ -53,6 +54,7 @@ QTYPE_NAMES = {
     QTYPE_IQ2_XXS: "IQ2_XXS",
     QTYPE_I8: "I8",
     QTYPE_BF16: "BF16",
+    QTYPE_MXFP4: "MXFP4",
 }
 
 QTYPE_LAYOUT = {
@@ -65,6 +67,7 @@ QTYPE_LAYOUT = {
     QTYPE_IQ2_XXS: (256, 66),
     QTYPE_I8: (1, 1),
     QTYPE_BF16: (1, 2),
+    QTYPE_MXFP4: (32, 17),
 }
 
 DENSE_Q4_GROUPS = {
@@ -950,19 +953,21 @@ class Quantizer:
         except ImportError as error:
             fail(f"NumPy is required for conversion: {error}")
         self.np = np
-        self.lib = ctypes.CDLL(library_path)
-        self.lib.ds4q_quantize_init.argtypes = [ctypes.c_int]
-        self.lib.ds4q_quantize_chunk.argtypes = [
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_void_p,
-            ctypes.c_int64,
-            ctypes.c_int64,
-            ctypes.c_int64,
-            ctypes.POINTER(ctypes.c_float),
-        ]
-        self.lib.ds4q_quantize_chunk.restype = ctypes.c_size_t
-        self.lib.ds4q_quantize_init(QTYPE_IQ2_XXS)
+        self.lib = None
+        if library_path:
+            self.lib = ctypes.CDLL(library_path)
+            self.lib.ds4q_quantize_init.argtypes = [ctypes.c_int]
+            self.lib.ds4q_quantize_chunk.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_void_p,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.POINTER(ctypes.c_float),
+            ]
+            self.lib.ds4q_quantize_chunk.restype = ctypes.c_size_t
+            self.lib.ds4q_quantize_init(QTYPE_IQ2_XXS)
         self.fp8_lut = self._build_fp8_lut()
 
     def _build_fp8_lut(self):
@@ -1036,6 +1041,21 @@ class Quantizer:
             fail(f"cannot quantize rank-{array.ndim} tensor as {QTYPE_NAMES[qtype]}")
         ncols = array.shape[-1]
         nrows = array.size // ncols
+        if self.lib is None:
+            if qtype != QTYPE_Q8_0:
+                fail(f"{QTYPE_NAMES[qtype]} requires libds4quants")
+            blocks = np.ascontiguousarray(array, dtype=np.float32).reshape(-1, 32)
+            amax = np.max(np.abs(blocks), axis=1)
+            d = amax / np.float32(127.0)
+            inv = np.zeros_like(d)
+            np.divide(np.float32(1.0), d, out=inv, where=d != 0)
+            scaled = blocks * inv[:, None]
+            qs = np.copysign(np.floor(np.abs(scaled) + np.float32(0.5)), scaled)
+            qs = np.clip(qs, -127, 127).astype(np.int8)
+            out = np.empty((blocks.shape[0], 34), dtype=np.uint8)
+            out[:, :2] = d.astype("<f2").view(np.uint8).reshape(-1, 2)
+            out[:, 2:] = qs.view(np.uint8)
+            return out.tobytes()
         expected = qtype_nbytes(qtype, (ncols, nrows))
         output = np.empty(expected, dtype=np.uint8)
         array = np.ascontiguousarray(array.reshape(nrows, ncols), dtype=np.float32)

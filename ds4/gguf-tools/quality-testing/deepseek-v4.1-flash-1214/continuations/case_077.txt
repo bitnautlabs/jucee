@@ -1,0 +1,5 @@
+# Checklist: Validating That a Quantized Model Still Follows Instructions
+
+## 1. Pre-Validation Setup
+- [ ] Record the baseline model (name, version, precision, quantization scheme)
+- [ ] Record the quantized model (method: GPTQ/AWQ/GGUF/INT8/etc

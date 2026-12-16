@@ -1,0 +1,3 @@
+# Why Tokenizers Must Treat Special Tags Carefully
+
+Special tags (like `<|endoftext|>`, `<s>`, `</s>`, `<pad>`, `<mask>`, or chat-template markers like `<|im_start|>`) are **control tokens**, not ordinary text. Tokenizers need to

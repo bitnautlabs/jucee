@@ -1,0 +1,1 @@
+**Eventual consistency** is a consistency model used in distributed databases where, if no new updates are made to a data item, all replicas will *eventually* converge to the same value. It guarantees that replicas won't stay divergent forever, but it does *not* guarantee when convergence happens or what value

@@ -1,0 +1,251 @@
+{
+  "id": "ce86a65f-7430-4815-962c-a83371e456ed",
+  "object": "chat.completion",
+  "created": 1797314551,
+  "model": "deepseek-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "074"
+      },
+      "logprobs": {
+        "content": [
+          {
+            "token": "074",
+            "logprob": -0.007658643,
+            "bytes": [
+              48,
+              55,
+              52
+            ],
+            "top_logprobs": [
+              {
+                "token": "074",
+                "logprob": -0.007658643,
+                "bytes": [
+                  48,
+                  55,
+                  52
+                ]
+              },
+              {
+                "token": "74",
+                "logprob": -4.8764043,
+                "bytes": [
+                  55,
+                  52
+                ]
+              },
+              {
+                "token": "740",
+                "logprob": -13.897115,
+                "bytes": [
+                  55,
+                  52,
+                  48
+                ]
+              },
+              {
+                "token": "111",
+                "logprob": -14.559934,
+                "bytes": [
+                  49,
+                  49,
+                  49
+                ]
+              },
+              {
+                "token": "2",
+                "logprob": -14.708196,
+                "bytes": [
+                  50
+                ]
+              },
+              {
+                "token": "The",
+                "logprob": -15.1469965,
+                "bytes": [
+                  84,
+                  104,
+                  101
+                ]
+              },
+              {
+                "token": "072",
+                "logprob": -15.620049,
+                "bytes": [
+                  48,
+                  55,
+                  50
+                ]
+              },
+              {
+                "token": "073",
+                "logprob": -15.910869,
+                "bytes": [
+                  48,
+                  55,
+                  51
+                ]
+              },
+              {
+                "token": "<｜｜end▁of▁sentence｜｜>",
+                "logprob": -16.016865,
+                "bytes": [
+                  60,
+                  239,
+                  189,
+                  156,
+                  239,
+                  189,
+                  156,
+                  101,
+                  110,
+                  100,
+                  226,
+                  150,
+                  129,
+                  111,
+                  102,
+                  226,
+                  150,
+                  129,
+                  115,
+                  101,
+                  110,
+                  116,
+                  101,
+                  110,
+                  99,
+                  101,
+                  239,
+                  189,
+                  156,
+                  239,
+                  189,
+                  156,
+                  62
+                ]
+              },
+              {
+                "token": "000",
+                "logprob": -16.045862,
+                "bytes": [
+                  48,
+                  48,
+                  48
+                ]
+              },
+              {
+                "token": "874",
+                "logprob": -16.143923,
+                "bytes": [
+                  56,
+                  55,
+                  52
+                ]
+              },
+              {
+                "token": "084",
+                "logprob": -16.395266,
+                "bytes": [
+                  48,
+                  56,
+                  52
+                ]
+              },
+              {
+                "token": "674",
+                "logprob": -16.470705,
+                "bytes": [
+                  54,
+                  55,
+                  52
+                ]
+              },
+              {
+                "token": "574",
+                "logprob": -16.503687,
+                "bytes": [
+                  53,
+                  55,
+                  52
+                ]
+              },
+              {
+                "token": "007",
+                "logprob": -16.533674,
+                "bytes": [
+                  48,
+                  48,
+                  55
+                ]
+              },
+              {
+                "token": "714",
+                "logprob": -16.659563,
+                "bytes": [
+                  55,
+                  49,
+                  52
+                ]
+              },
+              {
+                "token": "076",
+                "logprob": -16.820108,
+                "bytes": [
+                  48,
+                  55,
+                  54
+                ]
+              },
+              {
+                "token": "Based",
+                "logprob": -16.857416,
+                "bytes": [
+                  66,
+                  97,
+                  115,
+                  101,
+                  100
+                ]
+              },
+              {
+                "token": "066",
+                "logprob": -16.89064,
+                "bytes": [
+                  48,
+                  54,
+                  54
+                ]
+              },
+              {
+                "token": "704",
+                "logprob": -16.905993,
+                "bytes": [
+                  55,
+                  48,
+                  52
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 512,
+    "completion_tokens": 1,
+    "total_tokens": 513,
+    "prompt_tokens_details": {
+      "cached_tokens": 256
+    },
+    "prompt_cache_hit_tokens": 256,
+    "prompt_cache_miss_tokens": 256
+  },
+  "system_fingerprint": "73542ed2c8053d571c85d712aa4ac397"
+}

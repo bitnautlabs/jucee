@@ -1,0 +1,9 @@
+# Mutex vs. Atomic Counter
+
+Both are synchronization primitives, but they solve different problems and have very different performance/usage characteristics.
+
+## Mutex (Mutual Exclusion Lock)
+
+A mutex protects a **critical section** — a block of code that must execute by only one thread at a time.
+
+- **

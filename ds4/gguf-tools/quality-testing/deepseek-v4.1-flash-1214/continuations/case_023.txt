@@ -1,0 +1,3 @@
+The bug is an off-by-one error: `index > n` allows `index == n`, but valid indices for an array of length `n` are `0` through `n - 1`. Accessing `a[n]` is out of bounds. It should also reject negative indices.
+
+Corrected version

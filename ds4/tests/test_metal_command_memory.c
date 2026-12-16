@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); goto done; \
@@ -433,6 +435,151 @@ done:
     return rc;
 }
 
+typedef struct {
+    int release;
+    int delay_ms;
+    int ret;
+} tp_hang_exchange_ctx;
+
+static double test_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static int stalled_exchange(void *ud, uint32_t layer, uint32_t gate, uint64_t seq) {
+    (void)layer; (void)gate; (void)seq;
+    tp_hang_exchange_ctx *ctx = (tp_hang_exchange_ctx *)ud;
+    if (ctx->delay_ms > 0) {
+        usleep((useconds_t)ctx->delay_ms * 1000u);
+        return ctx->ret;
+    }
+    for (int i = 0; i < 600 && !__atomic_load_n(&ctx->release, __ATOMIC_ACQUIRE); i++)
+        usleep(5000);
+    return ctx->ret;
+}
+
+static int stalled_batch_exchange(void *ud, uint32_t bslot, uint32_t row0, uint32_t rows, uint64_t seq) {
+    (void)bslot; (void)row0; (void)rows;
+    return stalled_exchange(ud, 0, 1, seq);
+}
+
+static int check_tp_coherent_safety(void) {
+    ds4_gpu_tensor *a = NULL, *slab = NULL, *out = NULL;
+    tp_hang_exchange_ctx *active_stall = NULL;
+    int rc = 1;
+    CHECK(ds4_gpu_init());
+    a = ds4_gpu_tensor_alloc(1024);
+    slab = ds4_gpu_tensor_alloc(65536);
+    CHECK(a && slab);
+    CHECK(ds4_gpu_tensor_fill_f32(slab, 0, 16384));
+    out = ds4_gpu_tensor_view(slab, 4096, 1024);
+    CHECK(out);
+    float input[256], output[256];
+    for (int j = 0; j < 256; j++) input[j] = (float)j * 0.25f;
+    CHECK(ds4_gpu_tensor_write(a, 0, input, sizeof(input)));
+
+    tp_hang_exchange_ctx stall = { .release = 0, .delay_ms = 0, .ret = 0 };
+    active_stall = &stall;
+    ds4_gpu_tp_prefer_coherent_gates(1);
+    CHECK(ds4_gpu_tp_init(0, 2, slab, 0, 4096, 1024, stalled_exchange, &stall));
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_add_tensor(out, a, a, 256));
+    CHECK(ds4_gpu_tp_gate_encode(0, 0));
+    const double t0 = test_now_ms();
+    const int end_ok = ds4_gpu_end_commands();
+    const double timeout_ms = test_now_ms() - t0;
+    const int failed_before_unblock = ds4_gpu_tp_failed();
+    fprintf(stderr, "Metal TP coherent wait timeout: %.1f ms (end_ok=%d failed=%d)\n",
+            timeout_ms, end_ok, failed_before_unblock);
+    CHECK(end_ok == 1);
+    CHECK(failed_before_unblock == 1);
+    if (!getenv("DS4_TP_COHERENT_MAX_SPINS"))
+        CHECK(timeout_ms < 3000.0);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_tp_gate_encode(0, 1) == 0);
+    CHECK(ds4_gpu_end_commands());
+    __atomic_store_n(&stall.release, 1, __ATOMIC_RELEASE);
+    active_stall = NULL;
+    ds4_gpu_tp_shutdown();
+
+    tp_hang_exchange_ctx bstall = { .release = 0, .delay_ms = 0, .ret = 0 };
+    active_stall = &bstall;
+    CHECK(ds4_gpu_tp_init(0, 2, slab, 0, 4096, 1024, exchange, &bstall));
+    ds4_gpu_tp_set_batch_slots(8192, 4096);
+    ds4_gpu_tp_set_batch_exchange(stalled_batch_exchange);
+    ds4_gpu_tp_set_session_batch_mode(1);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_add_tensor(out, a, a, 256));
+    CHECK(ds4_gpu_tp_batch_gate_encode(0, 0, 1));
+    const double tb0 = test_now_ms();
+    const int bend_ok = ds4_gpu_end_commands();
+    const double btimeout_ms = test_now_ms() - tb0;
+    const int bfailed = ds4_gpu_tp_failed();
+    fprintf(stderr, "Metal TP batch coherent wait timeout: %.1f ms (end_ok=%d failed=%d)\n",
+            btimeout_ms, bend_ok, bfailed);
+    CHECK(bend_ok == 1);
+    CHECK(bfailed == 1);
+    if (!getenv("DS4_TP_COHERENT_MAX_SPINS"))
+        CHECK(btimeout_ms < 3000.0);
+    __atomic_store_n(&bstall.release, 1, __ATOMIC_RELEASE);
+    active_stall = NULL;
+    ds4_gpu_tp_shutdown();
+    ds4_gpu_tp_set_batch_slots(0, 0);
+
+    tp_hang_exchange_ctx fail = { .release = 1, .delay_ms = 20, .ret = 0 };
+    CHECK(ds4_gpu_tp_init(0, 2, slab, 0, 4096, 1024, stalled_exchange, &fail));
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_add_tensor(out, a, a, 256));
+    CHECK(ds4_gpu_tp_gate_encode(0, 0));
+    const double t1 = test_now_ms();
+    CHECK(ds4_gpu_end_commands());
+    const double abort_ms = test_now_ms() - t1;
+    fprintf(stderr, "Metal TP coherent wait abort on exchange failure: %.1f ms (failed=%d)\n",
+            abort_ms, ds4_gpu_tp_failed());
+    CHECK(ds4_gpu_tp_failed() == 1);
+    CHECK(abort_ms < 250.0);
+    ds4_gpu_tp_shutdown();
+
+    uint64_t unused_ex = 0;
+    CHECK(ds4_gpu_tp_init(0, 2, slab, 0, 4096, 1024, exchange, &unused_ex));
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_add_tensor(out, a, a, 256));
+    CHECK(ds4_gpu_tp_gate_encode(0, 0));
+    ds4_gpu_tp_world_fail();
+    CHECK(ds4_gpu_end_commands());
+    CHECK(ds4_gpu_tp_failed() == 1);
+    ds4_gpu_tp_shutdown();
+
+    uint64_t exchanges = 0;
+    CHECK(ds4_gpu_tp_init(1, 2, slab, 0, 4096, 1024, exchange, &exchanges));
+    ds4_gpu_tp_keepalive_idle(1);
+    usleep(30000);
+    ds4_gpu_tp_keepalive_idle(0);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_add_tensor(out, a, a, 256));
+    CHECK(ds4_gpu_tp_gate_encode(0, 0));
+    CHECK(ds4_gpu_end_commands());
+    CHECK(!ds4_gpu_tp_failed());
+    CHECK(ds4_gpu_tensor_read(out, 0, output, sizeof(output)));
+    for (int j = 0; j < 256; j++) CHECK(output[j] == 2.0f * input[j]);
+    ds4_gpu_tp_shutdown();
+
+    puts("Metal TP coherent wait timeout, abort and idle keepalive drain: PASS");
+    rc = 0;
+done:
+    if (active_stall) __atomic_store_n(&active_stall->release, 1, __ATOMIC_RELEASE);
+    if (ds4_gpu_commands_active()) ds4_gpu_end_commands();
+    ds4_gpu_tp_shutdown();
+    ds4_gpu_tp_set_batch_slots(0, 0);
+    ds4_gpu_tp_prefer_coherent_gates(0);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(slab);
+    ds4_gpu_tensor_free(a);
+    ds4_gpu_cleanup();
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         if (!strcmp(argv[1], "caches")) return check_encode_caches();
@@ -440,13 +587,14 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "buffers")) return check_tensor_memory() || check_model_view_overlap() || check_encode_caches() || check_session_residency_ceiling() || check_companion_residency_incremental() || check_solo_residency_renewal();
         if (!strcmp(argv[1], "overlap")) return check_model_view_overlap();
         if (!strcmp(argv[1], "batch-coherent")) return check_tp_batch_coherent();
-        if (!strcmp(argv[1], "batch")) return check_tp_memory(2) || check_tp_batch_coherent();
+        if (!strcmp(argv[1], "coherent-safety")) return check_tp_coherent_safety();
+        if (!strcmp(argv[1], "batch")) return check_tp_memory(2) || check_tp_batch_coherent() || check_tp_coherent_safety();
         const char *modes[] = {"row", "session", "batch", "big"};
         for (int i = 0; i < 4; i++)
             if (!strcmp(argv[1], modes[i])) return check_tp_memory(i);
     }
     if (argc != 1) {
-        fprintf(stderr, "usage: %s [caches|residency|buffers|overlap|row|session|batch|batch-coherent|big]\n", argv[0]);
+        fprintf(stderr, "usage: %s [caches|residency|buffers|overlap|row|session|batch|batch-coherent|coherent-safety|big]\n", argv[0]);
         return 2;
     }
     ds4_gpu_tensor *a = NULL, *b = NULL;

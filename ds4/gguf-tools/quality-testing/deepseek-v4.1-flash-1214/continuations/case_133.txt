@@ -1,0 +1,1 @@
+A TCP server must preserve a partially written reply when a client reads slowly because TCP provides a reliable, ordered byte stream, not message boundaries: if the server writes a reply larger than the available send buffer or the client’s receive window, the write may complete only partially or block, and the remaining bytes must be buff

@@ -1,0 +1,1 @@
+Il tecnico del magazzino, Marco, stava controllando il registro quando notò qualcosa di strano: l'Entry 0034 era vuota, senza alcun dato. Decise di indagare e scoprì che un pacchetto era stato spedito ma non registrato corre

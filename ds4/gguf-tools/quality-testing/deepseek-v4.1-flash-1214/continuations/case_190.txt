@@ -1,0 +1,17 @@
+Let's go step by step.
+
+---
+
+**Step 1: Recall the formula for perimeter of a rectangle**
+
+\[
+P = 2(\text{length} + \text{width})
+\]
+
+We know:
+- Perimeter \(P = 34\)
+- Width \(w = 5\)
+
+---
+
+**Step 

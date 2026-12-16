@@ -1,0 +1,6 @@
+# Necessary vs. Sufficient Conditions: Divisibility by 4
+
+## Definitions
+
+- **A is a necessary condition for B**: if B is true, then A *must* be true. (B → A)
+- **A is a sufficient condition for B**: if A is true, then B *must*

@@ -1,0 +1,9 @@
+# Distinguishing Performance Regressions from Thermal Throttling
+
+Both look like "the code got slower," but they have different signatures and different fixes. Here's how to separate them systematically.
+
+## 1. The core signatures
+
+| Signal | Real regression | Thermal throttling |
+|---|---|---|
+| **Time profile

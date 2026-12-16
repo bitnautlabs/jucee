@@ -1,0 +1,7 @@
+# Latency vs. Throughput
+
+These are two fundamental performance metrics that are often confused but measure different things.
+
+## Latency
+
+**Latency** is the **time it takes for a single operation to complete** — from request to response. It's measured in units of time (milliseconds, microseconds, etc

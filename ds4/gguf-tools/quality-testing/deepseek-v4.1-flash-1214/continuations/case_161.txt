@@ -1,0 +1,9 @@
+# Balanced Parentheses Counter
+
+Here's a Python function that counts balanced pairs of parentheses and rejects malformed input:
+
+```python
+def count_balanced_pairs(s: str) -> int:
+    """
+    Count the number of balanced parentheses pairs in a string.
+    Rejects malformed input (unbalanced, mism

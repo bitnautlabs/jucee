@@ -1,0 +1,10 @@
+# Preventing Lost Updates in a Counter Using Database Transactions
+
+## The Problem: Lost Update
+
+A **lost update** occurs when two transactions read the same value, modify it independently, and write back — with the second write overwriting the first. For a counter:
+
+```
+Initial: counter = 10
+
+T1:

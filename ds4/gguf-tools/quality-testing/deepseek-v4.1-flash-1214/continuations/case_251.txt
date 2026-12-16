@@ -1,0 +1,8 @@
+# Audit Result
+
+## Unsafe function
+
+**`checked_get`** — despite its name, the bounds check is off by one and does not reject negative indices.
+
+```c
+int checked_get(const int *a, int n, int i) { if (i <= n) return a[i]; return 

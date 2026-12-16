@@ -428,6 +428,8 @@ typedef struct {
     char split_summary[256];
     long long split_have;
     long long split_total;
+    char replace_after_file[256];
+    bool replace_cleanup_companions;
 } sup_g_dl;
 
 typedef struct {

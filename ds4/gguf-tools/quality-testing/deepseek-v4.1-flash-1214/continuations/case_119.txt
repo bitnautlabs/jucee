@@ -1,0 +1,3 @@
+# The Role of Calibration Data in Neural Network Quantization
+
+Calibration data is a small, representative sample of inputs used during **post-training quantization (PTQ)** to determine the numerical ranges and scaling parameters needed to map floating-point values to low-precision representations (e.g., INT8). It plays several critical

@@ -1,0 +1,6 @@
+The bug is an **off-by-one error**.
+
+In virtually every mainstream language (C, C++, Java, C#, JavaScript, Python, Go, Rust, …), arrays are **zero-indexed**: valid indices for an array of length `n` are
+
+```
+0, 1, 2, …, n

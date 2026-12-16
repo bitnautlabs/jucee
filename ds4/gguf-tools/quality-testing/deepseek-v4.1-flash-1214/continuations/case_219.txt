@@ -1,0 +1,7 @@
+# Come verificare che un backup sia davvero ripristinabile
+
+Un backup non testato è solo una speranza, non una garanzia. Ecco un metodo strutturato per verificarlo.
+
+## 1. Test di ripristino completo (gold standard)
+
+Il metodo più affidabile

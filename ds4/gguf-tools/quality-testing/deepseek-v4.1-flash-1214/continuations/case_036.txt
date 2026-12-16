@@ -1,0 +1,5 @@
+Speculative decoding preserves exact greedy output because of the **verification step**: every token that is actually accepted must be the same token the target model would have chosen greedily. The draft model only proposes; it never changes the final distribution in a way that breaks greedy equivalence.
+
+## Core mechanism
+
+1. **Draft

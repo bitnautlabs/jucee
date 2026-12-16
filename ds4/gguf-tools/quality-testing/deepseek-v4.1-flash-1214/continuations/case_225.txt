@@ -1,0 +1,11 @@
+```python
+from typing import Iterable, Iterator, List, Sequence, TypeVar
+
+T = TypeVar("T")
+
+
+def chunk(sequence: Sequence[T], n: int) -> List[List[T]]:
+    """
+    Split `sequence` into consecutive chunks of size `n`.
+
+    The final chunk may be

@@ -1,0 +1,3 @@
+# Condition Variables with Predicates and Mutexes
+
+A condition variable (`std::condition_variable` in C++) coordinates threads waiting for a **predicate** (a boolean condition) to become true. It's always used together with a **mutex** to protect shared state and avoid missed wakeups and sp

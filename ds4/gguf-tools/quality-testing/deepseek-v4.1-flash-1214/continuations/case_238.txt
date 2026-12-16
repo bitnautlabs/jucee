@@ -1,0 +1,3 @@
+# Why Parallel and Sequential Sums Can Differ
+
+Floating-point addition is **not associative**. For real numbers, `(a + b) + c = a + (b + c)` always holds. In IEEE 754 floating-point, it generally does not, because every addition rounds its result to the nearest

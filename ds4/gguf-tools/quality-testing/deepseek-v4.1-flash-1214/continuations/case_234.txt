@@ -1,0 +1,5 @@
+A cache entry needs both a key and validation of the state that produced it because they answer two different questions, and either one alone can produce incorrect results.
+
+## The key answers: "Is this the same input?"
+
+A key identifies the parameters of the request or computation — e.g., `user_id=42`, `

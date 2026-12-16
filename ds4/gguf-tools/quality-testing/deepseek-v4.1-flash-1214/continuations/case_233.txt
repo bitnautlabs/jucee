@@ -1,0 +1,14 @@
+```python
+def second_largest(numbers):
+    """
+    Return the second largest distinct number from an iterable.
+
+    Args:
+        numbers: An iterable of comparable numbers.
+
+    Returns:
+        The second largest distinct value.
+
+    Raises:
+        ValueError: If fewer than two distinct values are present.
+    """

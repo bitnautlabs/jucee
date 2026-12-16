@@ -1,0 +1,5 @@
+# Perché RMSNorm richiede somma dei quadrati e riscalamento
+
+## La formula di RMSNorm
+
+$$\text{RMSNorm}(x) = \frac{x}{\text{RMS}(x)} \cdot \gamma, \quad \text{dove} \quad \text{RMS}(x)

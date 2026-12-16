@@ -443,6 +443,53 @@ def parse_package_metadata():
     return entries
 
 
+def parse_package_replaces():
+    text = read_text("supervisor/catalog_meta.c")
+    m = re.search(r"static\s+const\s+package_replace\s+package_replaces\[\]\s*=\s*\{(.*?)\n\};", text, re.S)
+    if not m:
+        return None
+    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+    body = re.sub(r"//.*", "", body)
+    entries = []
+    i = 0
+    n = len(body)
+    while i < n:
+        if body[i] != "{":
+            i += 1
+            continue
+        i += 1
+        fields = []
+        cur = []
+        in_str = False
+        esc = False
+        while i < n:
+            ch = body[i]
+            if in_str:
+                if esc:
+                    cur.append(ch)
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                else:
+                    cur.append(ch)
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == ",":
+                    fields.append("".join(cur).strip())
+                    cur = []
+                elif ch == "}":
+                    fields.append("".join(cur).strip())
+                    i += 1
+                    break
+            i += 1
+        if len(fields) >= 3 and fields[0] and fields[0] != "NULL":
+            entries.append((fields[0], fields[1], fields[2]))
+    return entries
+
+
 def ds4_vision_families():
     models_root = os.path.join(REPO, "ds4", "models")
     fams = set()
@@ -509,12 +556,17 @@ def check_downloader_and_catalogs(errors):
                 f"scripts/quality-gate.py: runnable catalog family `{fam}` ({', '.join(tids)}) is missing from RELEASE_FAMILIES"
             )
 
+    parked_rows = [line.split("\t") for line in parked.stdout.splitlines() if line]
     parked_ids = {
-        row[0] for row in (line.split("\t") for line in parked.stdout.splitlines() if line)
+        row[0] for row in parked_rows
         if row and row[0]
     }
     offered_id_set = set(real_ids)
     all_dl_ids = offered_id_set | parked_ids
+    active_files = {
+        os.path.basename(row[4]) for row in (real_rows + parked_rows)
+        if len(row) > 4 and row[4]
+    }
 
     for line in fake.stdout.splitlines():
         if not line:
@@ -554,6 +606,28 @@ def check_downloader_and_catalogs(errors):
             if fam in vision_fams and not vision_id:
                 errors.append(
                     f"supervisor/catalog_meta.c: shipped package `{tid}` (family `{fam}` implements vision in ds4/models/{fam}/) has empty vision download ID"
+                )
+
+    replaces = parse_package_replaces()
+    if replaces is None:
+        errors.append("supervisor/catalog_meta.c: could not parse package_replaces[] table")
+    else:
+        for rid, role, fname in replaces:
+            if rid not in all_dl_ids:
+                errors.append(
+                    f"supervisor/catalog_meta.c: package_replaces[] target `{rid}` missing from ds4/download_model.sh"
+                )
+            if role not in ("model", "support", "vision"):
+                errors.append(
+                    f"supervisor/catalog_meta.c: package_replaces[] target `{rid}` has invalid role `{role}`"
+                )
+            if not fname or "/" in fname or "\\" in fname:
+                errors.append(
+                    f"supervisor/catalog_meta.c: package_replaces[] target `{rid}` has invalid basename `{fname}`"
+                )
+            elif fname in active_files:
+                errors.append(
+                    f"supervisor/catalog_meta.c: package_replaces[] file `{fname}` collides with an active download_model.sh output"
                 )
 
     for doc in ("SUPPORT_MATRIX.md", "ds4/docs/MODELS.md"):

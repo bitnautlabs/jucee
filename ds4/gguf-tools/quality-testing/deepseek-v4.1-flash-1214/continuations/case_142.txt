@@ -1,0 +1,1 @@
+A TCP server must preserve a partially written reply when a client reads slowly because TCP send operations can accept only part of the data into the kernel send buffer when the receive window is full or the socket is non-blocking; the remaining bytes must be retained in the server's application-level output buffer and retried when the socket

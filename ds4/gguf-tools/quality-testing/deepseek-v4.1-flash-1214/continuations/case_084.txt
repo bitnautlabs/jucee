@@ -1,0 +1,3 @@
+# Perché un grande buffer Metal può essere peggiore di viste sovrapposte
+
+Un "grande buffer Metal" (un singolo `MTLBuffer` condiviso per più dati) e "viste sovrapposte" (texture/view multiple che si sovrappongono in memoria o

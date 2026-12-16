@@ -1,0 +1,12 @@
+# Race Condition Example in C
+
+A classic race condition: two threads incrementing a shared counter without synchronization.
+
+```c
+#include <pthread.h>
+#include <stdio.h>
+
+int counter = 0;  // shared, unprotected
+
+void *increment(void *arg) {
+    for (int i = 

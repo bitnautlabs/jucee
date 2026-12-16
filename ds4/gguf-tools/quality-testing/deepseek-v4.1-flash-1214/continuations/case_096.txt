@@ -1,0 +1,5 @@
+# Why mmap Page Residency Can Differ from Virtual Address Space Size
+
+When you `mmap()` a file or anonymous region, the kernel reserves a **virtual address range** immediately, but **physical pages (residency)** are populated lazily and can diverge from the VMA size for several reasons.
+
+##

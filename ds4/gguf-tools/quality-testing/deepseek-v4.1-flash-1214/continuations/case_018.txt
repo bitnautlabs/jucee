@@ -1,0 +1,1 @@
+A TCP server must preserve a partially written reply when a client reads slowly because TCP send buffers are finite and a slow-reading client can cause the server's `write`/`send` call to accept only part of the reply before blocking or returning a short count; if the server discards the remainder or treats the partial

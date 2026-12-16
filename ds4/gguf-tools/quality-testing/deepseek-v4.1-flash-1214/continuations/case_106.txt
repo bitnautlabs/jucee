@@ -1,0 +1,3 @@
+# Perché la residenza (RSS) delle pagine `mmap` può differire dalla dimensione virtuale
+
+La differenza tra **dimensione virtuale** (VSZ) e **resident set size** (RSS) per le regioni `mmap` è normale e dipende

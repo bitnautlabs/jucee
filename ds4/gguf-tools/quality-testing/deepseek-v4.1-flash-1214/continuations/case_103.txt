@@ -1,0 +1,6 @@
+# Latenza vs Throughput
+
+Sono due metriche fondamentali delle prestazioni di un sistema (rete, CPU, disco, database...), spesso confuse ma concettualmente distinte.
+
+## Latenza
+È il **tempo impiegato da una singola operazione** per essere complet

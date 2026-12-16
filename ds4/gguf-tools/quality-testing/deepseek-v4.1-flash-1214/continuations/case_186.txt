@@ -1,0 +1,14 @@
+Let's go step-by-step.
+
+---
+
+We are told: An integer \( x \) satisfies:
+
+1. \( x \equiv 2 \pmod{5} \)
+2. \( x \equiv 1 \pmod{3} \)
+
+We want the smallest positive \( x \) that works.
+
+---
+
+###

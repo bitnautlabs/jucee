@@ -1,0 +1,5 @@
+# Why Sorted Arrays Make Membership Tests Faster
+
+## The Core Idea
+
+A **membership test** asks: "Is element `x` in this collection?" On an **unsorted array**, the only reliable strategy is to check every element one by one — **O(n)** time. On a **sorted array

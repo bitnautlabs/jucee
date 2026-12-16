@@ -1,0 +1,3 @@
+# Atomic File Replacement with Rollback Safety
+
+The standard pattern is **write to a temp file → fsync → rename**. The `rename()` syscall is atomic on POSIX systems *only if the source and destination are on the same filesystem*, and it replaces the destination in a single step — the old file

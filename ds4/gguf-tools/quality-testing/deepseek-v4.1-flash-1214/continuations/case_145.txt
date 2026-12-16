@@ -1,0 +1,10 @@
+# Why Failed CAS Must Update the Expected Value
+
+A compare-and-swap (CAS) operation atomically does:
+
+```
+if (*addr == expected) { *addr = desired; return true; }
+else                   { expected = *addr; return false; }
+```
+
+The critical rule is in the `else` branch:

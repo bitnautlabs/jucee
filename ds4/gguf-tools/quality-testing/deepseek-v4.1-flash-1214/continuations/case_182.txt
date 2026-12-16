@@ -1,0 +1,12 @@
+This is a classic logic puzzle. Here's the solution:
+
+## The Setup
+You have three boxes labeled:
+- **"Apples"**
+- **"Oranges"**
+- **"Apples & Oranges"**
+
+**Key fact:** Every single label is wrong.
+
+## The Trick
+Draw **one fruit

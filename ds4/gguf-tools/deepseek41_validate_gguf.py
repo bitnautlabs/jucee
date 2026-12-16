@@ -13,8 +13,8 @@ import sys
 
 from deepseek41_metadata import GGUF_ALIGNMENT
 from deepseek41_quantize import (SourceDB, NativeQuantizer, Imatrix, build_plan,
-                                  validate_scales, scale_name, QUANTIZATION)
-from glm53_quantize import (align, read_exact, read_u32, read_u64,
+                                  repack_mxfp4_expert, validate_scales, scale_name, QUANTIZATION)
+from glm53_quantize import (QTYPE_MXFP4, align, read_exact, read_u32, read_u64,
                             read_gguf_string, skip_gguf_value)
 from glm53_validate_gguf import read_selected_metadata
 
@@ -37,9 +37,13 @@ def check_payload(fp, offset, item, db, quantizer, imatrix):
         selected = {0, (item.expert_layer * 17 + 41) % item.expert_count, item.expert_count - 1}
         stride = item.nbytes // item.expert_count
         for expert in sorted(selected):
-            values = quantizer.to_f32(db, item.source.format(expert=expert))
-            importance = imatrix.expert(item.name, expert, item.shape[0], item.expert_count)
-            expected = quantizer.encode(values, item.qtype, importance)
+            src_name = item.source.format(expert=expert)
+            if item.qtype == QTYPE_MXFP4:
+                expected = repack_mxfp4_expert(db, src_name, quantizer.np)
+            else:
+                values = quantizer.to_f32(db, src_name)
+                importance = imatrix.expert(item.name, expert, item.shape[0], item.expert_count)
+                expected = quantizer.encode(values, item.qtype, importance)
             fp.seek(offset + expert * stride)
             if len(expected) != stride or read_exact(fp, stride, item.name) != expected:
                 raise ValueError(f"{item.name}: encoded expert {expert} differs from source recipe")
@@ -72,10 +76,12 @@ def validate(args):
                     metadata[key] = read_selected_metadata(fp, kind)
                 else:
                     skip_gguf_value(fp, kind)
+            calibration = ("native MXFP4" if args.quant == "mxfp4"
+                           else ("imatrix" if args.imatrix else "weight-energy bootstrap"))
             expected = {"general.architecture": "deepseek41", "general.alignment": GGUF_ALIGNMENT,
                         "general.source.revision": args.source_revision,
                         "deepseek41.quantization": QUANTIZATION[args.quant],
-                        "deepseek41.calibration": "imatrix" if args.imatrix else "weight-energy bootstrap"}
+                        "deepseek41.calibration": calibration}
             if metadata != expected:
                 raise ValueError(f"metadata mismatch: {metadata}")
             for item in plan:
@@ -93,7 +99,10 @@ def validate(args):
                 raise ValueError(f"expected file size {size}")
             print(f"PASS: {len(plan)} tensor layouts; complete {size}-byte GGUF", flush=True)
             if args.payload:
-                q = NativeQuantizer(args.quants_library)
+                lib_path = args.quants_library
+                if args.quant == "mxfp4" and lib_path and not os.path.exists(lib_path):
+                    lib_path = None
+                q = NativeQuantizer(lib_path)
                 imatrix = Imatrix(args.imatrix, q.np)
                 if args.imatrix and any(t.is_expert and t.name not in imatrix.entries for t in plan):
                     raise ValueError("imatrix is missing expert tensors")

@@ -21,14 +21,15 @@ import time
 from deepseek41_metadata import GGUF_ALIGNMENT, metadata
 from glm53_quantize import (
     SourceDB, TensorPlan, Quantizer, Imatrix, QTYPE_F32, QTYPE_F16,
-    QTYPE_Q8_0, QTYPE_Q2_K, QTYPE_Q4_K, QTYPE_IQ2_XXS, QTYPE_I8, align,
-    conversion_signature, kv_string, load_resume_state, print_plan,
+    QTYPE_Q8_0, QTYPE_Q2_K, QTYPE_Q4_K, QTYPE_IQ2_XXS, QTYPE_I8, QTYPE_MXFP4,
+    align, conversion_signature, kv_string, load_resume_state, print_plan,
     qtype_nbytes, save_resume_state, tensor_header,
 )
 
 QUANTIZATION = {
     "q2": "IQ2_XXS gate/up; Q2_K down; Q8_0 attention/shared/head",
     "q4": "Q4_K gate/up/down; Q8_0 attention/shared/head",
+    "mxfp4": "native MXFP4 gate/up/down; Q8_0 attention/shared/head",
 }
 
 
@@ -132,7 +133,7 @@ def build_plan(db, config, quant="q2"):
             for expert in range(experts):
                 claim(pattern.format(expert=expert), (shape[0], shape[1] // 2), "I8")
             plan.append(TensorPlan(f"{dst}.ffn_{part}_exps.weight", (*reversed(shape), experts),
-                                   QTYPE_Q4_K if quant == "q4" else qt,
+                                   QTYPE_MXFP4 if quant == "mxfp4" else (QTYPE_Q4_K if quant == "q4" else qt),
                                    "experts", source=pattern, expert_layer=layer,
                                    expert_part=part, expert_count=experts))
         if layer in c["engram_layer_ids"]:
@@ -198,6 +199,39 @@ class NativeQuantizer(Quantizer):
         return super().encode(array, qtype, imatrix)
 
 
+def repack_mxfp4_expert(db, name, np):
+    info = db.info(name)
+    sinfo = db.info(scale_name(name))
+    if info["dtype"] != "I8" or sinfo["dtype"] != "F8_E8M0":
+        raise ValueError(f"{name}: MXFP4 repack requires I8 weights and F8_E8M0 scales")
+    out_dim, packed_in = info["shape"]
+    in_dim = packed_in * 2
+    n_blocks = out_dim * (in_dim // 32)
+    src = np.frombuffer(db.read(name), dtype=np.uint8).reshape(n_blocks, 16)
+    scales = np.frombuffer(db.read(scale_name(name)), dtype=np.uint8).reshape(n_blocks)
+    if np.any(scales == 255):
+        raise ValueError(f"{name}: nonfinite E8M0 scale 255")
+    lo_bytes = src[:, 0:8]
+    hi_bytes = src[:, 8:16]
+    lo_nibbles = np.empty((n_blocks, 16), dtype=np.uint8)
+    lo_nibbles[:, 0::2] = lo_bytes & 0x0F
+    lo_nibbles[:, 1::2] = lo_bytes >> 4
+    hi_nibbles = np.empty((n_blocks, 16), dtype=np.uint8)
+    hi_nibbles[:, 0::2] = hi_bytes & 0x0F
+    hi_nibbles[:, 1::2] = hi_bytes >> 4
+    out = np.empty((n_blocks, 17), dtype=np.uint8)
+    out[:, 0] = scales
+    out[:, 1:] = lo_nibbles | (hi_nibbles << 4)
+    rt_lo = out[:, 1:] & 0x0F
+    rt_hi = out[:, 1:] >> 4
+    rt = np.empty((n_blocks, 16), dtype=np.uint8)
+    rt[:, 0:8] = rt_lo[:, 0::2] | (rt_lo[:, 1::2] << 4)
+    rt[:, 8:16] = rt_hi[:, 0::2] | (rt_hi[:, 1::2] << 4)
+    if not np.array_equal(rt, src):
+        raise ValueError(f"{name}: MXFP4 nibble repack round-trip mismatch")
+    return out.tobytes()
+
+
 def write_engram(fp, item, db, np):
     rows = item.shape[1]
     for start in range(0, rows, 16384):
@@ -214,7 +248,10 @@ def write_engram(fp, item, db, np):
 
 
 def write_gguf(args, plan, records, db):
-    quantizer = NativeQuantizer(args.quants_library)
+    lib_path = args.quants_library
+    if args.quant == "mxfp4" and lib_path and not os.path.exists(lib_path):
+        lib_path = None
+    quantizer = NativeQuantizer(lib_path)
     imatrix = Imatrix(args.imatrix, quantizer.np)
     if args.imatrix:
         for item in plan:
@@ -265,7 +302,10 @@ def write_gguf(args, plan, records, db):
                 write_engram(fp, item, db, quantizer.np)
             elif item.is_expert:
                 def convert(expert):
-                    values = quantizer.to_f32(db, item.source.format(expert=expert))
+                    src_name = item.source.format(expert=expert)
+                    if item.qtype == QTYPE_MXFP4:
+                        return repack_mxfp4_expert(db, src_name, quantizer.np), False
+                    values = quantizer.to_f32(db, src_name)
                     importance = imatrix.expert(item.name, expert, item.shape[0], item.expert_count)
                     return quantizer.encode(values, item.qtype, importance), importance is None
                 for start in range(0, item.expert_count, args.threads):
@@ -295,6 +335,7 @@ def main():
     parser.add_argument("--hf", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--source-revision", required=True)
+    parser.add_argument("--source-url", default="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash")
     parser.add_argument("--quant", choices=QUANTIZATION, default="q2")
     parser.add_argument("--imatrix")
     parser.add_argument("--threads", type=int, default=8)
@@ -307,12 +348,14 @@ def main():
         parser.error("source revision must be a full commit hash")
     if not 1 <= args.threads <= 32:
         parser.error("threads must be between 1 and 32")
-    config, records = metadata(args.hf, args.source_revision)
+    config, records = metadata(args.hf, args.source_revision, source_url=args.source_url)
     db = SourceDB(args.hf, index_validator=lambda _: None, scale_validator=validate_scales)
     try:
         plan = build_plan(db, config, args.quant)
         records.append(kv_string("deepseek41.quantization", QUANTIZATION[args.quant]))
-        records.append(kv_string("deepseek41.calibration", "imatrix" if args.imatrix else "weight-energy bootstrap"))
+        calibration = ("native MXFP4" if args.quant == "mxfp4"
+                       else ("imatrix" if args.imatrix else "weight-energy bootstrap"))
+        records.append(kv_string("deepseek41.calibration", calibration))
         if args.imatrix:
             records.append(kv_string("quantize.imatrix.file", os.path.basename(args.imatrix)))
         if args.dry_run:

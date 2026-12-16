@@ -27,7 +27,7 @@ continuation its reference model gave it, as the source fixtures record, written
 one JSON line a case. Muse Spark's cases carry
 `reasoning_effort` high and the collection's prompt date, `2026-10-19`.
 
-- **V4.1 Flash official** (`deepseek41`): 256 cases, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-20260910`, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-20260910-batch`, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-20260910-general`, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-20260911-extended`, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-20260911-long`, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-20260919-router`. Its longest case is 98373 tokens with its continuation, by the collecting endpoint's own count.
+- **V4.1 Flash official** (`deepseek41`): 256 cases, `ds4/gguf-tools/quality-testing/deepseek-v4.1-flash-1214`. Its longest case is 98373 tokens with its continuation, by the collecting endpoint's own count.
 - **GLM-5.3 Flash official** (`glm5-next`): 100 cases, `ds4/gguf-tools/quality-testing/data/glm53-flash-openrouter-zai-fp8-100`. Its longest case is 164 tokens with its continuation, by the collecting endpoint's own count.
 - **Qwen3.8 Flash official** (`qwen4exp`): 100 cases, `ds4/gguf-tools/quality-testing/data/qwen38-flash-alibaba-100`. Its longest case is 98 tokens with its continuation, by the collecting endpoint's own count.
 - **Muse Spark official** (`muse-spark`): 100 cases, `ds4/gguf-tools/quality-testing/data/muse-spark-llamacpp-ud-iq2xxs-100`. Its longest case is 229 tokens with its continuation, by the collecting endpoint's own count.

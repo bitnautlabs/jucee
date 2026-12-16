@@ -1,0 +1,8 @@
+# Ring Buffers: Wrapping and Safe Overwrites
+
+## How a Ring Buffer Works
+
+A ring buffer (circular buffer) uses a fixed-size array with two indices:
+
+- **`head`** (write index) — where the next byte/element will be written
+- **`tail`**

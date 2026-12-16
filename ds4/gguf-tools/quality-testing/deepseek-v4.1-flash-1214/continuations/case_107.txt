@@ -1,0 +1,5 @@
+# Perché l'errore di quantizzazione colpisce più gli esperti rari
+
+Il fenomeno è noto in statistica e machine learning (spesso discusso come "quantization bias toward frequent tokens/classes"). Ecco il meccanismo.
+
+## 1. Cos'è l

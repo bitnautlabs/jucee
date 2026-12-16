@@ -1,0 +1,3 @@
+# Why One Large Metal Buffer Can Be Worse Than Multiple Overlapping Views
+
+A single "mega-buffer" with many overlapping views *sounds* like the optimal Metal design: one allocation, zero fragmentation, views are free. In practice it frequently underperforms. The problems come from the memory-system details that

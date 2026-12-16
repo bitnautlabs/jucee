@@ -1,0 +1,10 @@
+# Why KV Cache Checkpointing Helps Agentic Sessions
+
+Agentic sessions have a distinctive shape that makes naive LLM inference expensive, and KV cache checkpointing addresses several of those costs directly.
+
+## The shape of an agentic session
+
+An agent typically runs a loop like:
+
+```
+think → call tool → observe →

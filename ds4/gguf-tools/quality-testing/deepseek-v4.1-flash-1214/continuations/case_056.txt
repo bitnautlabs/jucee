@@ -1,0 +1,3 @@
+# Importance Matrix in Low-Bit Quantization
+
+An **importance matrix** (often called an **imatrix**) is a technique used in low-bit quantization of neural networks—most famously in the **llama.cpp / GGUF** ecosystem—to preserve model quality when compressing weights to very low bit widths (e

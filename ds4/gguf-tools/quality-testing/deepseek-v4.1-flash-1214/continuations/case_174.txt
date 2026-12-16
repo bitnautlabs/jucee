@@ -1,0 +1,13 @@
+# First Non-Repeated Character
+
+Here's a clean Python function to find the first non-repeated character in a string:
+
+```python
+def first_non_repeated(s):
+    """
+    Find the first non-repeated character in a string.
+    
+    Args:
+        s: Input string to search
+    
+    Returns:

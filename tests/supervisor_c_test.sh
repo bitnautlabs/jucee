@@ -3,10 +3,10 @@ set -u
 
 HERE=${SUP_TEST_HERE:-$(cd "$(dirname "$0")" && pwd)}
 
-RECORD=$HERE/out/supervisor-failed.txt
+RECORD=${SUP_TEST_RECORD:-$HERE/out/supervisor-failed.txt}
 
 if [ -z "${SUP_TEST_CHILD:-}" ]; then
-  mkdir -p "$HERE/out" || exit 1
+  mkdir -p "$HERE/out" "$(dirname "$RECORD")" || exit 1
   if [ "${RERUN:-}" = failed ]; then
     [ -f "$RECORD" ] || { echo "supervisor suite: no run is recorded in $RECORD; run the whole suite first" >&2; exit 1; }
     SUP_TEST_ONLY=$(grep -v '^e2e:' "$RECORD" | paste -sd '|' -)
@@ -19,6 +19,10 @@ if [ -z "${SUP_TEST_CHILD:-}" ]; then
     grep -v '^e2e:' "$RECORD" | sed 's/^/  /'
   fi
   run_script=$HERE/supervisor_c_test.sh
+  if [ -n "${SUP_TEST_ONLY:-}" ] && [ -n "${SUP_TEST_SHARD:-}" ]; then
+    echo "supervisor suite: SUP_TEST_ONLY and SUP_TEST_SHARD cannot be set together" >&2
+    exit 1
+  fi
   if [ -n "${SUP_TEST_ONLY:-}" ]; then
     run_script=$(mktemp "${TMPDIR:-/tmp}/sup-only.XXXXXX") || exit 1
     awk -v only="$SUP_TEST_ONLY" '
@@ -27,8 +31,50 @@ if [ -z "${SUP_TEST_CHILD:-}" ]; then
                      for (i = 1; i <= n; i++) if (index($0, pats[i])) keep = 1 }
       /^(run_moves_refused=|printf .\\n%s passed, %s failed)/ { insec = 0 }
       !insec || keep' "$HERE/supervisor_c_test.sh" > "$run_script"
+  elif [ -n "${SUP_TEST_SHARD:-}" ]; then
+    case "$SUP_TEST_SHARD" in
+      *[!0-9/]*|*/[!0-9]*|/*|*/) echo "supervisor suite: invalid SUP_TEST_SHARD='$SUP_TEST_SHARD' (expected K/N)" >&2; exit 1 ;;
+      */*/*) echo "supervisor suite: invalid SUP_TEST_SHARD='$SUP_TEST_SHARD' (expected K/N)" >&2; exit 1 ;;
+      */*) ;;
+      *) echo "supervisor suite: invalid SUP_TEST_SHARD='$SUP_TEST_SHARD' (expected K/N)" >&2; exit 1 ;;
+    esac
+    shard_k=${SUP_TEST_SHARD%/*}
+    shard_n=${SUP_TEST_SHARD#*/}
+    if [ "$shard_k" -lt 1 ] || [ "$shard_n" -lt 1 ] || [ "$shard_k" -gt "$shard_n" ]; then
+      echo "supervisor suite: invalid SUP_TEST_SHARD='$SUP_TEST_SHARD' (need 1 <= K <= N)" >&2
+      exit 1
+    fi
+    run_script=$(mktemp "${TMPDIR:-/tmp}/sup-shard.XXXXXX") || exit 1
+    awk -v k="$shard_k" -v n="$shard_n" -v src="$HERE/supervisor_c_test.sh" '
+      BEGIN {
+        g = 0; s = 0; prev = ""
+        while ((getline l < src) > 0) {
+          if (l ~ /^echo "== /) {
+            s++
+            if (prev !~ /^: shard-continue$/ || g == 0) g++
+            sec_g[s] = g
+          }
+          prev = l
+        }
+        close(src)
+        lo = int((k - 1) * g / n) + 1
+        hi = int(k * g / n)
+        first_s = 0; last_s = 0
+        for (i = 1; i <= s; i++) {
+          if (sec_g[i] >= lo && sec_g[i] <= hi) {
+            if (!first_s) first_s = i
+            last_s = i
+          }
+        }
+        printf "supervisor suite: shard %d/%d (sections %d..%d of %d, groups %d..%d of %d)\n",
+               k, n, first_s, last_s, s, lo, hi, g > "/dev/stderr"
+      }
+      /^echo "== / { cur++; insec = 1; keep = (sec_g[cur] >= lo && sec_g[cur] <= hi) }
+      /^(run_moves_refused=|printf .\\n%s passed, %s failed)/ { insec = 0 }
+      !insec || keep' "$HERE/supervisor_c_test.sh" > "$run_script"
   fi
   rc_file=$(mktemp "${TMPDIR:-/tmp}/sup-rc.XXXXXX") || exit 1
+  trap 'rm -f "$rc_file" "$RECORD.new"; [ "$run_script" = "$HERE/supervisor_c_test.sh" ] || rm -f "$run_script"; exit 130' INT TERM
   { SUP_TEST_CHILD=1 SUP_TEST_HERE="$HERE" sh "$run_script" "$@"; echo $? > "$rc_file"; } \
     | awk -v rec="$RECORD.new" -v src="$run_script" '
       BEGIN { printf "" > rec
@@ -53,15 +99,63 @@ fi
 BIN=${1:-$HERE/../supervisor/jucee-supervisor}
 [ -x "$BIN" ] || { echo "no binary at $BIN (run make in supervisor/)" >&2; exit 1; }
 PORT=${PORT:-9951}
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/ds4-c.XXXXXX") || exit 1
+LEADER_PORT=$PORT
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/ds4-suite.XXXXXX") || exit 1
+echo $$ > "$WORK/.owner.pid"
+
+wait_peers_ready() {
+  _wp_port=$1; shift
+  for _ in $(seq 1 150); do
+    curl -s --noproxy '*' "http://127.0.0.1:$_wp_port/peers" | python3 -c '
+import json, sys
+want = set(sys.argv[1:])
+try:
+    peers = json.load(sys.stdin).get("peers") or []
+except Exception:
+    sys.exit(1)
+ready = {
+    p.get("nodeId") for p in peers
+    if not p.get("self") and p.get("member") and not p.get("offline")
+       and isinstance(p.get("probe"), dict) and p["probe"].get("answered") is True
+}
+sys.exit(0 if want.issubset(ready) else 1)
+' "$@" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_stopped() {
+  for _ws_p in "$@"; do
+    for _ in $(seq 1 100); do
+      curl -s --noproxy '*' "http://127.0.0.1:$_ws_p/instance" | grep -q '"state":"off"' && break
+      sleep 0.05
+    done
+  done
+}
 export DS4_LOCK_FILE="$WORK/ds4.lock"
 export JUCEE_TEST_HOST_MEMORY="137438953472 137438953472 4294967296 8589934592 128849018880"
 COMMUNITY_PORT=$((PORT + 424))
 export JUCEE_TEST_COMMUNITY_URL="http://127.0.0.1:$COMMUNITY_PORT/api/v1/submissions"
-for p in $(pgrep -f 'ds4-c\.' 2>/dev/null); do kill "$p" 2>/dev/null; done
-sleep 0.3
-for d in "${TMPDIR:-/tmp}"/ds4-c.*; do
-  [ -d "$d" ] && [ "$d" != "$WORK" ] && rm -rf "$d"
+for d in "${TMPDIR:-/tmp}"/ds4-suite.* "${TMPDIR:-/tmp}"/ds4-c.*; do
+  [ -d "$d" ] && [ "$d" != "$WORK" ] || continue
+  if [ -f "$d/.owner.pid" ]; then
+    owner=$(cat "$d/.owner.pid" 2>/dev/null)
+    [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null && continue
+  else
+    [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] || continue
+  fi
+  stale=$(pgrep -f "${d##*/}" 2>/dev/null)
+  if [ -n "$stale" ]; then
+    for p in $stale; do kill "$p" 2>/dev/null; done
+    sleep 0.3
+    for p in $(pgrep -f "${d##*/}" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+  fi
+  rm -rf "$d" 2>/dev/null
+done
+for p in $(pgrep -f 'ds4-suite\.' 2>/dev/null); do
+  d=$(ps -o command= -p "$p" 2>/dev/null | grep -oE '/[^ ]*/ds4-suite\.[A-Za-z0-9]{6}' | head -1)
+  [ -n "$d" ] && [ ! -d "$d" ] && kill -9 "$p" 2>/dev/null
 done
 export DS4_LOCK_FILE="$WORK/ds4.lock"
 export HOME="$WORK/home"
@@ -83,7 +177,7 @@ export PYTHONPATH="$WORK/py${PYTHONPATH:+:$PYTHONPATH}"
 cleanup() {
   status=$?
   trap - EXIT INT TERM
-  [ -n "${WORK:-}" ] && for p in $(pgrep -f "$WORK" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  [ -n "${WORK:-}" ] && for p in $(pgrep -f "${WORK##*/}" 2>/dev/null); do kill "$p" 2>/dev/null; done
   [ -n "${SUP:-}" ] && kill "$SUP" 2>/dev/null
   [ -n "${SUP2:-}" ] && kill "$SUP2" 2>/dev/null
   [ -n "${SUP3:-}" ] && kill "$SUP3" 2>/dev/null
@@ -180,6 +274,11 @@ cleanup() {
   [ -n "${BR_HF_PID:-}" ] && kill "$BR_HF_PID" 2>/dev/null
   [ -n "${SUP_LC:-}" ] && kill "$SUP_LC" 2>/dev/null
   [ -n "${SUP_LC_ENG:-}" ] && kill "$SUP_LC_ENG" 2>/dev/null
+  if [ -n "${WORK:-}" ] && [ -n "$(pgrep -f "${WORK##*/}" 2>/dev/null)" ]; then
+    for p in $(pgrep -f "${WORK##*/}" 2>/dev/null); do kill "$p" 2>/dev/null; done
+    sleep 0.5
+    for p in $(pgrep -f "${WORK##*/}" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+  fi
   rm -rf "$WORK"
   exit "$status"
 }
@@ -1486,7 +1585,7 @@ grep -q '^muse-spark-dflash2$' "$WORK/fetches" \
 grep -q '^ds41f-dfly2$' "$WORK/fetches" \
   && [ "$(reg ds41f-q2 mtp_model)" = "DeepSeek-V4.1-Flash-DFly2-MXFP4-AttnQ8.gguf" ] \
   && [ "$(reg ds41f-q2 dflash)" = "true" ] && [ -z "$(reg ds41f-q2 dspark)" ] && [ -z "$(reg ds41f-q2 mtp)" ] \
-  && [ "$(reg ds41f-q2 vision)" = "DeepSeek-V4.1-Flash-Vision.gguf" ] \
+  && [ "$(reg ds41f-q2 vision)" = "DeepSeek-V4.1-Flash-1214-Vision.gguf" ] \
   && ok "the DeepSeek V4.1 package fetches its DFly2 drafter and vision encoder, with DFlash on and no DSpark or MTP switch" \
   || bad "the DeepSeek V4.1 package fetches its DFly2 drafter and vision encoder, with DFlash on and no DSpark or MTP switch" \
        "fetched: $(tr '\n' ' ' < "$WORK/fetches"); mtp_model=$(reg ds41f-q2 mtp_model) dflash=$(reg ds41f-q2 dflash) dspark=$(reg ds41f-q2 dspark) mtp=$(reg ds41f-q2 mtp) vision=$(reg ds41f-q2 vision)"
@@ -3095,7 +3194,7 @@ printf '%s' "$ctx_argv" | grep -q -- "--ctx 131072" \
   && ok "and the engine is told 128k rather than 0" \
   || bad "and the engine is told 128k rather than 0" "$ctx_argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$CTX_PORT/instance"
-sleep 1
+wait_stopped "$CTX_PORT"
 rm -f "$WORK/argv-ctx"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"nocontext","ctx":"65536"}' "http://127.0.0.1:$CTX_PORT/instance"
@@ -3505,6 +3604,7 @@ grep -q -- '--tensor-parallel' "$WORK/spj-argv" 2>/dev/null \
   || bad "\"tensorParallel\": true with a space starts a tensor coordinator" \
          "$(cat "$WORK/spj-argv" 2>/dev/null) / $(printf '%s' "$spj" | head -c 200)"
 echo
+: shard-continue
 echo "== a split's memory cap takes the engine's own plan =="
 PLAN_PORT=$((PORT + 50))
 PLAN_PEER_PORT=$((PORT + 51))
@@ -3945,7 +4045,7 @@ grep -q '^\[moe\]$' "$WORK/plan-l/tp-balance.ini" 2>/dev/null \
   || bad "a full table of models the registry no longer lists makes room: moe kept, 32 kept, one stale gone" \
          "$plan_n entries, $plan_stale stale: $(grep '^\[' "$WORK/plan-l/tp-balance.ini" 2>/dev/null | tr '\n' ' ' | head -c 300)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PLAN_PORT/instance"
-sleep 1
+wait_stopped "$PLAN_PORT"
 plan_q=$(curl -s --noproxy '*' "http://127.0.0.1:$PLAN_PORT/tensor/shares?model=moe&ranks=self,127.0.0.1:$PLAN_PEER_PORT")
 printf '%s' "$plan_q" | grep -q '"short":{"rank":1,"every":false,' \
   && ! printf '%s' "$plan_q" | grep -q '"shares"' \
@@ -4235,6 +4335,7 @@ stop_pid "$SUP_TP_W"
 SUP_TP_L=; SUP_TP_W=
 
 echo
+: shard-continue
 echo "== a model's tensor splits reach its engine =="
 TPS_PORT=$((PORT + 48))
 mkdir -p "$WORK/tps-models"
@@ -5411,6 +5512,7 @@ else
 fi
 
 echo
+: shard-continue
 echo "== batched balance scales expected unique experts and separates single from batch =="
 BS_SUP_PORT=$((PORT + 430))
 BS_SUP_ROLLBACK_PORT=$((PORT + 431))
@@ -7803,6 +7905,7 @@ kill $SUP_TP_L 2>/dev/null; kill $SUP_TP_W 2>/dev/null; sleep 0.5
 SUP_TP_L=; SUP_TP_W=
 
 echo
+: shard-continue
 echo "== the engine's arguments are words, not a command line =="
 INJ_PORT=$((PORT + 27))
 rm -f "$WORK/pwned" "$WORK/pwned-ctx" "$WORK/argv-inj"
@@ -7850,7 +7953,7 @@ printf '%s' "$inj" | grep -qx -- ';' \
   && ok "and nothing written in a registry value ran" \
   || bad "and nothing written in a registry value ran" "$(cat "$WORK/pwned" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$INJ_PORT/instance"
-sleep 1
+wait_stopped "$INJ_PORT"
 rm -f "$WORK/argv-inj"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"quoted"}' "http://127.0.0.1:$INJ_PORT/instance"
@@ -7954,7 +8057,7 @@ ctx = 4096
 EOF
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$LEADER_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PULLER_PORT/instance"
-sleep 1
+wait_stopped "$LEADER_PORT" "$PULLER_PORT"
 again=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash","role":"coordinator","layers":"0:20","listen":"0.0.0.0 9911","workers":[{"host":"127.0.0.1","port":'"$PULLER_PORT"',"modelId":"flash","role":"worker","layers":"21:output","listen":"0.0.0.0 9913"}]}' \
   "http://127.0.0.1:$LEADER_PORT/instance")
@@ -7985,7 +8088,7 @@ mtp_model = dspark-flash-drafter.gguf
 EOF
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$LEADER_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PULLER_PORT/instance"
-sleep 1
+wait_stopped "$LEADER_PORT" "$PULLER_PORT"
 rm -f "$WORK/argv-puller"
 main_missing=""
 [ ! -e "$PULLER_MODELS/flash-drafted-main.gguf" ] && main_missing=yes
@@ -8013,6 +8116,7 @@ done
          "started=$started, main was absent=$main_missing; $drafted; $(cat "$WORK/argv-puller" 2>/dev/null); $(ls "$PULLER_MODELS"); $(grep 'worker 127.0.0.1' "$WORK/leader2.log" | tail -3)"
 
 echo
+: shard-continue
 echo "== a machine already taking a file is queued, not waited for =="
 kill $SUP 2>/dev/null
 kill $SUP3 2>/dev/null
@@ -8113,6 +8217,7 @@ done
 SUP=
 
 echo
+: shard-continue
 echo "== stopping the run stops the watcher that was sending the model =="
 STUCK_PORT=$((PORT + 35))
 STUCK_LOG="$WORK/stuck-peer.log"
@@ -8866,7 +8971,7 @@ got=$(samp_sent /v1/chat/completions '{"model":"flash","messages":[{"role":"user
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"temperature":"0.6","top_p":""}' "http://127.0.0.1:$SAMP_PORT/engine"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SAMP_PORT/instance"
-sleep 1
+wait_stopped "$SAMP_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"maker"}' "http://127.0.0.1:$SAMP_PORT/instance"
 for _ in $(seq 1 40); do
@@ -8956,7 +9061,7 @@ done
   && ok "and the instance says where the engine reads each table from, in the engine's own words" \
   || bad "and the instance says where the engine reads each table from, in the engine's own words" "$tables"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$ARGS_PORT/instance"
-sleep 1
+wait_stopped "$ARGS_PORT"
 rm -f "$WORK/args-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"tuned","batchedSessions":3}' "http://127.0.0.1:$ARGS_PORT/instance"
@@ -10783,7 +10888,7 @@ printf '%s' "$unnamed" | grep -q '"id":"flash"' && ! printf '%s' "$unnamed" | gr
   || bad "an empty name gives the model its file's own name again" "$(printf '%s' "$unnamed" | head -c 300)"
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash","ssdStreaming":false}' "http://127.0.0.1:$SET_PORT/instance"
@@ -10813,7 +10918,7 @@ grep -q '\.\.' "$WORK/set-models.ini" \
   || ok "and nothing outside the models directory is written"
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"flash","model":"main.gguf","ctx":8192,"vision":"","specPrefill":false,"specPrefillModel":"","specPrefillDraftCtx":0,"specPrefillMinBytes":0,"warmWeights":false,"ssdStreaming":false,"ssdStreamingCacheExperts":"","ssdStreamingFullLayers":"","mtp":false,"mtpModel":"","mtpDraft":0,"prefillChunk":0,"batchedSession":0,"threads":0,"dspark":false}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -10834,7 +10939,7 @@ printf '%s' "$argv" | grep -q -- '--ssd-streaming' \
 printf '%s' "$argv" | grep -q -- '--model' \
   && ok "and the model still starts" || bad "and the model still starts" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"flash","model":"main.gguf","ctx":8192,"specPrefill":false,"specPrefillModel":"draft.gguf","specPrefillDraftCtx":4096,"specPrefillMinBytes":1024}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -10855,7 +10960,7 @@ grep -q '^spec_prefill_model = ' "$WORK/set-models.ini" \
 printf '%s' "$argv" | grep -q -- '--model' \
   && ok "and the model starts without it" || bad "and the model starts without it" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash","ssdStreaming":true}' "http://127.0.0.1:$SET_PORT/instance"
@@ -10872,7 +10977,7 @@ grep -q '^ssd_streaming = true$' "$WORK/set-models.ini" \
   || ok "and that is not written on the model"
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"flash","model":"main.gguf","ctx":8192,"mtp":true}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -10892,7 +10997,7 @@ printf '%s' "$argv" | grep -q -- '--role coordinator' \
   && ok "and the split still starts as the split it is" \
   || bad "and the split still starts as the split it is" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$SET_PORT/instance"
@@ -10906,7 +11011,7 @@ grep -q '^mtp = true$' "$WORK/set-models.ini" \
   || bad "and the entry keeps its own setting" "$(grep '^mtp' "$WORK/set-models.ini")"
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"flash","model":"main.gguf","ctx":8192,"vision":"mmproj.gguf","mtp":true}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -10923,7 +11028,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && ok "and a Qwen3.8 pipeline's coordinator carries the image encoder" \
   || bad "and a Qwen3.8 pipeline's coordinator carries the image encoder" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash","role":"worker","layers":"24:output","coordinator":"127.0.0.1:9911","listen":"0.0.0.0 9913"}' \
@@ -10937,7 +11042,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && bad "and a later stage starts without the image encoder" "$argv" \
   || ok "and a later stage starts without the image encoder"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$SET_PORT/instance"
@@ -10951,7 +11056,7 @@ grep -q '^vision = .*/mmproj\.gguf$' "$WORK/set-models.ini" \
   || bad "and the entry keeps its own encoder" "$(grep '^vision' "$WORK/set-models.ini")"
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"flash","model":"main.gguf","ctx":8192,"vision":"mmproj.gguf","mtp":true,"batchedSession":3}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -10977,7 +11082,7 @@ printf '%s' "$argv" | grep -qE -- '--batched-session 3( |$)' \
   && ok "and with batching: the leader runs the entry's batched sessions" \
   || bad "and with batching: the leader runs the entry's batched sessions" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"flash"}' "http://127.0.0.1:$SET_PORT/instance"
@@ -10988,7 +11093,7 @@ done
 argv=$(cat "$WORK/set-argv" 2>/dev/null)
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"v41","model":"DeepSeek-V4.1-Flash-Q2.gguf","ctx":8192,"vision":"mmproj.gguf","ssdStreaming":true,"ssdStreamingCacheExperts":"8GB"}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -11011,7 +11116,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && ok "and the coordinator from layer 0 carries the image encoder" \
   || bad "and the coordinator from layer 0 carries the image encoder" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"v41","role":"worker","layers":"14:output","coordinator":"127.0.0.1:9913","listen":"0.0.0.0 9914"}' \
@@ -11025,7 +11130,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && bad "and a later V4.1 stage starts without the image encoder" "$argv" \
   || ok "and a later V4.1 stage starts without the image encoder"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 v41_stream_refusal=$(curl -s --noproxy '*' -o "$WORK/set-v41-stream-refusal" -w '%{http_code}' \
   -X POST -H 'Content-Type: application/json' \
@@ -11036,7 +11141,7 @@ v41_stream_refusal=$(curl -s --noproxy '*' -o "$WORK/set-v41-stream-refusal" -w 
   && ok "an explicit SSD request for a V4.1 pipeline stage is refused instead of changing to resident" \
   || bad "an explicit SSD request for a V4.1 pipeline stage is refused instead of changing to resident" "$v41_stream_refusal"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"v41"}' "http://127.0.0.1:$SET_PORT/instance"
@@ -11050,7 +11155,7 @@ printf '%s' "$argv" | grep -qE -- '--ssd-streaming( |$)' \
   && ok "while V4.1 on one machine still streams and sees" \
   || bad "while V4.1 on one machine still streams and sees" "$argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 python3 - "$HERE" "$SET_MODELS/v4.gguf" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -11073,7 +11178,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && ok "and a DeepSeek V4 pipeline's coordinator carries the image encoder" \
   || bad "and a DeepSeek V4 pipeline's coordinator carries the image encoder" "${argv:-the launch did not start}"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"v4flash","role":"worker","layers":"22:output","coordinator":"127.0.0.1:9911","listen":"0.0.0.0 9914"}' \
@@ -11087,7 +11192,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && bad "and a later V4 stage starts without the image encoder" "$argv" \
   || ok "and a later V4 stage starts without the image encoder"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"v4flash"}' "http://127.0.0.1:$SET_PORT/instance"
@@ -11100,7 +11205,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && ok "while DeepSeek V4 on one machine still sees" \
   || bad "while DeepSeek V4 on one machine still sees" "${argv:-the launch did not start}"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 python3 - "$HERE" "$SET_MODELS/DeepSeek-V4-Flash-DSpark-support-0731.gguf" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -11129,7 +11234,7 @@ printf '%s' "$argv" | grep -qE -- '--ssd-streaming( |$)' \
   && ok "a streamed V4 coordinator that holds the output and all capture layers takes DSpark" \
   || bad "a streamed V4 coordinator that holds the output and all capture layers takes DSpark" "${argv:-the launch did not start}"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 python3 - "$HERE" "$SET_MODELS/glm.gguf" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -11152,7 +11257,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && ok "and a GLM-5.3 Flash pipeline's coordinator carries the image encoder" \
   || bad "and a GLM-5.3 Flash pipeline's coordinator carries the image encoder" "${argv:-the launch did not start}"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"glmflash","role":"worker","layers":"16:output","coordinator":"127.0.0.1:9911","listen":"0.0.0.0 9914"}' \
@@ -11166,7 +11271,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && bad "and a later GLM stage starts without the image encoder" "$argv" \
   || ok "and a later GLM stage starts without the image encoder"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"glm-embedded","model":"glm.gguf","ctx":8192,"mtp":true,"dflash":true,"mtpModel":"missing-DFlash2.gguf"}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -11184,7 +11289,7 @@ argv=$(cat "$WORK/set-argv" 2>/dev/null)
   && ok "streamed GLM keeps embedded MTP without asking for its saved external drafter" \
   || bad "streamed GLM keeps embedded MTP without asking for its saved external drafter" "$glm_embed $argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"glmflash"}' "http://127.0.0.1:$SET_PORT/instance"
@@ -11197,7 +11302,7 @@ printf '%s' "$argv" | grep -qE -- '--vision( |$)' \
   && ok "while GLM-5.3 Flash on one machine still sees" \
   || bad "while GLM-5.3 Flash on one machine still sees" "${argv:-the launch did not start}"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 python3 - "$HERE" "$SET_MODELS/hy4.gguf" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -11217,7 +11322,7 @@ for _ in $(seq 1 40); do
 done
 tensor_argv=$(cat "$WORK/set-argv" 2>/dev/null)
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 rm -f "$WORK/set-argv"
 mv "$SET_MODELS/mmproj.gguf" "$WORK/encoder-held.gguf"
 tensor_missing=$(curl -s --noproxy '*' -o "$WORK/tensor-needed.json" -w '%{http_code}' \
@@ -11240,7 +11345,7 @@ printf '%s' "$tensor_argv" | grep -qE -- '--tensor-parallel( |$)' \
   && ok "HY4-Flash tensor needs the encoder, but a Co-Prefill helper starts with the same configured encoder missing" \
   || bad "HY4-Flash tensor needs the encoder, but a Co-Prefill helper starts with the same configured encoder missing" "tensor: $tensor_argv; missing: $tensor_missing; helper: $argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 mv "$WORK/encoder-held.gguf" "$SET_MODELS/mmproj.gguf"
 draft_file=Hy4-flash-DFly2-Q8_0.gguf
 python3 - "$HERE" "$SET_MODELS/$draft_file" <<'PY'
@@ -11272,7 +11377,7 @@ for body in '{"modelId":"hy4flash"}' \
   [ "$hy4_draft_status" = 202 ] && printf '%s' "$hy4_draft_argv" | grep -qE -- '--ssd-streaming( |$)' \
     && ! printf '%s' "$hy4_draft_argv" | grep -qE -- '--mtp-model|--dflash' || drafter_streams=false
   curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-  sleep 1
+  wait_stopped "$SET_PORT"
 done
 [ "$drafter_streams" = true ] \
   && ok "a streamed HY4-Flash single or Pipeline stage starts without its configured but missing DFly2 file" \
@@ -11289,7 +11394,7 @@ launch_hy4_drafter "$tensor_hy4"
   && ok "a tensor resident override requires DFly2 and passes it to the engine without a saved-on streaming flag" \
   || bad "a tensor resident override requires DFly2 and passes it to the engine without a saved-on streaming flag" "$drafter_required | $hy4_draft_status | $hy4_draft_argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 context_refused=true
 for body in \
   '{"modelId":"hy4flash","ctx":1048577,"role":"coordinator","layers":"0:20","listen":"0.0.0.0 9914"}' \
@@ -11309,7 +11414,7 @@ launch_hy4_drafter '{"modelId":"hy4flash","ctx":"1048576","ssdStreaming":false}'
   && ok "direct HY4 starts refuse an oversized saved or requested context before argv, and pass the supported override" \
   || bad "direct HY4 starts refuse an oversized saved or requested context before argv, and pass the supported override" "$context_refused | $hy4_draft_status | $hy4_draft_argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"id":"hy4flash","model":"hy4.gguf","ctx":8192,"extraEnv":"DS4_HY4_MOE_PER_ROW=1"}' \
   "http://127.0.0.1:$SET_PORT/models"
@@ -11324,7 +11429,7 @@ launch_hy4_drafter '{"modelId":"hy4flash","ssdStreaming":false}'
   && ok "direct HY4 Tensor launches cannot start a per-row engine, but Single can" \
   || bad "direct HY4 Tensor launches cannot start a per-row engine, but Single can" "$per_row_refused | $hy4_draft_status | $hy4_draft_argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$SET_PORT/instance"
-sleep 1
+wait_stopped "$SET_PORT"
 kill $SUP 2>/dev/null
 sleep 1
 SUP=
@@ -11517,7 +11622,7 @@ worker_run=$(curl -s --noproxy '*' "http://127.0.0.1:$PK_WORKER/instance" \
 
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 rm -f "$WORK/pkg-worker-argv" "$WORK/pkg-leader-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"package","role":"coordinator","layers":"0:20","ssdStreaming":false,"listen":"0.0.0.0 9913","workers":[{"host":"127.0.0.1","port":'"$PK_WORKER"',"modelId":"package","role":"worker","layers":"21:output","listen":"0.0.0.0 9914"}]}' \
@@ -11543,7 +11648,7 @@ second_run=$(curl -s --noproxy '*' "http://127.0.0.1:$PK_PORT/instance" \
          "first=$leader_run second=$second_run"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 pkg_source=$(curl -s --noproxy '*' "http://127.0.0.1:$PK_PORT/supervisor" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["nodeId"])')
 for _ in $(seq 1 40); do
@@ -11579,7 +11684,7 @@ done
   || bad "the tail can start directly from its own console using a peer's encoder even when that peer has no main" \
          "HTTP $direct_code $(cat "$WORK/pkg-direct.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_WORKER"
 rm -f "$PK_WORKER_MODELS/mmproj.gguf" "$WORK/pkg-worker-argv"
 hold_pkg_worker_lock() {
   rm -f "$WORK/pkg-worker.lock"
@@ -11674,7 +11779,7 @@ cmp -s "$PK_LEADER_MODELS/mmproj.gguf" "$PK_WORKER_MODELS/mmproj.gguf" \
   && ok "the same machine pulls the encoder when it leads and actually opens the file" \
   || bad "the same machine pulls the encoder when it leads and actually opens the file" "$worker_argv"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_WORKER"
 python3 - "$HERE" "$PK_LEADER_MODELS" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[1])
@@ -11710,7 +11815,7 @@ for stream in true false; do
   fi
   curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
   curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-  sleep 2
+  wait_stopped "$PK_PORT" "$PK_WORKER"
 done
 rm -f "$PK_WORKER_MODELS/package-DFly2.gguf" "$WORK/pkg-worker-argv" "$WORK/pkg-leader-argv"
 mv "$PK_LEADER_MODELS/hy4-package.gguf" "$WORK/local-source-hy4.gguf"
@@ -11729,7 +11834,7 @@ done
   || bad "a resident launch here pulls its required drafter independently of the main weights" \
          "HTTP $direct_code $(cat "$WORK/pkg-direct.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_WORKER"
 mv "$WORK/local-source-hy4.gguf" "$PK_LEADER_MODELS/hy4-package.gguf"
 rm -f "$PK_WORKER_MODELS/mmproj.gguf" "$PK_WORKER_MODELS/draft.gguf" "$WORK/pkg-worker-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -11802,7 +11907,7 @@ done
   || bad "a full package transfers a projector without replacing the entry named like that file" \
          "HTTP $file_only_package $(cat "$WORK/pkg-file-only.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_WORKER"
 PK_OUTSIDE="$WORK/pkg-outside"
 mkdir -p "$PK_OUTSIDE/sender" "$PK_OUTSIDE/receiver"
 cp "$PK_LEADER_MODELS/package-DFly2.gguf" "$PK_LEADER_MODELS/slice-DFly2.gguf"
@@ -11934,7 +12039,7 @@ done
          "HTTP $pkg_busy (busy) | $slice_single $(cat "$WORK/pkg-slice-single.json") | HTTP $slice_worker $(cat "$WORK/pkg-slice-worker.json")"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 python3 - "$PK_WORKER_MODELS/slice-main.gguf" "$slice_legacy_id" <<'PY'
 import json, pathlib, sys
 target = pathlib.Path(sys.argv[1])
@@ -11991,7 +12096,7 @@ done
          "HTTP $expansion_first $(cat "$WORK/pkg-expansion-first.json")"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 rm -f "$WORK/pkg-worker-argv" "$PK_WORKER_MODELS/slice-DFly2.gguf"
 streamed_slice=$(curl -s --noproxy '*' -o "$WORK/pkg-streamed-slice.json" -w '%{http_code}' \
   -X POST -H 'Content-Type: application/json' \
@@ -12010,7 +12115,7 @@ done
          "HTTP $streamed_slice $(cat "$WORK/pkg-streamed-slice.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 rm -f "$WORK/pkg-worker-argv" "$PK_WORKER_MODELS/slice-DFly2.gguf"
 streamed_tp_whole=$(curl -s --noproxy '*' -o "$WORK/pkg-streamed-tp-whole.json" -w '%{http_code}' \
   -X POST -H 'Content-Type: application/json' \
@@ -12030,7 +12135,7 @@ done
          "HTTP $streamed_tp_whole $(cat "$WORK/pkg-streamed-tp-whole.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 rm -f "$WORK/pkg-busy-done" "$WORK/pkg-worker-argv"
 cancel_preflight=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"sliced-worker","role":"worker","runId":"package-cancel-run","layers":"21:29","ssdStreaming":false}' \
@@ -12110,7 +12215,7 @@ cmp -s "$PK_OUTSIDE/outside-model.gguf" "$PK_WORKER_MODELS/outside-model.gguf" \
   && ok "automatic transfer can send the same model file through its hard link in the models folder" \
   || bad "automatic transfer can send the same model file through its hard link in the models folder" "$(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_WORKER"
 cp "$PK_LEADER_MODELS/hy4-package.gguf" "$PK_LEADER_MODELS/outside-draft-model.gguf"
 cp "$PK_LEADER_MODELS/package-DFly2.gguf" "$PK_OUTSIDE/outside-DFly2.gguf"
 cp "$PK_LEADER_MODELS/Qwen3.8-Mixed.gguf" "$PK_LEADER_MODELS/outside-DFly2.gguf"
@@ -12125,7 +12230,7 @@ outside_code=$(curl -s --noproxy '*' -o "$WORK/outside-launch.json" -w '%{http_c
   && ok "a resident tail refuses a different same-name drafter before its package is sent" \
   || bad "a resident tail refuses a different same-name drafter before its package is sent" "$outside_code | $(cat "$WORK/outside-launch.json")"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
-sleep 2
+wait_stopped "$PK_PORT"
 cp "$PK_OUTSIDE/outside-DFly2.gguf" "$PK_WORKER_MODELS/outside-DFly2.gguf"
 rm -f "$WORK/pkg-worker-argv"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -12141,7 +12246,7 @@ cmp -s "$PK_OUTSIDE/outside-DFly2.gguf" "$PK_WORKER_MODELS/outside-DFly2.gguf" \
   || bad "a preinstalled drafter lets the resident tail fetch just the missing model and start" "$(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_PORT/instance"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-sleep 2
+wait_stopped "$PK_PORT" "$PK_WORKER"
 mkdir -p "$PK_OUTSIDE/sender" "$PK_OUTSIDE/receiver"
 python3 - "$PK_WORKER_MODELS" <<'PY'
 import pathlib, sys
@@ -12299,7 +12404,7 @@ PY
     || bad "remote resident promotion attaches the $copy companion without replacing the external main or its settings" \
            "HTTP $remote_code $(cat "$WORK/pkg-remote.json") | $(cat "$WORK/pkg-worker-argv" 2>/dev/null)"
   curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$PK_WORKER/instance"
-  sleep 2
+  wait_stopped "$PK_WORKER"
 done
 cp "$PK_LEADER_MODELS/mmproj.gguf" "$PK_LEADER_MODELS/receipt-mmproj.gguf"
 cat >> "$WORK/pkg.ini" <<EOF
@@ -12846,6 +12951,7 @@ SUP=
 SUP5=
 
 echo
+: shard-continue
 echo "== a refused transfer does not change the one in flight =="
 SLOW_PORT=$((PORT + 3))
 SLOW_WORKER=$((PORT + 4))
@@ -12950,6 +13056,7 @@ done
   || bad "and the half-arrived file is not kept" "$(ls -la "$SLOW_RECV")"
 
 echo
+: shard-continue
 echo "== a machine named by its own name, not its address =="
 SELF_NAME=$(scutil --get LocalHostName 2>/dev/null || hostname -s).local
 SENT_MODELS="$WORK/slow-recv2"
@@ -12976,6 +13083,7 @@ else
 fi
 
 echo
+: shard-continue
 echo "== a machine that is not there costs seconds, not a minute =="
 absent=$(python3 -c 'import time; print(time.time())')
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -12995,6 +13103,7 @@ python3 -c 'import sys; sys.exit(0 if '"$absent_elapsed"' < 8 else 1)' \
   || bad "and gives up in seconds" "${absent_elapsed}s"
 echo
 
+: shard-continue
 echo "== a transfer in flight says how far it has got =="
 ensure_slow_worker() {
   SLOW_WORKER=${SLOW_WORKER:-$((PORT + 4))}
@@ -13104,6 +13213,7 @@ printf '%s' "$done_pull" | grep -q '"bytesPerSecond":null' \
   || bad "a finished transfer claims no rate" "$done_pull"
 
 echo
+: shard-continue
 echo "== a model comes over a cable when there is one =="
 cabled_code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST \
   -H 'Content-Type: application/json' \
@@ -13141,6 +13251,7 @@ fell=$(curl -s --noproxy '*' "http://127.0.0.1:$SLOW_WORKER/models/pull")
   && ok "and arrives the way it was asked instead" \
   || bad "and arrives the way it was asked instead" "$fell"
 echo
+: shard-continue
 echo "== a transfer that was cut off is finished, not started again =="
 range_head=$(curl -s --noproxy '*' -D - -o "$WORK/range-body" -H 'Range: bytes=100-' \
   "http://127.0.0.1:$SLOW_WORKER/models/file?name=cabled.gguf" | tr -d '\r')
@@ -15020,6 +15131,7 @@ kill "$SUP_ADOPT_B" 2>/dev/null
 SUP_ADOPT_B=
 
 echo
+: shard-continue
 echo "== a fetch with no record is found by its command line =="
 DS4_TEST_STEP=0.3 /bin/sh "$WORK/fake-downloader.sh" tiny-slow \
   --dir "$ADOPT_DIR/models" > "$ADOPT_DIR/hand.log" 2>&1 &
@@ -15304,7 +15416,7 @@ curl -s --noproxy '*' "http://127.0.0.1:$TTL_PORT/instance" | grep -q '"state":"
   || bad "a pinned model is not unloaded by the machine's own ttl" \
          "$(curl -s --noproxy '*' "http://127.0.0.1:$TTL_PORT/instance")"
 curl -s --noproxy '*' -o /dev/null -X DELETE "http://127.0.0.1:$TTL_PORT/instance"
-sleep 1
+wait_stopped "$TTL_PORT"
 curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"modelId":"plain"}' "http://127.0.0.1:$TTL_PORT/instance"
 for _ in $(seq 1 50); do
@@ -15875,6 +15987,8 @@ echo "== the sampling knobs are the console's ask, not the engine's flags =="
 SAMP_PORT=$((PORT + 65))
 SAMP_DIR="$WORK/sampling"
 mkdir -p "$SAMP_DIR"
+[ -f "$WORK/models/DeepSeek-V4-Flash.gguf" ] \
+  || python3 "$HERE/make_fake_gguf.py" --set smoke "$WORK/models" >/dev/null 2>&1
 cat > "$SAMP_DIR/models.ini" <<EOF
 [tuned]
 model = $WORK/models/DeepSeek-V4-Flash.gguf
@@ -24693,7 +24807,9 @@ for p in "$SD_A_PORT" "$SD_B_PORT" "$SD_C_PORT"; do
   done
   curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"ttl":"0"}' "http://127.0.0.1:$p/engine"
 done
-sleep 2
+wait_peers_ready "$SD_A_PORT" sd-b sd-c || true
+wait_peers_ready "$SD_B_PORT" sd-a sd-c || true
+wait_peers_ready "$SD_C_PORT" sd-a sd-b || true
 
 # 1. Whole-file identity stays 64-hex model_file_stamp (unchanged)
 sd_whole_meta=$(curl -s --noproxy '*' "http://127.0.0.1:$SD_A_PORT/models/file/meta?name=whole.gguf&id=whole&main=whole.gguf&companion=model")
@@ -24785,7 +24901,8 @@ for _ in $(seq 1 40); do
   curl -sf --noproxy '*' "http://127.0.0.1:$SD_C_PORT/health" >/dev/null && break
   sleep 0.1
 done
-sleep 1
+wait_peers_ready "$SD_B_PORT" sd-a sd-c || true
+wait_peers_ready "$SD_C_PORT" sd-a sd-b || true
 sd_replan=$(curl -s --noproxy '*' -o "$SD_DIR/replan.json" -w '%{http_code}' \
   -X POST -H 'Content-Type: application/json' \
   -d '{"host":"127.0.0.1","port":'"$SD_C_PORT"',"modelId":"split","role":"coordinator","tensorParallel":true,"tpWorkers":"3","listen":"0.0.0.0 9911","workers":[{"host":"127.0.0.1","port":'"$SD_A_PORT"',"modelId":"split","role":"worker","tensorParallel":true},{"host":"127.0.0.1","port":'"$SD_B_PORT"',"modelId":"split","role":"worker","tensorParallel":true}]}' \
@@ -27920,21 +28037,42 @@ with open(root / "b/split-glm.gguf", "wb") as f:
     "model": "split-glm.gguf", "identity": ident, "size": sz,
     "ranges": [[0, ds, "header", 1700000000], [ds + 2 * ts, ds + 3 * ts, "2", 1700000000], [ds + 3 * ts, ds + 4 * ts, "3", 1700000000]],
 }))
+local_stamp = hashlib.sha256(b"pa-orphan-local-stamp").hexdigest()
+with open(root / "a/orphan-glm.gguf", "wb") as f:
+    f.write(hdr)
+    f.write(layers[0])
+    f.truncate(sz)
+(root / "a/orphan-glm.gguf.slice").write_text(json.dumps({
+    "model": "orphan-glm.gguf", "identity": local_stamp, "size": sz,
+    "ranges": [[0, ds, "header", 1700000000], [ds, ds + ts, "0", 1700000000]],
+}))
 PYEOF
 
 cat > "$PA_DIR/a/models.ini" <<EOF
 [split-glm]
 model = $PA_DIR/a/split-glm.gguf
 ctx = 8192
+
+[orphan-glm]
+model = $PA_DIR/a/orphan-glm.gguf
+ctx = 8192
 EOF
 cat > "$PA_DIR/b/models.ini" <<EOF
 [split-glm]
 model = $PA_DIR/b/split-glm.gguf
 ctx = 8192
+
+[orphan-glm]
+model = $PA_DIR/b/orphan-glm.gguf
+ctx = 8192
 EOF
 cat > "$PA_DIR/c/models.ini" <<EOF
 [split-glm]
 model = $PA_DIR/c/split-glm.gguf
+ctx = 8192
+
+[orphan-glm]
+model = $PA_DIR/c/orphan-glm.gguf
 ctx = 8192
 EOF
 
@@ -27995,22 +28133,29 @@ pa, pc = sys.argv[1], sys.argv[2]
 here_a = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pa}/registry/here").read())
 assert all(r.get("id") != "split-glm" for r in here_a.get("models", [])), here_a
 sliced_a = [r for r in here_a.get("sliced", []) if r.get("id") == "split-glm"]
-assert len(sliced_a) == 1 and sliced_a[0].get("bytes", 0) > 0 and sliced_a[0].get("layers") == "0:1", here_a
+assert len(sliced_a) == 1 and sliced_a[0].get("bytes", 0) > 0 and sliced_a[0].get("layers") == "0:1" and sliced_a[0].get("pinned") is True, here_a
 assert sliced_a[0].get("gguf", {}).get("readable") is True and sliced_a[0]["gguf"].get("arch") == "glm5-next", sliced_a
+unpinned_here_a = [r for r in here_a.get("sliced", []) if r.get("id") == "orphan-glm"]
+assert len(unpinned_here_a) == 1 and unpinned_here_a[0].get("pinned") is False, here_a
 
 models_a = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pa}/models").read())
 row_a = next(r for r in models_a["models"] if r["id"] == "split-glm")
-assert row_a.get("sliced") is True and row_a.get("sliceBytes", 0) > 0 and row_a.get("sliceLayers") == "0:1", row_a
+assert row_a.get("sliced") is True and row_a.get("slicePinned") is True and row_a.get("sliceBytes", 0) > 0 and row_a.get("sliceLayers") == "0:1", row_a
+orph_a = next(r for r in models_a["models"] if r["id"] == "orphan-glm")
+assert orph_a.get("sliced") is True and orph_a.get("slicePinned") is False, orph_a
 
 models_c = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pc}/models").read())
 row_c = next(r for r in models_c["models"] if r["id"] == "split-glm")
 assert row_c.get("onDisk") is False and not row_c.get("sliced") and not row_c.get("holders"), row_c
 sh = {h["nodeId"]: h for h in row_c.get("slicedHolders", [])}
 assert set(sh.keys()) == {"pa-a", "pa-b"}, row_c
-assert sh["pa-a"].get("bytes", 0) > 0 and sh["pa-a"].get("layers") == "0:1", sh
-assert sh["pa-b"].get("bytes", 0) > 0 and sh["pa-b"].get("layers") == "2:3", sh
+assert sh["pa-a"].get("bytes", 0) > 0 and sh["pa-a"].get("layers") == "0:1" and sh["pa-a"].get("pinned") is True, sh
+assert sh["pa-b"].get("bytes", 0) > 0 and sh["pa-b"].get("layers") == "2:3" and sh["pa-b"].get("pinned") is True, sh
 assert row_c.get("gguf", {}).get("readable") is True and row_c["gguf"].get("arch") == "glm5-next", row_c
 assert row_c.get("streamsOffered") is True and row_c.get("pipelineStreamsOffered") is True, row_c
+orph_c = next(r for r in models_c["models"] if r["id"] == "orphan-glm")
+sh_orph = {h["nodeId"]: h for h in orph_c.get("slicedHolders", [])}
+assert set(sh_orph.keys()) == {"pa-a"} and sh_orph["pa-a"].get("pinned") is False, orph_c
 
 v1_c = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{pc}/v1/models").read())
 assert any("split-glm" in x.get("id", "") or "GLM" in x.get("id", "") for x in v1_c.get("data", [])), v1_c
@@ -28233,6 +28378,31 @@ w_match_ok = make_world(
 r_match_ok = post("/plan", {"model": "split-match", "placement": "pipeline", "node": "node-a",
                             "leaderPicked": True, "streamRun": True, "world": w_match_ok})
 assert not r_match_ok["refusal"] and r_match_ok["body"] is not None, r_match_ok
+
+row_orphan = gguf_row("orphan-v41", "deepseek41", 300, 200, on_disk=False, sliced=False, holders=[],
+                      sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "token,0:39,output", "pinned": False}])
+w_orphan = make_world(row_orphan, self_mem=256 * gib, peer_mem=128 * gib, self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+for mode in ("tensor", "pipeline", "single"):
+    r_orph = post("/plan", {"model": "orphan-v41", "placement": mode, "ctx": 16384, "world": w_orphan})
+    assert "missing its full weights" in r_orph["refusal"] and "Mac B" in r_orph["refusal"], (mode, r_orph)
+    assert "missing its full weights" in r_orph.get("refusalSized", ""), (mode, r_orph)
+    assert "missing its full weights" in r_orph.get("weightsRefusal", ""), (mode, r_orph)
+
+row_orphan_self = gguf_row("orphan-self", "deepseek41", 300, 200, on_disk=False, sliced=True, holders=[])
+row_orphan_self["slicePinned"] = False
+w_orphan_self = make_world(row_orphan_self, self_mem=256 * gib, peer_mem=128 * gib, self_free=20 * gib, peer_free=20 * gib, peer_sliced=False)
+r_orph_self = post("/plan", {"model": "orphan-self", "placement": "tensor", "world": w_orphan_self})
+assert "missing its full weights" in r_orph_self["refusal"] and "node-a" in r_orph_self["refusal"], r_orph_self
+
+row_pinned_peer = gguf_row("pinned-peer", "deepseek41", 300, 150, on_disk=False, sliced=False, holders=[],
+                           sliced_holders=[{"nodeId": "node-b", "name": "Mac B", "bytes": 150 * gib, "layers": "token,0:39,output", "pinned": True}])
+w_pinned_peer = make_world(row_pinned_peer, self_mem=256 * gib, peer_mem=128 * gib, self_free=200 * gib, peer_free=200 * gib, peer_sliced=True)
+r_auto_lead = post("/plan", {"model": "pinned-peer", "placement": "tensor", "world": w_pinned_peer})
+assert r_auto_lead["leader"] == "node-b" and not r_auto_lead["refusal"], r_auto_lead
+w_pinned_peer_low = make_world(row_pinned_peer, self_mem=256 * gib, peer_mem=128 * gib, self_free=20 * gib, peer_free=20 * gib, peer_sliced=True)
+for mode in ("tensor", "pipeline"):
+    r_forced_sliceless = post("/plan", {"model": "pinned-peer", "placement": mode, "node": "node-a", "leaderPicked": True, "world": w_pinned_peer_low})
+    assert "isn't on this machine" in r_forced_sliceless["refusal"] and "Mac B" in r_forced_sliceless["refusal"], (mode, r_forced_sliceless)
 print("OK")
 PYEOF
 )
@@ -30176,6 +30346,649 @@ PYEOF
 [ -z "$states_out" ] \
   && ok "every state and allowed move in docs/STATES.md is the code's" \
   || bad "every state and allowed move in docs/STATES.md is the code's" "$states_out"
+echo "== Model update replacement =="
+UPD_DIR="$WORK/model-update"
+mkdir -p "$UPD_DIR/models" "$UPD_DIR/home/.jucee"
+UPD_HF_PORT=$((PORT + 261))
+UPD_SUP_PORT=$((PORT + 262))
+UPD_HF_STATUS="$UPD_DIR/hf_status"
+printf '401\n' > "$UPD_HF_STATUS"
+
+cat > "$UPD_DIR/hf_mock.py" <<'PYEOF'
+import http.server, os, socketserver, sys
+port = int(sys.argv[1])
+status_file = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        try:
+            code = int(open(status_file).read().strip())
+        except Exception:
+            code = 200
+        self.send_response(code)
+        self.send_header("Content-Length", "1024")
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+S(("127.0.0.1", port), H).serve_forever()
+PYEOF
+python3 "$UPD_DIR/hf_mock.py" "$UPD_HF_PORT" "$UPD_HF_STATUS" &
+UPD_HF_PID=$!
+
+cat > "$UPD_DIR/downloader.sh" <<'SHEOF'
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  --list-tsv)
+    printf 'ds41f-q2\tDeepSeek V4.1 Flash\t2 KB\tjucee/DeepSeek-V4.1-Flash-GGUF\tnew-ds41f-q2.gguf\t\t1\n'
+    printf 'ds41f-dfly2\tDeepSeek V4.1 Flash DFlash\t1 KB\tjucee/DeepSeek-V4.1-Flash-GGUF\tnew-ds41f-dfly2.gguf\t\t0\n'
+    exit 0 ;;
+  --list-tsv-parked)
+    exit 0 ;;
+esac
+TGT=$1
+shift
+DIR=.
+CHECK=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) DIR=$2; shift 2 ;;
+    --check) CHECK=1; shift ;;
+    *) shift ;;
+  esac
+done
+[ "$CHECK" = "1" ] && exit 0
+case "$TGT" in
+  ds41f-q2) dd if=/dev/zero of="$DIR/new-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null ;;
+  ds41f-dfly2) dd if=/dev/zero of="$DIR/new-ds41f-dfly2.gguf" bs=1024 count=1 2>/dev/null ;;
+esac
+exit 0
+SHEOF
+chmod +x "$UPD_DIR/downloader.sh"
+
+dd if=/dev/zero of="$UPD_DIR/models/old-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models/old-ds41f-dfly2.gguf" bs=1024 count=1 2>/dev/null
+cat > "$UPD_DIR/models.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models/old-ds41f-q2.gguf
+mtp_model = $UPD_DIR/models/old-ds41f-dfly2.gguf
+ctx = 65536
+rev = 9999999999-worker-local
+INIEOF
+printf '{"nodeId":"upd-a","name":"Studio Upd"}\n' > "$UPD_DIR/home/.jucee/node.json"
+
+HOME="$UPD_DIR/home" \
+  JUCEE_TEST_REPLACES="ds41f-q2:model:old-ds41f-q2.gguf;ds41f-q2:support:old-ds41f-dfly2.gguf" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$UPD_HF_PORT" \
+  JUCEE_TEST_DISK_FREE=900000000000 \
+  "$BIN" --port "$UPD_SUP_PORT" --host 127.0.0.1 --no-advertise --service "_ds4upd$PORT._tcp" \
+  --allow-control --dashboard-dir "$HERE/../console" --downloader "$UPD_DIR/downloader.sh" \
+  --models-dir "$UPD_DIR/models" --self "$HERE/fake_model_server.py" \
+  --registry "$UPD_DIR/models.ini" --log "$UPD_DIR/sup.log" > "$UPD_DIR/sup.out" 2>&1 &
+UPD_SUP_PID=$!
+
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$UPD_SUP_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+
+upd_detect=$(python3 - "$UPD_SUP_PORT" <<'PYEOF'
+import json, sys, urllib.request
+p = sys.argv[1]
+cat = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/catalog").read())
+mods = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models").read())
+here = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/registry/here").read())
+scan = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/scan").read())
+cit = next((i for i in cat["items"] if i["id"] == "ds41f-q2"), None)
+mit = next((m for m in mods["models"] if m["id"] == "ds41f-q2"), None)
+hit = next((m for m in here["models"] if m["id"] == "ds41f-q2"), None)
+sit = next((f for f in scan["files"] if f["file"] == "old-ds41f-q2.gguf"), None)
+errs = []
+for name, obj in [("catalog", cit), ("models", mit)]:
+    u = obj.get("updateAvailable") if obj else None
+    if not u: errs.append(f"{name}: missing updateAvailable")
+    else:
+        if u.get("state") != "download": errs.append(f"{name}: state={u.get('state')}")
+        if u.get("currentFile") != "old-ds41f-q2.gguf": errs.append(f"{name}: currentFile={u.get('currentFile')}")
+        if u.get("newFile") != "new-ds41f-q2.gguf": errs.append(f"{name}: newFile={u.get('newFile')}")
+        if u.get("spaceMode") != "alongside": errs.append(f"{name}: spaceMode={u.get('spaceMode')}")
+        if u.get("supportUpdate") is not True: errs.append(f"{name}: supportUpdate={u.get('supportUpdate')}")
+if not hit or hit.get("model") != "old-ds41f-q2.gguf":
+    errs.append(f"here: model={hit}")
+if not sit or sit.get("replacedBy") != "ds41f-q2":
+    errs.append(f"scan: replacedBy={sit}")
+print("\n".join(errs))
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_detect" ] \
+  && ok "catalog, models, here, and scan report updateAvailable and replacedBy for retired files" \
+  || bad "catalog, models, here, and scan report updateAvailable and replacedBy for retired files" "rc=$upd_rc $upd_detect"
+
+upd_mismatch=$(python3 - "$UPD_SUP_PORT" <<'PYEOF'
+import json, sys, urllib.error, urllib.request
+p = sys.argv[1]
+entry = "[ds41f-q2]\nmodel = /tmp/new-ds41f-q2.gguf\nrev = 1-other\n"
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/instance",
+    data=json.dumps({"modelId": "ds41f-q2", "entry": entry}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(req)
+    print("expected 409 mismatch refusal")
+except urllib.error.HTTPError as e:
+    body = e.read().decode("utf-8", "replace")
+    if e.code != 409 or "old-ds41f-q2.gguf" not in body or "new-ds41f-q2.gguf" not in body:
+        print(f"code={e.code} body={body}")
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_mismatch" ] \
+  && ok "worker launch refuses 409 when coordinator entry names a different model checkpoint" \
+  || bad "worker launch refuses 409 when coordinator entry names a different model checkpoint" "rc=$upd_rc $upd_mismatch"
+
+upd_preflight_fail=$(python3 - "$UPD_SUP_PORT" "$UPD_DIR/models/old-ds41f-q2.gguf" <<'PYEOF'
+import json, os, sys, urllib.error, urllib.request
+p, old_path = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/download",
+    data=json.dumps({"id": "ds41f-q2", "replaceOld": "before", "oldFile": "old-ds41f-q2.gguf"}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(req)
+    print("expected 401 preflight failure")
+except urllib.error.HTTPError as e:
+    if e.code != 401:
+        print(f"expected 401, got {e.code}: {e.read().decode('utf-8','replace')}")
+if not os.path.exists(old_path):
+    print("old file was deleted despite preflight failure")
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_preflight_fail" ] \
+  && ok "replaceOld=before aborts before deleting old weights when remote HF preflight returns 401" \
+  || bad "replaceOld=before aborts before deleting old weights when remote HF preflight returns 401" "rc=$upd_rc $upd_preflight_fail"
+
+printf '200\n' > "$UPD_HF_STATUS"
+upd_before_ok=$(python3 - "$UPD_SUP_PORT" "$UPD_DIR/models" <<'PYEOF'
+import json, os, sys, time, urllib.request
+p, mdir = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/download",
+    data=json.dumps({"id": "ds41f-q2", "replaceOld": "before", "oldFile": "old-ds41f-q2.gguf"}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+res = json.loads(urllib.request.urlopen(req).read())
+for _ in range(60):
+    dl = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/download").read())
+    if not dl.get("active") and dl.get("state") in ("complete", "failed"):
+        break
+    time.sleep(0.1)
+mods = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models").read())
+mit = next((m for m in mods["models"] if m["id"] == "ds41f-q2"), None)
+errs = []
+if dl.get("state") != "complete" or not dl.get("registered"):
+    errs.append(f"dl={dl}")
+if os.path.exists(os.path.join(mdir, "old-ds41f-q2.gguf")):
+    errs.append("old file still present after replaceOld=before")
+if os.path.exists(os.path.join(mdir, "old-ds41f-dfly2.gguf")):
+    errs.append("old replaced support file still present after replaceOld=before")
+if not os.path.exists(os.path.join(mdir, "new-ds41f-q2.gguf")):
+    errs.append("new file missing after download")
+if not mit or not mit.get("model", "").endswith("new-ds41f-q2.gguf"):
+    errs.append(f"model not updated: {mit}")
+if not mit or mit.get("ctx") != 65536:
+    errs.append(f"ctx not preserved: {mit}")
+if not mit or not str(mit.get("mtpModel", "")).endswith("new-ds41f-dfly2.gguf"):
+    errs.append(f"mtpModel not swapped: {mit}")
+if mit and mit.get("updateAvailable"):
+    errs.append(f"updateAvailable still set after update: {mit.get('updateAvailable')}")
+print("\n".join(errs))
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_before_ok" ] \
+  && ok "replaceOld=before removes old file after preflight, swaps model and replaced support file, and preserves ctx" \
+  || bad "replaceOld=before removes old file after preflight, swaps model and replaced support file, and preserves ctx" "rc=$upd_rc $upd_before_ok"
+
+rm -f "$UPD_DIR/models/new-ds41f-q2.gguf" "$UPD_DIR/models/new-ds41f-dfly2.gguf"
+dd if=/dev/zero of="$UPD_DIR/models/old-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models/old-ds41f-dfly2.gguf" bs=1024 count=1 2>/dev/null
+cat > "$UPD_DIR/models.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models/old-ds41f-q2.gguf
+mtp_model = $UPD_DIR/models/old-ds41f-dfly2.gguf
+ctx = 32768
+INIEOF
+
+upd_after_ok=$(python3 - "$UPD_SUP_PORT" "$UPD_DIR/models" <<'PYEOF'
+import json, os, sys, time, urllib.request
+p, mdir = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/download",
+    data=json.dumps({"id": "ds41f-q2", "replaceOld": "after", "oldFile": "old-ds41f-q2.gguf"}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+urllib.request.urlopen(req).read()
+for _ in range(60):
+    dl = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/download").read())
+    if not dl.get("active") and dl.get("state") in ("complete", "failed"):
+        break
+    time.sleep(0.1)
+errs = []
+if dl.get("state") != "complete" or not dl.get("registered"):
+    errs.append(f"dl={dl}")
+if os.path.exists(os.path.join(mdir, "old-ds41f-q2.gguf")):
+    errs.append("old model not cleaned up after replaceOld=after")
+if os.path.exists(os.path.join(mdir, "old-ds41f-dfly2.gguf")):
+    errs.append("old replaced support file not cleaned up after replaceOld=after")
+if not os.path.exists(os.path.join(mdir, "new-ds41f-q2.gguf")):
+    errs.append("new file missing")
+print("\n".join(errs))
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_after_ok" ] \
+  && ok "replaceOld=after downloads alongside, registers new weights, and removes retired old files once verified" \
+  || bad "replaceOld=after downloads alongside, registers new weights, and removes retired old files once verified" "rc=$upd_rc $upd_after_ok"
+
+dd if=/dev/zero of="$UPD_DIR/models/old-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null
+cat > "$UPD_DIR/models.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models/old-ds41f-q2.gguf
+ctx = 49152
+INIEOF
+
+upd_switch_ok=$(python3 - "$UPD_SUP_PORT" "$UPD_DIR/models" <<'PYEOF'
+import json, os, sys, urllib.error, urllib.request
+p, mdir = sys.argv[1], sys.argv[2]
+cat = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/catalog").read())
+cit = next((i for i in cat["items"] if i["id"] == "ds41f-q2"), None)
+errs = []
+if not cit or not cit.get("updateAvailable") or cit["updateAvailable"].get("state") != "switch":
+    errs.append(f"expected switch state, got {cit}")
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/switch",
+    data=json.dumps({"id": "ds41f-q2", "targetId": "ds41f-q2", "removeOld": True}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+sw = json.loads(urllib.request.urlopen(req).read())
+if not sw.get("switched") or not sw.get("deletedOld"):
+    errs.append(f"switch reply={sw}")
+if os.path.exists(os.path.join(mdir, "old-ds41f-q2.gguf")):
+    errs.append("old file still present after switch removeOld=true")
+dd_path = os.path.join(mdir, "old-ds41f-q2.gguf")
+open(dd_path, "wb").write(b"\0" * 1024)
+del_ok = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/slices?model=old-ds41f-q2.gguf&replaced=1&peer=1",
+    method="DELETE",
+)
+urllib.request.urlopen(del_ok).read()
+if os.path.exists(dd_path):
+    errs.append("peer replaced=1&peer=1 delete did not remove retired file")
+try:
+    del_bad = urllib.request.Request(
+        f"http://127.0.0.1:{p}/models/slices?model=new-ds41f-q2.gguf&replaced=1&peer=1",
+        method="DELETE",
+    )
+    urllib.request.urlopen(del_bad).read()
+    errs.append("replaced=1 delete allowed non-retired file")
+except urllib.error.HTTPError as e:
+    if e.code != 403:
+        errs.append(f"expected 403 for non-retired file, got {e.code}")
+print("\n".join(errs))
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_switch_ok" ] \
+  && ok "both-files-on-disk reports state=switch, POST /models/switch migrates and cleans up, and peer replaced=1 delete guards active files" \
+  || bad "both-files-on-disk reports state=switch, POST /models/switch migrates and cleans up, and peer replaced=1 delete guards active files" "rc=$upd_rc $upd_switch_ok"
+
+kill "$UPD_SUP_PID" 2>/dev/null || true
+wait "$UPD_SUP_PID" 2>/dev/null || true
+
+UPD_TIGHT_PORT=$((PORT + 263))
+rm -f "$UPD_DIR/models/new-ds41f-q2.gguf" "$UPD_DIR/models/new-ds41f-dfly2.gguf"
+dd if=/dev/zero of="$UPD_DIR/models/old-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null
+cat > "$UPD_DIR/models.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models/old-ds41f-q2.gguf
+ctx = 32768
+INIEOF
+HOME="$UPD_DIR/home" \
+  JUCEE_TEST_REPLACES="ds41f-q2:model:old-ds41f-q2.gguf" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$UPD_HF_PORT" \
+  JUCEE_TEST_DISK_FREE=1000000 \
+  "$BIN" --port "$UPD_TIGHT_PORT" --host 127.0.0.1 --no-advertise --service "_ds4updt$PORT._tcp" \
+  --allow-control --dashboard-dir "$HERE/../console" --downloader "$UPD_DIR/downloader.sh" \
+  --models-dir "$UPD_DIR/models" --self "$HERE/fake_model_server.py" \
+  --registry "$UPD_DIR/models.ini" --log "$UPD_DIR/sup-tight.log" > "$UPD_DIR/sup-tight.out" 2>&1 &
+UPD_TIGHT_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$UPD_TIGHT_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+upd_tight=$(python3 - "$UPD_TIGHT_PORT" "$UPD_DIR/models/old-ds41f-q2.gguf" <<'PYEOF'
+import json, os, sys, urllib.error, urllib.request
+p, old_path = sys.argv[1], sys.argv[2]
+cat = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/catalog").read())
+cit = next((i for i in cat["items"] if i["id"] == "ds41f-q2"), None)
+errs = []
+if not cit or not cit.get("updateAvailable") or cit["updateAvailable"].get("spaceMode") != "insufficient":
+    errs.append(f"expected spaceMode=insufficient, got {cit}")
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/download",
+    data=json.dumps({"id": "ds41f-q2", "replaceOld": "before", "oldFile": "old-ds41f-q2.gguf"}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(req)
+    errs.append("expected 422 insufficient space refusal")
+except urllib.error.HTTPError as e:
+    if e.code != 422:
+        errs.append(f"expected 422, got {e.code}")
+if not os.path.exists(old_path):
+    errs.append("old file was deleted despite 422 insufficient space")
+print("\n".join(errs))
+PYEOF
+)
+upd_rc=$?
+[ "$upd_rc" = "0" ] && [ -z "$upd_tight" ] \
+  && ok "insufficient disk space reports spaceMode=insufficient and refuses replaceOld=before with 422 without deleting old weights" \
+  || bad "insufficient disk space reports spaceMode=insufficient and refuses replaceOld=before with 422 without deleting old weights" "rc=$upd_rc $upd_tight"
+
+kill "$UPD_TIGHT_PID" "$UPD_HF_PID" 2>/dev/null || true
+wait "$UPD_TIGHT_PID" "$UPD_HF_PID" 2>/dev/null || true
+
+UPD_AUD_PORT=$((PORT + 265))
+mkdir -p "$UPD_DIR/models-aud"
+dd if=/dev/zero of="$UPD_DIR/models-aud/old-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models-aud/new-ds41f-q2.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models-aud/old-vis.gguf" bs=1024 count=1 2>/dev/null
+cat > "$UPD_DIR/downloader-aud.sh" <<'SHEOF'
+#!/bin/sh
+case "${1:-}" in
+  --list-tsv)
+    printf 'ds41f-q2\tDeepSeek V4.1 Flash\t2 KB\tjucee/DeepSeek-V4.1-Flash-GGUF\tnew-ds41f-q2.gguf\t\t1\n'
+    printf 'ds41f-vision\tMatching V4.1 Flash vision encoder\t1 KB\tjucee/DeepSeek-V4.1-Flash-GGUF\tnew-vis.gguf\t\t0\n'
+    exit 0 ;;
+  --list-tsv-parked) exit 0 ;;
+esac
+exit 0
+SHEOF
+chmod +x "$UPD_DIR/downloader-aud.sh"
+cat > "$UPD_DIR/models-aud.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models-aud/old-ds41f-q2.gguf
+vision = $UPD_DIR/models-aud/old-vis.gguf
+ctx = 65536
+rev = 1-local
+
+[ds41f-mxfp4]
+model = $UPD_DIR/models-aud/old-ds41f-mxfp4.gguf
+vision = $UPD_DIR/models-aud/old-vis.gguf
+ctx = 65536
+rev = 1-local
+INIEOF
+HOME="$UPD_DIR/home" \
+  JUCEE_TEST_REPLACES="ds41f-q2:model:old-ds41f-q2.gguf;ds41f-q2:vision:old-vis.gguf;ds41f-mxfp4:model:old-ds41f-mxfp4.gguf;ds41f-mxfp4:vision:old-vis.gguf" \
+  JUCEE_TEST_DISK_FREE=900000000000 \
+  "$BIN" --port "$UPD_AUD_PORT" --host 127.0.0.1 --no-advertise --service "_ds4uaud$PORT._tcp" \
+  --allow-control --dashboard-dir "$HERE/../console" --downloader "$UPD_DIR/downloader-aud.sh" \
+  --models-dir "$UPD_DIR/models-aud" --self "$HERE/fake_model_server.py" \
+  --registry "$UPD_DIR/models-aud.ini" --log "$UPD_DIR/sup-aud.log" > "$UPD_DIR/sup-aud.out" 2>&1 &
+UPD_AUD_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$UPD_AUD_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+upd_aud=$(python3 - "$UPD_AUD_PORT" "$UPD_DIR/models-aud" <<'PYEOF'
+import json, os, sys, urllib.error, urllib.request
+p, mdir = sys.argv[1], sys.argv[2]
+errs = []
+
+# 1. Missing new-vis.gguf must NOT advertise state=switch; must advertise state=download
+cat = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/catalog").read())
+cit = next((i for i in cat["items"] if i["id"] == "ds41f-q2"), None)
+u = cit.get("updateAvailable") if cit else None
+if not u or u.get("state") != "download" or u.get("companionUpdate") is not True:
+    errs.append(f"missing vision should keep state=download: {u}")
+
+# 2. Pre-merge 409 guard: higher-rev coordinator entry naming new-ds41f-q2.gguf must return 409 WITHOUT overwriting local models.ini
+entry = f"[ds41f-q2]\nmodel = {mdir}/new-ds41f-q2.gguf\nrev = 9999999999999-leader\n"
+req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/instance",
+    data=json.dumps({"modelId": "ds41f-q2", "entry": entry}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(req)
+    errs.append("higher-rev coordinator checkpoint mismatch did not return 409")
+except urllib.error.HTTPError as e:
+    if e.code != 409:
+        errs.append(f"expected 409 on higher-rev mismatch, got {e.code}")
+mods_after = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models").read())
+m_after = next((m for m in mods_after["models"] if m["id"] == "ds41f-q2"), None)
+if not m_after or os.path.basename(m_after.get("model") or "") != "old-ds41f-q2.gguf":
+    errs.append(f"higher-rev mismatch overwrote local models.ini: {m_after}")
+
+# 3. Missing retired file with zero peers must NOT claim currentOnPeer=true
+m_mx = next((m for m in mods_after["models"] if m["id"] == "ds41f-mxfp4"), None)
+if m_mx and m_mx.get("updateAvailable") and m_mx["updateAvailable"].get("currentOnPeer") is True:
+    errs.append(f"1-Mac missing file falsely reported currentOnPeer=true: {m_mx.get('updateAvailable')}")
+
+# 4. Shared retired vision file must NOT be deleted by peer cleanup for=ds41f-q2 while ds41f-mxfp4 still references it
+try:
+    urllib.request.urlopen(urllib.request.Request(
+        f"http://127.0.0.1:{p}/models/slices?model=old-vis.gguf&replaced=1&peer=1&for=ds41f-q2",
+        method="DELETE",
+    ))
+    errs.append("peer cleanup deleted shared old-vis.gguf still referenced by ds41f-mxfp4")
+except urllib.error.HTTPError as e:
+    if e.code != 409:
+        errs.append(f"expected 409 for shared old-vis.gguf peer cleanup, got {e.code}")
+if not os.path.exists(os.path.join(mdir, "old-vis.gguf")):
+    errs.append("old-vis.gguf was deleted despite 409")
+
+# 5. POST /models/switch without new-vis.gguf must clear incompatible old-vis.gguf (not keep it bound) and keep old-vis.gguf on disk for ds41f-mxfp4
+sw_req = urllib.request.Request(
+    f"http://127.0.0.1:{p}/models/switch",
+    data=json.dumps({"id": "ds41f-q2", "targetId": "ds41f-q2", "removeOld": True}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+sw = json.loads(urllib.request.urlopen(sw_req).read())
+if not sw.get("switched"):
+    errs.append(f"switch failed: {sw}")
+mods_sw = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models").read())
+m_sw = next((m for m in mods_sw["models"] if m["id"] == "ds41f-q2"), None)
+if not m_sw or (m_sw.get("vision") or "") != "":
+    errs.append(f"switch left incompatible retired vision bound: {m_sw}")
+if not os.path.exists(os.path.join(mdir, "old-vis.gguf")):
+    errs.append("switch deleted shared old-vis.gguf still used by ds41f-mxfp4")
+
+print("\n".join(errs))
+PYEOF
+)
+upd_aud_rc=$?
+[ "$upd_aud_rc" = "0" ] && [ -z "$upd_aud" ] \
+  && ok "update safety guards: missing vision blocks switch and clears stale binding, pre-merge 409 protects models.ini, shared peer vision stays intact, and 1-Mac missing file clears currentOnPeer" \
+  || bad "update safety guards: missing vision blocks switch and clears stale binding, pre-merge 409 protects models.ini, shared peer vision stays intact, and 1-Mac missing file clears currentOnPeer" "rc=$upd_aud_rc $upd_aud"
+kill "$UPD_AUD_PID" 2>/dev/null || true
+wait "$UPD_AUD_PID" 2>/dev/null || true
+
+UPD_1214_PORT=$((PORT + 264))
+mkdir -p "$UPD_DIR/models1214"
+dd if=/dev/zero of="$UPD_DIR/models1214/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models1214/DeepSeek-V4.1-Flash-1017-MXFP4-experts.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models1214/DeepSeek-V4.1-Flash-Vision.gguf" bs=1024 count=1 2>/dev/null
+cat > "$UPD_DIR/models1214.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models1214/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf
+vision = $UPD_DIR/models1214/DeepSeek-V4.1-Flash-Vision.gguf
+ctx = 65536
+
+[ds41f-mxfp4]
+model = $UPD_DIR/models1214/DeepSeek-V4.1-Flash-1017-MXFP4-experts.gguf
+vision = $UPD_DIR/models1214/DeepSeek-V4.1-Flash-Vision.gguf
+ctx = 65536
+INIEOF
+cat > "$UPD_DIR/downloader1214.sh" <<'SHEOF'
+#!/bin/sh
+case "${1:-}" in
+  --list-tsv)
+    printf 'ds41f-q2\tDeepSeek V4.1 Flash 1214 calibrated Q2\t341 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf\t\t1\n'
+    printf 'ds41f-mxfp4\tDeepSeek V4.1 Flash 1214 MXFP4\t467 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-1214-MXFP4-experts.gguf\t\t1\n'
+    printf 'ds41f-vision\tMatching V4.1 Flash vision encoder\t0.9 GiB\tjucee/DeepSeek-V4.1-Flash-GGUF\tDeepSeek-V4.1-Flash-1214-Vision.gguf\t\t0\n'
+    exit 0 ;;
+  --list-tsv-parked) exit 0 ;;
+esac
+exit 0
+SHEOF
+chmod +x "$UPD_DIR/downloader1214.sh"
+HOME="$UPD_DIR/home" \
+  JUCEE_TEST_DISK_FREE=900000000000 \
+  "$BIN" --port "$UPD_1214_PORT" --host 127.0.0.1 --no-advertise --service "_ds4u1214$PORT._tcp" \
+  --allow-control --dashboard-dir "$HERE/../console" --downloader "$UPD_DIR/downloader1214.sh" \
+  --models-dir "$UPD_DIR/models1214" --self "$HERE/fake_model_server.py" \
+  --registry "$UPD_DIR/models1214.ini" --log "$UPD_DIR/sup-1214.log" > "$UPD_DIR/sup-1214.out" 2>&1 &
+UPD_1214_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$UPD_1214_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+upd_1214=$(python3 - "$UPD_1214_PORT" <<'PYEOF'
+import json, sys, urllib.request
+p = sys.argv[1]
+cat = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models/catalog").read())
+mods = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/models").read())
+errs = []
+for mid, old_f, new_f in [
+    ("ds41f-q2", "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf", "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"),
+    ("ds41f-mxfp4", "DeepSeek-V4.1-Flash-1017-MXFP4-experts.gguf", "DeepSeek-V4.1-Flash-1214-MXFP4-experts.gguf"),
+]:
+    cit = next((i for i in cat["items"] if i["id"] == mid), None)
+    mit = next((m for m in mods["models"] if m["id"] == mid), None)
+    if not cit or "1214" not in (cit.get("params") or ""):
+        errs.append(f"{mid}: params missing 1214: {cit and cit.get('params')}")
+    for where, obj in [("catalog", cit), ("models", mit)]:
+        u = obj.get("updateAvailable") if obj else None
+        if not u: errs.append(f"{mid} {where}: missing updateAvailable")
+        else:
+            if u.get("currentFile") != old_f: errs.append(f"{mid} {where}: currentFile={u.get('currentFile')}")
+            if u.get("newFile") != new_f: errs.append(f"{mid} {where}: newFile={u.get('newFile')}")
+            if u.get("companionUpdate") is not True: errs.append(f"{mid} {where}: companionUpdate={u.get('companionUpdate')}")
+print("\n".join(errs))
+PYEOF
+)
+upd_1214_rc=$?
+[ "$upd_1214_rc" = "0" ] && [ -z "$upd_1214" ] \
+  && ok "compiled-in 1017->1214 replacement rules detect updateAvailable + companionUpdate for both ds41f-q2 and ds41f-mxfp4" \
+  || bad "compiled-in 1017->1214 replacement rules detect updateAvailable + companionUpdate for both ds41f-q2 and ds41f-mxfp4" "rc=$upd_1214_rc $upd_1214"
+kill "$UPD_1214_PID" 2>/dev/null || true
+wait "$UPD_1214_PID" 2>/dev/null || true
+
+UPD_REV_PORT=$((PORT + 265))
+UPD_REV_HF=$((PORT + 266))
+mkdir -p "$UPD_DIR/models_rev"
+dd if=/dev/zero of="$UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf" bs=1024 count=2 2>/dev/null
+dd if=/dev/zero of="$UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1214-Vision.gguf" bs=1024 count=1 2>/dev/null
+cat > "$UPD_DIR/models_rev.ini" <<INIEOF
+[ds41f-q2]
+model = $UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf
+ctx = 65536
+INIEOF
+cat > "$UPD_DIR/block_hashes_rev.json" <<'JEOF'
+{
+  "version": 1,
+  "blockBytes": 16777216,
+  "targets": {
+    "ds41f-q2": {
+      "repo": "jucee/Pin-GGUF",
+      "revision": "1111111111111111111111111111111111111111",
+      "output": "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf",
+      "artifacts": [
+        {
+          "remote": "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf",
+          "bytes": 2048,
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "blocks": ["0000000000000000000000000000000000000000000000000000000000000000"]
+        }
+      ]
+    }
+  }
+}
+JEOF
+cat > "$UPD_DIR/downloader_rev.sh" <<'SHEOF'
+#!/bin/sh
+case "${1:-}" in
+  --list-tsv)
+    printf 'ds41f-q2\tPinned manifest model\t1 GiB\tjucee/Pin-GGUF\tDeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf\t\t1\n'
+    printf 'ds41f-vision\tPinned vision\t1 GiB\tjucee/Pin-GGUF\tDeepSeek-V4.1-Flash-1214-Vision.gguf\t\t0\n'
+    exit 0 ;;
+  --list-tsv-parked) exit 0 ;;
+esac
+exit 0
+SHEOF
+chmod +x "$UPD_DIR/downloader_rev.sh"
+python3 - "$UPD_REV_HF" "$UPD_DIR/rev_hf.log" <<'PYEOF' &
+import http.server, sys
+port, log_path = int(sys.argv[1]), sys.argv[2]
+PINNED = "/jucee/Pin-GGUF/resolve/1111111111111111111111111111111111111111/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
+class H(http.server.BaseHTTPRequestHandler):
+    def _handle(self):
+        with open(log_path, "a") as f:
+            f.write(f"{self.command} {self.path}\n")
+        if self.path == PINNED:
+            self.send_response(200)
+            self.send_header("Content-Length", "2048")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def do_HEAD(self): self._handle()
+    def do_GET(self): self._handle()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PYEOF
+UPD_REV_HF_PID=$!
+HOME="$UPD_DIR/home" \
+  JUCEE_BLOCK_HASHES="$UPD_DIR/block_hashes_rev.json" \
+  JUCEE_HF_BASE_URL="http://127.0.0.1:$UPD_REV_HF" \
+  JUCEE_TEST_DISK_FREE=900000000000 \
+  "$BIN" --port "$UPD_REV_PORT" --host 127.0.0.1 --no-advertise --service "_ds4urev$PORT._tcp" \
+  --allow-control --dashboard-dir "$HERE/../console" --downloader "$UPD_DIR/downloader_rev.sh" \
+  --models-dir "$UPD_DIR/models_rev" --self "$HERE/fake_model_server.py" \
+  --registry "$UPD_DIR/models_rev.ini" --log "$UPD_DIR/sup-rev.log" > "$UPD_DIR/sup-rev.out" 2>&1 &
+UPD_REV_PID=$!
+for _ in $(seq 1 40); do
+  curl -sf --noproxy '*' "http://127.0.0.1:$UPD_REV_PORT/health" >/dev/null && break
+  sleep 0.1
+done
+upd_rev_http=$(curl -s --noproxy '*' -o "$UPD_DIR/rev_dl.json" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"id":"ds41f-q2","replaceOld":"before","oldFile":"DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"}' \
+  "http://127.0.0.1:$UPD_REV_PORT/models/download")
+upd_rev_log=$(cat "$UPD_DIR/rev_hf.log" 2>/dev/null || true)
+[ "$upd_rev_http" = "202" ] \
+  && printf '%s' "$upd_rev_log" | grep -q "/resolve/1111111111111111111111111111111111111111/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf" \
+  && ! printf '%s' "$upd_rev_log" | grep -q "/resolve/main/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf" \
+  && [ ! -e "$UPD_DIR/models_rev/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf" ] \
+  && ok "replaceOld=before preflight checks pinned manifest revision instead of main" \
+  || bad "replaceOld=before preflight checks pinned manifest revision instead of main" "http=$upd_rev_http body=$(cat "$UPD_DIR/rev_dl.json" 2>/dev/null) hf=$upd_rev_log"
+kill "$UPD_REV_PID" "$UPD_REV_HF_PID" 2>/dev/null || true
+wait "$UPD_REV_PID" "$UPD_REV_HF_PID" 2>/dev/null || true
+
 run_moves_refused=$(find "$WORK" -name '*.log' -exec grep -h 'run state: .* refused' {} + 2>/dev/null | head -3)
 [ -z "$run_moves_refused" ] \
   && ok "no run moved between two states its table does not allow" \

@@ -1,0 +1,7 @@
+# Why RMSNorm Needs a Sum of Squares and a Scaling Pass
+
+## The RMSNorm Definition
+
+For an input vector $x \in \mathbb{R}^d$, RMSNorm computes:
+
+$$\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_{i=1
