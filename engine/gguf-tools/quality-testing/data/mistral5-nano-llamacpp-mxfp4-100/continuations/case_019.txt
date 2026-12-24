@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Scrivi tre invarianti per una tabella di token speciali." Means write three invariants for a special token table. Should infer context perhaps programming/data structure. I'll provide three invariants concise. Could be hash table? Special token table likely mapping token IDs to strings,

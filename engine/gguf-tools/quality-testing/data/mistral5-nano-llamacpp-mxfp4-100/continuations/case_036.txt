@@ -1,0 +1,1 @@
+[THINK]I need respond in Italian. User: "Scrivi un piano breve per testare il chunking di prompt lunghi." Means write a brief plan to test chunking of long prompts. Should infer context: likely wants a short plan for testing chunking long prompts, perhaps LLM context chunking. I'll provide concise

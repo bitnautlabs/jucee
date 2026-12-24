@@ -4,12 +4,14 @@ title = "Jucee secret scan: gitleaks' default rules, less three known non-secret
 useDefault = true
 
 [allowlist]
-description = "The quality sets' tokenizer checksums, the throwaway API key the supervisor test types, and the GGUF expert-count key lookup in deepseek4-quantize.c"
+description = "The quality sets' tokenizer checksums, the throwaway API key the supervisor test types, the GGUF expert-count key lookup in deepseek4-quantize.c, the Mistral 5 tekken tokenizer pre-tokenizer name, and the console banner localStorage key"
 regexTarget = "line"
 regexes = [
   '''"tokenizer_sha256": "[0-9a-f]{64}"''',
   '''Bearer my-own-key-7''',
   '''strcmp\(key, "deepseek4\.expert_count"\)''',
+  '''kv_string\("tokenizer\.ggml\.pre", "mistral5-n4v6"\)''',
+  '''const BANNER_DISMISSED_KEY = 'ds4-banner-dismissed-v1';''',
 ]
 
 [[rules]]

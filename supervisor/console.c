@@ -277,6 +277,13 @@ void payload_supervisor(buf *b) {
     }
     if (__atomic_load_n(&g_local_net_blocked, __ATOMIC_RELAXED))
         buf_puts(b, ",\"localNetworkBlocked\":true");
+    if (__atomic_load_n(&g_firewall_blocked, __ATOMIC_RELAXED)) {
+        buf_puts(b, ",\"firewallBlocked\":true");
+        if (g_engine[0]) {
+            buf_puts(b, ",\"firewallEnginePath\":");
+            json_escape(b, g_engine);
+        }
+    }
     pthread_mutex_lock(&g_account_mu);
     if (g_account.status[0]) {
         buf_puts(b, ",\"account\":{\"status\":");
@@ -340,6 +347,7 @@ void payload_supervisor(buf *b) {
     }
     buf_puts(b, "}");
     payload_release_fields(b);
+    payload_notice_fields(b);
     {
         const time_t held = update_hold_until();
         if (held) buf_printf(b, ",\"updateHeldUntil\":%lld", (long long)held);
@@ -410,6 +418,8 @@ void payload_supervisor(buf *b) {
         const uint64_t sys_app = __atomic_load_n(&g_system_app, __ATOMIC_RELAXED);
         buf_puts(b, ",\"memoryCeilingBytes\":");
         if (ceiling) buf_printf(b, "%llu", (unsigned long long)ceiling); else buf_puts(b, "null");
+        buf_puts(b, ",\"streamingBudgetBytes\":");
+        buf_printf(b, "%llu", (unsigned long long)streaming_memory_budget_bytes(&m));
         buf_puts(b, ",\"memoryRamCeilingBytes\":");
         if (ram_ceiling) buf_printf(b, "%llu", (unsigned long long)ram_ceiling); else buf_puts(b, "null");
         buf_printf(b, ",\"memoryGuard\":\"%s\"", memory_guard_aggressive() ? "aggressive" : "balanced");
@@ -809,6 +819,8 @@ void payload_state_fallback(buf *b) {
     }
     buf_puts(b, ",\"osVersion\":");
     json_escape(b, g_node.os_version);
+    if (g_node.gpu_cores > 0) buf_printf(b, ",\"gpuCores\":%d", g_node.gpu_cores);
+    if (g_node.mem_bw_gbs > 0.0) buf_printf(b, ",\"memoryBandwidthGBs\":%.1f", g_node.mem_bw_gbs);
     buf_puts(b, ",\"role\":\"leader\",\"identitySource\":");
     json_escape(b, g_node.identity_persisted ? "persisted" : "ephemeral");
     buf_puts(b, "}},");

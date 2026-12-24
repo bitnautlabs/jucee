@@ -1,0 +1,1 @@
+[THINK]I should respond to user: "Compare mmaped model weights with copying all weights into private buffers on macOS." Should infer context likely ML inference memory, macOS memory mapping, copy-on-write, private buffers, memory pressure, swap, performance. I'll provide a comparison. Should be accurate macOS specifics:

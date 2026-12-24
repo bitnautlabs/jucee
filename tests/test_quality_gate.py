@@ -60,7 +60,7 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
         repo = Path(self.tmp.name) / "repo"
         (repo / "bench" / "data").mkdir(parents=True)
         for family in ("ergo", "muse", "dsv41", "qwen4", "glm53", "hy4"):
-            (repo / "ds4" / "models" / family).mkdir(parents=True)
+            (repo / "engine" / "models" / family).mkdir(parents=True)
         git_run(repo, "init", "-q", "-b", "main")
         (repo / "bench" / "sets.tsv").write_text(
             "ergo-official\tErgo official\tscore\t2\tdata/score-ergo-official.jsonl\tergo\t100\n"
@@ -102,13 +102,13 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
         (repo / "bench" / "data" / "score-muse-official.jsonl").write_text(muse_cases)
         (repo / "bench" / "data" / "score-hy4-official.jsonl").write_text(hy4_cases)
         for family in ("ergo", "muse", "dsv41", "qwen4", "glm53", "hy4"):
-            (repo / "ds4" / "models" / family / f"ds4_{family}.c").write_text(f"int {family}_v = 1;\n")
+            (repo / "engine" / "models" / family / f"ds4_{family}.c").write_text(f"int {family}_v = 1;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "base")
         base = git_run(repo, "rev-parse", "main")
         git_run(repo, "checkout", "-qb", "candidate")
         for family in ("ergo", "muse", "dsv41", "qwen4", "glm53", "hy4"):
-            (repo / "ds4" / "models" / family / f"ds4_{family}.c").write_text(f"int {family}_v = 2;\n")
+            (repo / "engine" / "models" / family / f"ds4_{family}.c").write_text(f"int {family}_v = 2;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "cand")
         cand = git_run(repo, "rev-parse", "HEAD")
@@ -158,7 +158,7 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
         w_arg_ctx = w_ctx if worker_argv_ctx is None else worker_argv_ctx
         l_arg_ctx = launch_ctx if leader_argv_ctx is None else leader_argv_ctx
         lead_argv = [
-            "ds4-server", "--model", "/models/Ergo-Q2.gguf", "--ctx", str(l_arg_ctx),
+            "jucee-engine", "--model", "/models/Ergo-Q2.gguf", "--ctx", str(l_arg_ctx),
             "--port", "62000", "--role", "coordinator", "--tensor-parallel",
             "--tp-workers", "2", "--tp-expert-shares", tp_shares,
             "--listen", "0.0.0.0", "9911", "--transport", "auto",
@@ -313,7 +313,7 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
         started=1795255200,
     ):
         argv = [
-            "ds4-server", "--model", f"/models/{mid}.gguf", "--ctx", str(launch_ctx),
+            "jucee-engine", "--model", f"/models/{mid}.gguf", "--ctx", str(launch_ctx),
             "--port", "62001", "--kv-mem-cache", "20GB", "--kv-cache-reject-different-quant",
         ]
         ran = {"batchedSessions": 1, "ssdStreaming": False}
@@ -732,7 +732,7 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
     def test_end_to_end_ergo_check_accept_and_next_branch_with_64k_previous(self):
         repo = Path(self.tmp.name) / "e2e_repo"
         (repo / "bench" / "data").mkdir(parents=True)
-        (repo / "ds4" / "models" / "ergo").mkdir(parents=True)
+        (repo / "engine" / "models" / "ergo").mkdir(parents=True)
         git_run(repo, "init", "-q", "-b", "main")
         (repo / "bench" / "sets.tsv").write_text(
             "ergo-official\tErgo official\tscore\t2\tdata/score-ergo-official.jsonl\tergo\t100\n"
@@ -741,13 +741,13 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
             json.dumps({"id": "c1", "prompt": "p1", "continuation": "k1"}) + "\n"
             + json.dumps({"id": "c2", "prompt": "p2", "continuation": "k2"}) + "\n"
         )
-        (repo / "ds4" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 1;\n")
+        (repo / "engine" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 1;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "base")
         base = git_run(repo, "rev-parse", "main")
 
         git_run(repo, "checkout", "-qb", "branch1")
-        (repo / "ds4" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 2;\n")
+        (repo / "engine" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 2;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "b1")
         b1 = git_run(repo, "rev-parse", "HEAD")
@@ -792,7 +792,7 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
         self.assertIn(f"verified previous Benchmark {b1_id}", out_base)
 
         git_run(repo, "checkout", "-qb", "branch2")
-        (repo / "ds4" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 3;\n")
+        (repo / "engine" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 3;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "b2")
         b2 = git_run(repo, "rev-parse", "HEAD")
@@ -808,7 +808,7 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
 
         git_run(repo, "checkout", "-q", "main")
         git_run(repo, "checkout", "-qb", "branch3")
-        (repo / "ds4" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 4;\n")
+        (repo / "engine" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 4;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "b3")
         b3 = git_run(repo, "rev-parse", "HEAD")
@@ -878,22 +878,53 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
 
     def test_clean_argv_ignores_kv_mem_ceiling_flags(self):
         base = self.qs._clean_argv([
-            "ds4-server", "--model", "/models/m.gguf", "--ctx", "65536",
+            "jucee-engine", "--model", "/models/m.gguf", "--ctx", "65536",
             "--port", "62001", "--memory-ceiling-mb", "239375",
             "--kv-mem-cache", "20GB",
         ])
         with_mb = self.qs._clean_argv([
-            "ds4-server", "--model", "/models/m.gguf", "--ctx", "65536",
+            "jucee-engine", "--model", "/models/m.gguf", "--ctx", "65536",
             "--port", "62002", "--memory-ceiling-mb", "239200",
             "--kv-mem-ceiling-mb", "247060", "--kv-mem-cache", "20GB",
         ])
         with_bytes = self.qs._clean_argv([
-            "ds4-server", "--model", "/models/m.gguf", "--ctx", "65536",
+            "jucee-engine", "--model", "/models/m.gguf", "--ctx", "65536",
             "--port", "62003", "--memory-ceiling-mb", "239200",
             "--kv-mem-ceiling-bytes", "259061186560", "--kv-mem-cache", "20GB",
         ])
+        with_ram_ceilings = self.qs._clean_argv([
+            "jucee-engine", "--model", "/models/m.gguf", "--ctx", "65536",
+            "--port", "62004", "--memory-ceiling-mb", "239200",
+            "--ram-ceiling-mb", "117613", "--ram-ceiling-bytes", "123326201856",
+            "--kv-mem-cache", "20GB",
+        ])
         self.assertEqual(base, with_mb)
         self.assertEqual(base, with_bytes)
+        self.assertEqual(base, with_ram_ceilings)
+
+    def test_clean_argv_normalizes_ds4_server_and_jucee_engine_basename(self):
+        old_abs = self.qs._clean_argv([
+            "/Applications/Jucee.app/Contents/Resources/ds4-server",
+            "--model", "/models/m.gguf", "--ctx", "65536", "--port", "62001",
+        ])
+        new_abs = self.qs._clean_argv([
+            "/Applications/Jucee.app/Contents/Resources/jucee-engine",
+            "--model", "/models/m.gguf", "--ctx", "65536", "--port", "62002",
+        ])
+        other_dir = self.qs._clean_argv([
+            "/tmp/other/jucee-engine",
+            "--model", "/models/m.gguf", "--ctx", "65536", "--port", "62002",
+        ])
+        self.assertEqual(old_abs, new_abs)
+        self.assertNotEqual(old_abs, other_dir)
+
+    def test_engine_dir_kernel_paths_and_family_reach(self):
+        self.assertTrue(self.qg.kernel_source("engine/models/hy4/ds4_hy4.c"))
+        self.assertTrue(self.qg.kernel_source("ds4/models/hy4/ds4_hy4.c"))
+        self.assertTrue(self.qg.kernel_source("engine/ds4_metal.m"))
+        self.assertFalse(self.qg.kernel_source("engine/core/ds4_core_spec.c"))
+        self.assertEqual(self.qg.own_family("engine/models/ergo/ds4_ergo.c"), "ergo")
+        self.assertEqual(self.qg.own_family("ds4/models/ergo/ds4_ergo.c"), "ergo")
 
     def test_reanchor_requires_interactive_operator_and_archives_prior_anchor(self):
         repo, base, _ = self._make_repo()
@@ -1018,6 +1049,176 @@ class QualityGateLaunchCtxTests(unittest.TestCase):
                 repo=repo, store=store, refs=refs, hosts={"studio": "10.0.0.2"}, call=call,
                 confirm=lambda *_: True,
             )
+
+    def test_nonrelease_family_only_check_and_accept_skip_cleanly(self):
+        repo, _, _ = self._make_repo()
+        git_run(repo, "checkout", "-q", "main")
+        (repo / "engine" / "models" / "qwen35").mkdir(parents=True)
+        (repo / "engine" / "models" / "qwen35" / "ds4_qwen35.c").write_text("int q35_v = 1;\n")
+        git_run(repo, "add", ".")
+        git_run(repo, "commit", "-qm", "add qwen35")
+        git_run(repo, "checkout", "-qb", "qwen35-only")
+        (repo / "engine" / "models" / "qwen35" / "ds4_qwen35.c").write_text("int q35_v = 2;\n")
+        git_run(repo, "add", ".")
+        git_run(repo, "commit", "-qm", "qwen35 change")
+        store = Path(self.tmp.name) / "quality-gate.json"
+        _, out_check = run_capture(
+            self.qg.check, "qwen35-only", mode="exact", prepare=True,
+            repo=repo, store=store, refs=(),
+        )
+        self.assertIn("PASS quality gate: no released model families reached", out_check)
+        git_run(repo, "checkout", "-q", "main")
+        git_run(repo, "merge", "--ff-only", "-q", "qwen35-only")
+        _, out_accept = run_capture(self.qg.accept, "qwen35-only", repo=repo, store=store)
+        self.assertEqual(out_accept.strip(), "")
+
+    def test_multi_studio_identical_hardware_sharding_and_check(self):
+        repo, main_sha, cand_sha = self._make_repo()
+        glm_model = {
+            "id": "glm-5.3-flash-q4_k-attnq8",
+            "model": "/models/GLM-5.3-Flash-Q4_K-AttnQ8.gguf",
+            "onDisk": True, "sliced": False, "blend": None, "ctx": 262144,
+            "bytes": 180 * (1 << 30),
+            "gguf": {"arch": "glm5-next", "contextLength": 262144},
+        }
+        qwen_model = {
+            "id": "qwen38-q4k",
+            "model": "/models/Qwen3.8-Flash-Next-Q4.gguf",
+            "onDisk": True, "sliced": False, "blend": None, "ctx": 32768,
+            "bytes": 165 * (1 << 30),
+            "gguf": {"arch": "qwen4exp", "contextLength": 262144},
+        }
+        git_run(repo, "checkout", "-q", "main")
+        (repo / "bench" / "sets.tsv").write_text(
+            "# id\tlabel\tkind\tcount\tfile\tarch\tcontext\n"
+            "ergo-official\tErgo Official\tscore\t1\tdata/score-ergo-official.jsonl\tergo\t8192\n"
+            "glm53-official\tGLM Official\tscore\t1\tdata/score-glm53-official.jsonl\tglm5-next\t8192\n"
+            "qwen38-official\tQwen Official\tscore\t1\tdata/score-qwen38-official.jsonl\tqwen4exp\t8192\n"
+        )
+        for name in ("glm53-official", "qwen38-official"):
+            (repo / "bench" / "data" / f"score-{name}.jsonl").write_text(
+                json.dumps({"id": "c1", "prompt": "p", "continuation": "c"}) + "\n"
+            )
+        (repo / "engine" / "models" / "glm53").mkdir(parents=True, exist_ok=True)
+        (repo / "engine" / "models" / "qwen4").mkdir(parents=True, exist_ok=True)
+        (repo / "engine" / "models" / "glm53" / "ds4_glm53.c").write_text("int g = 1;\n")
+        (repo / "engine" / "models" / "qwen4" / "ds4_qwen4.c").write_text("int q = 1;\n")
+        git_run(repo, "add", ".")
+        git_run(repo, "commit", "-qm", "add suites on main")
+        main_sha = git_run(repo, "rev-parse", "main")
+        git_run(repo, "checkout", "-qB", "candidate", "main")
+        (repo / "engine" / "models" / "glm53" / "ds4_glm53.c").write_text("int g = 2;\n")
+        (repo / "engine" / "models" / "qwen4" / "ds4_qwen4.c").write_text("int q = 2;\n")
+        git_run(repo, "add", ".")
+        git_run(repo, "commit", "-qm", "kernel changes on candidate")
+        cand_sha = git_run(repo, "rev-parse", "candidate")
+
+        def make_single_detail(bid, build_sha, model, suite_id, node_id, started_at):
+            return {
+                "summary": {
+                    "id": bid, "startedAt": started_at, "finishedAt": started_at + 10.0,
+                    "status": "done", "error": None, "strategy": "single",
+                    "ranOnNode": node_id, "modelId": model["id"], "blend": None,
+                    "decodeLeader": False, "promptScheme": "exact", "performance": [],
+                    "atOnce": False,
+                    "builds": [f"jucee-supervisor-{build_sha[:9]}"],
+                    "intelligence": [{"set": suite_id, "kind": "score", "asked": 1, "of": 1,
+                                      "tokens": 2, "meanNll": 0.5, "standardError": 0.0}],
+                },
+                "tests": {"performance": None, "intelligence": {"sets": {suite_id: 1}, "thinking": False}},
+                "machines": [{
+                    "nodeId": node_id, "name": "Studio", "host": "10.0.0.2", "port": 47291, "leads": True,
+                    "node": {"nodeId": node_id}, "tp": None,
+                    "build": {"git": f"jucee-supervisor-{build_sha[:9]}"},
+                    "instance": {
+                        "benchmark": bid, "modelId": model["id"], "state": "ready", "runId": "r1",
+                        "role": None, "layers": None, "tensorParallel": False, "helper": False,
+                        "decodeLeader": False, "ctx": model["ctx"], "port": 55000,
+                        "ranWith": {"batchedSessions": 1, "ssdStreaming": False},
+                        "launch": ["/Applications/Jucee.app/Contents/Resources/jucee-engine",
+                                   "--model", model["model"], "--ctx", str(model["ctx"]),
+                                   "--port", "55000", "--batched-session", "1"],
+                    },
+                }],
+                "launch": {"modelId": model["id"], "ctx": str(model["ctx"]), "batchedSessions": 1, "ssdStreaming": False},
+                "plan": {"strategy": "single", "context": model["ctx"],
+                         "machines": [{"nodeId": node_id, "leads": True}]},
+                "entry": f"[{model['id']}]\nmodel = {model['model']}\nssd_streaming = false\n",
+                "items": {suite_id: [{"id": "c1", "tokens": 2, "lp": [-0.5, -0.5], "meanNll": 0.5}]},
+            }
+
+        s1_node, s2_node, mbp_node = "studio1-node", "studio2-node", "mbp-node"
+        a_glm = make_single_detail("20261220-100000-aaa1", main_sha, glm_model, "glm53-official", s1_node, 100.0)
+        a_qwen = make_single_detail("20261220-100000-bbb1", main_sha, qwen_model, "qwen38-official", s1_node, 100.0)
+        c_glm_s2 = make_single_detail("20261222-100000-aaa2", cand_sha, glm_model, "glm53-official", s2_node, 200.0)
+        c_qwen_s1 = make_single_detail("20261222-100000-bbb2", cand_sha, qwen_model, "qwen38-official", s1_node, 200.0)
+        c_glm_mbp = make_single_detail("20261222-100000-aaa3", cand_sha, glm_model, "glm53-official", mbp_node, 250.0)
+
+        s1_details = {a_glm["summary"]["id"]: a_glm, a_qwen["summary"]["id"]: a_qwen, c_qwen_s1["summary"]["id"]: c_qwen_s1}
+        s2_details = {c_glm_s2["summary"]["id"]: c_glm_s2}
+        mbp_details = {c_glm_mbp["summary"]["id"]: c_glm_mbp}
+        models_list = [glm_model, qwen_model]
+
+        def call(host, path, method="GET", timeout=30, tries=1):
+            if path == "/peers":
+                return 200, {
+                    "thisNode": s1_node,
+                    "peers": [
+                        {"nodeId": s2_node, "name": "Mac Studio 2", "ip": "10.0.0.3", "route": {"addr": "169.254.0.3"}},
+                        {"nodeId": mbp_node, "name": "MacBook Pro", "ip": "10.0.0.4"},
+                    ],
+                }
+            if path == "/supervisor":
+                if host == "10.0.0.2":
+                    return 200, {"apiHost": "studio1.local", "node": {"nodeId": s1_node, "friendlyName": "Mac Studio 1", "chipId": "Apple M5 Ultra", "osVersion": "27.3.1"}, "host": {"memoryPhysicalBytes": 274877906944}}
+                if host == "10.0.0.3":
+                    return 200, {"apiHost": "studio2.local", "node": {"nodeId": s2_node, "friendlyName": "Mac Studio 2", "chipId": "Apple M5 Ultra", "osVersion": "27.3.1"}, "host": {"memoryPhysicalBytes": 274877906944}}
+                if host == "10.0.0.4":
+                    return 200, {"apiHost": "mbp.local", "node": {"nodeId": mbp_node, "friendlyName": "MacBook Pro", "chipId": "Apple M5 Max", "osVersion": "27.3.1"}, "host": {"memoryPhysicalBytes": 137438953472}}
+            if path == "/models":
+                return 200, {"models": models_list}
+            if path == "/bench/results":
+                src = s1_details if host == "10.0.0.2" else s2_details if host == "10.0.0.3" else mbp_details
+                return 200, {"results": [d["summary"] for d in src.values()]}
+            if path.startswith("/bench/results/"):
+                bid = path.rsplit("/", 1)[1]
+                src = s1_details if host == "10.0.0.2" else s2_details if host == "10.0.0.3" else mbp_details
+                return (200, src[bid]) if bid in src else (404, {})
+            return 404, {}
+
+        store = Path(self.tmp.name) / "quality-gate.json"
+        speed_ref = Path(self.tmp.name) / "speed-gate.json"
+        speed_ref.write_text(json.dumps({"glm-5.3-flash-q4_k-attnq8": {}, "qwen38-q4k": {}}))
+        refs = (speed_ref,)
+        self.qg.record("glm-5.3-flash-q4_k-attnq8", a_glm["summary"]["id"], repo=repo, store=store, refs=refs, hosts={"studio": "10.0.0.2"}, call=call)
+        self.qg.record("qwen38-q4k", a_qwen["summary"]["id"], repo=repo, store=store, refs=refs, hosts={"studio": "10.0.0.2"}, call=call)
+
+        studio = self.qg.Studio({"studio": "10.0.0.2"}, call)
+        self.assertEqual(studio.equivalent_nodes, frozenset({s1_node, s2_node}))
+        self.assertNotIn(mbp_node, studio.equivalent_nodes)
+
+        out_dir = Path(self.tmp.name) / "qarms"
+        self.qg.write_arms("candidate", out_dir, models=["glm-5.3-flash-q4_k-attnq8", "qwen38-q4k"],
+                           repo=repo, store=store, refs=refs, hosts={"studio": "10.0.0.2"}, call=call)
+        s1_arms = json.loads((out_dir / "arms-quality-studio.json").read_text())["arms"]
+        s2_arms = json.loads((out_dir / "arms-quality-studio2.json").read_text())["arms"]
+        self.assertEqual(len(s1_arms), 1)
+        self.assertEqual(len(s2_arms), 1)
+        s2_body = json.loads((out_dir / s2_arms[0]["body"]).read_text())
+        self.assertEqual(s2_body["leader"]["nodeId"], s2_node)
+        self.assertEqual(s2_body["leader"]["host"], "10.0.0.3")
+
+        _, out_check = run_capture(
+            self.qg.check, "candidate", mode="exact", prepare=True,
+            repo=repo, store=store, refs=refs, hosts={"studio": "10.0.0.2"}, call=call,
+        )
+        self.assertIn("PASS quality exact", out_check)
+        self.assertIn("glm-5.3-flash-q4_k-attnq8", out_check)
+        self.assertIn("qwen38-q4k", out_check)
+
+        s2_details.clear()
+        with self.assertRaisesRegex(ValueError, "no fresh complete official glm53-official"):
+            self.qg.check("candidate", mode="exact", repo=repo, store=store, refs=refs, hosts={"studio": "10.0.0.2"}, call=call)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+[THINK]I should respond in Italian. User: "Come testeresti che un mmap su file non venga rimappato ripetutamente?" Means how would you test that an mmap on file is not repeatedly remapped? Should infer context perhaps code review/testing. I'll explain testing mmap not remapped repeatedly. Should

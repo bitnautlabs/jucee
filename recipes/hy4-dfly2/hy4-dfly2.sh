@@ -31,4 +31,4 @@ if [ "$size" != "$SHARD_BYTES" ]; then
     exit 1
 fi
 
-python3 "$HERE/../../ds4/gguf-tools/dfly2_convert.py" "$CONFIG" "$SHARD" "$DST" "$@"
+python3 "$HERE/../../engine/gguf-tools/dfly2_convert.py" "$CONFIG" "$SHARD" "$DST" "$@"

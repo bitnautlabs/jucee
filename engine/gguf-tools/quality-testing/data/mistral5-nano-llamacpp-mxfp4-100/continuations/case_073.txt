@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks brief example race condition in C. I'll provide concise code and explanation. Make sure the example is correct. Could use two threads increment shared counter without synchronization, data race UB in C. Show pthreads, counter, loop, join, print. Brief. Mention expected lost

@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Write a checklist for validating that a quantized model still follows instructions." I'll produce a useful checklist. Should consider context: quantized model instruction following validation. I should provide structured checklist covering baseline comparison, test suite, formats, safety, edge cases, metrics, statistical significance

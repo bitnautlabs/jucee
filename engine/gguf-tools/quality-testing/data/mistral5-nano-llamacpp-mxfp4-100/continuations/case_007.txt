@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Summarize how speculative decoding preserves exact greedy output." I'll provide a concise summary. Should think through the technical details. Speculative decoding uses a small draft model to propose a sequence of tokens, then a large target model verifies them in parallel. For greedy decoding,

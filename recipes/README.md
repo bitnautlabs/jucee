@@ -33,3 +33,6 @@ Kept as negative records (weights deleted from Macs):
 - `qwen38-q4-q6proj.sh` (2026-10-17, M5 Ultra 256 GB): promoting Qwen3.8 Q4_K projections to Q6_K added ~10 GB for negligible NLL improvement (<0.2%) while costing decode throughput.
 - `qwen38-q4-mixq4kq6k.sh` (2026-10-17, M5 Ultra 256 GB): mixed Q4_K/Q6_K experts did not justify the footprint/speed tradeoff over standard `qwen38-q4k`.
 - `qwen38-q4-hcq8.sh` (2026-10-17, M5 Ultra 256 GB): Q8_0 hyper-connection projections gave no measurable quality gain on the official score set.
+
+- `mistral5-mxfp4.sh` — convert `mistralai/NemoChonk-Nano-95B-A7B-Preview` to the mistral5 MXFP4 GGUF.
+- `mistral5-w1-quant.sh` — requantize only the Mistral 5 Nano routed w1 experts (w2 stays native MXFP4) to `IQ2_XXS` or `Q2_K` (`W1_QUANT`), for the 64 GB resident tier.

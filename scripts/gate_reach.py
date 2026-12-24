@@ -1,17 +1,20 @@
-import json, os, re, subprocess, time
+import json, math, os, re, subprocess, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASSES = os.path.expanduser("~/.jucee/gate-passes.json")
 FAMILY_OF_ARCH = {"deepseek41": "dsv41", "deepseek4": "dsv4", "glm5-next": "glm53", "glm-dsa": "glm53",
                   "qwen4exp": "qwen4", "muse-spark": "muse", "hy_v4_flash": "hy4", "hy4": "hy4",
-                  "ergo": "ergo"}
-REACH_NOTHING = ("docs/", "recipes/", "tests/", "clients/", "console/", "scripts/", "ds4/docs/", "ds4/tests/",
-                 "ds4/gguf-tools/", "ds4/speed-bench/", "ds4/probes/", "ds4/scripts/", "ds4/dir-steering/",
-                 "ds4/licenses/", "ds4/misc/", ".github/")
-RUNS_IN_NO_GATE = ("ds4/download_model.sh", "ds4/block_hashes.json", "ds4/logo.svg",
-                   "ds4/LICENSE", "ds4/.gitignore", "ds4/.gitattributes")
-SHARED_TOOL_HEADERS = ("ds4/gguf-tools/quants.h",)
-LONG_PATH_ONLY = ("ds4/ds4_coprefill.c",)
+                  "ergo": "ergo", "mistral5": "mistral5"}
+ENGINE_DIRS = ("engine", "ds4")
+REACH_NOTHING = ("docs/", "recipes/", "tests/", "clients/", "console/", "scripts/", ".github/") + tuple(
+    f"{d}/{sub}" for d in ENGINE_DIRS
+    for sub in ("docs/", "tests/", "gguf-tools/", "speed-bench/", "probes/", "scripts/", "dir-steering/",
+                "licenses/", "misc/"))
+RUNS_IN_NO_GATE = tuple(
+    f"{d}/{name}" for d in ENGINE_DIRS
+    for name in ("download_model.sh", "block_hashes.json", "logo.svg", "LICENSE", ".gitignore", ".gitattributes"))
+SHARED_TOOL_HEADERS = tuple(f"{d}/gguf-tools/quants.h" for d in ENGINE_DIRS)
+LONG_PATH_ONLY = tuple(f"{d}/ds4_coprefill.c" for d in ENGINE_DIRS)
 LAUNCHER_SHAPES_THE_ENGINE = ("launcher/Makefile", "launcher/Sources/Jucee/Server/")
 GATES_NONE = re.compile(r"^Gates: none - \S", re.M)
 BUILT_AT_ROOT = ("Makefile",)
@@ -52,7 +55,7 @@ def reaches(path, family, gate):
     if path in GATE_READS[gate]: return True
     if path in SHARED_TOOL_HEADERS: return True
     if path.endswith(".md") or path.startswith(REACH_NOTHING) or path in RUNS_IN_NO_GATE: return False
-    if path.startswith("ds4/models/"): return family is None or path.split("/")[2] == family
+    if path.startswith(("engine/models/", "ds4/models/")): return family is None or path.split("/")[2] == family
     if path in PLANS_NOT_RUNS or path in LONG_PATH_ONLY: return gate == "long-path"
     if path.startswith("supervisor/"): return path in SHAPES_ENGINE
     if path.startswith("launcher/"): return path.startswith(LAUNCHER_SHAPES_THE_ENGINE)
@@ -124,8 +127,14 @@ def test_rule(target):
     return target.startswith(("test-", "tests/"))
 
 
+def engine_dir_in(where, ref=None):
+    if ref is None:
+        return "engine" if os.path.exists(os.path.join(where, "engine", "Makefile")) else "ds4"
+    return "engine" if blob(where, ref, "engine/Makefile") is not None else "ds4"
+
+
 def makefile_changed_targets(where, old, new):
-    ds4_dir = os.path.join(where, "ds4")
+    ds4_dir = os.path.join(where, engine_dir_in(where))
     real_where = os.path.realpath(where)
     texts = []
     for ref in (old, new):
@@ -138,7 +147,8 @@ def makefile_changed_targets(where, old, new):
                 if text is None: return None
                 texts.append(text)
             else:
-                r = subprocess.run(["git", "-C", where, "show", f"{ref}:ds4/Makefile"], capture_output=True, text=True)
+                mk_path = f"{engine_dir_in(where, ref)}/Makefile"
+                r = subprocess.run(["git", "-C", where, "show", f"{ref}:{mk_path}"], capture_output=True, text=True)
                 text = r.stdout if r.returncode == 0 else None
                 if bkey is not None:
                     _MAKEFILE_BLOB_CACHE[bkey] = text
@@ -210,8 +220,9 @@ def makefile_reaches_nothing(where, old, new):
 
 
 def without_test_only_makefile(files, where, old, new):
-    if files and "ds4/Makefile" in files and makefile_reaches_nothing(where, old, new):
-        return [f for f in files if f != "ds4/Makefile"]
+    hit = next((m for m in ("engine/Makefile", "ds4/Makefile") if files and m in files), None)
+    if hit and makefile_reaches_nothing(where, old, new):
+        return [f for f in files if f != hit]
     return files
 
 
@@ -620,7 +631,7 @@ def format_pre_gpu_start_stalls(stats, host=None):
 def direct_families(files):
     out = set()
     for path in files or ():
-        if path.startswith("ds4/models/") and reaches(path, None, "long-path"):
+        if path.startswith(("engine/models/", "ds4/models/")) and reaches(path, None, "long-path"):
             parts = path.split("/")
             if len(parts) > 2 and parts[2]:
                 out.add(parts[2])
@@ -645,3 +656,83 @@ def prioritize_models(models, arch_of, files):
             rest.append(name)
     ordered = first + rest
     return ordered, (first if ordered != list(models) else [])
+
+
+_CHIP_PEAK_BW_GBS = {
+    "apple m1 max": 400.0,
+    "apple m1 ultra": 800.0,
+    "apple m2 max": 400.0,
+    "apple m2 ultra": 800.0,
+    "apple m3 ultra": 819.2,
+    "apple m5 max": 614.4,
+    "apple m5 ultra": 1228.8,
+}
+
+
+def is_finite_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def is_positive_finite(v):
+    return is_finite_number(v) and v > 0
+
+
+def chip_peak_bw_gbs(chip_id):
+    if not isinstance(chip_id, str):
+        return None
+    key = " ".join(chip_id.strip().lower().split())
+    return _CHIP_PEAK_BW_GBS.get(key)
+
+
+def active_weight_bytes_from_gguf(gguf):
+    if not isinstance(gguf, dict):
+        return None
+    resident = gguf.get("residentBytes")
+    if not is_positive_finite(resident):
+        return None
+    embed_raw = gguf.get("embedBytes")
+    if embed_raw is None:
+        embed = 0.0
+    elif is_finite_number(embed_raw) and embed_raw >= 0:
+        embed = float(embed_raw)
+    else:
+        return None
+    head_raw = gguf.get("headBytes")
+    tied_head = gguf.get("streamTiedHead") is True or (is_finite_number(head_raw) and head_raw == 0)
+    if tied_head:
+        embed = 0.0
+    expert_count_raw = gguf.get("expertCount")
+    if expert_count_raw is None:
+        expert_count = 0.0
+    elif is_finite_number(expert_count_raw) and expert_count_raw >= 0:
+        expert_count = float(expert_count_raw)
+    else:
+        return None
+    if expert_count > 0:
+        expert_bytes = gguf.get("expertBytes")
+        shape = gguf.get("shape") if isinstance(gguf.get("shape"), dict) else {}
+        used = shape.get("expert_used_count")
+        if used is None:
+            used = shape.get("num_experts_per_tok")
+        if not is_positive_finite(expert_bytes) or not is_positive_finite(used) or float(used) > expert_count:
+            return None
+        dense = max(0.0, float(resident) - float(expert_bytes) - embed)
+        routed = float(expert_bytes) * (float(used) / expert_count)
+        total = dense + routed
+    else:
+        total = max(0.0, float(resident) - embed)
+    return total if is_positive_finite(total) else None
+
+
+def format_roofline_note(tps, active_bytes, peak_bw_gbs, label="1-tok BW"):
+    if not (is_positive_finite(tps) and is_positive_finite(active_bytes) and is_positive_finite(peak_bw_gbs)):
+        return ""
+    active_gb = float(active_bytes) / 1e9
+    roof_tps = float(peak_bw_gbs) / active_gb
+    eff_gbs = float(tps) * active_gb
+    pct = (float(tps) / roof_tps) * 100.0
+    return (
+        f"; roofline {eff_gbs:.1f} GB/s ({pct:.1f}% of {float(peak_bw_gbs):.1f} GB/s "
+        f"{label}, 1-tok roof {roof_tps:.1f} t/s)"
+    )
+

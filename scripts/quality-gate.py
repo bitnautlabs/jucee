@@ -20,27 +20,30 @@ REPO = Path(__file__).resolve().parents[1]
 STORE = Path.home() / ".jucee" / "quality-gate.json"
 REFS = (STORE.with_name("speed-gate.json"), STORE.with_name("long-path-gate.json"))
 MAIN = "refs/heads/main"
-RELEASE_FAMILIES = {"dsv41", "glm53", "qwen4", "muse", "hy4", "ergo"}
+RELEASE_FAMILIES = {"dsv41", "glm53", "qwen4", "muse", "hy4", "ergo", "mistral5"}
 KNOWN_FAMILIES = set(gate_reach.FAMILY_OF_ARCH.values())
 NONRELEASE_DIRS = {"dsv4", "qwen35"}
 KERNEL_SOURCE_EXTENSIONS = {".c", ".h", ".inc", ".m", ".metal"}
-SHARED_KERNEL_SOURCES = {
-    "ds4/ds4.c", "ds4/ds4.h", "ds4/ds4_internal.h", "ds4/ds4_unity.c",
-    "ds4/ds4_metal.m", "ds4/ds4_gpu.h", "ds4/ds4_gpu_mgpu.h", "ds4/ds4_gpu_tp.h",
-    "ds4/ds4_distributed.c", "ds4/ds4_engram.c", "ds4/ds4_engram.h", "ds4/ds4_image.c", "ds4/ds4_image.h",
-    "ds4/ds4_tp.c",
-    "ds4/ds4_qwen_config.h", "ds4/ds4_qwen_runtime.c", "ds4/ds4_qwen_runtime.h",
-}
-NONKERNEL_SOURCES = {
-    "ds4/core/ds4_core_disk_rows.c",
-    "ds4/core/ds4_core_spec.c",
-    "ds4/core/core_dflash.metal",
-    "ds4/core/ds4_core_dflash.c",
-    "ds4/core/ds4_core_dflash.m",
-    "ds4/core/core_dspark_draft.metal",
-    "ds4/core/ds4_core_dspark.m",
-    "ds4/models/muse/ds4_muse_unicode.inc",
-}
+ENGINE_DIRS = ("engine", "ds4")
+SHARED_KERNEL_BASENAMES = (
+    "ds4.c", "ds4.h", "ds4_internal.h", "ds4_unity.c",
+    "ds4_metal.m", "ds4_gpu.h", "ds4_gpu_mgpu.h", "ds4_gpu_tp.h",
+    "ds4_distributed.c", "ds4_engram.c", "ds4_engram.h", "ds4_image.c", "ds4_image.h",
+    "ds4_tp.c",
+    "ds4_qwen_config.h", "ds4_qwen_runtime.c", "ds4_qwen_runtime.h",
+)
+SHARED_KERNEL_SOURCES = {f"{d}/{p}" for d in ENGINE_DIRS for p in SHARED_KERNEL_BASENAMES}
+NONKERNEL_BASENAMES = (
+    "core/ds4_core_disk_rows.c",
+    "core/ds4_core_spec.c",
+    "core/core_dflash.metal",
+    "core/ds4_core_dflash.c",
+    "core/ds4_core_dflash.m",
+    "core/core_dspark_draft.metal",
+    "core/ds4_core_dspark.m",
+    "models/muse/ds4_muse_unicode.inc",
+)
+NONKERNEL_SOURCES = {f"{d}/{p}" for d in ENGINE_DIRS for p in NONKERNEL_BASENAMES}
 KERNEL_FLAG_NAMES = r"CC|CFLAGS|OBJCFLAGS|NATIVE_CPU_FLAG|DEBUG_FLAGS"
 KERNEL_BUILD_FLAGS = re.compile(rf"^(?:override[ \t]+)?(?:{KERNEL_FLAG_NAMES})[ \t]*[:+?!]*=.*", re.M)
 MAKE_VALUE = r"(?:'[^']*'|\"[^\"]*\"|\$[({](?:[^(){}]|[({][^(){}]*[)}])*[)}]|[^\s'\"$]|\$)*"
@@ -84,6 +87,10 @@ def ancestor(repo, old, new):
     return git(repo, "merge-base", "--is-ancestor", old, new, optional=True) == ""
 
 
+def engine_dir_at(repo, rev):
+    return "engine" if git(repo, "ls-tree", "--name-only", rev, "--", "engine/Makefile") else "ds4"
+
+
 def kernel_source(path):
     if path in SHARED_KERNEL_SOURCES:
         return True
@@ -92,7 +99,9 @@ def kernel_source(path):
     parts = path.split("/")
     if {"tests", "bench", "docs"}.intersection(parts[2:-1]):
         return False
-    return parts[:2] == ["ds4", "core"] or (parts[:2] == ["ds4", "models"] and len(parts) >= 4)
+    return len(parts) >= 3 and parts[0] in ENGINE_DIRS and (
+        parts[1] == "core" or (parts[1] == "models" and len(parts) >= 4)
+    )
 
 
 def makefile_text(repo, rev, path):
@@ -156,14 +165,15 @@ def launcher_engine_flags(repo, rev):
 
 
 def kernel_build_inputs(repo, rev):
-    text = makefile_text(repo, rev, "ds4/Makefile")
+    eng = engine_dir_at(repo, rev)
+    text = makefile_text(repo, rev, f"{eng}/Makefile")
     if text is None:
         return [], {}
     flags = [line.partition("#")[0].split() for line in KERNEL_BUILD_FLAGS.findall(text)]
     recipes = {}
     for stem, recipe in KERNEL_OBJECT_RULES.findall(text):
         path = f"ds4/{stem}"
-        if stem == "ds4_cpu" or any(kernel_source(path + suffix) for suffix in (".c", ".m")):
+        if stem == "ds4_cpu" or any(kernel_source(f"{eng}/{stem}{suffix}") for suffix in (".c", ".m")):
             recipes.setdefault(path, []).append(recipe.strip())
     return flags, recipes
 
@@ -171,13 +181,14 @@ def kernel_build_inputs(repo, rev):
 def kernel_paths(repo, old, new):
     paths = git(repo, "diff", "--name-only", "--no-renames", "-z", old, new, "--").split("\0")
     reached = [p for p in paths if p and kernel_source(p)]
-    if "ds4/Makefile" in paths:
+    old_eng, new_eng = engine_dir_at(repo, old), engine_dir_at(repo, new)
+    if f"{old_eng}/Makefile" in paths or f"{new_eng}/Makefile" in paths:
         old_flags, old_recipes = kernel_build_inputs(repo, old)
         new_flags, new_recipes = kernel_build_inputs(repo, new)
         if old_flags != new_flags:
-            reached.append("ds4/Makefile")
+            reached.append(f"{new_eng}/Makefile")
         else:
-            reached.extend(p for p in sorted(old_recipes.keys() | new_recipes.keys())
+            reached.extend(f"{new_eng}/{p[4:]}" for p in sorted(old_recipes.keys() | new_recipes.keys())
                            if old_recipes.get(p) != new_recipes.get(p))
     if "launcher/Makefile" in paths:
         old_launcher, new_launcher = launcher_engine_flags(repo, old), launcher_engine_flags(repo, new)
@@ -187,6 +198,8 @@ def kernel_paths(repo, old, new):
 
 
 def own_family(path):
+    if path.startswith("engine/models/"):
+        return path.split("/", 3)[2]
     return path.split("/", 3)[2] if path.startswith("ds4/models/") else None
 
 
@@ -199,7 +212,7 @@ def family_present(repo, build, arch):
     family = gate_reach.family_of(arch)
     if not family:
         return False
-    path = f"ds4/models/{family}"
+    path = f"{engine_dir_at(repo, build)}/models/{family}"
     return git(repo, "ls-tree", "-d", "--name-only", build, "--", path) == path
 
 
@@ -343,7 +356,8 @@ class Studio:
         if not isinstance(self.host, str) or not self.host:
             raise ValueError("Studio host is unknown")
         self.call = call
-        self.node = self.get("/peers").get("thisNode")
+        peers_resp = self.get("/peers")
+        self.node = peers_resp.get("thisNode")
         if not isinstance(self.node, str) or not self.node:
             raise ValueError("Studio did not identify itself in /peers")
         rows = self.get("/models").get("models")
@@ -354,12 +368,71 @@ class Studio:
             raise ValueError("Studio registry contains duplicate model IDs")
         self.records = {}
         self.rows = None
+        self._bid_host = {}
+        self.peer_studios = {}
+        self.node_hosts = {self.node: self.host}
+        self._discover_equivalent_studios(hosts, peers_resp)
+        self.equivalent_nodes = frozenset(self.node_hosts)
 
-    def get(self, path):
-        status, result = self.call(self.host, path, method="GET", timeout=30, tries=1)
+    def _get_host(self, host, path, *, optional=False, timeout=30):
+        try:
+            status, result = self.call(host, path, method="GET", timeout=timeout, tries=1)
+        except Exception:
+            if optional:
+                return None
+            raise
         if status != 200 or not isinstance(result, dict):
+            if optional:
+                return None
             raise ValueError(f"Studio GET {path} returned HTTP {status} without a usable object")
         return result
+
+    def _hardware_sig(self, host):
+        sup = self._get_host(host, "/supervisor", optional=True, timeout=5)
+        if not sup:
+            return None, None
+        node = obj(sup.get("node"))
+        h = obj(sup.get("host"))
+        chip = node.get("chipId")
+        mem = h.get("memoryPhysicalBytes")
+        if not (isinstance(chip, str) and chip and type(mem) is int and mem > 0):
+            return None, sup
+        return (chip, mem), sup
+
+    def _discover_equivalent_studios(self, hosts, peers_resp):
+        primary_sig, _ = self._hardware_sig(self.host)
+        if primary_sig is None:
+            return
+        candidates = []
+        extra = hosts.get("studios") if isinstance(hosts, dict) else None
+        if isinstance(extra, (list, tuple)):
+            for h in extra:
+                if isinstance(h, str) and h and h != self.host:
+                    candidates.append(h)
+        else:
+            for row in peers_resp.get("peers") or []:
+                p = obj(row)
+                nid = p.get("nodeId")
+                if p.get("offline") or not isinstance(nid, str) or not nid or nid == self.node:
+                    continue
+                addr = p.get("ip") or obj(p.get("route")).get("addr")
+                if isinstance(addr, str) and addr and addr != self.host:
+                    candidates.append(addr)
+        seen_hosts = {self.host}
+        for addr in candidates:
+            if addr in seen_hosts:
+                continue
+            seen_hosts.add(addr)
+            sig, sup = self._hardware_sig(addr)
+            if sig != primary_sig or not sup:
+                continue
+            nid = obj(sup.get("node")).get("nodeId") or sup.get("nodeId")
+            if isinstance(nid, str) and nid and nid not in self.node_hosts:
+                self.peer_studios[nid] = addr
+                self.node_hosts[nid] = addr
+
+    def get(self, path):
+        return self._get_host(self.host, path)
 
     def model(self, model_id):
         model = self.models.get(model_id)
@@ -371,17 +444,58 @@ class Studio:
         if not bench_id(bid):
             raise ValueError(f"invalid Benchmark ID {bid!r}")
         if bid not in self.records:
-            detail = self.get(f"/bench/results/{bid}")
-            if obj(detail.get("summary")).get("id") != bid:
-                raise ValueError(f"Studio returned a different Benchmark than {bid}")
+            detail = None
+            host_order = []
+            hint = self._bid_host.get(bid)
+            if hint:
+                host_order.append(hint)
+            host_order.append(self.host)
+            host_order.extend(self.peer_studios.values())
+            seen = set()
+            for host in host_order:
+                if host in seen:
+                    continue
+                seen.add(host)
+                cand = self._get_host(host, f"/bench/results/{bid}", optional=True)
+                if cand is not None and obj(cand.get("summary")).get("id") == bid:
+                    detail = cand
+                    self._bid_host[bid] = host
+                    break
+            if detail is None:
+                detail = self.get(f"/bench/results/{bid}")
+                if obj(detail.get("summary")).get("id") != bid:
+                    raise ValueError(f"Studio returned a different Benchmark than {bid}")
+                self._bid_host[bid] = self.host
             self.records[bid] = detail
         return self.records[bid]
 
     def summaries(self):
         if self.rows is None:
-            self.rows = self.get("/bench/results").get("results")
-            if not isinstance(self.rows, list) or any(not isinstance(row, dict) for row in self.rows):
+            primary = self.get("/bench/results").get("results")
+            if not isinstance(primary, list) or any(not isinstance(row, dict) for row in primary):
                 raise ValueError("Studio GET /bench/results did not provide Benchmark history")
+            merged = []
+            seen_ids = set()
+            for row in primary:
+                rid = row.get("id")
+                if isinstance(rid, str) and rid:
+                    self._bid_host[rid] = self.host
+                    seen_ids.add(rid)
+                merged.append(row)
+            for host in self.peer_studios.values():
+                resp = self._get_host(host, "/bench/results", optional=True)
+                extra = resp.get("results") if resp else None
+                if not isinstance(extra, list):
+                    continue
+                for row in extra:
+                    if not isinstance(row, dict):
+                        continue
+                    rid = row.get("id")
+                    if isinstance(rid, str) and rid and rid not in seen_ids:
+                        self._bid_host[rid] = host
+                        seen_ids.add(rid)
+                        merged.append(row)
+            self.rows = merged
         return self.rows
 
 
@@ -431,7 +545,7 @@ def matched_score(repo, studio, model, bid, want, *, allow_pair=False):
     actual = suite_at(repo, build, arch_of(model))
     if actual.key != want.key:
         raise ValueError(f"{bid}: official suite differs from {want.id} on {want.build[:9]}")
-    return read_score(detail, model, actual, studio.node, allow_pair=allow_pair)
+    return read_score(detail, model, actual, studio.equivalent_nodes, allow_pair=allow_pair)
 
 
 def accepted_score(repo, studio, model, bid, want, releases, accepted, *, allow_pair=False):
@@ -648,7 +762,8 @@ def source_families(repo, old, new, paths):
     families = {own_family(p) for p in paths}
     if None in families:
         for rev in (old, new):
-            folders = git(repo, "ls-tree", "-dr", "--name-only", rev, "--", "ds4/models")
+            eng = engine_dir_at(repo, rev)
+            folders = git(repo, "ls-tree", "-dr", "--name-only", rev, "--", f"{eng}/models")
             families.update(own_family(p) for p in folders.splitlines() if p.count("/") == 2)
     families.difference_update(NONRELEASE_DIRS)
     unknown = families - KNOWN_FAMILIES - {None}
@@ -724,7 +839,7 @@ def summary_matches(row, studio, model, suite, since, *, allow_pair=False):
     intel = row.get("intelligence")
     strategy = row.get("strategy")
     return (row.get("modelId") == model["id"] and row.get("status") == "done"
-            and row.get("ranOnNode") == studio.node
+            and row.get("ranOnNode") in studio.equivalent_nodes
             and (strategy == "single" or (allow_pair and strategy == "tensor"))
             and type(started) in (int, float) and math.isfinite(started) and started >= since
             and bench_id(row.get("id")) and isinstance(intel, list) and any(
@@ -765,7 +880,8 @@ def candidate_score(repo, studio, model, revision, suite, since, explicit, ancho
             if score.started_at < since:
                 continue
             if anchor_config is not None:
-                diff = config_diff(anchor_config, score.config, arch=arch, min_ctx=suite.context)
+                diff = config_diff(anchor_config, score.config, arch=arch, min_ctx=suite.context,
+                                   equivalent_nodes=studio.equivalent_nodes)
                 if diff:
                     rejected.append(f"{bid}: anchor and candidate model or configuration differ ({diff})")
                     continue
@@ -794,6 +910,9 @@ def check(branch, mode="exact", *, repo=REPO, store=STORE, refs=REFS, hosts=None
         print("PASS quality gate: no kernel changes")
         return
     families = source_families(repo, main, tip, paths)
+    if not families:
+        print("PASS quality gate: no released model families reached")
+        return
     point_cache = {}
     try:
         state = read_state(store)
@@ -844,7 +963,7 @@ def check(branch, mode="exact", *, repo=REPO, store=STORE, refs=REFS, hosts=None
             try:
                 score = candidate_score(repo, studio, model, rev, suite, max(anchor.ended_at, previous.ended_at),
                                         benchmark_ids, anchor.config, allow_pair=allow_pair)
-                compare(anchor, previous, score, mode)
+                compare(anchor, previous, score, mode, equivalent_nodes=studio.equivalent_nodes)
             except ValueError as error:
                 if mode == "budget" and len(revisions) > 1:
                     raise ValueError(f"budget mode needs separate matched evidence per kernel revision; split the change or provide intermediate Benchmark IDs: {error}") from error
@@ -873,7 +992,8 @@ def accept(branch, *, repo=REPO, store=STORE):
     if landed is None:
         raise ValueError(f"{tip[:9]}: exact candidate tree has not landed on main")
     release, base = landed
-    if not kernel_paths(repo, base, release):
+    paths = kernel_paths(repo, base, release)
+    if not paths or not source_families(repo, base, release, paths):
         return
     with locked(store):
         state = read_state(store)
@@ -1085,17 +1205,15 @@ def check_arm_matches_anchor(anchor_detail, model, body, arm_settings=None):
     return diffs
 
 
-def studio_machine_row(studio, anchor_detail):
+def studio_machine_row(studio, anchor_detail, *, target_node=None, target_host=None):
     first = anchor_leader_machine(anchor_detail)
-    sup = {}
-    try:
-        sup = studio.get("/supervisor")
-    except ValueError:
-        pass
-    host = sup.get("apiHost") or first.get("host") or studio.host
-    name = obj(sup.get("node")).get("friendlyName") or first.get("name") or "Studio"
+    node_id = target_node or studio.node
+    host_addr = target_host or studio.host
+    sup = studio._get_host(host_addr, "/supervisor", optional=True) or {}
+    host = (sup.get("apiHost") or first.get("host") or host_addr) if node_id == studio.node else host_addr
+    name = obj(sup.get("node")).get("friendlyName") or (first.get("name") if node_id == studio.node else None) or "Studio"
     port = first.get("port") if isinstance(first.get("port"), int) and first.get("port") > 0 else 8000
-    return {"nodeId": studio.node, "name": name, "host": host, "port": port}
+    return {"nodeId": node_id, "name": name, "host": host, "port": port}
 
 
 def tensor_machine_rows(studio, anchor_detail):
@@ -1142,6 +1260,8 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
                 raise ValueError(f"{branch} has no kernel changes since {base[:9]}; no quality arms need rerunning")
             raise ValueError(f"{branch} has no kernel changes; pass --model ID to generate quality arms anyway")
         families = source_families(repo, base, tip, paths)
+        if not families:
+            raise ValueError(f"{branch} only touches non-release model families; no quality arms need running")
         selected = affected_models(families, studio, state, refs)
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1254,6 +1374,55 @@ def write_arms(branch, out_dir, *, models=(), changed_since=None, repo=REPO, sto
         json.dump({"arms": arms}, stream, indent=2)
         stream.write("\n")
     print(f"WROTE {arms_file} ({len(arms)} arm(s))", flush=True)
+    if studio.peer_studios and len(arms) >= 2:
+        peer_items = sorted(studio.peer_studios.items())
+        peer_node, peer_host = peer_items[0]
+        peer_models_resp = studio._get_host(peer_host, "/models", optional=True) or {}
+        peer_on_disk = {
+            obj(m).get("id") for m in (peer_models_resp.get("models") or [])
+            if obj(m).get("onDisk") is True and not obj(m).get("sliced")
+        }
+        primary_arms, peer_arms = [], []
+        single_eligible = []
+        for arm in arms:
+            body_path = out_path / arm["body"]
+            body = json.loads(body_path.read_text())
+            if body.get("strategy") == "single" and body.get("modelId") in peer_on_disk:
+                single_eligible.append((arm, body))
+            else:
+                primary_arms.append(arm)
+        single_eligible.sort(
+            key=lambda item: (
+                -(obj(obj(studio.models.get(item[1]["modelId"])).get("gguf")).get("fileBytes")
+                  or obj(studio.models.get(item[1]["modelId"])).get("bytes") or 0),
+                item[0]["label"],
+            )
+        )
+        for arm, body in single_eligible:
+            if len(peer_arms) < len(primary_arms) or (len(peer_arms) == len(primary_arms) and len(peer_arms) % 2 == 0):
+                peer_machine = studio_machine_row(studio, {"machines": body["machines"]},
+                                                  target_node=peer_node, target_host=peer_host)
+                peer_body = dict(body, leader=peer_machine, machines=[peer_machine])
+                peer_body_name = f"{body['modelId']}-official-studio2.json"
+                with open(out_path / peer_body_name, "w") as stream:
+                    json.dump(peer_body, stream, indent=2)
+                    stream.write("\n")
+                peer_arm = dict(arm, body=peer_body_name)
+                peer_arms.append(peer_arm)
+            else:
+                primary_arms.append(arm)
+        if primary_arms and peer_arms:
+            s1_file = out_path / "arms-quality-studio.json"
+            s2_file = out_path / "arms-quality-studio2.json"
+            with open(s1_file, "w") as stream:
+                json.dump({"arms": primary_arms}, stream, indent=2)
+                stream.write("\n")
+            with open(s2_file, "w") as stream:
+                json.dump({"arms": peer_arms}, stream, indent=2)
+                stream.write("\n")
+            print(f"WROTE {s1_file} ({len(primary_arms)} arm(s) on primary Studio) and {s2_file} ({len(peer_arms)} arm(s) on sibling Studio {peer_host})", flush=True)
+        elif not peer_arms:
+            print(f"note: sibling Studio {peer_host} matches hardware but has no complete standalone models on disk for these arms; pull full models there to shard quality runs across both Studios", flush=True)
     return arms_file
 
 

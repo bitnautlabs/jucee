@@ -1,0 +1,1 @@
+[THINK]I'll respond explaining the difference between mutex and atomic counter. Should be clear, concise, perhaps examples, synchronization vs indivisible operations, blocking, scope, use cases, deadlock, atomic counter doesn't protect compound invariants. Should consider user likely programming conceptual. I should explain mutex mutual exclusion lock critical section,

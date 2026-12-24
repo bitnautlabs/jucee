@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Descrivi un formato sicuro per salvare l'header di un checkpoint modello." Means describe a safe format for saving model checkpoint header. Should infer likely wants format specification, security. I should provide concise but useful. Could propose JSON header with magic, version, lengths, hashes

@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Describe the role of calibration data when quantizing a neural network." I'll explain calibration data role in post-training quantization, representative input distribution, determine scales/zero points, min/max or percentiles, activation ranges, weights don't need calibration typically, PTQ vs Q

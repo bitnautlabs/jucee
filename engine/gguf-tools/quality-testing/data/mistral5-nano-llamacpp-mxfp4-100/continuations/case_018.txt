@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega perche il prefill GPU puo essere piu veloce del decode token singolo." Should explain why prefill GPU can be faster than single-token decode. Should interpret: prefill processes whole prompt in parallel, high arithmetic intensity, matrix-matrix operations, GPU utilization, amort

@@ -37,4 +37,4 @@ download_shard model-00002-of-00004.safetensors 2735851872
 download_shard model-00003-of-00004.safetensors 2735851872
 download_shard model-00004-of-00004.safetensors 639969728
 
-python3 "$HERE/../../ds4/gguf-tools/dsv41_dfly2_convert.py" "$SRC" "$DST" "$@"
+python3 "$HERE/../../engine/gguf-tools/dsv41_dfly2_convert.py" "$SRC" "$DST" "$@"

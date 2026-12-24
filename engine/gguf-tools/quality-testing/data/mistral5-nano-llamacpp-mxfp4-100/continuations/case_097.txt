@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian briefly. User asks "Rispondi brevemente: qual e la capitale del Giappone?" I'll respond Tokyo. Could say "Tokyo." Ensure accent? "La capitale del Giappone è Tokyo." Brief. No issues.[/THINK]La capitale del Giappone è **Tokyo**.</s>

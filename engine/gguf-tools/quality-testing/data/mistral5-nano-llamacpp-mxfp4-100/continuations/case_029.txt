@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Describe how to compare two model quantizations without relying on one answer." Should interpret. User wants methodology comparing two model quantizations without relying on one answer, perhaps avoid single metric / single benchmark / single answer. I'll describe multi-dimensional evaluation, task-specific, multiple metrics,

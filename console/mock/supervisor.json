@@ -11,7 +11,7 @@
     "osVersion": "26.2",
     "identityPersisted": true
   },
-  "self": "/Users/op/.local/bin/ds4/ds4-server-launch.sh",
+  "self": "~/.local/bin/ds4/jucee-engine-launch.sh",
   "registryPath": "/Users/op/.ds4/models.ini",
   "modelsDir": "/Volumes/Models/gguf",
   "logPath": "/Users/op/.ds4/log/model.log",

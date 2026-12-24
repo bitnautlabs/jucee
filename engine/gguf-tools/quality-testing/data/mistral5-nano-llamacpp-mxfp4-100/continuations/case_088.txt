@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question: "Why should a tokenizer treat special tags carefully?" Should infer context likely NLP tokenization special tags e.g. <s>, </s>, [CLS], [SEP], <mask>, user tags. I'll explain special tokens have semantic/control meaning, must not split/normalize

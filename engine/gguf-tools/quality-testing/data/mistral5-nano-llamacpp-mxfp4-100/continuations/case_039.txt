@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Descrivi come confrontare due quantizzazioni senza fidarsi di una sola risposta." Means describe how to compare two quantizations without relying on a single answer. Ambiguous quantizations likely ML model quantization. I'll explain robust evaluation methodology: same baseline, multiple metrics/tasks

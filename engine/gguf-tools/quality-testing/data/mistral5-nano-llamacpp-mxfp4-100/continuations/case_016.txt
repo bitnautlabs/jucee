@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Quali sono i pro e contro di top-p rispetto a temperatura zero?" Context likely LLM sampling top-p vs temperature zero. I'll explain pros/cons. Should be accurate: top-p nucleus sampling at nonzero temp, temperature zero greedy deterministic argmax. Compare diversity,

@@ -9,7 +9,7 @@ CTX=${CTX:-4096}
 MAX_TOKENS=${MAX_TOKENS:-32768}
 INTERLEAVE=${INTERLEAVE:-1}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-DATASET=${DATASET:-$HERE/ds4/gguf-tools/imatrix/dataset/rendered_prompts.txt}
+DATASET=${DATASET:-$HERE/engine/gguf-tools/imatrix/dataset/rendered_prompts.txt}
 
 if [ ! -f "$SRC" ]; then
     echo "$SRC is not there" >&2

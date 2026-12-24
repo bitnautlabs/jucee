@@ -19,6 +19,7 @@ extern __thread bool t_get_proven;
 extern char g_rdma_status[32];
 extern int g_rdma_devices;
 extern int g_local_net_blocked;
+extern int g_firewall_blocked;
 extern peer g_peers[PEER_MAX];
 extern int g_peer_count;
 extern pthread_mutex_t g_peers_mu;
@@ -148,6 +149,7 @@ bool companion_run_current(const char *leader, int port, const char *run_id);
 void cluster_launch_via(int fd, const char *body, const char *via_host, int via_port);
 bool cluster_launch_send(int fd, const char *host, int port, const char *ip,
                                 const char *body, const char *answer, unsigned long stop_epoch);
+uint64_t kv_mem_size_bytes(const char *raw);
 void body_with_self_worker(buf *out, const char *body, const char *leader_ip,
                                   int leader_port);
 bool peer_supervisor_read(const char *host, int port, char *body);

@@ -1,0 +1,1 @@
+[THINK]I'll respond to user: "Explain how a hash table handles collisions." I'll provide clear explanation. Should consider likely wants general CS explanation. I should explain hash collisions, separate chaining and open addressing, load factor, resizing, average complexity. Could be concise but enough. No tools are required. I

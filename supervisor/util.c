@@ -466,7 +466,7 @@ void state_dir_ensure(void) {
         if (state_copy_one(from, to)) copied++;
     }
     if (copied)
-        log_line("home: %s made, %d file%s copied from %s", dir, copied,
+        log_line("home: created %s, copied %d file%s from %s", dir, copied,
                  copied == 1 ? "" : "s", previous);
 }
 
@@ -1114,7 +1114,7 @@ bool port_free_here(int port, char *holder, size_t cap) {
 void *port_restart_main(void *arg) {
     (void)arg;
     sleep(1);
-    log_line("port: stopping, for the app to start this supervisor on the cluster's new port");
+    log_line("port: exiting so the app can restart on the new cluster port");
     exit(0);
 }
 

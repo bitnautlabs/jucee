@@ -149,7 +149,7 @@ for _ in $(seq 1 20); do
   sleep 0.25
 done
 mv "$WORK/held-manifest.json" "$staged_manifest"
-[ -n "$gone" ] && grep -q "the staged build is no longer on disk" "$WORK/taker.out" \
+[ -n "$gone" ] && grep -q "staged build missing from disk" "$WORK/taker.out" \
   && ok "a staged build gone from disk is staged no longer, and says so" \
   || bad "a staged build gone from disk is staged no longer, and says so" \
          "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"
@@ -159,7 +159,7 @@ for _ in $(seq 1 20); do
     && back=yes && break
   sleep 0.25
 done
-[ -n "$back" ] && grep -q "a staged build is on disk" "$WORK/taker.out" \
+[ -n "$back" ] && grep -q "staged build ready" "$WORK/taker.out" \
   && ok "and a staged build back on disk is staged again" \
   || bad "and a staged build back on disk is staged again" \
          "$(curl -s --noproxy '*' "http://127.0.0.1:$TAKER_PORT/models/pull" | head -c 200)"

@@ -1,0 +1,1 @@
+[THINK]I'll respond with the translation. Italian: "La quantizzazione riduce memoria ma puo alterare i logit." Means "Quantization reduces memory but can alter the logits." Perhaps "Quantization reduces memory usage but can alter the logits." I should just respond. Ensure accents. Could be "Quantization

@@ -21,4 +21,4 @@ if [ ! -s "$SRC/model.safetensors" ]; then
     curl -fL -C - -o "$SRC/model.safetensors" "$URL/model.safetensors"
 fi
 
-python3 "$HERE/../../ds4/gguf-tools/dspark_convert.py" --q8 --name "Amazon Ergo DSpark" "$SRC" "$DST" "$@"
+python3 "$HERE/../../engine/gguf-tools/dspark_convert.py" --q8 --name "Amazon Ergo DSpark" "$SRC" "$DST" "$@"

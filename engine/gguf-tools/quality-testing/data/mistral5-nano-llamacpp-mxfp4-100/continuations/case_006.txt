@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question: tradeoffs between top-p sampling and temperature zero decoding. Should explain definitions, differences, tradeoffs quality diversity determinism reproducibility, failure modes, use cases, interactions, perhaps top-p at temp 0 degenerates? Should be precise. Top-p nucleus sampling: sort pro

@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega perche l'errore di quantizzazione puo colpire piu gli esperti rari." Should interpret. Quantization error can affect rare experts more. Likely MoE (Mixture of Experts) quantization. I'll explain why rare experts are more affected: fewer

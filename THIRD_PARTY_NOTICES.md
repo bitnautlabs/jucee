@@ -1,8 +1,8 @@
 # Third-party code
 
 Jucee is licensed under the Apache License 2.0 ([`LICENSE`](LICENSE), with the copyright in
-[`NOTICE`](NOTICE)). The engine in `ds4/` keeps the MIT terms and copyright holders
-it came with ([`ds4/LICENSE`](ds4/LICENSE)). The code and assets below came from other projects and
+[`NOTICE`](NOTICE)). The engine in `engine/` keeps the MIT terms and copyright holders
+it came with ([`engine/LICENSE`](engine/LICENSE)). The code and assets below came from other projects and
 keep their own terms. The app carries this file and the standalone license texts it names in
 `Contents/Resources/licenses/`.
 
@@ -18,10 +18,10 @@ Jucee uses the MIT-licensed [SwiftTerm](https://github.com/migueldeicaza/SwiftTe
 library for its macOS terminal view. Its license ships as
 `Resources/licenses/SwiftTerm-LICENSE`.
 
-## oMLX 0.7.1.dev2 -- `ds4/core/core_moe_routed.metal`
+## oMLX 0.7.1.dev2 -- `engine/core/core_moe_routed.metal`
 
 Copyright 2025 oMLX contributors. Licensed under the Apache License 2.0, whose full text is
-[`LICENSE`](LICENSE) (and [`ds4/licenses/Apache-2.0.txt`](ds4/licenses/Apache-2.0.txt)). oMLX
+[`LICENSE`](LICENSE) (and [`engine/licenses/Apache-2.0.txt`](engine/licenses/Apache-2.0.txt)). oMLX
 publishes no NOTICE file.
 
 The routed experts' down tiles are ported from oMLX's `omlx/patches/m5_gather_qmm_nax.py`
@@ -29,7 +29,7 @@ The routed experts' down tiles are ported from oMLX's `omlx/patches/m5_gather_qm
 generated the Metal source for them. The header of `core_moe_routed.metal` carries the attribution
 and lists what was changed.
 
-## MLX -- `ds4/core/core_moe_routed.metal`
+## MLX -- `engine/core/core_moe_routed.metal`
 
 The same file inlines MLX's Metal headers as MLX compiled them (`steel/gemm/nax.h`, `utils.h`,
 `bf16.h`, `fp4.h`, `fp8.h`; https://github.com/ml-explore/mlx), under this license:
@@ -58,9 +58,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Rax -- `ds4/rax.c`, `ds4/rax.h`, `ds4/rax_malloc.h`
+## Rax -- `engine/rax.c`, `engine/rax.h`, `engine/rax_malloc.h`
 
-Radix tree implementation linked into `ds4-server` (https://github.com/antirez/rax):
+Radix tree implementation linked into `jucee-engine` (https://github.com/antirez/rax):
 
 ```
 Copyright (c) 2017-2026, Salvatore Sanfilippo <antirez at gmail dot com>
@@ -91,7 +91,7 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## linenoise -- `ds4/linenoise.c`, `ds4/linenoise.h`
+## linenoise -- `engine/linenoise.c`, `engine/linenoise.h`
 
 Line editing library linked into `ds4` (https://github.com/antirez/linenoise):
 
@@ -122,14 +122,14 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## IRIS image decoders -- `ds4/third_party/iris/`
+## IRIS image decoders -- `engine/third_party/iris/`
 
-PNG and JPEG image decoders (`jpeg.h`, `png.h`) compiled into `ds4` and `ds4-server`.
+PNG and JPEG image decoders (`jpeg.h`, `png.h`) compiled into `ds4` and `jucee-engine`.
 Copyright (c) 2026 Salvatore Sanfilippo, MIT licensed; full license at
-[`ds4/third_party/iris/LICENSE`](ds4/third_party/iris/LICENSE) and bundled as
+[`engine/third_party/iris/LICENSE`](engine/third_party/iris/LICENSE) and bundled as
 `Resources/licenses/IRIS-LICENSE`.
 
-## YaRN RoPE scaling -- `ds4/core/core_rope.metal`
+## YaRN RoPE scaling -- `engine/core/core_rope.metal`
 
 YaRN frequency scaling derived from https://github.com/jquesnelle/yarn:
 

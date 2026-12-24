@@ -1,0 +1,1 @@
+[THINK]I'll respond to user: "Write three invariants for a tokenizer special-token table." Should infer desired concise three invariants. Should think what special-token table tokenizer: mapping special tokens to IDs, properties. I'll write three invariants likely uniqueness, consistency, validity/reserved. Could be formal. I should

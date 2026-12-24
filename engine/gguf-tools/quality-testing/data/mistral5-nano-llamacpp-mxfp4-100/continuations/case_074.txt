@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks explain difference latency and throughput. Keep it concise but clear, with examples, perhaps formulas and analogy. No identity is required. I should respond in Italian. Explain latency time for single operation/request, throughput amount per unit time. Example server: latency 100 ms per request,

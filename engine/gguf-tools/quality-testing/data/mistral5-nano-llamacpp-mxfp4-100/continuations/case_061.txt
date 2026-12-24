@@ -1,0 +1,1 @@
+[THINK]I'll respond explaining why sorted arrays make membership tests faster with binary search. Should be clear, concise, perhaps compare linear search O(n), binary O(log n), sorted invariant halves search space, example, caveats sorted required, insertion/deletion costs, unsorted can't binary search. User simple. I

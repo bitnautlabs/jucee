@@ -1,0 +1,1 @@
+[THINK]I'll respond explaining B-tree insertion including splits and root special case. Should decide level. User asks general. I should provide clear algorithm, definitions, split full node, root special case, example perhaps concise. Make sure the details are accurate. B-tree order m or min degree t. Explain insertion starts leaf,

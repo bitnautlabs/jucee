@@ -187,7 +187,7 @@ const fixture = {
     text: 'old run: metal backend unavailable\n'
         + 'ds4: Metal device Apple M5 Max, 128.00 GiB RAM\n'
         + 'ds4: metal backend initialized for graph diagnostics\n'
-        + 'ds4-server: listening on http://127.0.0.1:8000\n',
+        + 'jucee-engine: listening on http://127.0.0.1:8000\n',
   },
   peers: JSON.parse(fs.readFileSync(path.join(DIR, 'mock/peers.json'), 'utf8')),
   localBuild: null,
@@ -201,6 +201,7 @@ const fixture = {
   lastPauseBody: null,
   lastPullStop: null,
   lastPullDelete: false,
+  removeCalls: [],
   pull: null,
   engine: null,
   lastEngineBody: null,
@@ -461,7 +462,7 @@ function fixtureFetch(url, opts) {
           if (e.blend) return e;
           const arch = (e.gguf || {}).arch || '';
           const patch = {};
-          if (!('streamsOffered' in e)) patch.streamsOffered = arch !== 'qwen4exp';
+          if (!('streamsOffered' in e)) patch.streamsOffered = true;
           if (!('pipelineStreamsOffered' in e)) patch.pipelineStreamsOffered = arch !== 'qwen4exp' && arch !== 'deepseek41';
           return Object.keys(patch).length ? Object.assign({}, e, patch) : e;
         }),
@@ -516,7 +517,9 @@ function fixtureFetch(url, opts) {
         fixture.rdma ? { rdma: fixture.rdma } : {},
         fixture.account !== undefined ? { account: fixture.account } : {},
         fixture.localNetworkBlocked ? { localNetworkBlocked: true } : {},
-        fixture.release ? { release: fixture.release } : {}));
+        fixture.firewallBlocked ? { firewallBlocked: true, ...(fixture.firewallEnginePath ? { firewallEnginePath: fixture.firewallEnginePath } : {}) } : {},
+        fixture.release ? { release: fixture.release } : {},
+        fixture.notice ? { notice: fixture.notice } : {}));
     }
     if (p === 'models/scan' || p === 'scan.json') return send(200, fixture.scan);
     if ((p === 'models/slices' || p === 'slices.json') && method !== 'DELETE') {
@@ -805,7 +808,7 @@ function fixtureFetch(url, opts) {
       return send(202, { state: 'starting', downloading: true });
     }
     fixture.instance = { ...fixture.instance, state: 'starting', modelId: entry.id, port: 8000,
-      uptimeSeconds: 3.2, processId: 41207, log: 'ds4-server: loading ' + entry.model + '\n' };
+      uptimeSeconds: 3.2, processId: 41207, log: 'jucee-engine: loading ' + entry.model + '\n' };
     entry.running = true;
     return send(202, Object.assign({ state: 'starting' },
       fixture.workers ? { workers: fixture.workers } : {}));
@@ -832,12 +835,12 @@ function fixtureFetch(url, opts) {
     if (fixture.leaderFetching) {
       return send(202, { leader: { host: body.host, port: body.port, status: 404, ok: false,
         downloading: true,
-        detail: 'that machine is downloading the model \u2014 it will start when it arrives' } });
+        detail: 'Sending the model. It will start when ready.' } });
     }
     const entry = fixture.models.models.find((m) => m.id === body.modelId);
     if (!entry) return send(404, { error: { message: 'no model named ' + body.modelId + ' in the registry' } });
     fixture.instance = { ...fixture.instance, state: 'starting', modelId: entry.id, port: 8000,
-      uptimeSeconds: 1.1, processId: 5150, log: 'ds4-server: loading ' + entry.model + '\n' };
+      uptimeSeconds: 1.1, processId: 5150, log: 'jucee-engine: loading ' + entry.model + '\n' };
     fixture.models.models.forEach((m) => { m.running = m.id === entry.id; });
     return send(202, Object.assign({ state: 'starting' },
       fixture.workers ? { workers: fixture.workers } : {}));
@@ -1138,6 +1141,7 @@ function fixtureFetch(url, opts) {
         if (deleted.some((d) => d.name === f.name)) { f.removable = true; delete f.why; }
       }
     }
+    fixture.removeCalls = (fixture.removeCalls || []).concat([{ id, query }]);
     fixture.models.models.splice(i, 1);
     fixture.lastRemove = { id, file: fv === '' ? false : (named || true), deleted, kept };
     return send(200, { removed: id, deleted, kept });
@@ -1373,6 +1377,80 @@ async function railSuite() {
       }
       await until(() => update.hidden);
     }
+    if (!LIVE && !PLAIN && !LEGACY) {
+      const wrap = $('#rail-notice-wrap');
+      const card = $('#rail-notice');
+      const titleEl = $('#rail-notice-title');
+      const textEl = $('#rail-notice-text');
+      const ctaEl = $('#rail-notice-cta');
+      const closeBtn = $('#rail-notice-close');
+      const popToggle = $('#rail-notice-toggle');
+      try {
+        try { win.localStorage.removeItem('ds4-rail-notice-dismissed-v1'); } catch (e) {}
+        fixture.notice = {
+          id: 'bench-2026-12',
+          title: 'Community Benchmarks',
+          text: 'See how your Mac compares with others.',
+          href: 'https://jucee.ai/benchmarks/',
+          cta: 'View benchmarks',
+        };
+        await until(() => wrap && !wrap.hidden && titleEl.textContent === 'Community Benchmarks');
+        ok('sidebar notice renders warm card with title, text, and external CTA button',
+          !wrap.hidden && !card.classList.contains('no-title')
+            && titleEl.textContent === 'Community Benchmarks'
+            && textEl.textContent === 'See how your Mac compares with others.'
+            && !ctaEl.hidden && ctaEl.textContent === 'View benchmarks'
+            && ctaEl.getAttribute('href') === 'https://jucee.ai/benchmarks/'
+            && ctaEl.getAttribute('target') === '_blank',
+          JSON.stringify({ hidden: wrap.hidden, title: titleEl.textContent, text: textEl.textContent, ctaHidden: ctaEl.hidden, cta: ctaEl.textContent, href: ctaEl.getAttribute('href') }));
+
+        if (collapse) {
+          collapse.click();
+          popToggle.click();
+          const popOpened = body.classList.contains('rail-closed') && card.classList.contains('is-pop')
+            && popToggle.getAttribute('aria-expanded') === 'true';
+          win.document.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          const popClosedEsc = !card.classList.contains('is-pop')
+            && popToggle.getAttribute('aria-expanded') === 'false';
+          collapse.click();
+          ok('collapsed sidebar notice trigger opens popover and Escape closes it',
+            popOpened && popClosedEsc,
+            JSON.stringify({ popOpened, popClosedEsc }));
+        }
+
+        closeBtn.click();
+        ok('dismissing sidebar notice hides card and persists its ID in localStorage',
+          wrap.hidden && (win.localStorage.getItem('ds4-rail-notice-dismissed-v1') || '').includes('bench-2026-12'),
+          JSON.stringify({ hidden: wrap.hidden, stored: win.localStorage.getItem('ds4-rail-notice-dismissed-v1') }));
+
+        fixture.notice = {
+          id: 'tip-2026-12-b',
+          text: 'DeepSeek V4.1 Flash 1214 is now live in Downloads.',
+        };
+        await until(() => !wrap.hidden && textEl.textContent.includes('1214'));
+        ok('new notice ID re-appears and omits title and CTA button when absent',
+          !wrap.hidden && card.classList.contains('no-title') && titleEl.hidden && ctaEl.hidden,
+          JSON.stringify({ hidden: wrap.hidden, noTitle: card.classList.contains('no-title'), titleHidden: titleEl.hidden, ctaHidden: ctaEl.hidden }));
+
+        fixture.notice = {
+          id: 'tab-2026-12-c',
+          title: 'Try Benchmarks',
+          text: 'Run a quick check.',
+          href: '#bench',
+          cta: 'Open Benchmark',
+        };
+        await until(() => !wrap.hidden && ctaEl.getAttribute('href') === '#bench');
+        ctaEl.click();
+        ok('internal #tab notice CTA switches tabs inside the Console',
+          ctaEl.getAttribute('target') === null && $('#tab-bench').getAttribute('aria-selected') === 'true',
+          JSON.stringify({ target: ctaEl.getAttribute('target'), selected: $('#tab-bench').getAttribute('aria-selected') }));
+        if ($('#tab-topology')) $('#tab-topology').click();
+      } finally {
+        delete fixture.notice;
+        try { win.localStorage.removeItem('ds4-rail-notice-dismissed-v1'); } catch (e) {}
+      }
+      await until(() => wrap.hidden);
+    }
   }
 }
 
@@ -1386,7 +1464,7 @@ async function supervisorSuite() {
 
   fixture.instance = Object.assign({}, fixture.instance, {
     state: 'ready', modelId: 'deepseek-v4-flash', port: 8000, processId: 41207,
-    uptimeSeconds: 1000.1, log: 'ds4-server: ready\n',
+    uptimeSeconds: 1000.1, log: 'jucee-engine: ready\n',
   });
   fixture.models.models.forEach((m) => { m.running = m.id === 'deepseek-v4-flash'; });
   await sleep(1400);
@@ -2366,12 +2444,20 @@ async function supervisorSuite() {
   }
 
   console.log('\n== starting a model from the chrome bar ==');
-  const pickChrome = async (id) => {
+  const pickChrome = async (id, reveal) => {
     if ($('#model-picker').hidden) {
       $('#model-picker-toggle').dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
       await sleep(300);
     }
-    const opt = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === id);
+    let opt = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === id);
+    if (!opt && reveal) {
+      const more = $('#model-picker-list button[data-picker-more]');
+      if (more) {
+        more.click();
+        await sleep(200);
+        opt = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === id);
+      }
+    }
     if (opt) opt.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
     await sleep(400);
   };
@@ -2390,7 +2476,7 @@ async function supervisorSuite() {
     const after = $('#models-run').textContent.replace(/\s+/g, ' ');
     const stop2 = $('#models-run button[data-action="stop"]');
     if (stop2) { stop2.click(); await sleep(1600); }
-    await pickChrome('qwen38-27b');
+    await pickChrome('qwen38-27b', true);
     ok("the run bar followed the write; a broken entry cannot be started",
       (/glm-4\.7-air/.test(after)) && $('#model-launch').disabled === true,
       (after.slice(0, 200)));
@@ -2407,6 +2493,8 @@ async function supervisorSuite() {
     };
     await openPicker();
     const bad = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'qwen38-27b');
+    ok('a currently selected missing entry stays in the picker',
+      !!bad, $$('#model-picker-list .picker-row').map((r) => r.dataset.id).join(','));
     if (bad) {
       ok('the picker draws no size for weights it does not hold',
       !/\b0 B\b/.test(bad.textContent), bad.textContent.replace(/\s+/g, ' ').slice(0, 120));
@@ -2490,6 +2578,65 @@ async function supervisorSuite() {
       const good = $$('#model-picker-list .picker-row').find((r) => r.dataset.id === 'glm-4.7-air');
       if (good) good.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
       await sleep(600);
+      if (!LIVE) {
+        const savedPickerModels = JSON.parse(JSON.stringify(fixture.models));
+        const savedPickerInstance = JSON.parse(JSON.stringify(fixture.instance));
+        const pickerGhost = (id, extra) => Object.assign({
+          id, model: '/Volumes/Models/gguf/' + id + '.gguf', ctx: 32768,
+          running: false, onDisk: false, holders: [], files: [],
+          streamsOffered: true, pipelineStreamsOffered: true,
+          gguf: { readable: true, arch: 'deepseek4', name: id, blockCount: 61,
+                  fileBytes: 20 * 1024 ** 3, ds4Family: true },
+        }, extra || {});
+        fixture.models = Object.assign({}, savedPickerModels, {
+          models: savedPickerModels.models.concat([
+            pickerGhost('ghost-split-mac', { sliced: true }),
+            pickerGhost('ghost-running'),
+            pickerGhost('ghost-missing'),
+          ]),
+        });
+        fixture.instance = Object.assign({}, savedPickerInstance, {
+          state: 'ready', modelId: 'ghost-running', port: 8000, processId: 1234,
+          uptimeSeconds: 60, role: 'coordinator',
+        });
+        await sleep(1200);
+        await openPicker();
+        const pickerIds = () => $$('#model-picker-list .picker-row').map((r) => r.dataset.id);
+        ok('the picker hides missing-everywhere rows by default',
+          !pickerIds().includes('qwen38-27b') && !pickerIds().includes('ghost-missing'),
+          pickerIds().join(','));
+        ok('runnable, away-on-peer, split and running models stay in the picker',
+          ['glm-4.7-air', 'ds4f-studio', 'ghost-split-mac', 'ghost-running']
+            .every((id) => pickerIds().includes(id)),
+          pickerIds().join(','));
+        const more = $('#model-picker-list button[data-picker-more]');
+        ok('the picker offers a quiet Show N unavailable toggle',
+          !!more && more.textContent === 'Show 2 unavailable'
+            && more.getAttribute('aria-expanded') === 'false',
+          more ? more.textContent : 'no toggle');
+        if (more) more.click();
+        await sleep(200);
+        ok('Show unavailable reveals the missing rows behind the toggle',
+          pickerIds().includes('qwen38-27b') && pickerIds().includes('ghost-missing')
+            && /Hide 2 unavailable/.test(($('#model-picker-list button[data-picker-more]') || {}).textContent || ''),
+          pickerIds().join(','));
+        const more2 = $('#model-picker-list button[data-picker-more]');
+        if (more2) more2.click();
+        await sleep(200);
+        const search = $('#model-picker-search');
+        search.value = 'ghost-missing';
+        search.dispatchEvent(new win.Event('input', { bubbles: true }));
+        await sleep(200);
+        ok('a filter query still finds a missing entry explicitly',
+          pickerIds().includes('ghost-missing'),
+          pickerIds().join(','));
+        search.value = '';
+        search.dispatchEvent(new win.Event('input', { bubbles: true }));
+        await sleep(200);
+        fixture.models = savedPickerModels;
+        fixture.instance = savedPickerInstance;
+        await sleep(1200);
+      }
     } else {
       ok('weights on another machine are said in the plan, not in a tooltip', false,
         $$('#model-picker-list .picker-row').map((r) => r.dataset.id).join(','));
@@ -2500,11 +2647,134 @@ async function supervisorSuite() {
 
   console.log('\n== removing a model asks what happens to its files ==');
   const payload = LIVE ? await (await fetch(LIVE + 'models')).json() : fixture.models;
+  if (!LIVE) {
+    const savedMissingModels = JSON.parse(JSON.stringify(fixture.models));
+    const savedMissingPeers = JSON.parse(JSON.stringify(fixture.peers));
+    ok('with a paired Mac offline, the Installed list offers no batch cleanup',
+      $('#models-missing-strip').hidden === true,
+      'hidden=' + $('#models-missing-strip').hidden + ', text=' + $('#models-missing-text').textContent);
+    const ghostExtra = (id, extra) => Object.assign({
+      id, model: '/Volumes/Models/gguf/' + id + '.gguf', ctx: 32768,
+      running: false, onDisk: false, holders: [], files: [],
+      streamsOffered: true, pipelineStreamsOffered: true,
+      gguf: { readable: true, arch: 'deepseek4', name: id, blockCount: 61,
+              fileBytes: 20 * 1024 ** 3, ds4Family: true },
+    }, extra || {});
+    fixture.models = Object.assign({}, savedMissingModels, {
+      models: savedMissingModels.models.concat([
+        ghostExtra('cleanup-split', { sliced: true }),
+        ghostExtra('cleanup-running', { running: true }),
+        ghostExtra('cleanup-with-files', {
+          files: [{ name: 'surviving-companion.gguf', bytes: 1024 * 1024, removable: true }],
+        }),
+      ]),
+    });
+    fixture.peers = Object.assign({}, savedMissingPeers, {
+      peers: savedMissingPeers.peers.filter((p) => !p.offline),
+    });
+    await sleep(1200);
+    ok('with all paired Macs reachable, 2+ missing entries offer one-click cleanup',
+      $('#models-missing-strip').hidden === false
+        && $('#models-missing-text').textContent === '2 missing from disk'
+        && !!$('#models-missing-clean') && $('#models-missing-clean').disabled === false,
+      'hidden=' + $('#models-missing-strip').hidden + ', text=' + $('#models-missing-text').textContent);
+    const directRemoveTitle = (id) => {
+      const button = rowWith(id) && rowWith(id).querySelector('button[data-action="remove-model"]');
+      return button ? button.title : '';
+    };
+    ok('split and running entries are never counted as missing-everywhere',
+      !!rowWith('cleanup-split') && !!rowWith('cleanup-running')
+        && !/No weights are on disk/.test(directRemoveTitle('cleanup-split'))
+        && !/No weights are on disk/.test(directRemoveTitle('cleanup-running'))
+        && !/No weights are on disk/.test(directRemoveTitle('cleanup-with-files'))
+        && /No weights are on disk/.test(directRemoveTitle('qwen38-27b')),
+      rowWith('cleanup-split') ? rowWith('cleanup-split').textContent.replace(/\s+/g, ' ').slice(0, 120) : 'no split row');
+    fixture.removeCalls = [];
+    $('#models-missing-clean').click();
+    await sleep(1600);
+    const cleaned = fixture.removeCalls.map((c) => c.id).sort();
+    ok('Clean up removes every directly removable missing entry in one press, and nothing else',
+      JSON.stringify(cleaned) === JSON.stringify(['deepseek-v4-flash-draft', 'qwen38-27b'])
+        && !rows().some((r) => /qwen38-27b|deepseek-v4-flash-draft/.test(r.textContent))
+        && !!rowWith('cleanup-split') && !!rowWith('cleanup-running')
+        && !!rowWith('cleanup-with-files')
+        && !$('#remove-model-dialog').open
+        && fixture.removeCalls.every((c) => (c.query || '') === ''),
+      JSON.stringify({ calls: fixture.removeCalls,
+        left: rows().map((r) => r.dataset.modelId).filter(Boolean).slice(0, 20) }));
+    const filesRow = rowWith('cleanup-with-files');
+    if (filesRow) {
+      filesRow.querySelector('button[data-action="remove-model"]').click();
+      await sleep(300);
+      ok('a missing entry that still lists files asks about those files before removing',
+        $('#remove-model-dialog').open === true
+          && $('#remove-model-title').textContent.includes('cleanup-with-files')
+          && $$('#remove-model-own .remove-model-file').some((r) => r.textContent.includes('surviving-companion.gguf')),
+        $('#remove-model-title').textContent + ' | ' + $('#remove-model-files').textContent.replace(/\s+/g, ' '));
+      $('#remove-model-cancel').click();
+      await sleep(200);
+    }
+    fixture.models = savedMissingModels;
+    fixture.peers = savedMissingPeers;
+    await sleep(1200);
+    ok('the strip goes away when a paired Mac is offline again',
+      $('#models-missing-strip').hidden === true,
+      'hidden=' + $('#models-missing-strip').hidden);
+  }
+  if (!LIVE) {
+    rowWith('qwen38-27b').click();
+    await sleep(300);
+    const detail = $('#config-missing-remove');
+    ok('the detail view offers Remove for a missing-everywhere entry',
+      !!$('#config-missing') && $('#config-missing').hidden === false
+        && !!detail && detail.dataset.id === 'qwen38-27b'
+        && /Remove "qwen38-27b" from the registry/.test(detail.title),
+      JSON.stringify({ hidden: $('#config-missing') && $('#config-missing').hidden,
+        id: detail && detail.dataset.id, title: detail && detail.title }));
+    fixture.removeCalls = [];
+    if (detail) detail.click();
+    await sleep(1600);
+    ok('the detail Remove calls DELETE directly, with no file-delete dialog',
+      !$('#remove-model-dialog').open
+        && fixture.removeCalls.length === 1 && fixture.removeCalls[0].id === 'qwen38-27b'
+        && !rows().some((r) => r.textContent.includes('qwen38-27b')),
+      JSON.stringify(fixture.removeCalls));
+    fixture.models = JSON.parse(JSON.stringify(payload));
+    fixture.removeCalls = [];
+    await sleep(1200);
+  }
   {
     const row = rowWith('qwen38-27b');
     const rm = row && row.querySelector('button[data-action="remove-model"]');
     ok('a model can be removed', !!rm && rm.disabled === false);
-    if (rm) {
+    const missingTrash = !!rm && !rm.hidden && rm.classList.contains('btn-icon')
+      && !!rm.querySelector('svg') && /No weights are on disk/.test(rm.title);
+    const missingCss = fs.readFileSync(path.join(DIR, 'styles.css'), 'utf8');
+    if (!LIVE) ok('a missing-everywhere row keeps its trash-can Remove visible without hover',
+      missingTrash && rm.classList.contains('is-missing-remove')
+        && /#models-table tr \.btn-danger\.is-missing-remove\s*\{[^}]*visibility:\s*visible/.test(missingCss),
+      rm ? rm.className + ' | ' + rm.title : 'no button');
+    const desktopShow = (missingCss.match(/^#models-table tr:hover \.btn-danger[^\n]*$/m) || [''])[0];
+    if (!LIVE) ok('a selected row does not keep its trash can visible without a hover',
+      /#models-table tr:hover \.btn-danger/.test(desktopShow) && !/aria-selected/.test(desktopShow),
+      desktopShow);
+    if (!LIVE) ok('the Models workspace stacks on small tablets and widens the list on tablet landscape',
+      missingCss.includes('@media (max-width: 56.25rem) {\n #view-models { height:auto; }')
+        && missingCss.includes('@media (min-width: 56.25rem) and (max-width: 77.5rem) {\n'
+          + ' .models-workspace { grid-template-columns:minmax(20rem,42%) minmax(0,1fr); }'),
+      (missingCss.match(/@media \(min-width: 56\.25rem\)[^\n]*/) || [''])[0]);
+    if (missingTrash) {
+      fixture.removeCalls = [];
+      rm.click();
+      await sleep(1600);
+      ok('a missing-everywhere row Remove calls DELETE directly, with no file-delete dialog',
+        !$('#remove-model-dialog').open
+          && !rows().some((r) => r.textContent.includes('qwen38-27b'))
+          && (LIVE || (fixture.removeCalls.length === 1
+            && fixture.removeCalls[0].id === 'qwen38-27b'
+            && fixture.lastRemove && fixture.lastRemove.file === false)),
+        (LIVE ? 'the live server was asked' : JSON.stringify(fixture.lastRemove)));
+    } else if (rm) {
       rm.click();
       await sleep(400);
       ok("the press opens the question and removes nothing (+2 more)",
@@ -4813,12 +5083,12 @@ async function peersSuite() {
       const worker = (extra) => [Object.assign(
         { host: '127.0.0.1', port: 8000, ok: false, status: 0 }, extra)];
       fixture.workers = worker({ downloading: true,
-        detail: 'that machine is downloading the model \u2014 it will start when it arrives' });
+        detail: 'Sending the model. It will start when ready.' });
       await untilReal(() => !$('#model-launch').disabled, 5000);
       $('#model-launch').click();
       await sleep(700);
       ok('a machine fetching the weights is not drawn as a failure',
-        !/downloading the model/.test($('#banner').textContent),
+        !/Sending the model/.test($('#banner').textContent),
         JSON.stringify($('#banner').textContent.slice(0, 120)));
 
       fixture.instance = Object.assign({}, fixture.instance,
@@ -4826,11 +5096,11 @@ async function peersSuite() {
       await untilReal(() => !$('#model-launch').disabled, 5000);
       await sleep(1200);
       fixture.workers = worker({ status: 404, downloading: true,
-        detail: 'that machine already had the model \u2014 starting it' });
+        detail: 'Model is already on disk. Starting now.' });
       $('#model-launch').click();
       await sleep(700);
       ok('a machine that already had the model is not drawn as a failure either',
-        !/already had the model/.test($('#banner').textContent)
+        !/already on disk/.test($('#banner').textContent)
           && !/Failed/.test($('#banner').textContent),
         JSON.stringify($('#banner').textContent.slice(0, 120)));
       fixture.instance = Object.assign({}, fixture.instance,
@@ -4960,10 +5230,33 @@ async function peersSuite() {
             const fetchBanner = $('#banner');
             ok('a leader that is sent the weights reads as a download, not a failure',
               !fetchBanner.hidden && fetchBanner.dataset.severity === 'warn'
-              && /downloading the model/.test(fetchBanner.textContent)
+              && /Sending the model/.test(fetchBanner.textContent)
+              && !/\u2014|that machine/.test(fetchBanner.textContent)
               && !/not on this machine|no model named/.test(fetchBanner.textContent),
               fetchBanner.dataset.severity + ' | '
                 + fetchBanner.textContent.replace(/\s+/g, ' ').slice(0, 160));
+            const prevPeersForPullFail = fixture.peers;
+            fixture.peers = Object.assign({}, fixture.peers, {
+              peers: fixture.peers.peers.map((p) => (p.nodeId === twinId && p.probe && p.probe.supervisor
+                ? Object.assign({}, p, {
+                  probe: Object.assign({}, p.probe, {
+                    supervisor: Object.assign({}, p.probe.supervisor, {
+                      pull: { active: false, stage: 'failed', file: 'big.gguf',
+                        error: 'Not enough free disk space for big.gguf (69.8 GiB free, 467.2 GiB needed).' },
+                    }),
+                  }),
+                }) : p)),
+            });
+            await sleep(1500);
+            const pullFailBanner = $('#banner');
+            ok('a peer transfer failure clears the sending banner, shows the disk error, and keeps a model selected',
+              !pullFailBanner.hidden && pullFailBanner.dataset.severity === 'error'
+              && /Not enough free disk space/.test(pullFailBanner.textContent)
+              && !/No model selected/.test($('#topo-plan').textContent),
+              pullFailBanner.dataset.severity + ' | '
+                + pullFailBanner.textContent.replace(/\s+/g, ' ').slice(0, 160)
+                + ' | plan=' + $('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 80));
+            fixture.peers = prevPeersForPullFail;
             fixture.leaderFetching = false;
             fixture.peers = Object.assign({}, fixture.peers, {
               peers: fixture.peers.peers.map((p) => (p.nodeId === twinId
@@ -5146,6 +5439,74 @@ async function peersSuite() {
             'local=' + localShown + ' shut=' + stayedShut + ' peer=' + peerShown + ' cleared=' + cleared
               + ' text=' + JSON.stringify($('#banner').textContent));
         }
+        {
+          const savedHostWired = fixture.host;
+          const savedPeerSup = fixture.peers.peers[1].probe.supervisor;
+          const MIB = 1024 * 1024;
+          const PHYS256 = 256 * 1024 * MIB;
+          fixture.host = Object.assign({}, savedHostWired, {
+            memoryPhysicalBytes: PHYS256,
+            gpuBudgetBytes: 253952 * MIB,
+          });
+          await sleep(1200);
+          const localBanner = !$('#banner').hidden
+            && $('#banner').dataset.severity === 'warn'
+            && /under 5% headroom/.test($('#banner').textContent || '')
+            && /sudo sysctl iogpu\.wired_limit_mb=249036/.test($('#banner').textContent || '');
+          $('#tab-engine').click();
+          await sleep(400);
+          const warnBox = $('#engine-wired-warn');
+          const copyBtn = warnBox && warnBox.querySelector('button');
+          const engineWarn = !!warnBox && !warnBox.hidden
+            && /sudo sysctl iogpu\.wired_limit_mb=249036/.test(warnBox.textContent || '')
+            && !!copyBtn && copyBtn.getAttribute('type') === 'button' && copyBtn.textContent === 'Copy';
+          $('#tab-topology').click();
+          await sleep(300);
+          const dismissedKey = $('#banner').dataset.key || '';
+          $('#banner-close').click();
+          await sleep(1200);
+          const persisted = !!dismissedKey
+            && (win.localStorage.getItem('ds4-banner-dismissed-v1') || '').includes(dismissedKey);
+          const stayedShut = $('#banner').hidden === true;
+          fixture.host = Object.assign({}, savedHostWired, {
+            memoryPhysicalBytes: PHYS256,
+            gpuBudgetBytes: 249036 * MIB,
+          });
+          await sleep(1200);
+          $('#tab-engine').click();
+          await sleep(300);
+          const safeExactCleared = $('#banner').hidden === true && $('#engine-wired-warn').hidden === true;
+          $('#tab-topology').click();
+          await sleep(300);
+          fixture.host = Object.assign({}, savedHostWired, {
+            memoryPhysicalBytes: PHYS256,
+            gpuBudgetBytes: 253952 * MIB,
+          });
+          await sleep(1200);
+          const stayedShutAfterClear = $('#banner').hidden === true;
+          fixture.host = savedHostWired;
+          fixture.peers.peers[1].probe.supervisor = Object.assign({}, savedPeerSup, {
+            host: Object.assign({}, savedPeerSup.host, {
+              memoryPhysicalBytes: PHYS256,
+              gpuBudgetBytes: 253952 * MIB,
+            }),
+          });
+          await sleep(1200);
+          const peerBanner = !$('#banner').hidden
+            && $('#banner').dataset.severity === 'warn'
+            && /Twin/.test($('#banner').textContent || '')
+            && /sudo sysctl iogpu\.wired_limit_mb=249036/.test($('#banner').textContent || '');
+          fixture.peers.peers[1].probe.supervisor = savedPeerSup;
+          fixture.host = savedHostWired;
+          try { win.localStorage.removeItem('ds4-banner-dismissed-v1'); } catch (e) {}
+          await sleep(1200);
+          const cleared = $('#banner').hidden === true;
+          ok('a GPU wired limit above 95% of RAM warns in Engine settings and the banner for this Mac or a peer, holds dismissal across reload, and clears at 95%',
+            localBanner && engineWarn && persisted && stayedShut && stayedShutAfterClear && safeExactCleared && peerBanner && cleared,
+            'local=' + localBanner + ' engine=' + engineWarn + ' persisted=' + persisted + ' shut=' + stayedShut
+              + ' resurface=' + stayedShutAfterClear + ' safe95=' + safeExactCleared + ' peer=' + peerBanner
+              + ' cleared=' + cleared + ' text=' + JSON.stringify($('#banner').textContent));
+        }
         setPlacement('single');
         fixture.peers = savedPeers;
         await sleep(1200);
@@ -5283,9 +5644,9 @@ async function peersSuite() {
                            memoryPhysicalBytes: 274877906944,
                            gpuBudgetBytes: 21474836480 };
           await sleep(1300);
-          ok("and a family the engine will not stream is offered no way out of the count; the bar is for what happened, not for what the plan cannot do",
-            (!/SSD streaming/.test($('#topo-plan').textContent)
-            && !$('#topo-plan').querySelector('.plan-control'))
+          ok("a family the engine can stream is offered the SSD streaming way out of the count; the bar is for what happened, not for what the plan cannot do",
+            /SSD streaming/.test($('#topo-plan').textContent)
+            && !!$('#topo-plan').querySelector('.plan-control')
             && ($('#banner').hidden === true || !/needs/.test($('#banner').textContent)),
             (JSON.stringify($('#topo-plan').textContent.replace(/\s+/g, ' ').slice(0, 200))) + " | " + (JSON.stringify($('#banner').textContent.replace(/\s+/g, ' ').slice(0, 80))));
           $('#model-launch').click();
@@ -6781,10 +7142,10 @@ async function logsSuite() {
     fixture.logFetches > before, before + ' -> ' + fixture.logFetches);
   await sleep(500);
   const savedLogs = fixture.logs;
-  const wrapped = '09:40:45 ds4-supervisor: 0923 09:40:45 ds4-server: prefill chunk 17/17 avg=46.55 t/s';
+  const wrapped = '09:40:45 ds4-supervisor: 0923 09:40:45 jucee-engine: prefill chunk 17/17 avg=46.55 t/s';
   fixture.logs = { ...savedLogs, text: 'previous run\n' + wrapped + '\n'
-    + '09:40:46 ds4-supervisor: launch: the engine is given: ds4-server --ctx 8192\n'
-    + '09:40:48 ds4-server: THINKING decoding chunk=20.04 t/s\n'
+    + '09:40:46 ds4-supervisor: launch: the engine is given: jucee-engine --ctx 8192\n'
+    + '09:40:48 jucee-engine: THINKING decoding chunk=20.04 t/s\n'
     + '09:40:49 jucee-supervisor: cannot listen: Address already in use\n' };
   const change = (id, value) => {
     $('#' + id).value = value;
@@ -6796,7 +7157,7 @@ async function logsSuite() {
     ($$('#logs-text .log-entry').length === 2)
     && (!!$('#logs-text .k-work') && !!$('#logs-text .k-think'))
     && ($('#logs-text .log-time').textContent === '09:40:45'
-    && $('#logs-text .log-source').textContent === 'ds4-server'
+    && $('#logs-text .log-source').textContent === 'jucee-engine'
     && $('#logs-text .log-message').textContent === 'prefill chunk 17/17 avg=46.55 t/s'));
   change('logs-voice', 'supervisor');
   change('logs-voice', 'all');
@@ -6817,7 +7178,7 @@ async function logsSuite() {
   await new Promise(resolve => setTimeout(resolve, 1100)); win.URL.revokeObjectURL = oldRevoke;
   change('logs-search', '');
   $('#logs-follow').click();
-  fixture.logs.text += '09:40:50 ds4-server: decoding chunk=19.50 t/s\n';
+  fixture.logs.text += '09:40:50 jucee-engine: decoding chunk=19.50 t/s\n';
   await sleep(1100);
   $('#logs-latest').click();
   ok('jump resumes following', $('#logs-follow').textContent === 'Following' && $('#logs-latest').hidden);
@@ -7306,6 +7667,52 @@ async function setupSuite() {
   const blockedCleared = !/Allow Local Network access/.test(body());
   ok('Your Macs shows and clears the Local Network warning live when localNetworkBlocked toggles',
     blockedShown && blockedCleared, 'shown=' + blockedShown + ' cleared=' + blockedCleared);
+  fixture.firewallBlocked = true;
+  fixture.firewallEnginePath = '/opt/custom/Jucee.app/Contents/Resources/jucee-engine';
+  for (let i = 0; i < 40 && !/Allow incoming connections for jucee-engine/.test(body()); i++) await sleep(100);
+  const fwShown = /Allow incoming connections for jucee-engine/.test(body())
+    && !/Network > Firewall > Options/.test(body());
+  const fwBanner = /Allow incoming connections for jucee-engine on this Mac/.test(($('#banner') || {}).textContent || '')
+    && !/Network > Firewall > Options/.test(($('#banner') || {}).textContent || '');
+  const savedSysSettings = win.juceeSystemSettings;
+  const savedWebkit = win.webkit;
+  const sysPosted = [];
+  win.juceeSystemSettings = { localNetwork: true, firewall: true };
+  win.webkit = { messageHandlers: { juceeSystemSettings: { postMessage: (m) => sysPosted.push(m) } } };
+  fixture.firewallBlocked = false;
+  await sleep(150);
+  fixture.firewallBlocked = true;
+  for (let i = 0; i < 40 && (($('#banner .banner-action') || {}).textContent || '') !== 'Allow in Firewall'; i++) await sleep(100);
+  const fwBtnShown = (($('#banner .banner-action') || {}).textContent || '') === 'Allow in Firewall';
+  if (fwBtnShown) $('#banner').click();
+  const setupFwBtn = $$('#setup-body button').find((b) => b.textContent === 'Allow in Firewall');
+  const setupFwBtnOk = !!setupFwBtn && setupFwBtn.getAttribute('type') === 'button';
+  if (setupFwBtn) setupFwBtn.click();
+  fixture.localNetworkBlocked = true;
+  for (let i = 0; i < 40 && (($('#banner .banner-action') || {}).textContent || '') !== 'Open Settings'; i++) await sleep(100);
+  const fwMaskedByLocalNet = /Allow Local Network access/.test(($('#banner') || {}).textContent || '')
+    && (($('#banner .banner-action') || {}).textContent || '') === 'Open Settings'
+    && !/Allow incoming connections for jucee-engine/.test(($('#banner') || {}).textContent || '');
+  if (fwMaskedByLocalNet) $('#banner').click();
+  const setupLnBtn = $$('#setup-body button').find((b) => b.textContent === 'Open Settings');
+  const setupLnBtnOk = !!setupLnBtn && setupLnBtn.getAttribute('type') === 'button';
+  if (setupLnBtn) setupLnBtn.click();
+  if (savedSysSettings === undefined) delete win.juceeSystemSettings; else win.juceeSystemSettings = savedSysSettings;
+  if (savedWebkit === undefined) delete win.webkit; else win.webkit = savedWebkit;
+  fixture.localNetworkBlocked = false;
+  fixture.firewallBlocked = false;
+  fixture.firewallEnginePath = undefined;
+  for (let i = 0; i < 40 && (/Allow incoming connections for jucee-engine/.test(body()) || /Allow Local Network access/.test(body())); i++) await sleep(100);
+  const fwCleared = !/Allow incoming connections for jucee-engine/.test(body())
+    && !/Allow incoming connections for jucee-engine/.test(($('#banner') || {}).textContent || '');
+  const fwClicks = sysPosted.filter((x) => x === 'firewall').length;
+  const lnClicks = sysPosted.filter((x) => x === 'localNetwork').length;
+  ok('Your Macs and the top banner show and clear the Firewall warning live with native action buttons when firewallBlocked toggles',
+    fwShown && fwBanner && fwBtnShown && setupFwBtnOk && fwMaskedByLocalNet && setupLnBtnOk && fwCleared
+    && fwClicks === 2 && lnClicks === 2,
+    'shown=' + fwShown + ' banner=' + fwBanner + ' btn=' + fwBtnShown + ' setupFw=' + setupFwBtnOk
+    + ' masked=' + fwMaskedByLocalNet + ' setupLn=' + setupLnBtnOk + ' cleared=' + fwCleared
+    + ' posted=' + JSON.stringify(sysPosted));
   const need = ($('#setup-body .setup-need') || {}).textContent || '';
   const pendingNames = $$('#setup-body .setup-mac').filter((li) => /Thunderbolt not set up/.test(li.textContent))
     .map((li) => li.querySelector('.setup-mac-name').textContent);
@@ -8052,7 +8459,7 @@ async function topologySuite() {
         (strands().length === 2
         && linkTexts().includes('2 \u00d7 Thunderbolt \u00b7 80 Gb/s each \u00b7 2.5 ms'))
         && (/en1 \u21c4 en5\s*80 Gb\/s/.test(cableRowsText()) && /en2 \u21c4 en6\s*80 Gb\/s/.test(cableRowsText()))
-        && (linkTexts().length === 2),
+        && (linkTexts().length === 3 && linkTexts().filter((t) => /Thunderbolt/.test(t)).length === 1),
         (strands().length + ' strands | ' + linkTexts().join(' | ')) + " | " + (cableRowsText()) + " | " + (linkTexts().join(' | ')));
       const tpOn = (cables, unused) => ({ enabled: true, failed: false, transport: 'rdma',
         rdmaDevice: 'rdma_en1', linkLayer: 'Thunderbolt', linkGbps: 80, fallback: null,
@@ -8743,8 +9150,8 @@ async function topologySuite() {
           const idleLinks = labelled.filter((t) => t.classList.contains('is-dim'))
             .map((t) => t.getAttribute('aria-label') || t.textContent);
           const carryingLines = $$('#topo-graph .topo-link.is-act');
-          ok("and the handoffs drawn carrying traffic are the two 10 Gb/s links; while the 1 Gb/s link the old order crossed is drawn idle",
-            (carrying.length === 1 && /^10 Gb\/s/.test(carrying[0]) && carryingLines.length === 2)
+          ok("and the handoffs drawn carrying traffic are the two 10 Gb/s links; while the 1 Gb/s link the old order crossed is drawn idle, with all 3 links labelled",
+            (carrying.length === 2 && carrying.every((t) => /^10 Gb\/s/.test(t)) && carryingLines.length === 2)
             && (idleLinks.some((t) => /^1 Gb\/s/.test(t))),
             (carrying.join(' | ') + ' | ' + carryingLines.length + ' carrying') + " | " + (idleLinks.join(' | ')));
 
@@ -11327,20 +11734,29 @@ async function benchSuite() {
       probe: { answered: true, cors: true, build: 'test', rttMs: 2,
         supervisor: { role: 'supervisor', nodeId: 'foreign-mac-02', localNetworkBlocked: true,
           node: { friendlyName: 'Foreign Mac', productName: 'Mac mini' }, host: { memoryPhysicalBytes: 64 * 1024 ** 3 }, instance: { state: 'off' } } } };
+    const foreignFirewall = { name: 'Foreign Firewall', nodeId: 'foreign-fw-04', host: 'foreign-fw.local', port: 47291,
+      model: null, seenSecondsAgo: 1, self: false, offline: false, member: false, everMember: false,
+      ip: '192.0.2.100', route: null, cables: [], addresses: ['192.0.2.100'],
+      probe: { answered: true, cors: true, build: 'test', rttMs: 2,
+        supervisor: { role: 'supervisor', nodeId: 'foreign-fw-04', localNetworkBlocked: false, firewallBlocked: true,
+          node: { friendlyName: 'Foreign Firewall', productName: 'Mac mini' }, host: { memoryPhysicalBytes: 64 * 1024 ** 3 }, instance: { state: 'off' } } } };
     const offlineMember = { name: 'Offline Member', nodeId: 'offline-mem-03', host: 'offline-mem.local', port: 47291,
       model: null, seenSecondsAgo: 120, self: false, offline: true, member: false, everMember: true,
       ip: null, route: null, cables: [], addresses: [], probe: null };
-    fixture.peers = { ...savedPeers, peers: [...savedPeers.peers, foreignOffline, foreignOnline, offlineMember],
+    fixture.peers = { ...savedPeers, peers: [...savedPeers.peers, foreignOffline, foreignOnline, foreignFirewall, offlineMember],
       links: [...(savedPeers.links || []), { a: 'studio-a', b: 'foreign-vm-01', answered: false, offline: true, rttMs: null, from: 'studio-a', cables: [] }] };
     try {
       $('#tab-topology').click();
       for (let i = 0; i < 40 && !ringFor('Offline Member'); i++) await sleep(100);
       const hasOfflineMember = !!ringFor('Offline Member');
       const hidesForeignOffline = !ringFor('Foreign VM');
-      const hidesForeignOnline = !ringFor('Foreign Mac');
+      const hidesForeignOnline = !ringFor('Foreign Mac') && !ringFor('Foreign Firewall');
       const bannerText = ($('#banner') || {}).textContent || '';
-      const noForeignBanner = !/Foreign Mac/.test(bannerText) && !/Allow Local Network/.test(bannerText);
-      ok('Topology hides foreign non-member peers while keeping offline cluster members, and ignores foreign Local Network banners',
+      const noForeignBanner = !/Foreign Mac/.test(bannerText)
+        && !/Foreign Firewall/.test(bannerText)
+        && !/Allow Local Network/.test(bannerText)
+        && !/Allow incoming connections for jucee-engine/.test(bannerText);
+      ok('Topology hides foreign non-member peers while keeping offline cluster members, and ignores foreign Local Network and Firewall banners',
         hasOfflineMember && hidesForeignOffline && hidesForeignOnline && noForeignBanner,
         'offlineMember=' + hasOfflineMember + ' hideForeignOff=' + hidesForeignOffline
         + ' hideForeignOn=' + hidesForeignOnline + ' noForeignBanner=' + noForeignBanner + ' banner=' + bannerText);
@@ -11483,6 +11899,13 @@ async function benchSuite() {
       liveHeads().includes('Drafts') && /6 of 20 accepted · 10 cycles/.test(draftTableText)
         && /23 accepted · 39 cycles/.test(draftTableText) && !/of 0 accepted/.test(draftTableText),
       liveHeads().join('|') + ' ' + draftTableText.slice(0, 260));
+    fixture.bench = Object.assign({}, fixture.bench, { performance: plain });
+    await sleep(1500);
+    fixture.bench = Object.assign({}, fixture.bench, { performance: plain.map((p, i) =>
+      Object.assign({}, p, { diskRowsWaitSeconds: i === 0 ? 2 : 0 })) });
+    await sleep(1500);
+    ok('the live performance table calls that column the Engram wait, not a generic disk wait',
+      liveHeads().includes('Engram wait') && !liveHeads().includes('Disk wait'), liveHeads().join('|'));
     fixture.bench = Object.assign({}, fixture.bench, { performance: plain });
     await sleep(1500);
     const hiddenNoTelemetry = $('#bench-live-thermals').hidden;
@@ -11781,6 +12204,9 @@ async function benchSuite() {
       .find((c) => c.querySelector('h2') && c.querySelector('h2').textContent === name);
     const values = (c) => (c ? [...c.querySelectorAll('.bc-value')].map((t) => t.textContent) : []);
     const waited = JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-result.json'), 'utf8'));
+    for (const m of waited.machines || []) {
+      if (m.instance) m.instance.ranWith = Object.assign({}, m.instance.ranWith, { ssdStreaming: false });
+    }
     waited.summary.performance = waited.summary.performance.map((p, i) =>
       Object.assign({}, p, { diskRowsWaitSeconds: i === 1 ? 2 : 0 }));
     const cold = waited.summary.performance[1];
@@ -11791,11 +12217,15 @@ async function benchSuite() {
     await sleep(400);
     historyRows()[0].click();
     await sleep(900);
-    const drawn = values(card('Prefill (GPU only)'));
-    ok('a prefill that waited on rows read from disk is drawn again with that wait taken off',
+    const waitCard = card('Prefill (Engram wait excluded)');
+    const waitNote = waitCard ? waitCard.querySelector('.bench-card-note').textContent : '';
+    const drawn = values(waitCard);
+    ok('a resident prefill that waited on Engram rows read from disk is drawn again with that specific wait taken off',
       drawn.includes(off) && values(card('Prefill')).includes(whole(cold.prefillTokensPerSecond))
-        && drawn.includes(whole(waited.summary.performance[0].prefillTokensPerSecond)),
-      JSON.stringify({ off, drawn, prefill: values(card('Prefill')) }));
+        && drawn.includes(whole(waited.summary.performance[0].prefillTokensPerSecond))
+        && /excludes Engram SSD wait/.test(waitNote)
+        && !/GPU only|excludes SSD read wait/.test($('#bench-report-body').textContent),
+      JSON.stringify({ off, drawn, prefill: values(card('Prefill')), waitNote }));
     delete fixture.benchDetails[id];
     $('#bench-report-back').click();
     await sleep(400);
@@ -11827,7 +12257,7 @@ async function benchSuite() {
       !!fold()
         && $$('#bench-report-body .bench-entry-machine').length === 2
         && blocks().length === 2
-        && blocks()[0].split('\n')[0] === 'ds4-server'
+        && blocks()[0].split('\n')[0] === 'jucee-engine'
         && blocks()[0].split('\n').includes('--model DeepSeek-V4-Flash-Q4.gguf')
         && blocks()[0].split('\n').includes('--dspark')
         && blocks()[0].split('\n').includes('--ctx 32768')
@@ -12357,6 +12787,106 @@ async function benchSuite() {
     $('#bench-report-back').click();
     await sleep(400);
     fixture.benchResults = keptResults;
+    delete fixture.benchDetails;
+  }
+  {
+    const id = '20261012-214502-3f1a';
+    const read = () => JSON.parse(fs.readFileSync(path.join(DIR, 'mock', 'bench-result.json'), 'utf8'));
+    const setSsd = (rec, on) => {
+      for (const m of rec.machines || []) {
+        if (m.instance) m.instance.ranWith = Object.assign({}, m.instance.ranWith, { ssdStreaming: on });
+      }
+      return rec;
+    };
+    const setWait = (rec) => {
+      rec.summary.performance = rec.summary.performance.map((p, i) =>
+        Object.assign({}, p, { diskRowsWaitSeconds: i === 1 ? 2 : 0 }));
+      return rec;
+    };
+    const titles = () => $$('#bench-report-body .bench-card h2').map((h) => h.textContent);
+    const savedResults = fixture.benchResults;
+
+    fixture.benchDetails = { [id]: setSsd(setWait(read()), true) };
+    $('#tab-topology').click();
+    await sleep(300);
+    $('#tab-bench').click();
+    await sleep(1500);
+    historyRows()[0].click();
+    await sleep(900);
+    ok('an SSD-streamed report hides the Engram-wait prefill card instead of calling it GPU only',
+      !titles().includes('Prefill (Engram wait excluded)') && titles().includes('Prefill')
+        && !/GPU only|excludes SSD read wait/.test($('#bench-report-body').textContent),
+      titles().join(', ') + ' | ' + $('#bench-report-body').textContent.replace(/\s+/g, ' ').slice(0, 160));
+    $('#bench-report-back').click();
+    await sleep(400);
+    fixture.benchDetails[id] = setWait(read());
+    historyRows()[0].click();
+    await sleep(900);
+    ok('an SSD-streaming state that is missing hides the Engram-wait card rather than guessing',
+      !titles().some((t) => /^Prefill \(/.test(t)) && titles().includes('Prefill')
+        && !/GPU only|excludes SSD read wait/.test($('#bench-report-body').textContent),
+      titles().join(', '));
+    $('#bench-report-back').click();
+    await sleep(400);
+
+    const make = (rid, ssd) => {
+      const rec = setSsd(setWait(read()), ssd);
+      rec.summary = Object.assign({}, rec.summary, { id: rid, startedAt: rec.summary.startedAt + 172800,
+        finishedAt: rec.summary.finishedAt + 172800 });
+      return rec;
+    };
+    const pick = async () => {
+      for (let i = 0; i < historyRows().length; i++) {
+        const cb = historyRows()[i].querySelector('input[type=checkbox]');
+        if (cb && cb.checked) {
+          cb.checked = false;
+          cb.dispatchEvent(new win.Event('change', { bubbles: true }));
+          await sleep(150);
+        }
+      }
+      for (let i = 0; i < Math.min(2, historyRows().length); i++) {
+        const cb = historyRows()[i].querySelector('input[type=checkbox]');
+        if (cb && !cb.checked) {
+          cb.checked = true;
+          cb.dispatchEvent(new win.Event('change', { bubbles: true }));
+          await sleep(150);
+        }
+      }
+      $('#bench-compare').click();
+      await sleep(1000);
+    };
+    const a = make('20261026-100000-ssda', true);
+    const b = make('20261026-090000-ssdb', false);
+    fixture.benchResults = [a.summary, b.summary];
+    fixture.benchDetails = { [a.summary.id]: a, [b.summary.id]: b };
+    $('#tab-topology').click();
+    await sleep(300);
+    $('#tab-bench').click();
+    await sleep(1500);
+    await pick();
+    ok('a comparison with one SSD-streamed run also hides the Engram-wait prefill card',
+      $$('#bench-report-body .bench-run-chip').length === 2
+        && !titles().some((t) => /^Prefill \(/.test(t))
+        && !/GPU only|excludes SSD read wait/.test($('#bench-report-body').textContent),
+      titles().join(', '));
+    $('#bench-report-back').click();
+    await sleep(400);
+    const b2 = make('20261026-080000-ssdb2', true);
+    fixture.benchResults = [a.summary, b2.summary];
+    fixture.benchDetails = { [a.summary.id]: a, [b2.summary.id]: b2 };
+    $('#tab-topology').click();
+    await sleep(300);
+    $('#tab-bench').click();
+    await sleep(1500);
+    await pick();
+    ok('a comparison with both runs SSD-streamed hides the Engram-wait prefill card',
+      $$('#bench-report-body .bench-run-chip').length === 2
+        && !titles().some((t) => /^Prefill \(/.test(t))
+        && !/GPU only|excludes SSD read wait/.test($('#bench-report-body').textContent),
+      titles().join(', '));
+    $('#bench-report-back').click();
+    await sleep(400);
+    fixture.benchResults = savedResults;
     delete fixture.benchDetails;
   }
 

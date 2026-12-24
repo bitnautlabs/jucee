@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega perche la cache KV su disco aiuta nelle sessioni agentiche." I'll explain why disk KV cache helps agentic sessions. Should understand context likely LLM inference KV cache on disk, agent sessions long-running multi-turn tool use. I'll explain benefits: avoids

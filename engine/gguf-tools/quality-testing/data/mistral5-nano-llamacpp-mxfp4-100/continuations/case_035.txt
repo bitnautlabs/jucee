@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks explain ring buffer and avoid overwrites. I'll provide clear explanation, perhaps code C/C++ or Python? I should explain circular buffer, head/tail, capacity, full/empty ambiguity, overwrite prevention strategies: check count, drop new, drop oldest, block, error

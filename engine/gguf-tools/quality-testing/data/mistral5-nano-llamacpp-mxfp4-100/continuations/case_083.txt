@@ -1,0 +1,1 @@
+[THINK]I need to respond with the translation to Italian. Should consider exact sentence: "The model should answer only after reading the whole prompt." Italian: "Il modello dovrebbe rispondere solo dopo aver letto l'intero prompt." Or "Il modello deve rispondere solo dopo aver letto l'intero prompt." Should choose natural. "should"

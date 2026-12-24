@@ -1,0 +1,1 @@
+[THINK]I need respond in Italian. User asks: "Perche valutare 50 prompt e piu utile di un singolo prompt preferito?" Means "Why is evaluating 50 prompts more useful than a single preferred prompt?" Should explain evaluation robustness, variability, overfitting, generalization, statistical significance, edge cases, model updates, context

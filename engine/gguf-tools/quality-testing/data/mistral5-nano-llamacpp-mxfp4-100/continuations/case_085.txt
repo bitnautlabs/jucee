@@ -1,0 +1,1 @@
+[THINK]I'll respond with one paragraph explaining how a compiler uses an AST. Keep it concise and clear. Should think content: source code parsed into AST hierarchical tree nodes representing constructs, ignores punctuation/irrelevant details, compiler traverses/analyzes for semantic checks, type checking, symbol resolution, optimization, code generation,

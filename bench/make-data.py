@@ -11,7 +11,7 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DS4 = os.path.normpath(os.path.join(HERE, "..", "ds4"))
+DS4 = os.path.normpath(os.path.join(HERE, "..", "engine"))
 QUALITY = os.path.join(DS4, "gguf-tools", "quality-testing")
 ROWS = "https://datasets-server.huggingface.co/rows"
 SEED = 20261013
@@ -38,6 +38,8 @@ SCORE_SETS = [
     ("v4-official", "V4 Flash official", "deepseek4", ["data/flash-vision-exp-openrouter-novita-100"], None),
     ("hy4-official", "HY4 Flash official", "hy_v4_flash", ["data/hy4-flash-llamacpp-q4km-108"], None),
     ("ergo-official", "Amazon Ergo official", "ergo", ["data/ergo-q2-jucee-100"], None),
+    ("mistral5-official", "Mistral 5 Nano official", "mistral5",
+     ["data/mistral5-nano-llamacpp-mxfp4-100"], None),
 ]
 
 SCORE_HEAD = "## Score sets"
@@ -323,7 +325,7 @@ def score_sets(data_dir):
         with open(os.path.join(data_dir, name), "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         manifest.append("%s\t%s\tscore\t%d\tdata/%s\t%s\t%d" % (set_id, label, len(lines), name, arch, context))
-        sources = ", ".join("`ds4/gguf-tools/quality-testing/%s`" % c for c in collections)
+        sources = ", ".join("`engine/gguf-tools/quality-testing/%s`" % c for c in collections)
         credit = "- **%s** (`%s`): %d cases, %s." % (label, arch, len(lines), sources)
         if set_id == "hy4-official":
             credit += (" 100 short and 8 long prompts with answers from an independent local HY4 teacher"
@@ -337,7 +339,7 @@ def score_sets(data_dir):
                        "  The original teacher used [Little0o0/llama.cpp at `384369199f34299b2a0389ab50c43d2f0b1663b5`]"
                        "(https://github.com/Little0o0/llama.cpp/tree/384369199f34299b2a0389ab50c43d2f0b1663b5)"
                        " with `llama-hy4-token-probs.patch` from this project's control commit"
-                       " `c18873c3d1ce0fc51f958091f473dc594a3d50d7` under `ds4/gguf-tools/quality-testing/`"
+                       " `c18873c3d1ce0fc51f958091f473dc594a3d50d7` under `engine/gguf-tools/quality-testing/`"
                        " (SHA-256 `62396eb2b09ccca68c640164f4a40a4111e6a07db8da7a823e8163c16c7b2d74`)."
                        " It served `Hy4-flash-Q4_K_M.gguf` from [AngelSlim's pinned GGUF release]"
                        "(https://huggingface.co/AngelSlim/Hy4-flash-GGUF/tree/b85056a1a1eacae21317df7481d3c0f06912ae02)."
@@ -348,6 +350,13 @@ def score_sets(data_dir):
                        " `ergo-q2` (`Ergo-IQ2_XXS-Q2_K.gguf`) through Jucee build `7f4283177` (`main` `416837b`) on"
                        " Studio + MBP resident tensor parallelism, because no independent hosted Amazon Ergo teacher"
                        " endpoint is available. Its longest case is %d tokens with its continuation."
+                       % context)
+        elif set_id == "mistral5-official":
+            credit += (" 100 short prompts with greedy 64-token `reasoning_effort: low` continuations from an"
+                       " independent local upstream `ggml-org/llama.cpp` server (`5c9cd370bbf6c9fa4aaf4a73fd28c89df47d6098`)"
+                       " serving `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` from"
+                       " `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b`)."
+                       " Benchmark sends `thinking: false`. Its longest case is %d tokens with its continuation."
                        % context)
         else:
             credit += (" Its longest case is %d tokens with its continuation, by the collecting"

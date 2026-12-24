@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question: "What is an importance matrix in low-bit quantization?" Should explain concept. Should infer context perhaps LLM quantization, importance matrix used in quantization-aware? Should be precise. Importance matrix in low-bit quantization likely matrix of sensitivity/importance of weights/activations,

@@ -90,14 +90,14 @@ EOF
 
 cat > "$WORK/child.sh" <<'EOF'
 #!/bin/sh
-echo "0921 16:32:11 ds4-server: chat ctx=0..7:7 prompt start"
-echo "0921 16:32:12 ds4-server: chat ctx=0..7:7 prefill chunk 7/7 (100.0%) chunk=0.00 t/s avg=7.61 t/s 0.920s"
-echo "0921 16:32:12 ds4-server: chat ctx=0..7:7 prompt done 0.920s"
-echo "0921 16:32:12 ds4-server: chat ctx=0..7:7 TTFT(first generated token)=0.923s draft=0.000s"
-echo "0921 16:32:14 ds4-server: chat ctx=7..57:50 gen=50 THINKING decoding chunk=23.21 t/s avg=23.21 t/s 2.154s"
-echo "0921 16:32:25 ds4-server: ds4: memory: KV 0.61 GiB + buffers 0.25 GiB + resident model 87.34 GiB = 88.20 GiB planned"
-echo "0921 16:32:25 ds4-server: ds4: memory detail: ctx=32768 prefill_cap=4096 backend=metal"
-echo "0921 16:32:27 ds4-server: chat ctx=0..7:7 gen=351 finish=stop reason=stop token token=1 15.695s"
+echo "0921 16:32:11 jucee-engine: chat ctx=0..7:7 prompt start"
+echo "0921 16:32:12 jucee-engine: chat ctx=0..7:7 prefill chunk 7/7 (100.0%) chunk=0.00 t/s avg=7.61 t/s 0.920s"
+echo "0921 16:32:12 jucee-engine: chat ctx=0..7:7 prompt done 0.920s"
+echo "0921 16:32:12 jucee-engine: chat ctx=0..7:7 TTFT(first generated token)=0.923s draft=0.000s"
+echo "0921 16:32:14 jucee-engine: chat ctx=7..57:50 gen=50 THINKING decoding chunk=23.21 t/s avg=23.21 t/s 2.154s"
+echo "0921 16:32:25 jucee-engine: ds4: memory: KV 0.61 GiB + buffers 0.25 GiB + resident model 87.34 GiB = 88.20 GiB planned"
+echo "0921 16:32:25 jucee-engine: ds4: memory detail: ctx=32768 prefill_cap=4096 backend=metal"
+echo "0921 16:32:27 jucee-engine: chat ctx=0..7:7 gen=351 finish=stop reason=stop token token=1 15.695s"
 exec python3 "__HERE__/legacy_server.py" "$@"
 EOF
 sed -i '' "s|__HERE__|$HERE|" "$WORK/child.sh" 2>/dev/null \

@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Spiega la differenza tra mutex e contatore atomico." I'll explain mutex vs atomic counter. Should be clear, concise but enough. I should discuss synchronization, mutual exclusion, atomicity, use cases, performance, deadlock, examples perhaps C++ snippets. Make

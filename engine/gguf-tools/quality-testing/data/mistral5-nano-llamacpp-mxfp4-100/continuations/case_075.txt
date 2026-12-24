@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Come rappresenta un trie un insieme di stringhe?" I'll explain trie representation of set strings. Should be concise but sufficient. I should describe tree prefixes, nodes chars, root empty, paths strings, terminal marker, shared prefixes, example perhaps {casa

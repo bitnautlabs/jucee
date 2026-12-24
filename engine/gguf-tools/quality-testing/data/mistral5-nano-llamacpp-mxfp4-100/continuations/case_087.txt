@@ -1,0 +1,2 @@
+[THINK]I'll respond to user: "Give three examples of useful server metrics." Keep it concise, perhaps CPU utilization, memory usage, disk I/O or network traffic. Could include why useful. Three examples. No need to overdo. Ensure useful server metrics. Could say:
+1. CPU utilization – shows how much

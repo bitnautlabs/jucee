@@ -8,10 +8,10 @@ REV=84c6a6aa9497188e15a635ba793b0f95a79b1033
 SRC=$MODELS/GLM-5.3-Flash-Q2.gguf
 DST=$MODELS/GLM-5.3-Flash-Q2-DenseQ4K-$(echo "$GROUPS" | tr ',' '+').gguf
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-T=$HERE/ds4/gguf-tools
+T=$HERE/engine/gguf-tools
 
 if [ ! -f "$SRC" ]; then
-    echo "$SRC is not there: ./ds4/download_model.sh glm53-q2 fetches it" >&2
+    echo "$SRC is not there: ./engine/download_model.sh glm53-q2 fetches it" >&2
     exit 1
 fi
 if [ -f "$DST" ]; then

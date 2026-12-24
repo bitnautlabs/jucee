@@ -8,10 +8,10 @@ SRC=$MODELS/Qwen3.8-Flash-Next-Q4.gguf
 WORK=${WORK:-$MODELS/work/qwen38-iq2xxs-experts}
 DST=$MODELS/Qwen3.8-Flash-Next-IQ2XXSImatrix-MXFP4Down-MTP.gguf
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-T=$HERE/ds4/gguf-tools
+T=$HERE/engine/gguf-tools
 
 for f in "$SRC" "$HF_SRC/model.safetensors.index.json" "${IMATRIX:?IMATRIX names the imatrix file}"; do
-    [ -f "$f" ] || { echo "$f is not there (the template: ./ds4/download_model.sh qwen38-q4k)" >&2; exit 1; }
+    [ -f "$f" ] || { echo "$f is not there (the template: ./engine/download_model.sh qwen38-q4k)" >&2; exit 1; }
 done
 if [ -f "$DST" ]; then
     echo "$DST already exists" >&2

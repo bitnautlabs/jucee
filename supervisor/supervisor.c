@@ -392,7 +392,7 @@ static void *client_thread(void *arg) {
         const double t = now_sec();
         if (said_at < 0.0 || t - said_at > 60.0) {
             said_at = t;
-            log_line("refused a request under %s, a name this machine does not answer to", request_host);
+            log_line("refused request for unknown host %s", request_host);
         }
         respond_error(fd, 403, "foreign_host",
                       "This Jucee answers only under its address, localhost, its .local name or its own host name.");
@@ -406,8 +406,8 @@ static void *client_thread(void *arg) {
         if (strncasecmp(their_host, "http://", 7) == 0) their_host += 7;
         else if (strncasecmp(their_host, "https://", 8) == 0) their_host += 8;
         if (!request_host[0] || strcasecmp(their_host, request_host) != 0) {
-            log_line("refused a write from %s (this server is %s)", request_origin,
-                     request_host[0] ? request_host : "an unknown host");
+            log_line("refused write from %s (expected host %s)", request_origin,
+                     request_host[0] ? request_host : "unknown");
             respond_error(fd, 403, "foreign_origin",
                           "A page from another site cannot write to this Jucee.");
             close(fd);
@@ -418,7 +418,7 @@ static void *client_thread(void *arg) {
         snprintf(request_client, sizeof(request_client), "console");
     const char *self_content_type = request_content_type;
     if (blen > 0 && strncasecmp(self_content_type, "application/json", 16) != 0) {
-        log_line("refused a %s body of %zu bytes on %s", self_content_type, blen, path);
+        log_line("refused %s body (%zu bytes) on %s", self_content_type, blen, path);
         respond_error(fd, 415, "unsupported_media_type",
                       "This Jucee takes JSON only.");
         close(fd);
@@ -447,7 +447,7 @@ static void *client_thread(void *arg) {
         if (st) {
             char from[64] = "";
             remote_ip(fd, from, sizeof(from));
-            log_line("refused a %s of %s from %s (%s): %s", method, path, from[0] ? from : "an unknown address",
+            log_line("refused %s %s from %s (%s): %s", method, path, from[0] ? from : "unknown address",
                      request_agent[0] ? request_agent : "no user agent", why);
             respond_error(fd, st, request_signature[0] ? "unsigned" :
                           method_writes(method) ? "unsigned" : "login_required", why);
@@ -566,7 +566,7 @@ static void *client_thread(void *arg) {
                 snprintf(target, sizeof(target), remove ? "/bench/results/%s" : "/bench", id);
                 buf reply = {0};
                 const int status = peer_send("DELETE", ip, peer_port, target, "", &reply);
-                log_line("benchmark: %s:%d was asked to %s%s%s (%d)", host, peer_port,
+                log_line("benchmark: asked %s:%d to %s%s%s (%d)", host, peer_port,
                          remove ? "remove " : "stop its benchmark", remove ? id : "", "", status);
                 if (status == 0)
                     respond_error(fd, 502, "no_answer", "That machine did not answer.");
@@ -661,7 +661,7 @@ static void *client_thread(void *arg) {
                     }
                 }
                 pthread_mutex_unlock(&g_dl.mu);
-                if (dropped) log_line("fetch %s dropped from the queue", want);
+                if (dropped) log_line("removed %s from download queue", want);
                 buf b = {0};
                 payload_download(&b);
                 if (dropped) { respond_json(fd, 200, &b); }
@@ -933,7 +933,7 @@ static void *client_thread(void *arg) {
                        !write_file_atomic(pf, port_line, (size_t)port_len)) {
                 respond_error(fd, 500, "cannot_write", "This machine could not write its port.");
             } else {
-                log_line("port: %d from now on (was %d)", want, g_cfg.port);
+                log_line("port: changed from %d to %d", g_cfg.port, want);
                 buf ok = {0};
                 buf_puts(&ok, "{\"ok\":true}");
                 respond_json(fd, 200, &ok);
@@ -990,7 +990,7 @@ static void *client_thread(void *arg) {
             if (why[0]) {
                 respond_error(fd, 409, "port_not_moved", why);
             } else {
-                log_line("port: %d from now on, with %d other machine(s) (was %d)", want, n, g_cfg.port);
+                log_line("port: changed from %d to %d (notified %d peer(s))", g_cfg.port, want, n);
                 buf b = {0};
                 buf_printf(&b, "{\"ok\":true,\"port\":%d,\"machines\":%d}", want, n + 1);
                 respond_json(fd, 200, &b);
@@ -1025,7 +1025,7 @@ static void *client_thread(void *arg) {
                     buf_free(&reply);
                     if (status == 202) {
                         buf_puts(&b, "{\"ok\":true,\"detail\":\"that machine is pulling this build\"}");
-                        log_line("app update: %s:%d was asked for this build", host, peer_port);
+                        log_line("app update: requested this build from %s:%d", host, peer_port);
                     } else {
                         buf_printf(&b, "{\"ok\":false,\"detail\":\"that machine answered %d\"}",
                                    status);
@@ -1061,16 +1061,16 @@ static void *client_thread(void *arg) {
                                              who.ptr ? who.ptr : "", &reply);
                 buf_free(&who);
                 if (status == 200) {
-                    log_line("stop: %s:%d was asked to stop", host, peer_port);
+                    log_line("stop: asked %s:%d to stop", host, peer_port);
                     peers_wake_probe();
                     respond(fd, 200, "application/json",
                             reply.ptr ? reply.ptr : "", reply.len);
                 } else if (status == 0) {
-                    log_line("stop: %s:%d did not answer", host, peer_port);
+                    log_line("stop: %s:%d did not respond", host, peer_port);
                     respond_error(fd, 502, "no_answer",
                                   "The machine to stop did not answer.");
                 } else {
-                    log_line("stop: %s:%d refused with %d", host, peer_port, status);
+                    log_line("stop: %s:%d refused (HTTP %d)", host, peer_port, status);
                     respond(fd, status, "application/json",
                             reply.ptr ? reply.ptr : "", reply.len);
                 }
@@ -1097,15 +1097,15 @@ static void *client_thread(void *arg) {
                 buf reply = {0};
                 const int status = peer_send("DELETE", ip, peer_port, "/models/pull", "", &reply);
                 if (status == 200) {
-                    log_line("pull-stop: %s:%d was asked to stop its transfer", host, peer_port);
+                    log_line("pull-stop: asked %s:%d to cancel transfer", host, peer_port);
                     respond(fd, 200, "application/json",
                             reply.ptr ? reply.ptr : "", reply.len);
                 } else if (status == 0) {
-                    log_line("pull-stop: %s:%d did not answer", host, peer_port);
+                    log_line("pull-stop: %s:%d did not respond", host, peer_port);
                     respond_error(fd, 502, "no_answer",
                                   "The machine whose download should stop did not answer.");
                 } else {
-                    log_line("pull-stop: %s:%d refused with %d", host, peer_port, status);
+                    log_line("pull-stop: %s:%d refused (HTTP %d)", host, peer_port, status);
                     respond(fd, status, "application/json",
                             reply.ptr ? reply.ptr : "", reply.len);
                 }
@@ -1152,18 +1152,18 @@ static void *client_thread(void *arg) {
                 free(clean);
                 const int status = peer_post(ip, peer_port, "/instance", sent.ptr, &reply);
                 if (status == 202) {
-                    log_line("launch: %s:%d was asked to lead", host, peer_port);
+                    log_line("launch: asked %s:%d to lead", host, peer_port);
                     peers_wake_probe();
                     respond(fd, 202, "application/json",
                             reply.ptr ? reply.ptr : "", reply.len);
                 } else if (status == 0) {
-                    log_line("launch: %s:%d did not answer", host, peer_port);
+                    log_line("launch: %s:%d did not respond", host, peer_port);
                     respond_error(fd, 502, "no_answer",
                                   "The machine that should lead did not answer.");
                 } else if ((status == 404 || (status == 422 && json_top_bool(reply.ptr, "missingMain") == 1)) &&
                            cluster_launch_send(fd, host, peer_port, ip, sent.ptr, reply.ptr, stop_epoch)) {
                 } else {
-                    log_line("launch: %s:%d refused with %d", host, peer_port, status);
+                    log_line("launch: %s:%d refused (HTTP %d)", host, peer_port, status);
                     respond(fd, status, "application/json",
                             reply.ptr ? reply.ptr : "", reply.len);
                 }
@@ -1340,7 +1340,7 @@ static void *client_thread(void *arg) {
                 }
                 char host[256] = "", file[256] = "", id[128] = "", why[512] = "";
                 int port = 0;
-                log_line("pull request: %zu bytes of body: %.120s", blen, body);
+                log_line("pull request (%zu bytes): %.120s", blen, body);
                 json_top_field(body, "host", host, sizeof(host));
                 json_top_field(body, "file", file, sizeof(file));
                 json_top_field(body, "id", id, sizeof(id));
@@ -1364,7 +1364,7 @@ static void *client_thread(void *arg) {
                 } else if (file_only && already && !model_export_readable(base, existing)) {
                     respond_error(fd, 422, "pull_refused", "The local copy is not an exportable model file.");
                 } else if (already && !id[0]) {
-                    log_line("pull: %s is already here (%lld bytes)", base,
+                    log_line("pull: %s already downloaded (%lld bytes)", base,
                              (long long)st_existing.st_size);
                     buf b = {0};
                     payload_pull(&b);
@@ -1372,41 +1372,44 @@ static void *client_thread(void *arg) {
                     buf_free(&b);
                 } else if (already) {
                     const bool again = register_model(id, existing, body);
-                    log_line("pull: %s is already here (%lld bytes); registered as %s%s",
+                    log_line("pull: %s already downloaded (%lld bytes); registered as %s%s",
                              base, (long long)st_existing.st_size, id,
-                             again ? "" : " (the registry could not be written)");
+                             again ? "" : " (failed to save registry)");
                     buf b = {0};
                     payload_pull(&b);
                     respond_json(fd, 200, &b);
                     buf_free(&b);
                 } else {
-                    int status = 409;
-                    if (!model_mutation_lock(existing)) {
-                        snprintf(why, sizeof(why), "A pending launch needs this model.");
-                    } else {
-                        const bool have_slice_now = base[0] && slice_present(existing);
-                        const bool already_now = base[0] && !have_slice_now &&
-                                                 stat(existing, &st_existing) == 0 &&
-                                                 S_ISREG(st_existing.st_mode) && st_existing.st_size > 0 &&
-                                                 file_has_gguf(existing);
-                        if (guarded && pull_epoch != transfer_epoch()) {
-                            status = 422;
-                            snprintf(why, sizeof(why), "The launch was stopped before its files arrived.");
-                        } else if (already_now) {
-                            if (file_only && !model_export_readable(base, existing)) {
-                                status = 422;
-                                snprintf(why, sizeof(why), "The local copy is not an exportable model file.");
-                            } else {
-                                if (id[0]) (void)register_model(id, existing, body);
-                                status = 200;
-                            }
-                        } else if (have_slice_now && !want_slice && slice_in_use(existing)) {
-                            status = 422;
-                            snprintf(why, sizeof(why), "The running slice cannot be replaced with the whole model.");
+                    int status = pull_preflight_disk(existing, base, body, want_slice, why, sizeof(why));
+                    if (status == 0) {
+                        status = 409;
+                        if (!model_mutation_lock(existing)) {
+                            snprintf(why, sizeof(why), "A pending launch needs this model.");
                         } else {
-                            status = start_pull(host, port, file, id, body, want_slice, why, sizeof(why));
+                            const bool have_slice_now = base[0] && slice_present(existing);
+                            const bool already_now = base[0] && !have_slice_now &&
+                                                     stat(existing, &st_existing) == 0 &&
+                                                     S_ISREG(st_existing.st_mode) && st_existing.st_size > 0 &&
+                                                     file_has_gguf(existing);
+                            if (guarded && pull_epoch != transfer_epoch()) {
+                                status = 422;
+                                snprintf(why, sizeof(why), "The launch was stopped before its files arrived.");
+                            } else if (already_now) {
+                                if (file_only && !model_export_readable(base, existing)) {
+                                    status = 422;
+                                    snprintf(why, sizeof(why), "The local copy is not an exportable model file.");
+                                } else {
+                                    if (id[0]) (void)register_model(id, existing, body);
+                                    status = 200;
+                                }
+                            } else if (have_slice_now && !want_slice && slice_in_use(existing)) {
+                                status = 422;
+                                snprintf(why, sizeof(why), "The running slice cannot be replaced with the whole model.");
+                            } else {
+                                status = start_pull(host, port, file, id, body, want_slice, why, sizeof(why));
+                            }
+                            model_mutation_unlock();
                         }
-                        model_mutation_unlock();
                     }
                     if (status == 200 || status == 202) {
                         buf b = {0};
@@ -1564,7 +1567,7 @@ static void *client_thread(void *arg) {
                 close(fd);
                 return NULL;
             }
-            log_line("relay: %s %s goes to %s:%d", method, path, host, port);
+            log_line("relay: forwarding %s %s to %s:%d", method, path, host, port);
             char routed_path[1024];
             snprintf(routed_path, sizeof(routed_path), "%s?machine=%s", path, machine);
             relay_peer(fd, method, routed_path, self_content_type, body, blen, host, port);
@@ -1761,7 +1764,7 @@ static void *client_thread(void *arg) {
                         url_escape_name(&target, files[j].name);
                         const int st = peer_send("DELETE", ip, peers[k].port, target.ptr, "", &reply);
                         if (st == 200 || st == 409)
-                            log_line("registry: %s asked to give back its slice of %s: %d",
+                            log_line("registry: asked %s to free its slice of %s (HTTP %d)",
                                      peers[k].host, files[j].name, st);
                         buf_free(&target);
                         buf_free(&reply);
@@ -1769,13 +1772,13 @@ static void *client_thread(void *arg) {
                     free(peers);
                 }
                 if (deleted)
-                    log_line("registry: %s removed, %d file%s deleted (%lld bytes)",
+                    log_line("registry: removed %s; deleted %d file%s (%lld bytes)",
                              id, deleted, deleted == 1 ? "" : "s", freed);
                 else if (file_too)
-                    log_line("registry: %s removed; no file of its %d was one this "
-                             "machine could delete", id, file_count);
+                    log_line("registry: removed %s (none of its %d files could be deleted here)",
+                             id, file_count);
                 else
-                    log_line("registry: %s removed", id);
+                    log_line("registry: removed %s", id);
                 respond_json(fd, 200, &b);
                 buf_free(&b);
             }
@@ -1909,7 +1912,7 @@ static void *client_thread(void *arg) {
             } else if (!model[0]) {
                 if (registry_put(g_cfg.registry, id, pairs)) {
                     registry_stamped(id);
-                    log_line("registry: %s written", id);
+                    log_line("registry: saved %s", id);
                     buf b = {0};
                     payload_models(&b);
                     respond_json(fd, 200, &b);
@@ -1950,7 +1953,7 @@ static void *client_thread(void *arg) {
                             respond_error(fd, 500, "write_failed", "The models list could not be written on this machine.");
                         } else {
                             registry_stamped(id);
-                            log_line("registry: %s written (its weights are not on this machine)", id);
+                            log_line("registry: saved %s (weights not on this machine)", id);
                             buf b = {0};
                             payload_models(&b);
                             respond_json(fd, 200, &b);
@@ -1986,7 +1989,7 @@ static void *client_thread(void *arg) {
                             } else {
                                 registry_stamped(id);
                                 tombstone_drop_file(values[0]);
-                                log_line("registry: %s written", id);
+                                log_line("registry: saved %s", id);
                                 buf b = {0};
                                 payload_models(&b);
                                 respond_json(fd, 200, &b);
@@ -2110,7 +2113,7 @@ static void *client_thread(void *arg) {
                     for (int i = 0; i < n; i++) free(pairs[i].value);
                     free(pairs);
                     if (ok) {
-                        log_line("registry: blend %s written", id);
+                        log_line("registry: saved blend %s", id);
                         buf b = {0};
                         payload_models(&b);
                         respond_json(fd, 200, &b);
@@ -2218,7 +2221,7 @@ static void *client_thread(void *arg) {
                 }
                 pthread_mutex_unlock(&g_engine_mu);
                 engine_settings_save();
-                log_line("engine settings: written for this machine");
+                log_line("engine settings: saved");
                 buf b = {0};
                 payload_engine_settings(&b);
                 respond_json(fd, 200, &b);
@@ -2323,7 +2326,7 @@ static void *client_thread(void *arg) {
                 char path_k[MAX_PATH_LEN];
                 api_key_path(path_k, sizeof(path_k));
                 if (k[0]) api_key_write(k); else unlink(path_k);
-                if (cluster_epoch_write(n)) log_line("cluster: API key version %ld, from another Mac of the cluster", n);
+                if (cluster_epoch_write(n)) log_line("cluster: received API key v%ld from peer", n);
             }
             buf b = {0};
             buf_printf(&b, "{\"epoch\":%ld}", cluster_epoch());
@@ -2526,8 +2529,8 @@ int main(int argc, char **argv) {
     {
         char holder[160];
         if (port_held_elsewhere(g_cfg.port, holder, sizeof(holder))) {
-            log_line("cannot listen on %s:%d: %s listens on it", g_cfg.host, g_cfg.port, holder);
-            fprintf(stderr, "ds4-server: port %d is taken by %s\n", g_cfg.port, holder);
+            log_line("cannot listen on %s:%d: already in use by %s", g_cfg.host, g_cfg.port, holder);
+            fprintf(stderr, "jucee-supervisor: port %d is taken by %s\n", g_cfg.port, holder);
             return 1;
         }
     }
@@ -2553,7 +2556,7 @@ int main(int argc, char **argv) {
         if (e == EADDRINUSE) {
             char holder[160] = "";
             port_holder(g_cfg.port, holder, sizeof(holder));
-            fprintf(stderr, "ds4-server: port %d is taken%s%s\n", g_cfg.port, holder[0] ? " by " : "", holder);
+            fprintf(stderr, "jucee-supervisor: port %d is taken%s%s\n", g_cfg.port, holder[0] ? " by " : "", holder);
         }
         return 1;
     }
@@ -2578,6 +2581,9 @@ int main(int argc, char **argv) {
     pthread_t releasing;
     if (pthread_create(&releasing, NULL, release_loop, NULL) == 0)
         pthread_detach(releasing);
+    pthread_t noticing;
+    if (pthread_create(&noticing, NULL, notice_loop, NULL) == 0)
+        pthread_detach(noticing);
     pthread_t ttl_thread;
     if (pthread_create(&ttl_thread, NULL, ttl_loop, NULL) == 0)
         pthread_detach(ttl_thread);
@@ -2620,7 +2626,7 @@ int main(int argc, char **argv) {
     g_run_offset = stat(g_cfg.log_path, &log_st) == 0 ? (long)log_st.st_size : 0;
     log_line("%s %s on %s:%d (console %s, registry %s)",
              SUP_NAME, SUP_VERSION, g_cfg.host, g_cfg.port, g_cfg.console_dir, g_cfg.registry);
-    log_line("no model started in this run");
+    log_line("no model started");
     clients_refresh();
 
     {
@@ -2628,10 +2634,10 @@ int main(int argc, char **argv) {
         char index[MAX_PATH_LEN];
         path_join(index, sizeof(index), g_cfg.console_dir, "index.html");
         if (g_cfg.console_dir[0] && stat(index, &console_st) == 0) {
-            fprintf(stderr, "ds4-server: console http://%s:%d/  (%s)\n",
+            fprintf(stderr, "jucee-supervisor: console http://%s:%d/  (%s)\n",
                     g_cfg.host, g_cfg.port, g_cfg.console_dir);
         } else {
-            fprintf(stderr, "ds4-server: no console found\n");
+            fprintf(stderr, "jucee-supervisor: no console found\n");
         }
         fflush(stderr);
     }
@@ -2644,7 +2650,7 @@ int main(int argc, char **argv) {
             const double now = now_sec();
             if (now - accept_failure_at > 5.0) {
                 accept_failure_at = now;
-                log_line("cannot accept a connection on %s:%d: %s",
+                log_line("failed to accept connection on %s:%d: %s",
                          g_cfg.host, g_cfg.port, strerror(errno));
             }
             struct timespec pause = {0, 50 * 1000 * 1000};

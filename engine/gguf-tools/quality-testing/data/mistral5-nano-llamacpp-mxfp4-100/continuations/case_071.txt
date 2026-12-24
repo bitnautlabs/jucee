@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega perche array ordinati rendono piu veloce la ricerca di appartenenza." I'll explain why sorted arrays make membership search faster. Should be accurate: sorted alone doesn't automatically make linear search faster; enables binary search O(log n) vs linear O(n), assuming random access

@@ -1,0 +1,1 @@
+[THINK]I'll respond to user: "Give pseudocode for a binary heap push operation." I'll provide pseudocode concise. Should consider min/max heap generic. I can give max-heap push, mention invert comparison for min. Include array heap, size, append, sift-up. Pseudocode clear. Perhaps complexity

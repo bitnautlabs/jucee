@@ -298,7 +298,7 @@ void update_hold_load(void) {
     pthread_mutex_unlock(&g_update_hold_mu);
     char when[32];
     update_hold_when((time_t)until, when, sizeof(when));
-    log_line("app update: held until %s, by a hold given before this process started", when);
+    log_line("app update: paused until %s (hold set before restart)", when);
 }
 
 void read_app_version(void) {
@@ -348,14 +348,14 @@ void app_token_write(void) {
     snprintf(tmp, sizeof(tmp), "%s.new", path);
     unlink(tmp);
     const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) { log_line("account: the app's token could not be written beside the registry"); return; }
+    if (fd < 0) { log_line("account: failed to save app token beside registry"); return; }
     char line[66];
     snprintf(line, sizeof(line), "%s\n", g_app_token);
     const bool wrote = write(fd, line, 65) == 65 && fsync(fd) == 0;
     memset(line, 0, sizeof(line));
     if (close(fd) != 0 || !wrote || rename(tmp, path) != 0) {
         unlink(tmp);
-        log_line("account: the app's token could not be written beside the registry");
+        log_line("account: failed to save app token beside registry");
     }
 }
 
@@ -404,9 +404,9 @@ void pull_staged_follow_disk(void) {
     pthread_mutex_unlock(&g_pull.mu);
     if (!on_disk) release_unstage();
     if (gone)
-        log_line("app update: the staged build is no longer on disk (%s); nothing is staged here now", manifest);
+        log_line("app update: staged build missing from disk (%s); cleared", manifest);
     if (found)
-        log_line("app update: a staged build is on disk (%s); it is installed once nothing holds this machine", manifest);
+        log_line("app update: staged build ready (%s); will install once machine is free", manifest);
 }
 
 void *autoupdate_loop(void *arg) {
@@ -446,7 +446,7 @@ void *autoupdate_loop(void *arg) {
             if (held != g_auto_held_until || strcmp(g_auto_held_build, best->build) != 0) {
                 char when[32];
                 update_hold_when(held, when, sizeof(when));
-                log_line("app update: %s has a newer build (%s) — held until %s",
+                log_line("app update: %s has newer build (%s), paused until %s",
                          best->name[0] ? best->name : host, best->build, when);
                 g_auto_held_until = held;
                 snprintf(g_auto_held_build, sizeof(g_auto_held_build), "%s", best->build);
@@ -455,9 +455,9 @@ void *autoupdate_loop(void *arg) {
             continue;
         }
         const int status = start_app_pull(host, best->port, best->build, why, sizeof(why));
-        log_line("app update: %s has a newer build (%s) — %s",
+        log_line("app update: %s has newer build (%s): %s",
                  best->name[0] ? best->name : host, best->build,
-                 status == 202 ? "pulling it now" : why);
+                 status == 202 ? "downloading now" : why);
         if (status == 202) {
             for (int i = 0; i < 60; i++) {
                 sleep(2);
@@ -468,7 +468,7 @@ void *autoupdate_loop(void *arg) {
                 if (!active) {
                     if (staged) {
                         log_line("app update: %s",
-                                 "staged; the app on disk is newer than this process");
+                                 "staged; app on disk is newer than running process");
                         snprintf(g_auto_done, sizeof(g_auto_done), "%s", best->build);
                         break;
                     }
@@ -478,17 +478,17 @@ void *autoupdate_loop(void *arg) {
                     snprintf(err, sizeof(err), "%s", g_pull.error);
                     pthread_mutex_unlock(&g_pull.mu);
                     if (update_hold_until()) {
-                        log_line("app update: %s's build waits until the hold ends",
+                        log_line("app update: waiting to pull %s's build until hold ends",
                                  best->name[0] ? best->name : host);
                     } else if (moved <= 0) {
                         if (err[0])
-                            log_line("app update: %s — %s; will try again shortly",
+                            log_line("app update: %s failed (%s); retrying shortly",
                                      best->name[0] ? best->name : host, err);
                         else
-                            log_line("app update: %s did not answer; will try again shortly",
+                            log_line("app update: %s did not respond; retrying shortly",
                                      best->name[0] ? best->name : host);
                     } else {
-                        log_line("app update: did not land; will try again in %d minutes",
+                        log_line("app update: failed; retrying in %d minutes",
                                  AUTOUPDATE_RETRY / 60);
                         snprintf(g_auto_tried, sizeof(g_auto_tried), "%s", best->build);
                         g_auto_tried_at = now_sec();
@@ -700,7 +700,7 @@ void replaced_file_cleanup_peers_for(const char *filename, const char *for_id) {
         }
         const int st = peer_send("DELETE", ip, peers[k].port, target.ptr, "", &reply);
         if (st == 200 || st == 409)
-            log_line("update: %s asked to remove retired file %s: %d",
+            log_line("update: asked %s to remove retired file %s (HTTP %d)",
                      peers[k].host, filename, st);
         buf_free(&target);
         buf_free(&reply);
@@ -1269,7 +1269,7 @@ void adopt_running_download(void) {
     bool by_process = false;
     if (download_in_flight(&pid, id, sizeof(id), label, sizeof(label), &started)) {
         if (!id[0]) {
-            log_line("a fetch lock is held without a record; leaving it alone");
+            log_line("fetch lock is held with no download record; leaving it alone");
             return;
         }
     } else if (find_running_download(&pid, id, sizeof(id), &started)) {
@@ -1291,8 +1291,8 @@ void adopt_running_download(void) {
     g_dl.rate = 0; g_dl.sample_at = 0; g_dl.sample_bytes = 0; g_dl.have_seen = 0;
     const int generation = ++g_dl.generation;
     pthread_mutex_unlock(&g_dl.mu);
-    log_line("fetching %s was still running (pid %d, %.0fs in, found by %s); carrying it on",
-             id, (int)pid, now_sec() - started, by_process ? "its command line" : "its record");
+    log_line("fetching %s is still running (pid %d, %.0fs elapsed, found via %s); resuming watch",
+             id, (int)pid, now_sec() - started, by_process ? "command line" : "record");
     adopt_watch *w = calloc(1, sizeof(*w));
     if (!w) return;
     w->generation = generation; w->by_process = by_process; w->pid = pid;
@@ -1388,7 +1388,7 @@ static bool download_step_refused(const char *step, char *said, size_t said_cap)
         said[n] = '\0';
         if (!said[0]) snprintf(said, said_cap, "the download program says this machine cannot fetch %s", step);
     } else if (timed_out) {
-        log_line("fetch check of %s took longer than 20 s; fetching it anyway", step);
+        log_line("fetch check for %s timed out after 20 s; downloading anyway", step);
     }
     buf_free(&out);
     return refused;
@@ -1401,7 +1401,7 @@ static int download_refusal(const char *id, char *why, size_t why_cap) {
         char said[640];
         if (download_step_refused(chain[step], said, sizeof(said))) {
             snprintf(why, why_cap, "%s", said);
-            log_line("fetch %s refused before it started: %s", id, said);
+            log_line("fetch %s rejected before starting: %s", id, said);
             return 422;
         }
     }
@@ -1739,7 +1739,7 @@ void *pull_worker(void *arg) {
             if (route_failures++ < 4 && pull_route(host, port, asked_body.ptr, &r, &next)) {
                 char said[200];
                 route_describe(&r, said, sizeof(said));
-                log_line("pulling %s from %s failed (%d at %lld bytes); trying the next fastest way",
+                log_line("pulling %s from %s failed (rc=%d at %lld bytes); trying next route",
                          file, said, rc, now_have);
                 if (!fresh && now_have > 0) from = now_have;
                 skip = r;
@@ -1765,7 +1765,7 @@ void *pull_worker(void *arg) {
         }
         if (now_sec() - progress_at > 300.0) break;
         from = now_have;
-        log_line("pulling %s stopped at %lld of %lld bytes (%d); asking %s for the rest",
+        log_line("pulling %s interrupted at %lld/%lld bytes (rc=%d); resuming from %s",
                  file, from, total, rc, host);
         pthread_mutex_lock(&g_pull.mu);
         snprintf(g_pull.stage, sizeof(g_pull.stage), "reconnecting");
@@ -1834,7 +1834,6 @@ void *pull_worker(void *arg) {
     if (rc == 0) {
         snprintf(g_pull.stage, sizeof(g_pull.stage), "complete");
         g_pull.error[0] = '\0';
-        g_pull.generation++;
     } else {
         snprintf(g_pull.stage, sizeof(g_pull.stage), "failed");
         if (rc == -4) snprintf(g_pull.error, sizeof(g_pull.error), "The download was cancelled.");
@@ -1853,10 +1852,21 @@ void *pull_worker(void *arg) {
                                     "It was not added to the models here.", file, have, total);
         else if (rc == -11) {
             const long long free_bytes = disk_free_bytes(dest);
-            snprintf(g_pull.error, sizeof(g_pull.error),
-                     "The disk cannot hold %s: %.2f GiB free, %.2f GiB needed.",
-                     file, free_bytes >= 0 ? (double)free_bytes / 1073741824.0 : -1.0,
-                     (double)(long long)total / 1073741824.0);
+            if (total >= (1ll << 30)) {
+                snprintf(g_pull.error, sizeof(g_pull.error),
+                         "Not enough free disk space for %s (%.1f GiB free, %.1f GiB needed).",
+                         file, free_bytes >= 0 ? (double)free_bytes / 1073741824.0 : 0.0,
+                         (double)(long long)total / 1073741824.0);
+            } else if (total >= (1ll << 20)) {
+                snprintf(g_pull.error, sizeof(g_pull.error),
+                         "Not enough free disk space for %s (%.1f MiB free, %.1f MiB needed).",
+                         file, free_bytes >= 0 ? (double)free_bytes / 1048576.0 : 0.0,
+                         (double)(long long)total / 1048576.0);
+            } else {
+                snprintf(g_pull.error, sizeof(g_pull.error),
+                         "Not enough free disk space for %s (%lld bytes free, %lld bytes needed).",
+                         file, free_bytes >= 0 ? free_bytes : 0ll, total);
+            }
         }
         else if (rc == -5) snprintf(g_pull.error, sizeof(g_pull.error),
                                     fresh ? "The disk filled while writing %s." :
@@ -1865,6 +1875,7 @@ void *pull_worker(void *arg) {
         else snprintf(g_pull.error, sizeof(g_pull.error),
                       "The download stopped before it finished.");
     }
+    g_pull.generation++;
     if (transfer) {
         companion_result *result = transfer->result;
         result->status = rc == 0 && registered ? 200 : 409;
@@ -1930,7 +1941,7 @@ static void *app_pull_worker(void *arg) {
                      : "The build is not signed with this cluster's key, so the machine that served it belongs "
                        "to another cluster.");
             unlink(part);
-            log_line("app update: refused the build from %s:%d: %s", host, port, error);
+            log_line("app update: rejected build from %s:%d: %s", host, port, error);
         } else {
             const app_req_status req_st = app_signing_requirement(requirement, sizeof(requirement));
             bool verified = true;
@@ -1971,7 +1982,7 @@ static void *app_pull_worker(void *arg) {
             }
             if (!verified) {
                 unlink(part);
-                log_line("app update: refused the build from %s:%d: %s", host, port, error);
+                log_line("app update: rejected build from %s:%d: %s", host, port, error);
             } else if (rename(part, dest) != 0) {
                 snprintf(error, sizeof(error), "The download could not be put in place on this machine.");
                 unlink(part);
@@ -2002,13 +2013,13 @@ static void *app_pull_worker(void *arg) {
                 if (held) {
                     unlink(dest);
                     snprintf(error, sizeof(error), "%s", kUpdateHeldNothingStaged);
-                    log_line("app update: the build from %s:%d arrived during a hold; nothing is staged",
+                    log_line("app update: build from %s:%d arrived during a hold; discarded",
                              host, port);
                 } else if (!staged) {
                     snprintf(error, sizeof(error), "The download could not be recorded on this machine.");
                 } else {
-                    log_line("app update: %lld bytes staged at %s (%s); installed when the "
-                             "app is not running", have, dest, sum);
+                    log_line("app update: staged %lld bytes at %s (%s); will install on restart",
+                             have, dest, sum);
                 }
             }
         }
@@ -2030,7 +2041,7 @@ static void *app_pull_worker(void *arg) {
         snprintf(g_pull.error, sizeof(g_pull.error), "%s", error);
     }
     pthread_mutex_unlock(&g_pull.mu);
-    log_line("app update: %s", staged ? "staged; the app on disk is newer than this process"
+    log_line("app update: %s", staged ? "staged; app on disk is newer than running process"
                                       : "failed");
     return NULL;
 }
@@ -2118,8 +2129,8 @@ int update_hold_put(const char *body, time_t *until, char *why, size_t why_cap) 
     }
     char when[32];
     update_hold_when(*until, when, sizeof(when));
-    log_line("app update: held for %lld s, until %s%s", seconds, when,
-             stopping ? "; the build in flight is stopped and not staged" : "");
+    log_line("app update: paused for %lld s until %s%s", seconds, when,
+             stopping ? "; cancelled in-flight build download" : "");
     return 200;
 }
 
@@ -2129,7 +2140,7 @@ int update_hold_clear(char *why, size_t why_cap) {
         snprintf(why, why_cap, "The hold could not be removed from this machine.");
         return 500;
     }
-    if (held) log_line("app update: the hold is released; a newer build is taken again");
+    if (held) log_line("app update: hold released; accepting updates again");
     return 200;
 }
 
@@ -2325,6 +2336,90 @@ static int start_pull_bound(const char *host, int port, const char *file, const 
     return 500;
 }
 
+static void format_disk_bytes(long long bytes, char *out, size_t cap) {
+    if (bytes < 0) bytes = 0;
+    if (bytes >= (1ll << 30))
+        snprintf(out, cap, "%.1f GiB", (double)bytes / 1073741824.0);
+    else if (bytes >= (1ll << 20))
+        snprintf(out, cap, "%.1f MiB", (double)bytes / 1048576.0);
+    else if (bytes >= (1ll << 10))
+        snprintf(out, cap, "%.1f KiB", (double)bytes / 1024.0);
+    else
+        snprintf(out, cap, "%lld bytes", bytes);
+}
+
+int pull_preflight_disk(const char *dest, const char *file, const char *body, bool slice,
+                        char *why, size_t why_cap) {
+    if (slice || !dest || !dest[0] || !file || !file[0] || !body) return 0;
+    pthread_mutex_lock(&g_pull.mu);
+    const bool active = g_pull.active;
+    pthread_mutex_unlock(&g_pull.mu);
+    if (active) return 0;
+    char fb_text[32] = "";
+    json_top_field(body, "fileBytes", fb_text, sizeof(fb_text));
+    if (!fb_text[0]) return 0;
+    char *end = NULL;
+    const long long expected = strtoll(fb_text, &end, 10);
+    if (!end || *end != '\0' || expected <= 0) return 0;
+    if (slice_present(dest) && slice_in_use(dest)) return 0;
+
+    long long need = expected;
+    const bool file_only = json_top_bool(body, "fileOnly") == 1;
+    if (!file_only) {
+        char part[MAX_PATH_LEN], sidecar[MAX_PATH_LEN];
+        snprintf(part, sizeof(part), "%s.part", dest);
+        snprintf(sidecar, sizeof(sidecar), "%s.total", part);
+        struct stat pst;
+        if (read_part_total(sidecar) == expected && stat(part, &pst) == 0 &&
+            pst.st_size > 0 && (long long)pst.st_size < expected) {
+            need = expected - (long long)pst.st_size;
+        }
+    }
+    const long long free_now = disk_free_bytes(dest);
+    if (free_now < 0 || free_now >= need) return 0;
+
+    const unsigned long long reclaimable = path_under(dest, g_cfg.models_dir)
+        ? slice_reclaimable_bytes(dest, NULL, 0) : 0;
+    const unsigned long long total_room = (unsigned long long)free_now > ULLONG_MAX - reclaimable
+        ? ULLONG_MAX : (unsigned long long)free_now + reclaimable;
+    if (total_room < (unsigned long long)need) {
+        char free_s[32], need_s[32];
+        format_disk_bytes(free_now, free_s, sizeof(free_s));
+        format_disk_bytes(need, need_s, sizeof(need_s));
+        if (reclaimable >= (64ull << 20)) {
+            char room_s[32];
+            format_disk_bytes(total_room > (unsigned long long)LLONG_MAX ? LLONG_MAX : (long long)total_room,
+                              room_s, sizeof(room_s));
+            snprintf(why, why_cap,
+                     "Not enough free disk space for %s (%s free, %s with cached layers cleared; %s needed).",
+                     file, free_s, room_s, need_s);
+        } else {
+            snprintf(why, why_cap,
+                     "Not enough free disk space for %s (%s free, %s needed).",
+                     file, free_s, need_s);
+        }
+        log_line("pull: refused %s before starting: %s", file, why);
+        return 422;
+    }
+
+    const long long evicted = path_under(dest, g_cfg.models_dir)
+        ? slice_make_room((unsigned long long)need, dest, NULL, 0) : 0;
+    const long long free_after = disk_free_bytes(dest);
+    if (free_after >= 0 && free_after < need) {
+        char free_s[32], need_s[32];
+        format_disk_bytes(free_after, free_s, sizeof(free_s));
+        format_disk_bytes(need, need_s, sizeof(need_s));
+        const bool snapshot_held = evicted > 0 && free_after <= free_now + (64ll << 20);
+        snprintf(why, why_cap,
+                 "Not enough free disk space for %s (%s free, %s needed).%s",
+                 file, free_s, need_s,
+                 snapshot_held ? " Local macOS snapshots may be holding recently cleared space." : "");
+        log_line("pull: refused %s after slice cleanup: %s", file, why);
+        return 422;
+    }
+    return 0;
+}
+
 int start_pull(const char *host, int port, const char *file, const char *id,
                const char *settings, bool slice, char *why, size_t why_cap) {
     return start_pull_bound(host, port, file, id, settings, slice, NULL, NULL, why, why_cap);
@@ -2345,7 +2440,7 @@ static int slice_delete_path(const char *path, const char *model, const char *la
         }
         unlink(path);
         unlink(sent);
-        log_line("slices: the whole copy of %s sent in place of a slice was removed", model);
+        log_line("slices: removed full copy of %s (was sent in place of a slice)", model);
         return 200;
     }
     if (!slice_present(path) || !slice_load(path, m)) {
@@ -2372,7 +2467,7 @@ static int slice_delete_path(const char *path, const char *model, const char *la
         free(m);
         slice_remove_whole(path);
         split_pending_clear(path);
-        log_line("slices: the slice of %s was removed", model);
+        log_line("slices: removed slice of %s", model);
         return 200;
     }
     long long freed = 0;
@@ -2409,7 +2504,7 @@ static int slice_delete_path(const char *path, const char *model, const char *la
     if (only_header) { slice_remove_whole(path); split_pending_clear(path); }
     else slice_save(path, m);
     free(m);
-    log_line("slices: layers %s of %s given back (%.2f GiB)", layers, model,
+    log_line("slices: freed layers %s of %s (%.2f GiB)", layers, model,
              (double)freed / 1073741824.0);
     return 200;
 }
@@ -2462,13 +2557,13 @@ void serve_app_bundle(int cfd) {
     app_archive_path(path, sizeof(path));
     FILE *f = fopen(path, "rb");
     if (!f) {
-        log_line("app bundle: nothing to give — %s", path);
+        log_line("app bundle: file not found: %s", path);
         respond_error(cfd, 404, "no_bundle", "The app is not ready to be copied.");
         return;
     }
     struct stat st;
     fstat(fileno(f), &st);
-    log_line("app bundle: handing over %lld bytes", (long long)st.st_size);
+    log_line("app bundle: sending %lld bytes", (long long)st.st_size);
     char sig_line[256] = "";
     {
         uint8_t probe[32];
@@ -2505,7 +2600,7 @@ void serve_app_bundle(int cfd) {
     while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0) sent += send_all(cfd, chunk, got);
     fclose(f);
     if (sent < (size_t)st.st_size + (size_t)n) {
-        log_line("app bundle: sent %zu of %lld bytes — the peer stopped reading",
+        log_line("app bundle: sent %zu/%lld bytes; peer disconnected",
                  sent, (long long)st.st_size);
     }
 }
@@ -2515,7 +2610,7 @@ static void release_unstage(void) {
     const bool was = strcmp(g_release.state, "staged") == 0;
     if (was) g_release.state[0] = '\0';
     pthread_mutex_unlock(&g_release.mu);
-    if (was) log_line("release: the staged release is no longer on disk; releases are checked again");
+    if (was) log_line("release: staged release missing from disk; will re-check releases");
 }
 
 static bool release_word_ok(const char *s, size_t max) {
@@ -2948,6 +3043,221 @@ void *release_loop(void *arg) {
     return NULL;
 }
 
+#define NOTICE_DEFAULT_URL "https://jucee.ai/notice.json"
+#define NOTICE_FIRST_CHECK 5
+#define NOTICE_EVERY (6 * 3600)
+
+typedef struct {
+    pthread_mutex_t mu;
+    bool active;
+    char id[65];
+    char title[65];
+    char text[241];
+    char href[257];
+    char cta[49];
+} notice_state;
+
+static notice_state g_notice = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static bool notice_url_ok(const char *url) {
+    if (!url || !url[0] || strlen(url) >= 512) return false;
+    const bool https = strncmp(url, "https://", 8) == 0 && url[8] != '\0' && url[8] != '/';
+    const bool loopback = strncmp(url, "http://127.0.0.1:", 17) == 0 ||
+                          strncmp(url, "http://127.0.0.1/", 17) == 0 ||
+                          strncmp(url, "http://localhost:", 17) == 0 ||
+                          strncmp(url, "http://localhost/", 17) == 0 ||
+                          strncmp(url, "http://[::1]:", 13) == 0 ||
+                          strncmp(url, "http://[::1]/", 13) == 0;
+    if (!https && !loopback) return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++)
+        if (*p <= 0x20 || *p >= 0x7f) return false;
+    return true;
+}
+
+static bool notice_id_ok(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++, n++) {
+        if (n >= 64) return false;
+        if (!isalnum(*p) && *p != '.' && *p != '_' && *p != '-' && *p != ':') return false;
+    }
+    return n > 0;
+}
+
+static void notice_copy_clean(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    dst[0] = '\0';
+    if (!src) return;
+    while (*src && (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n')) src++;
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    for (; *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) c = ' ';
+        if (c == ' ' && n > 0 && dst[n - 1] == ' ') continue;
+        dst[n++] = (char)c;
+    }
+    if ((*p & 0xC0) == 0x80) {
+        while (n > 0 && ((unsigned char)dst[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 0 && ((unsigned char)dst[n - 1] & 0x80) != 0) n--;
+    }
+    while (n > 0 && dst[n - 1] == ' ') n--;
+    dst[n] = '\0';
+}
+
+static bool notice_href_ok(const char *s) {
+    if (!s || !s[0] || strlen(s) >= 256) return false;
+    if (strncmp(s, "https://", 8) == 0) {
+        if (s[8] == '\0' || s[8] == '/') return false;
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+            if (*p <= 0x20 || *p >= 0x7f || *p == '"' || *p == '<' || *p == '>') return false;
+        return true;
+    }
+    static const char *const tabs[] = {
+        "#topology", "#models", "#chat", "#bench", "#metrics", "#requests", "#logs", "#engine"
+    };
+    for (size_t i = 0; i < sizeof(tabs) / sizeof(tabs[0]); i++)
+        if (strcmp(s, tabs[i]) == 0) return true;
+    return false;
+}
+
+static void notice_clear(void) {
+    pthread_mutex_lock(&g_notice.mu);
+    g_notice.active = false;
+    g_notice.id[0] = '\0';
+    g_notice.title[0] = '\0';
+    g_notice.text[0] = '\0';
+    g_notice.href[0] = '\0';
+    g_notice.cta[0] = '\0';
+    pthread_mutex_unlock(&g_notice.mu);
+}
+
+static void notice_apply_json(const char *body) {
+    jv *root = jv_parse(body);
+    if (!root || !jv_is_obj(root)) {
+        jv_free(root);
+        return;
+    }
+    const char *raw_id = jv_str(jv_get(root, "id"));
+    const char *raw_text = jv_str(jv_get(root, "text"));
+    if (!raw_id || !raw_id[0] || !raw_text || !raw_text[0]) {
+        jv_free(root);
+        notice_clear();
+        return;
+    }
+    if (!notice_id_ok(raw_id)) {
+        jv_free(root);
+        return;
+    }
+    char title[65] = "", text[241] = "", href[257] = "", cta[49] = "";
+    notice_copy_clean(text, sizeof(text), raw_text);
+    if (!text[0]) {
+        jv_free(root);
+        notice_clear();
+        return;
+    }
+    notice_copy_clean(title, sizeof(title), jv_str(jv_get(root, "title")));
+    const char *raw_href = jv_str(jv_get(root, "href"));
+    if (raw_href && notice_href_ok(raw_href)) {
+        snprintf(href, sizeof(href), "%s", raw_href);
+        notice_copy_clean(cta, sizeof(cta), jv_str(jv_get(root, "cta")));
+        if (!cta[0]) snprintf(cta, sizeof(cta), "Learn more");
+    }
+    pthread_mutex_lock(&g_notice.mu);
+    g_notice.active = true;
+    snprintf(g_notice.id, sizeof(g_notice.id), "%s", raw_id);
+    snprintf(g_notice.title, sizeof(g_notice.title), "%s", title);
+    snprintf(g_notice.text, sizeof(g_notice.text), "%s", text);
+    snprintf(g_notice.href, sizeof(g_notice.href), "%s", href);
+    snprintf(g_notice.cta, sizeof(g_notice.cta), "%s", cta);
+    pthread_mutex_unlock(&g_notice.mu);
+    jv_free(root);
+}
+
+static void notice_check(const char *url) {
+    char ua[96];
+    snprintf(ua, sizeof(ua), "Jucee/%s", g_app_version[0] ? g_app_version : "dev");
+    char *argv[22];
+    int n = 0;
+    argv[n++] = "/usr/bin/curl";
+    argv[n++] = "-sL";
+    argv[n++] = "-A";
+    argv[n++] = ua;
+    argv[n++] = "--connect-timeout";
+    argv[n++] = "8";
+    argv[n++] = "--max-time";
+    argv[n++] = "15";
+    argv[n++] = "--max-filesize";
+    argv[n++] = "4096";
+    if (strncmp(url, "https://", 8) == 0) {
+        argv[n++] = "--proto";
+        argv[n++] = "=https";
+        argv[n++] = "--proto-redir";
+        argv[n++] = "=https";
+    }
+    argv[n++] = "-w";
+    argv[n++] = "\n%{http_code}";
+    argv[n++] = (char *)url;
+    argv[n] = NULL;
+
+    buf out = {0};
+    const int rc = wizard_run(argv, NULL, NULL, &out, 20.0);
+    if (rc == 0 && out.ptr && out.len >= 4) {
+        char *nl = strrchr(out.ptr, '\n');
+        if (nl) {
+            const int status = atoi(nl + 1);
+            *nl = '\0';
+            if (status == 200) notice_apply_json(out.ptr);
+            else if (status == 404 || status == 204) notice_clear();
+        }
+    }
+    buf_free(&out);
+}
+
+void *notice_loop(void *arg) {
+    (void)arg;
+    const char *env = getenv("JUCEE_NOTICE_URL");
+    char url[512] = "";
+    if (env) {
+        if (strcmp(env, "off") == 0 || strcmp(env, "none") == 0 || !env[0]) return NULL;
+        if (!notice_url_ok(env)) return NULL;
+        snprintf(url, sizeof(url), "%s", env);
+    } else if (g_cfg.install_root[0]) {
+        snprintf(url, sizeof(url), "%s", NOTICE_DEFAULT_URL);
+    } else {
+        return NULL;
+    }
+    const bool fast = env != NULL && getenv("JUCEE_TEST_NOTICE_FAST") != NULL;
+    if (!fast) sleep(NOTICE_FIRST_CHECK);
+    for (;;) {
+        notice_check(url);
+        sleep(fast ? 1 : NOTICE_EVERY);
+    }
+    return NULL;
+}
+
+void payload_notice_fields(buf *b) {
+    pthread_mutex_lock(&g_notice.mu);
+    if (g_notice.active && g_notice.id[0] && g_notice.text[0]) {
+        buf_puts(b, ",\"notice\":{\"id\":");
+        json_escape(b, g_notice.id);
+        if (g_notice.title[0]) {
+            buf_puts(b, ",\"title\":");
+            json_escape(b, g_notice.title);
+        }
+        buf_puts(b, ",\"text\":");
+        json_escape(b, g_notice.text);
+        if (g_notice.href[0]) {
+            buf_puts(b, ",\"href\":");
+            json_escape(b, g_notice.href);
+            buf_puts(b, ",\"cta\":");
+            json_escape(b, g_notice.cta[0] ? g_notice.cta : "Learn more");
+        }
+        buf_puts(b, "}");
+    }
+    pthread_mutex_unlock(&g_notice.mu);
+}
+
 int release_check_now(char *why, size_t cap) {
     pthread_mutex_lock(&g_release.mu);
     const bool on = g_release.base[0] != '\0';
@@ -3022,7 +3332,7 @@ int release_stage(char *why, size_t cap) {
     pthread_mutex_lock(&g_release.mu);
     snprintf(g_release.state, sizeof(g_release.state), "staged");
     pthread_mutex_unlock(&g_release.mu);
-    log_line("app update: %s staged from its release (%s); installed when the app is not running", tag, sha);
+    log_line("app update: staged %s (%s); will install on restart", tag, sha);
     return 202;
 }
 

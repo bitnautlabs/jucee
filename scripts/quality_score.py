@@ -161,7 +161,10 @@ _DRAFTER_RAN_KEYS = frozenset({'drafter', 'exactSampling'})
 _DRAFTER_ARGV_FLAGS = frozenset({'--mtp', '--dflash', '--dspark', '--mtp-exact-sampling'})
 _DRAFTER_ARGV_VALUE_FLAGS = frozenset({'--mtp-model', '--mtp-draft'})
 _CACHE_ARGV_FLAGS = frozenset({'--kv-cache-reject-different-quant'})
-_CACHE_ARGV_VALUE_FLAGS = frozenset({'--kv-mem-cache', '--kv-mem-ceiling-mb', '--kv-mem-ceiling-bytes'})
+_CACHE_ARGV_VALUE_FLAGS = frozenset({
+    '--kv-mem-cache', '--kv-mem-ceiling-mb', '--kv-mem-ceiling-bytes',
+    '--ram-ceiling-mb', '--ram-ceiling-bytes',
+})
 _CTX_INVARIANT_SCORE_ARCHES = frozenset({'ergo'})
 _OVERRIDES = {'env', 'environment', 'extra_env', 'extra_args', 'extraEnv', 'extraArgs'}
 _PLACEMENT = {'role', 'layers', 'coordinator', 'listen', 'transport', 'tensor_parallel', 'tensorParallel'}
@@ -255,6 +258,9 @@ def _clean_argv(argv, *, is_tensor=False, strip_ctx=False):
             continue
         if word in _DRAFTER_ARGV_FLAGS or word in _CACHE_ARGV_FLAGS:
             continue
+        if not cleaned and posixpath.basename(word) == 'ds4-server':
+            cleaned.append(posixpath.join(posixpath.dirname(word), 'jucee-engine'))
+            continue
         cleaned.append(word)
     return tuple(cleaned)
 
@@ -300,7 +306,7 @@ def _configuration(record, model, instance, suite, *, pair_machines=None):
     ran = _object(instance.get('ranWith'), 'actual engine settings')
     argv = instance.get('launch')
     _require(isinstance(argv, list) and argv and all(isinstance(word, str) and word for word in argv)
-             and posixpath.basename(argv[0]) == 'ds4-server', 'missing ds4-server argv')
+             and posixpath.basename(argv[0]) in ('jucee-engine', 'ds4-server'), 'missing jucee-engine argv')
     _require(type(ran.get('batchedSessions')) is int and ran['batchedSessions'] == 1
              and not _has_overrides(ran) and _arg(argv, '--batched-session') in (None, '1')
              and _arg(argv, '--ctx', required=True) == str(context),
@@ -378,6 +384,14 @@ def _reported(value, expected, what, rounding):
              f'{what}: reported {value:g}, recomputed {expected:g}')
 
 
+def _allowed_nodes(studio_node):
+    if isinstance(studio_node, str):
+        return {studio_node} if studio_node else set()
+    if isinstance(studio_node, (set, frozenset, list, tuple)):
+        return {n for n in studio_node if isinstance(n, str) and n}
+    return set()
+
+
 def read_score(record, model, suite, studio_node, *, allow_pair=False):
     record = _object(record, 'full benchmark detail')
     model = _object(model, 'Studio model row')
@@ -397,7 +411,9 @@ def read_score(record, model, suite, studio_node, *, allow_pair=False):
              and summary['error'] is None, f'benchmark {ident} did not successfully finish')
     strategy = summary.get('strategy')
     is_tensor = allow_pair and strategy == 'tensor'
-    _require(isinstance(studio_node, str) and studio_node and summary.get('ranOnNode') == studio_node
+    allowed_nodes = _allowed_nodes(studio_node)
+    ran_node = summary.get('ranOnNode')
+    _require(bool(allowed_nodes) and isinstance(ran_node, str) and ran_node in allowed_nodes
              and summary.get('modelId') == model_id and (strategy == 'single' or is_tensor)
              and 'blend' in summary and summary['blend'] is None and summary.get('decodeLeader') is False
              and summary.get('promptScheme') == 'exact',
@@ -408,8 +424,8 @@ def read_score(record, model, suite, studio_node, *, allow_pair=False):
         leaders = [m for m in machines if isinstance(m, dict) and m.get('leads') is True]
         _require(len(leaders) == 1, 'tensor benchmark must have one leading machine')
         machine = _object(leaders[0], 'Studio machine snapshot')
-        _require(machine.get('nodeId') == studio_node
-                 and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == studio_node,
+        _require(machine.get('nodeId') == ran_node
+                 and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == ran_node,
                  'tensor benchmark leader is not Studio')
         leader_run = _object(machine.get('instance'), 'actual engine snapshot').get('runId')
         _require(isinstance(leader_run, str) and leader_run, f'benchmark {ident} has no leader runId')
@@ -444,8 +460,8 @@ def read_score(record, model, suite, studio_node, *, allow_pair=False):
     else:
         _require(isinstance(machines, list) and len(machines) == 1, 'benchmark did not run on one machine')
         machine = _object(machines[0], 'Studio machine snapshot')
-        _require(machine.get('nodeId') == studio_node and machine.get('leads') is True
-                 and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == studio_node
+        _require(machine.get('nodeId') == ran_node and machine.get('leads') is True
+                 and _object(machine.get('node'), 'machine node snapshot').get('nodeId') == ran_node
                  and not machine.get('tp'), 'benchmark leader is not standalone Studio')
         build = _object(machine.get('build'), 'machine build snapshot')
         git = build.get('git')
@@ -525,7 +541,17 @@ def _ctx_match_allowed(expected_ctx, actual_ctx, arch, min_ctx, max_ctx=None):
     return min_ctx <= expected_ctx <= upper and min_ctx <= actual_ctx <= upper
 
 
-def config_diff(expected, actual, *, arch=None, min_ctx=None, max_ctx=None):
+def _node_match_allowed(expected_node, actual_node, equivalent_nodes):
+    if expected_node == actual_node:
+        return True
+    if not equivalent_nodes or not isinstance(expected_node, str) or not isinstance(actual_node, str):
+        return False
+    if ',' in expected_node or ',' in actual_node:
+        return False
+    return expected_node in equivalent_nodes and actual_node in equivalent_nodes
+
+
+def config_diff(expected, actual, *, arch=None, min_ctx=None, max_ctx=None, equivalent_nodes=None):
     if not isinstance(expected, tuple) or not isinstance(actual, tuple) or len(expected) != 6 or len(actual) != 6:
         return '' if expected == actual else 'configuration tuple differs'
     if expected == actual:
@@ -535,9 +561,10 @@ def config_diff(expected, actual, *, arch=None, min_ctx=None, max_ctx=None):
             return f'ctx: {actual[2]} > {max_ctx}'
         return ''
     diffs = []
-    for label, a, b in (('model', expected[0], actual[0]), ('node', expected[1], actual[1])):
-        if a != b:
-            diffs.append(f'{label}: {a} != {b}')
+    if expected[0] != actual[0]:
+        diffs.append(f'model: {expected[0]} != {actual[0]}')
+    if expected[1] != actual[1] and not _node_match_allowed(expected[1], actual[1], equivalent_nodes):
+        diffs.append(f'node: {expected[1]} != {actual[1]}')
     if expected[2] != actual[2]:
         if not _ctx_match_allowed(expected[2], actual[2], arch, min_ctx, max_ctx):
             diffs.append(f'ctx: {expected[2]} != {actual[2]}')
@@ -557,7 +584,7 @@ def config_diff(expected, actual, *, arch=None, min_ctx=None, max_ctx=None):
     return '; '.join(diffs)
 
 
-def compare(anchor, previous, candidate, mode):
+def compare(anchor, previous, candidate, mode, *, equivalent_nodes=None):
     _require(mode in ('exact', 'budget'), f'unknown quality comparison mode: {mode!r}')
     anchor_ctx = _config_ctx(anchor.config)
     for label, baseline in (('anchor', anchor), ('previous', previous)):
@@ -569,6 +596,7 @@ def compare(anchor, previous, candidate, mode):
             arch=arch,
             min_ctx=candidate.suite.context,
             max_ctx=max_ctx,
+            equivalent_nodes=equivalent_nodes,
         )
         _require(not diff, f'{label} and candidate model or configuration differ ({diff})')
         _require(baseline.suite.key == candidate.suite.key, f'{label} and candidate official suite pins differ')

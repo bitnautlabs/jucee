@@ -10,6 +10,17 @@ struct OmpSessionCheck {
         }
         func models(_ json: String) -> Data { Data(json.utf8) }
 
+        let runningBool = models(#"{"object":"list","data":[{"id":"Idle Model","running":false},{"id":"Mistral-5-Nano-95B","running":true}]}"#)
+        require(OmpLaunchPolicy.runningModelID(fromModelsData: runningBool) == "Mistral-5-Nano-95B",
+                "a /v1/models row with running:true yields its clean id")
+        require(OmpLaunchPolicy.sessionArguments(fromModelsData: runningBool)
+                    == ["--model", "jucee/Mistral-5-Nano-95B"],
+                "running:true produces the jucee provider model argument")
+
+        let runningBoolFalseOverride = models(#"{"object":"list","data":[{"id":"Old Label (running)","running":false}]}"#)
+        require(OmpLaunchPolicy.sessionArguments(fromModelsData: runningBoolFalseOverride).isEmpty,
+                "explicit running:false is respected over a legacy suffix")
+
         let running = models(#"{"object":"list","data":[{"id":"Huggingface Q4_K_M (running)"},{"id":"GLM-5.3-Flash · GLM-5.3-Flash-Q4_K"}]}"#)
         require(OmpLaunchPolicy.runningModelID(fromModelsData: running) == "Huggingface Q4_K_M",
                 "a running /v1/models row yields its unmarked OMP model id")

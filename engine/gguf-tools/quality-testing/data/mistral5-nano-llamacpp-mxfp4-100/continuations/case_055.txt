@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega perche un grande buffer Metal puo essere peggiore di viste sovrapposte." Should interpret. User asks explain why a large Metal buffer can be worse than overlapping views. Likely graphics programming Metal, memory bandwidth/cache, aliasing, overlapping views? Should understand context.

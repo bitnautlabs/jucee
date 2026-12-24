@@ -425,6 +425,8 @@ void payload_node(buf *b) {
     }
     buf_puts(b, ",\"osVersion\":");
     json_escape(b, g_node.os_version);
+    if (g_node.gpu_cores > 0) buf_printf(b, ",\"gpuCores\":%d", g_node.gpu_cores);
+    if (g_node.mem_bw_gbs > 0.0) buf_printf(b, ",\"memoryBandwidthGBs\":%.1f", g_node.mem_bw_gbs);
     buf_puts(b, ",\"identityPersisted\":");
     buf_puts(b, g_node.identity_persisted ? "true" : "false");
     buf_puts(b, "}");
@@ -1010,7 +1012,7 @@ static void engine_status_note(int slot, int fd, const char *json) {
                 pthread_mutex_lock(&g_instance_mu);
                 if (g_extra[slot - 1].state == RUN_STARTING) g_extra[slot - 1].state = RUN_READY;
                 pthread_mutex_unlock(&g_instance_mu);
-                log_line("engine status: rank %d says %s, so it is ready", g_extra[slot - 1].seat, state);
+                log_line("engine status: rank %d reported %s, marking ready", g_extra[slot - 1].seat, state);
             }
             return;
         }
@@ -1236,7 +1238,7 @@ static void engine_status_disagree_check(int slot) {
     snprintf(g_engine_status[slot].logged_disagree, sizeof g_engine_status[slot].logged_disagree,
              "%s", engine);
     pthread_mutex_unlock(&g_engine_status_mu);
-    log_line("engine status disagrees: the run is %s, the engine says %s", run_state_name(run), engine);
+    log_line("engine status mismatch: supervisor says %s, engine says %s", run_state_name(run), engine);
 }
 
 static void engine_status_ready_move(void) {
@@ -1256,7 +1258,7 @@ static void engine_status_ready_move(void) {
                       (!others || route_done);
     if (mine) run_move(RUN_READY);
     pthread_mutex_unlock(&g_instance_mu);
-    if (mine) log_line("engine status: the engine says %s, so the run is ready", engine);
+    if (mine) log_line("engine status: engine reported %s, marking ready", engine);
 }
 
 bool engine_status_says(const char *state) {
@@ -1602,13 +1604,14 @@ void registry_default_drafts(void) {
                                                strcmp(gh->arch, "glm-dsa") == 0);
         const bool dflash_arch = glm_text || v41_text ||
             (gh->readable && (strcmp(gh->arch, "muse-spark") == 0 || gguf_arch_is_hy4(gh->arch)));
-        const bool mtp_arch = glm_text || (gh->readable && strcmp(gh->arch, "qwen4exp") == 0);
+        const bool mistral5_text = gh->readable && strcmp(gh->arch, "mistral5") == 0;
+        const bool mtp_arch = glm_text || mistral5_text || (gh->readable && strcmp(gh->arch, "qwen4exp") == 0);
         const bool names_dflash = mtp_model_v[0] && engine_names_dflash_file(mtp_model_v);
         const bool dflash_misplaced = names_dflash && gh->readable &&
                                       (!dflash_arch || !engine_dflash_file_fits(mtp_model_v, gh->arch));
         const bool dflash_unswitched = names_dflash && !dflash_key && !dflash_misplaced;
         const bool mtp_misplaced = strcmp(mtp_v, "true") == 0 && gh->readable && !mtp_arch && !ds4_text &&
-                                   (!mtp_model_v[0] || names_dflash);
+                                   !mistral5_text && (!mtp_model_v[0] || names_dflash);
         const bool names_dspark = mtp_model_v[0] && engine_names_dspark_file(mtp_model_v);
         const char *dspark_v = registry_value(e, "dspark");
         const bool dspark_off = dspark_v[0] && !engine_setting_on(dspark_v);
@@ -1630,7 +1633,7 @@ void registry_default_drafts(void) {
         if (!dflash && !dflash_unswitched && !dspark_unswitched && !dspark_misplaced &&
             !dflash_misplaced && !mtp_misplaced &&
             (mtp_v[0] || mtp_model_v[0] ||
-             dspark_v[0] || dflash_key))
+             dspark_v[0] || (dflash_key && (dflash_arch || !mtp_arch))))
             continue;
         char *support = (dflash || dflash_unswitched || dspark_unswitched ||
                          dspark_misplaced || (dflash_misplaced && !dspark_replace) ||
@@ -2848,7 +2851,7 @@ int registry_merge(const char *text, const char *node, const char *name, bool as
                 snprintf(removed_file, sizeof(removed_file), "%s", base_name(kv(mine, "model")));
                 registry_remove(g_cfg.registry, t->id);
                 conflicts_drop(t->id);
-                log_line("registry: %s removed, as %s removed it", t->id, name && name[0] ? name : node);
+                log_line("registry: removed %s (deleted on %s)", t->id, name && name[0] ? name : node);
                 changed++;
             }
             const char *srev = registry_value(stone, "removed");
@@ -2864,7 +2867,7 @@ int registry_merge(const char *text, const char *node, const char *name, bool as
             if (srev[0] && rev_cmp(srev, trev) >= 0) continue;
             if (sync_write(t, NULL, trev)) {
                 if (srev[0]) tombstone_drop(t->id);
-                log_line("registry: %s written, as %s has it", t->id, name && name[0] ? name : node);
+                log_line("registry: updated %s (synced from %s)", t->id, name && name[0] ? name : node);
                 changed++;
             }
             continue;
@@ -2888,7 +2891,7 @@ int registry_merge(const char *text, const char *node, const char *name, bool as
         if (rev_cmp(trev, mrev) < 0) continue;
         if (sync_write(t, mine, trev)) {
             conflicts_drop(t->id);
-            log_line("registry: %s written, as %s has it", t->id, name && name[0] ? name : node);
+            log_line("registry: updated %s (synced from %s)", t->id, name && name[0] ? name : node);
             changed++;
         }
     }
@@ -2986,7 +2989,7 @@ int registry_keep(const char *id, const char *node) {
     free(section);
     if (!ok) return 500;
     conflicts_drop(id);
-    log_line("registry: %s kept as %s has it", id, mine ? "this machine" : (who[0] ? who : node));
+    log_line("registry: kept %s (from %s)", id, mine ? "this machine" : (who[0] ? who : node));
     return 200;
 }
 
@@ -3620,7 +3623,7 @@ static void known_runs_write(void) {
     known_runs_path(path, sizeof(path));
     buf_puts(&b, "\n");
     if (!write_file_atomic(path, b.ptr ? b.ptr : "", b.len))
-        log_line("load: the known runs could not be written to %s: %s", path, strerror(errno));
+        log_line("load: failed to save known runs to %s: %s", path, strerror(errno));
     buf_free(&b);
     pthread_mutex_unlock(&g_known_save_mu);
 }
@@ -3830,11 +3833,8 @@ int v1_rows(v1_row *rows, int cap) {
         char mode[16] = "";
         bool on = v1_running_model(model_of[i], mode, sizeof(mode));
         if (on && blend_mode[i][0]) on = !strcmp(mode, blend_mode[i]);
-        const size_t bl = strlen(rows[i].base), tl = strlen(" (blend)");
-        if (on && blend_mode[i][0] && bl > tl && !strcmp(rows[i].base + bl - tl, " (blend)"))
-            snprintf(rows[i].id, sizeof(rows[i].id), "%.*s (blend, running)", (int)(bl - tl), rows[i].base);
-        else if (on) snprintf(rows[i].id, sizeof(rows[i].id), "%s (running)", rows[i].base);
-        else snprintf(rows[i].id, sizeof(rows[i].id), "%s", rows[i].base);
+        rows[i].running = on;
+        snprintf(rows[i].id, sizeof(rows[i].id), "%s", rows[i].base);
     }
     return n;
 }

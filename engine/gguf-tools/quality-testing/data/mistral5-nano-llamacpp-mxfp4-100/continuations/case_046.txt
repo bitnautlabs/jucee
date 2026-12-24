@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question. Should explain router in MoE layer. Should be clear concise but enough. Router/gating network takes token hidden representation, outputs distribution over experts, selects top-k or all, weights outputs, load balancing auxiliary loss, sparse computation. Perhaps formula. Should distinguish router not expert, decides

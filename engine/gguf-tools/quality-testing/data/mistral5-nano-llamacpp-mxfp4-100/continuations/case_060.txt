@@ -1,0 +1,2 @@
+[THINK]I'll respond with a tiny Python function returning the median of three numbers. Keep it concise. Could use sorted: def median(a,b,c): return sorted((a,b,c))[1]. That's tiny. Perhaps code only. Ensure no issue. Respond.[/THINK]```python
+def median(a, b, c

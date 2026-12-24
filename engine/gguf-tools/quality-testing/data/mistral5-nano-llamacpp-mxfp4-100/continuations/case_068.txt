@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Explain why quantization error can affect rare experts more than common experts." Should infer context mixture-of-experts quantization. I'll explain rare experts fewer activations/training, weights less optimized, activation distributions, quantization error relative, calibration, routing, compounding. Common

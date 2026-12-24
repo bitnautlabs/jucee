@@ -1,0 +1,1 @@
+[THINK]I'll respond to user: "Explain online softmax in attention using simple variables." I'll explain clearly, simple variables. Should think content. I should provide intuitive derivation, algorithm, example perhaps. Should avoid too complex. Online softmax in attention: process keys/values in chunks without storing all scores, maintain

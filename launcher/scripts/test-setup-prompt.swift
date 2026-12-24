@@ -48,6 +48,22 @@ struct SetupPromptCheck {
         require(compiled && compileErr == nil,
                 "escaped AppleScript compiles cleanly")
 
+        let fwSrc = ThunderboltSetup.firewallAppleScript(scriptPath: trickyPath)
+        require(fwSrc.contains("--firewall") && fwSrc.contains("\\\"Brien\\\\Apps"),
+                "firewall AppleScript targets --firewall and escapes bundle paths")
+        var fwErr: NSDictionary?
+        let fwCompiled = NSAppleScript(source: fwSrc)?.compileAndReturnError(&fwErr) == true
+        require(fwCompiled && fwErr == nil,
+                "escaped firewall AppleScript compiles cleanly")
+
+        let formatted = ThunderboltSetup.formatFailureMessage(
+            why: "Thunderbolt 2 (en15) has no network service of its own; Thunderbolt 3 (en3) has no network service of its own",
+            scriptErr: "Unable to access the System Configuration database."
+        )
+        require(formatted.contains("Unable to access the System Configuration database.")
+                && formatted.contains("Thunderbolt 2 (en15)"),
+                "formatFailureMessage preserves scriptErr alongside missing-port details")
+
         ThunderboltSetupPrompt.show(icon: nil) { answers.append($0) }
         require(ThunderboltSetupPrompt.showing === first,
                 "asked again while it is up, the same window is brought forward")

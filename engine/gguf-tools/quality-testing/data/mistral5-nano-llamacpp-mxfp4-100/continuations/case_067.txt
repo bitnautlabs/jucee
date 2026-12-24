@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question: "Why can mmap page residency differ from virtual address space size?" Should explain mmap virtual address space vs resident physical pages, demand paging, lazy allocation, file-backed vs anonymous, untouched pages, swapped, shared pages, page tables, RSS vs VSZ

@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question: "How does a trie represent a set of strings?" I'll explain prefix tree, nodes chars, root empty prefix, paths strings, terminal marker, shared prefixes, example perhaps {cat, car, dog}. Should be concise but sufficient. No tools. I should formulate

@@ -202,8 +202,10 @@ static pthread_mutex_t g_clients_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_client_count = 0;
 
 void node_load(void);
+void chip_hw_estimate(const char *chip, int cores_in, int *cores_out, double *bw_out);
 double cpu_usage_percent(void);
 static void node_read_product(void);
+static void node_read_gpu_hw(void);
 double gpu_usage_percent(void);
 static uint32_t smc_fourcc(const char *k);
 static bool smc_open(void);
@@ -324,6 +326,7 @@ void node_load(void) {
         snprintf(g_node.os_version, sizeof(g_node.os_version), "%s", v);
     }
     node_read_product();
+    node_read_gpu_hw();
 }
 
 double cpu_usage_percent(void) {
@@ -385,6 +388,66 @@ static void node_read_product(void) {
                            kCFStringEncodingUTF8);
     }
     CFRelease(v);
+}
+
+void chip_hw_estimate(const char *chip, int cores_in, int *cores_out, double *bw_out) {
+    int cores = cores_in > 0 ? cores_in : 0;
+    double bw = 0.0;
+    const char *m = chip ? strstr(chip, "Apple M") : NULL;
+    if (m) {
+        int gen = 0;
+        const char *p = m + 7;
+        while (*p >= '0' && *p <= '9') { gen = gen * 10 + (*p - '0'); p++; }
+        const bool ultra = strstr(p, "Ultra") != NULL;
+        const bool max_tier = !ultra && strstr(p, "Max") != NULL;
+        const bool pro = !ultra && !max_tier && strstr(p, "Pro") != NULL;
+        if (gen >= 5) {
+            if (ultra) { if (!cores) cores = 80; bw = 1228.8; }
+            else if (max_tier) { if (!cores) cores = 40; bw = (cores > 0 && cores <= 32) ? 491.5 : 614.4; }
+            else if (pro) { if (!cores) cores = 20; bw = 307.2; }
+            else { if (!cores) cores = 10; bw = 153.6; }
+        } else if (gen == 4) {
+            if (ultra) { if (!cores) cores = 80; bw = 1092.0; }
+            else if (max_tier) { if (!cores) cores = 40; bw = (cores > 0 && cores <= 32) ? 410.0 : 546.0; }
+            else if (pro) { if (!cores) cores = 20; bw = 273.0; }
+            else { if (!cores) cores = 10; bw = 120.0; }
+        } else if (gen == 3) {
+            if (ultra) { if (!cores) cores = 80; bw = 819.2; }
+            else if (max_tier) { if (!cores) cores = 40; bw = (cores > 0 && cores <= 30) ? 300.0 : 400.0; }
+            else if (pro) { if (!cores) cores = 18; bw = 150.0; }
+            else { if (!cores) cores = 10; bw = 100.0; }
+        } else if (gen == 2) {
+            if (ultra) { if (!cores) cores = 76; bw = 800.0; }
+            else if (max_tier) { if (!cores) cores = 38; bw = 400.0; }
+            else if (pro) { if (!cores) cores = 19; bw = 200.0; }
+            else { if (!cores) cores = 10; bw = 100.0; }
+        } else if (gen == 1) {
+            if (ultra) { if (!cores) cores = 64; bw = 800.0; }
+            else if (max_tier) { if (!cores) cores = 32; bw = 400.0; }
+            else if (pro) { if (!cores) cores = 16; bw = 200.0; }
+            else { if (!cores) cores = 8; bw = 68.25; }
+        }
+    }
+    if (cores_out) *cores_out = cores;
+    if (bw_out) *bw_out = bw;
+}
+
+static void node_read_gpu_hw(void) {
+    int cores = 0;
+    io_service_t accel = IOServiceGetMatchingService(IO_MAIN_PORT, IOServiceMatching("IOAccelerator"));
+    if (accel != MACH_PORT_NULL) {
+        CFTypeRef v = IORegistryEntryCreateCFProperty(accel, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (v) {
+            if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+                int val = 0;
+                if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &val) && val > 0)
+                    cores = val;
+            }
+            CFRelease(v);
+        }
+        IOObjectRelease(accel);
+    }
+    chip_hw_estimate(g_node.chip_id, cores, &g_node.gpu_cores, &g_node.mem_bw_gbs);
 }
 
 double gpu_usage_percent(void) {
@@ -1124,7 +1187,7 @@ void metrics_note_engine_record(const char *json) {
                                ? (match->tps > r.tps ? match->tps - r.tps : r.tps - match->tps) : 0.0;
     const double tps_tolerance = match->tps > 0.0 ? match->tps * 0.02 : 0.5;
     if (tps_gap > tps_tolerance || match->completion_tokens != r.completion_tokens) {
-        log_line("requests: the engine's record for %s says %d tokens at %.2f t/s; the parsed line said %d at %.2f t/s",
+        log_line("requests: stats mismatch for %s: engine reported %d tokens (%.2f t/s), parsed %d (%.2f t/s)",
                  r.id[0] ? r.id : "a request", r.completion_tokens, r.tps,
                  match->completion_tokens, match->tps);
     }
@@ -1756,10 +1819,10 @@ void clients_refresh(void) {
         const bool wrote = f && fwrite(want.ptr, 1, want.len, f) == want.len;
         if (f) fclose(f);
         if (wrote && rename(tmp, dst) == 0) {
-            log_line("clients: %s is this build's extension now; the agent loads it at its next start", dst);
+            log_line("clients: updated extension at %s (takes effect on next restart)", dst);
         } else {
             unlink(tmp);
-            log_line("clients: %s could not be updated to this build's extension: %s", dst, strerror(errno));
+            log_line("clients: failed to update extension at %s: %s", dst, strerror(errno));
         }
     }
     buf_free(&want);

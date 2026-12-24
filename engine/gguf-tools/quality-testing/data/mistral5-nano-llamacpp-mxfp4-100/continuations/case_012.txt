@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Confronta mmap dei pesi e copia completa dei pesi su macOS." Means compare mmap of weights and full copy of weights on macOS. Likely ML inference memory/performance. I'll explain mmap vs full copy, macOS specifics,

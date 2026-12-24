@@ -2,9 +2,9 @@
 #include "common.h"
 #include "engine.h"
 #include "gguf.h"
-#include "../ds4/core/ds4_core_moe_exact.h"
-#include "../ds4/ds4_tp.h"
-#include "../ds4/models/hy4/ds4_hy4_gpu.h"
+#include "../engine/core/ds4_core_moe_exact.h"
+#include "../engine/ds4_tp.h"
+#include "../engine/models/hy4/ds4_hy4_gpu.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -219,8 +219,10 @@ typedef struct {
     char host[256];
     int port;
     bool self;
-    double memFree, gpu, workingSet, memTotal, memUsable, ceiling, guardFree;
+    double memFree, gpu, workingSet, memTotal, memUsable, ceiling, ramCeiling, guardFree;
+    double streamRoom;
     double sysWired, sysApp, mteUnwireable;
+    double gpuCores, memBw;
     bool guardBalanced, guardAggressive;
 } pnode;
 
@@ -264,6 +266,10 @@ typedef struct {
     double kStarD;
     bool measured;
     int lead, helper;
+    int count;
+    int nodes[MAXN];
+    int start[MAXN], end[MAXN];
+    double hweights[MAXN], hneed[MAXN], hrate[MAXN];
 } phelper;
 
 typedef struct {
@@ -445,6 +451,63 @@ static double node_mte_unwireable(const jv *host, const jv *node, const jv *iden
     return phys > 0 ? floor(phys / 32.0) : 0;
 }
 
+static void planner_chip_hw(const char *chip, double cores_in, double *cores_out, double *bw_out) {
+    double cores = cores_in > 0 ? cores_in : 0;
+    double bw = 0;
+    const char *m = chip ? strstr(chip, "Apple M") : NULL;
+    if (m) {
+        int gen = 0;
+        const char *p = m + 7;
+        while (*p >= '0' && *p <= '9') { gen = gen * 10 + (*p - '0'); p++; }
+        const bool ultra = strstr(p, "Ultra") != NULL;
+        const bool max_tier = !ultra && strstr(p, "Max") != NULL;
+        const bool pro = !ultra && !max_tier && strstr(p, "Pro") != NULL;
+        if (gen >= 5) {
+            if (ultra) { if (!(cores > 0)) cores = 80; bw = 1228.8; }
+            else if (max_tier) { if (!(cores > 0)) cores = 40; bw = (cores > 0 && cores <= 32) ? 491.5 : 614.4; }
+            else if (pro) { if (!(cores > 0)) cores = 20; bw = 307.2; }
+            else { if (!(cores > 0)) cores = 10; bw = 153.6; }
+        } else if (gen == 4) {
+            if (ultra) { if (!(cores > 0)) cores = 80; bw = 1092.0; }
+            else if (max_tier) { if (!(cores > 0)) cores = 40; bw = (cores > 0 && cores <= 32) ? 410.0 : 546.0; }
+            else if (pro) { if (!(cores > 0)) cores = 20; bw = 273.0; }
+            else { if (!(cores > 0)) cores = 10; bw = 120.0; }
+        } else if (gen == 3) {
+            if (ultra) { if (!(cores > 0)) cores = 80; bw = 819.2; }
+            else if (max_tier) { if (!(cores > 0)) cores = 40; bw = (cores > 0 && cores <= 30) ? 300.0 : 400.0; }
+            else if (pro) { if (!(cores > 0)) cores = 18; bw = 150.0; }
+            else { if (!(cores > 0)) cores = 10; bw = 100.0; }
+        } else if (gen == 2) {
+            if (ultra) { if (!(cores > 0)) cores = 76; bw = 800.0; }
+            else if (max_tier) { if (!(cores > 0)) cores = 38; bw = 400.0; }
+            else if (pro) { if (!(cores > 0)) cores = 19; bw = 200.0; }
+            else { if (!(cores > 0)) cores = 10; bw = 100.0; }
+        } else if (gen == 1) {
+            if (ultra) { if (!(cores > 0)) cores = 64; bw = 800.0; }
+            else if (max_tier) { if (!(cores > 0)) cores = 32; bw = 400.0; }
+            else if (pro) { if (!(cores > 0)) cores = 16; bw = 200.0; }
+            else { if (!(cores > 0)) cores = 8; bw = 68.25; }
+        }
+    }
+    *cores_out = cores;
+    *bw_out = bw;
+}
+
+static void node_hw_read(const jv *node, const jv *ident, double *cores_out, double *bw_out) {
+    double cores = Z(M(jv_get(node, "gpuCores")));
+    if (!(cores > 0)) cores = Z(M(jv_get(ident, "gpuCores")));
+    double bw = Z(M(jv_get(node, "memoryBandwidthGBs")));
+    if (!(bw > 0)) bw = Z(M(jv_get(ident, "memoryBandwidthGBs")));
+    const char *chip = jv_str(jv_get(node, "chipId"));
+    if (!chip || !chip[0]) chip = jv_str(jv_get(ident, "chipId"));
+    double est_cores = 0, est_bw = 0;
+    planner_chip_hw(chip, cores, &est_cores, &est_bw);
+    if (!(cores > 0)) cores = est_cores;
+    if (!(bw > 0)) bw = est_bw;
+    *cores_out = cores;
+    *bw_out = bw;
+}
+
 static void build_cluster(pw *w) {
     const jv *host = jv_get(w->sup, "host");
     pnode *s = &w->nodes[0];
@@ -463,15 +526,17 @@ static void build_cluster(pw *w) {
     s->memTotal = M(jv_get(host, "memoryPhysicalBytes"));
     s->memUsable = M(jv_get(host, "memoryUsableBytes"));
     s->ceiling = M(jv_get(host, "memoryCeilingBytes"));
+    s->ramCeiling = M(jv_get(host, "memoryRamCeilingBytes"));
+    s->streamRoom = M(jv_get(host, "streamingBudgetBytes"));
     s->guardFree = M(jv_get(host, "memoryGuardAvailableBytes"));
     s->sysWired = M(jv_get(host, "systemWiredBytes"));
     s->sysApp = M(jv_get(host, "systemAppBytes"));
     s->guardBalanced = strcmp(jv_s(jv_get(host, "memoryGuard")), "balanced") == 0;
     s->guardAggressive = strcmp(jv_s(jv_get(host, "memoryGuard")), "aggressive") == 0;
     const jv *idents = jv_get(w->state, "nodeIdentities");
-    s->mteUnwireable = node_mte_unwireable(host, jv_get(w->sup, "node"),
-                                           w->has_self ? jv_get(idents, w->self_id) : NULL,
-                                           s->memTotal, s->memUsable);
+    const jv *self_ident = w->has_self ? jv_get(idents, w->self_id) : NULL;
+    s->mteUnwireable = node_mte_unwireable(host, jv_get(w->sup, "node"), self_ident, s->memTotal, s->memUsable);
+    node_hw_read(jv_get(w->sup, "node"), self_ident, &s->gpuCores, &s->memBw);
     s->self = true;
     w->n = 1;
     const jv *list = peers_arr(w);
@@ -504,6 +569,8 @@ static void build_cluster(pw *w) {
         n->memTotal = M(jv_get(ph, "memoryPhysicalBytes"));
         n->memUsable = M(jv_get(ph, "memoryUsableBytes"));
         n->ceiling = M(jv_get(ph, "memoryCeilingBytes"));
+        n->ramCeiling = M(jv_get(ph, "memoryRamCeilingBytes"));
+        n->streamRoom = M(jv_get(ph, "streamingBudgetBytes"));
         n->guardFree = M(jv_get(ph, "memoryGuardAvailableBytes"));
         n->sysWired = M(jv_get(ph, "systemWiredBytes"));
         n->sysApp = M(jv_get(ph, "systemAppBytes"));
@@ -511,6 +578,7 @@ static void build_cluster(pw *w) {
         n->guardAggressive = strcmp(jv_s(jv_get(ph, "memoryGuard")), "aggressive") == 0;
         n->mteUnwireable = node_mte_unwireable(ph, jv_path(p, "probe.supervisor.node"),
                                                jv_get(idents, pid), n->memTotal, n->memUsable);
+        node_hw_read(jv_path(p, "probe.supervisor.node"), jv_get(idents, pid), &n->gpuCores, &n->memBw);
     }
 }
 
@@ -1079,7 +1147,7 @@ typedef struct {
 } famrule;
 
 static const famrule rules[3] = {
-    { .arch = "qwen4exp", .streaming = 0, .pipelineStreaming = -1 },
+    { .arch = "qwen4exp", .streaming = -1, .pipelineStreaming = 0 },
     { .arch = "deepseek41", .cuts = { 1, 2, 8, 14, 20 }, .ncuts = 5,
       .pipelineStreaming = 0, .streaming = -1 },
     { .arch = "glm-dsa", .cutsWords = "1, 2 and every fourth layer from 6",
@@ -1208,6 +1276,7 @@ static double aggressive_ceiling(const pnode *n) {
 }
 
 static double stream_metal_room(const pnode *n) {
+    if (n->streamRoom > 0) return fmin(n->streamRoom, n->ceiling > 0 ? n->ceiling : n->streamRoom);
     if (!(n->workingSet > 2 * GIB)) return 0;
     const double room = n->workingSet - 2 * GIB;
     return n->ceiling > 0 ? fmin(n->ceiling, room) : room;
@@ -1403,6 +1472,8 @@ static bool sliced_only_pipeline(const pw *w) {
 }
 
 static bool launch_streams_offered(const pw *w, const prow *r) {
+    if (strcmp(w->c.placement, "single") != 0 && plan_nodes(w).n >= 2 &&
+        !strcmp(row_arch(r), "qwen4exp")) return false;
     return streams_offered(r) && (!row_sliced_only(w, r) || sliced_only_pipeline(w)) &&
            !split_refuses_pipeline_streaming(w, r) && !tensor_refuses_streaming(w, r) &&
            !(strcmp(w->c.placement, "helper") == 0 && plan_nodes(w).n > 1 && helper_refuses_streaming(r));
@@ -1417,6 +1488,9 @@ static bool row_streams(const pw *w, const prow *row) {
 static const char *explicit_stream_refusal(const pw *w, const prow *row) {
     if (!row || w->c.streamRun != 1 || strcmp(row->id, w->c.selected)) return NULL;
     if (!streams_offered(row)) return "This model doesn't support SSD streaming.";
+    if (strcmp(w->c.placement, "single") != 0 && plan_nodes(w).n >= 2 &&
+        !strcmp(row_arch(row), "qwen4exp"))
+        return "Qwen3.8 doesn't support SSD streaming with Pipeline, Tensor or Co-Prefill.";
     if (split_refuses_pipeline_streaming(w, row))
         return "DeepSeek V4.1 doesn't support SSD streaming in Pipeline mode.";
     if (tensor_refuses_streaming(w, row))
@@ -1745,6 +1819,138 @@ static double ergo_graph_bytes(const ergo_shape *s, double ctx, int start, int e
 }
 
 typedef struct {
+    double embd, head, headKv, headDim, ffDense, ffShared, ffExp, expert, used, latent, vocab;
+    double idxHead, idxDim, topk, qkHeads, vHeads, qkDim, vDim, householder, conv, mtpLayers, chunk;
+    int layers;
+    const jv *mixerTypes;
+} mistral5_shape;
+
+static bool mistral5_shape_read(mistral5_shape *s, const jv *sh) {
+    memset(s, 0, sizeof(*s));
+    s->embd = SK(sh, "embedding_length");
+    s->head = SK(sh, "attention.head_count");
+    s->headKv = SK(sh, "attention.head_count_kv");
+    s->headDim = SK(sh, "attention.key_length");
+    s->ffDense = SK(sh, "feed_forward_length");
+    s->ffShared = SK(sh, "expert_shared_feed_forward_length");
+    s->ffExp = SK(sh, "expert_feed_forward_length");
+    s->expert = SK(sh, "expert_count");
+    s->used = SK(sh, "expert_used_count");
+    s->latent = SK(sh, "expert_latent_dim");
+    s->vocab = SK(sh, "tokens");
+    s->idxHead = SK(sh, "attention.indexer.head_count");
+    s->idxDim = SK(sh, "attention.indexer.key_length");
+    s->topk = SK(sh, "attention.indexer.top_k");
+    s->qkHeads = SK(sh, "gdp.n_qk_heads");
+    s->vHeads = SK(sh, "gdp.n_v_heads");
+    s->qkDim = SK(sh, "gdp.qk_head_dim");
+    s->vDim = SK(sh, "gdp.v_head_dim");
+    s->householder = SK(sh, "gdp.num_householder");
+    s->conv = SK(sh, "gdp.conv_kernel");
+    s->mtpLayers = SK(sh, "mtp.layers");
+    s->layers = (int)SK(sh, "block_count");
+    s->mixerTypes = SA(sh, "layer_mixer_types");
+    return s->embd > 0 && s->head > 0 && s->headKv > 0 && s->headDim > 0 && s->ffDense > 0 &&
+           s->ffShared > 0 && s->ffExp > 0 && s->expert > 0 && s->used > 0 && s->latent > 0 &&
+           s->vocab > 0 && s->idxHead > 0 && s->idxDim > 0 && s->topk > 0 &&
+           s->qkHeads > 0 && s->vHeads > 0 && s->qkDim > 0 && s->vDim > 0 &&
+           s->householder > 0 && s->conv >= 2 && s->layers > 0 &&
+           jv_len(s->mixerTypes) >= s->layers;
+}
+
+static double mistral5_prefill_cap_for(double chunk, double ctx, bool streamed) {
+    double cap = chunk > 0 ? chunk : (streamed ? 2048.0 : 4096.0);
+    if (cap > ctx) cap = ctx;
+    if (cap < 1.0) cap = 1.0;
+    return floor(cap);
+}
+
+static double mistral5_align64(double n) {
+    return ceil(n / 64.0) * 64.0;
+}
+
+static double mistral5_workspace_floats(const mistral5_shape *s, double T, double ctx) {
+    const double E = s->embd;
+    const double qdim = s->qkHeads * s->qkDim;
+    const double kdim = qdim * s->householder;
+    const double vdim = s->vHeads * s->vDim * s->householder;
+    const double odim = s->vHeads * s->vDim;
+    const double qdimMqa = s->head * s->headDim;
+    const double kvdimMqa = s->headKv * s->headDim;
+    const double idxQ = s->idxHead * s->idxDim;
+    const double idxRows = T < 512.0 ? (T < 32.0 ? 32.0 : T) : 512.0;
+    double total = 0;
+    total += mistral5_align64(T < 32.0 ? 32.0 : T);
+    total += 6.0 * mistral5_align64(T * E);
+    total += mistral5_align64(T * 3.0 * E);
+    total += mistral5_align64(T * qdimMqa);
+    total += mistral5_align64(8.0 * s->head * 128.0 * (2.0 + s->headDim));
+    total += 2.0 * mistral5_align64(T * qdim);
+    total += 2.0 * mistral5_align64(T * kdim);
+    total += 2.0 * mistral5_align64(T * vdim);
+    total += 2.0 * mistral5_align64(T * s->vHeads);
+    total += 2.0 * mistral5_align64(T * s->vHeads * s->householder);
+    total += 3.0 * mistral5_align64(T * odim);
+    total += 2.0 * mistral5_align64(T * qdimMqa);
+    total += 2.0 * mistral5_align64(T * kvdimMqa);
+    total += mistral5_align64(T * E);
+    total += mistral5_align64(T * idxQ);
+    total += 2.0 * mistral5_align64(T * s->idxDim);
+    total += mistral5_align64(T * s->idxHead);
+    total += mistral5_align64(idxRows * ctx);
+    total += mistral5_align64(T * s->topk);
+    total += mistral5_align64(T);
+    total += mistral5_align64(T * s->ffDense);
+    total += mistral5_align64(T * s->ffShared);
+    total += 2.0 * mistral5_align64(T * E);
+    total += 3.0 * mistral5_align64(T * s->latent);
+    total += mistral5_align64(T * s->used * s->latent);
+    total += mistral5_align64(T * s->ffExp);
+    total += mistral5_align64(T * s->used * s->ffExp);
+    total += mistral5_align64(T * s->expert);
+    total += 2.0 * mistral5_align64(T * s->used);
+    total += mistral5_align64(32.0 * s->vocab);
+    total += 2.0 * mistral5_align64(T * s->expert);
+    total += 2.0 * mistral5_align64(T * s->latent);
+    total += 4.0 * mistral5_align64(T * E);
+    total += mistral5_align64(T * 2.0 * E);
+    total += mistral5_align64(T + 8.0 * 16.0);
+    total += mistral5_align64(s->vocab);
+    total += mistral5_align64(32.0);
+    total += mistral5_align64(floor((s->vocab + 4095.0) / 4096.0) * 4.0);
+    return total;
+}
+
+static double mistral5_shared_bytes(const mistral5_shape *s, double ctx, bool streamed) {
+    const double c = fmax(1.0, floor(Z(ctx)));
+    const double cap = mistral5_prefill_cap_for(s->chunk, c, streamed);
+    return mistral5_workspace_floats(s, cap, c) * 4.0;
+}
+
+static double mistral5_cache_bytes(const mistral5_shape *s, double ctx, int start, int end) {
+    const double c = fmax(1.0, floor(Z(ctx)));
+    const double qdim = s->qkHeads * s->qkDim;
+    const double kdim = qdim * s->householder;
+    const double vdim = s->vHeads * s->vDim * s->householder;
+    const double gdpMult = 1.0 + (s->mtpLayers > 0 ? 7.0 : 0.0);
+    const double gdpPerLayer = gdpMult * ((s->conv - 1.0) * (qdim + kdim + vdim) * 4.0 +
+                                          s->vHeads * s->vDim * s->qkDim * 4.0);
+    const double mqaPerLayer = c * (2.0 * s->headKv * s->headDim * 2.0 + s->idxDim * 4.0);
+    int nGdp = 0, nMqa = 0;
+    for (int il = start; il <= end; il++) {
+        if (SAT(s->mixerTypes, il) == 1) nGdp++;
+        else nMqa++;
+    }
+    if (s->mtpLayers > 0 && end + 1 == s->layers) nMqa += (int)s->mtpLayers;
+    const double swFloats = (s->embd + 63.0) + (8.0 + 1.0 + 63.0) + (8.0 + 63.0) + (4.0 + 63.0);
+    return nGdp * gdpPerLayer + nMqa * mqaPerLayer + swFloats * 4.0;
+}
+
+static double mistral5_graph_bytes(const mistral5_shape *s, double ctx, int start, int end, bool streamed) {
+    return mistral5_cache_bytes(s, ctx, start, end) + mistral5_shared_bytes(s, ctx, streamed);
+}
+
+typedef struct {
     double embd, head, headMax, headDim, valueDim, loraQ, kvLora, rot, latent, ffExp, ffDense, leadDense, expert,
         used, vocab, window, pool, hc, idxHead, idxDim, kpool, pleCols, pleDim, pleOut, kvElem, chunk;
     int layers;
@@ -2010,7 +2216,7 @@ typedef struct {
     bool routedMeasured;
     bool streamMeasured, fullGlm, narrowOff, visionOn, mtpEmbedded;
     double embed, head, resident, embedHeadOverlap, embedPayload, headPayload, payloadOverlap;
-    bool v41, muse, hy4, ergo;
+    bool v41, muse, hy4, ergo, mistral5;
     double perLayer;
     cache_kind ck;
     const jv *shape;
@@ -2022,6 +2228,7 @@ typedef struct {
     muse_shape mu;
     hy4_shape hy;
     ergo_shape eg;
+    mistral5_shape m5;
     double visionFile, visionBytes, drafterBytes;
     double streamDrafterBytes, dsparkLayers, dsparkBlock, dsparkWindow, dsparkMarkov, dsparkTargets;
     double prefillChunk, rawCapOverride;
@@ -2072,6 +2279,7 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
     m->muse = strcmp(arch, "muse-spark") == 0 && muse_shape_read(&m->mu, m->shape) && m->mu.layers == L;
     m->hy4 = strcmp(arch, "hy_v4_flash") == 0 && hy4_shape_read(&m->hy, m->shape) && m->hy.layers == L;
     m->ergo = strcmp(arch, "ergo") == 0 && ergo_shape_read(&m->eg, m->shape) && m->eg.layers == L;
+    m->mistral5 = strcmp(arch, "mistral5") == 0 && mistral5_shape_read(&m->m5, m->shape) && m->m5.layers == L;
     const jv *lb = jv_get(gguf, "layerBytes");
     bool every = jv_is_arr(lb) && L && jv_len(lb) == L && L <= PLAN_MAX_LAYERS;
     for (int i = 0; every && i < L; i++) every = jv_num(jv_at(lb, i), 0) > 0;
@@ -2079,8 +2287,8 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
     const jv *stream = jv_get(gguf, "layerStreamBytes"), *narrow = jv_get(gguf, "layerNarrowBytes");
     m->slotBytes = jv_get(gguf, "layerExpertSlotBytes");
     m->pageBytes = SK(gguf, "pageBytes");
-    m->expertUsed = m->v41 ? m->s41.used : m->ergo ? m->eg.used : SK(m->shape, "expert_used_count");
-    m->expertCount = m->v41 ? m->s41.expert : m->ergo ? m->eg.expert : SK(gguf, "expertCount");
+    m->expertUsed = m->v41 ? m->s41.used : m->ergo ? m->eg.used : m->mistral5 ? m->m5.used : SK(m->shape, "expert_used_count");
+    m->expertCount = m->v41 ? m->s41.expert : m->ergo ? m->eg.expert : m->mistral5 ? m->m5.expert : SK(gguf, "expertCount");
     m->streamEmbed = SK(gguf, "streamEmbedBytes");
     m->streamHead = SK(gguf, "streamHeadBytes");
     m->streamNextn = SK(gguf, "streamNextnBytes");
@@ -2119,7 +2327,7 @@ static void stage_model(smodel *m, double bytes, int blocks, const jv *gguf) {
         return;
     }
     m->perLayer = L && bytes > 0 ? bytes / L : 0;
-    m->known = m->perLayer > 0 || bounded || m->v41 || m->muse || m->hy4 || m->ergo;
+    m->known = m->perLayer > 0 || bounded || m->v41 || m->muse || m->hy4 || m->ergo || m->mistral5;
 }
 
 typedef enum { DRAFTER_NONE, DRAFTER_EVERY_STAGE, DRAFTER_HEAD_STAGE, DRAFTER_NO_STAGE } drafter_where;
@@ -2293,6 +2501,11 @@ static bool row_uses_stream_sessions(const prow *row) {
            jv_len(narrow) == L && jv_len(slots) == L && SK(row->gguf, "pageBytes") > 0;
 }
 
+static bool streamed_drafter_default_arch(const char *arch) {
+    return arch && (!strcmp(arch, "muse-spark") ||
+                    !strcmp(arch, "glm-dsa") || !strcmp(arch, "ergo"));
+}
+
 static void stage_companions(smodel *m, const pw *w, const prow *row, bool streamed) {
     if (!row) return;
     const char *arch = row_arch(row), *extra = jv_s(RG(row, "extraEnv"));
@@ -2351,11 +2564,12 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
     }
     m->hyExperts = hy4_workers_expert_only(row);
     if (m->ergo) m->eg.chunk = Z(M(RG(row, "prefillChunk")));
+    if (m->mistral5) m->m5.chunk = Z(M(RG(row, "prefillChunk")));
     if (m->hy4) {
         m->hy.kvElem = switch_is_on(RG(row, "hy4KvF32")) ? 4 : 2;
         m->hy.chunk = Z(M(RG(row, "prefillChunk")));
         const char *env = jv_str(RG(row, "extraEnv"));
-        m->hy.moeTiles = !streamed && hy4_env_flag(env, "DS4_HY4_MOE_TILES", true) &&
+        m->hy.moeTiles = hy4_env_flag(env, "DS4_HY4_MOE_TILES", true) &&
                          !engine_hy4_per_row_experts(env);
         m->hy.moeNax = hy4_env_flag(env, "DS4_HY4_MOE_NAX", true);
         m->hy.rowdot = hy4_env_flag(env, "DS4_HY4_ROWDOT_MM", true);
@@ -2387,7 +2601,9 @@ static void stage_companions(smodel *m, const pw *w, const prow *row, bool strea
                 m->hy.raggedMvRows = (uint32_t)limit;
         }
     }
-    if (streamed && (!env_value(extra, "DS4_STREAMED_DRAFTERS", env, sizeof(env)) || strcmp(env, "1"))) {
+    const bool stream_env_set = env_value(extra, "DS4_STREAMED_DRAFTERS", env, sizeof(env));
+    if (streamed && (stream_env_set ? strcmp(env, "1") != 0 :
+                                     !streamed_drafter_default_arch(arch))) {
         m->mtpEmbedded = mtp;
         return;
     }
@@ -2475,7 +2691,6 @@ static void stage_without_drafter(smodel *m) {
 
 static void stage_streamed(smodel *m) {
     stage_without_drafter(m);
-    m->hy.moeTiles = false;
 }
 
 static bool glm_pipe_mtp_preferred(const prow *row) {
@@ -2525,7 +2740,7 @@ static double whole_companion_bytes(const smodel *m, bool tensor) {
 }
 
 static bool stage_has_overhead(const smodel *m) {
-    return m->measured && (m->v41 || m->muse || m->hy4 || m->ergo);
+    return m->measured && (m->v41 || m->muse || m->hy4 || m->ergo || m->mistral5);
 }
 
 static double stage_weight_minimum(const smodel *m, int from, int to, bool output) {
@@ -2538,9 +2753,10 @@ static double stage_weights(const smodel *m, int from, int to, bool tail, bool c
     if (from < 0 || to >= m->L || to < from - 1) return 0;
     const bool embeds = from == 0 || (tail && (m->drafterAt == DRAFTER_HEAD_STAGE ||
                                                (m->hy4 && m->dfOn) ||
+                                               (m->mistral5 && m->m5.mtpLayers > 0) ||
                                                (m->glm.flash && (m->glmDfly || (m->mtpChain && !m->dfOn)))));
     const bool output = tail || (!m->hy4 && coordinator);
-    const double nextn = tail && m->glm.flash && m->mtpChain && !m->dfOn && m->resident > 0
+    const double nextn = tail && ((m->glm.flash && m->mtpChain && !m->dfOn) || (m->mistral5 && m->m5.mtpLayers > 0)) && m->resident > 0
         ? fmax(0.0, m->resident - (m->sums[m->L] + m->embed + m->head)) : 0;
     const double estimate = m->measured
         ? m->sums[to + 1] - m->sums[from] + (embeds ? m->embed : 0) + nextn
@@ -2558,6 +2774,7 @@ static double stage_overhead(const smodel *m, int from, int to, double ctx) {
     if (m->v41) return ds41_graph_bytes(&m->s41, ctx, from, to) + ds41_e4m3_bytes(&m->s41, from, to) + 2 * GIB;
     if (m->hy4) return hy4_graph_bytes(&m->hy, ctx, from, to) + 2 * GIB;
     if (m->ergo) return ergo_graph_bytes(&m->eg, ctx, from, to) + 2 * GIB;
+    if (m->mistral5) return mistral5_graph_bytes(&m->m5, ctx, from, to, false) + 2 * GIB;
     return muse_graph_bytes(&m->mu, ctx, from, to) + muse_narrow_bytes(m, from, to) + 2 * GIB;
 }
 
@@ -2805,6 +3022,7 @@ static double stage_session_bytes(const smodel *m, int from, int to, double ctx)
     if (m->measured && m->muse) return muse_graph_bytes(&m->mu, ctx, from, to);
     if (m->measured && m->hy4) return hy4_graph_bytes(&m->hy, ctx, from, to);
     if (m->measured && m->ergo) return ergo_graph_bytes(&m->eg, ctx, from, to);
+    if (m->measured && m->mistral5) return mistral5_graph_bytes(&m->m5, ctx, from, to, false);
     return stage_caches(m, from, to, ctx) + stage_buffers(m, from, to, ctx);
 }
 
@@ -3071,7 +3289,7 @@ static double v4_stream_session(const smodel *m, int from, int to, double ctx,
 static double stream_tp_transport_bytes(const smodel *m, int world, bool lead) {
     if (world <= 1) return 0;
     const double layers = m->layersAll > m->L ? m->layersAll : m->L;
-    const double embd = m->v41 ? m->s41.embd : m->muse ? m->mu.embd : m->ergo ? m->eg.embd : m->embd;
+    const double embd = m->v41 ? m->s41.embd : m->muse ? m->mu.embd : m->ergo ? m->eg.embd : m->mistral5 ? m->m5.embd : m->embd;
     if (!(layers > 0 && embd > 0)) return 0;
     const double inRegions = (lead || (world > 2 && world <= 8)) ? (world - 1) : 1;
     if (m->ergo) {
@@ -3143,6 +3361,14 @@ static streamcost stream_rank_cost(const smodel *m, int from, int to, double ctx
         c.first = ergo_graph_bytes(&m->eg, ctx, from, to) + 8 * m->eg.vocab;
         if (tensor) c.first += (world > 2 ? (double)world : 2.0) * (ffn ? 2.0 : 1.0) * m->eg.embd * 4.0 * cap;
         if (!helper) shared = ergo_shared_bytes(&m->eg, ctx);
+    } else if (m->mistral5) {
+        const double cap = mistral5_prefill_cap_for(m->m5.chunk, ctx, true);
+        c.minSlots = 1;
+        c.familyFixed = c.weights + c.draft + reserve + c.minSlots * stride + 2 * GIB + 1
+            + (tensor ? stream_tp_transport_bytes(m, world, lead) : 0);
+        c.first = mistral5_graph_bytes(&m->m5, ctx, from, to, true) + 8 * m->m5.vocab;
+        if (tensor) c.first += (world > 2 ? (double)world : 2.0) * m->m5.embd * 4.0 * cap;
+        if (!helper) shared = mistral5_shared_bytes(&m->m5, ctx, true);
     } else if (m->v41) {
         const double derived = m->narrowOff ? 0 : ds41_e4m3_bytes(&m->s41, from, to);
         c.minSlots = 1;
@@ -3165,7 +3391,7 @@ static streamcost stream_rank_cost(const smodel *m, int from, int to, double ctx
     }
     c.fixed += c.minSlots * stride;
     if (m->steering) c.first += 4 * (m->layersAll > m->L ? m->layersAll : m->L) *
-        (m->v41 ? m->s41.embd : m->ergo ? m->eg.embd : m->embd);
+        (m->v41 ? m->s41.embd : m->ergo ? m->eg.embd : m->mistral5 ? m->m5.embd : m->embd);
     c.first += c.draftSession;
     c.each = fmax(0, c.first - shared);
     return c;
@@ -3186,7 +3412,7 @@ static double stream_stage_minimum(const smodel *m, const pnode *n, int from, in
 
 static const char *stream_model_refusal(const smodel *m, bool pipeline, bool tensor) {
     if (!m->streamMeasured || !m->routedMeasured || !(m->expertCount > 0) || !(m->expertUsed > 0) ||
-        !(m->muse || m->v41 || m->ergo || m->ck != CACHE_LAW) ||
+        !(m->muse || m->v41 || m->ergo || m->mistral5 || m->ck != CACHE_LAW) ||
         (m->ck == CACHE_V4 && (m->swa <= 0 || jv_len(m->ratios) < m->L ||
          !(m->embd > 0 && m->idx > 0 && SK(m->shape, "vocab_size") > 0 &&
            SK(m->shape, "hyper_connection.count") > 0 && SK(m->shape, "attention.head_count") > 0 &&
@@ -3300,6 +3526,8 @@ static double stage_more_session_bytes(const smodel *m, int from, int to, double
     if (m->measured && m->ergo)
         return stage_session_bytes(m, from, to, ctx) - (helper ? 0 : ergo_shared_bytes(&m->eg, ctx)) +
                (pipeline && m->ergoDspark ? ergo_dspark_session(m, from, to, ctx, true, from == 0, to == m->L - 1) : 0);
+    if (m->measured && m->mistral5)
+        return stage_session_bytes(m, from, to, ctx) - (helper ? 0 : mistral5_shared_bytes(&m->m5, ctx, false));
     return stage_session_bytes(m, from, to, ctx) - stage_shared_workspace(m, ctx, helper);
 }
 
@@ -3659,6 +3887,7 @@ static const char *tp_switch_family(const prow *r) {
     if (!strcmp(arch, "deepseek4")) return "v4";
     if (!strcmp(arch, "muse-spark")) return "muse";
     if (!strcmp(arch, "ergo")) return "ergo";
+    if (!strcmp(arch, "mistral5")) return "mistral5";
     return NULL;
 }
 
@@ -3707,7 +3936,18 @@ static double split_stage_cost(const splitctx *s, const pnode *node, int from, i
     return stage_cost(s->model, from, to, s->ctx, tail, lead);
 }
 
-typedef struct { int layer; double worst[2], time[2]; } cut_state;
+typedef struct { int layer; double worst[2], compute[2], time[2]; } cut_state;
+
+static bool split_order_hetero_cores(const splitctx *s, const int *order, int n) {
+    double lo = 0, hi = 0;
+    for (int k = 0; k < n; k++) {
+        const double c = SN(s, order[k])->gpuCores;
+        if (!(c > 0)) return false;
+        if (k == 0 || c < lo) lo = c;
+        if (k == 0 || c > hi) hi = c;
+    }
+    return hi > lo * 1.05;
+}
 
 static psplit slice_split_at_cuts(const splitctx *s, const int *order, int n) {
     psplit out;
@@ -3722,20 +3962,22 @@ static psplit slice_split_at_cuts(const splitctx *s, const int *order, int n) {
     cuts[0].layer = 0;
     for (int i = 0; i < ncuts; i++) cuts[i + 1].layer = s->cuts ? s->cuts[i] : i + 1;
     cuts[M - 1].layer = s->L;
+    const bool hetero_cores = split_order_hetero_cores(s, order, n);
     bool timed = s->has_rates;
     for (int k = 0; k < n && timed; k++) timed = !isnan(rate_of(s->rates, SN(s, order[k])->id));
     for (int k = 0; k < n && timed; k++)
         for (int j = k + 1; j < n && timed; j++)
             timed = strcmp(SN(s, order[k])->id, SN(s, order[j])->id) != 0;
     const double extra = timed ? s->leadExtra[order[0]] : 0;
-    for (int j = 1; j < M; j++) { cuts[j].worst[0] = NAN; cuts[j].time[0] = INFINITY; }
-    cuts[0].worst[0] = cuts[0].time[0] = 0;
+    for (int j = 1; j < M; j++) { cuts[j].worst[0] = NAN; cuts[j].compute[0] = INFINITY; cuts[j].time[0] = INFINITY; }
+    cuts[0].worst[0] = cuts[0].compute[0] = cuts[0].time[0] = 0;
     for (int k = 0; k < n; k++) {
         const pnode *node = SN(s, order[k]);
         const double usable = split_stage_room(s, node);
         const double rate = timed ? rate_of(s->rates, node->id) : 0;
+        const double hw_w = hetero_cores ? node->gpuCores : 1.0;
         const int prev = k & 1, cur = prev ^ 1;
-        for (int j = 0; j < M; j++) { cuts[j].worst[cur] = NAN; cuts[j].time[cur] = INFINITY; }
+        for (int j = 0; j < M; j++) { cuts[j].worst[cur] = NAN; cuts[j].compute[cur] = INFINITY; cuts[j].time[cur] = INFINITY; }
         for (int j = k == n - 1 ? M - 1 : k + 1; j <= M - (n - k); j++) {
             for (int i = k; i < j; i++) {
                 const double prior = cuts[i].worst[prev];
@@ -3757,9 +3999,20 @@ static psplit slice_split_at_cuts(const splitctx *s, const int *order, int n) {
                     }
                 }
                 const double worst = fmax(prior, load);
+                const double comp = fmax(cuts[i].compute[prev], (double)(end - from) / hw_w);
                 const int at = k * M + j;
-                if (isnan(cuts[j].worst[cur]) || worst < cuts[j].worst[cur]) {
+                const double cur_w = cuts[j].worst[cur];
+                const double cur_c = cuts[j].compute[cur];
+                bool better = isnan(cur_w);
+                if (!better) {
+                    if (hetero_cores && worst <= 1.0 && cur_w <= 1.0)
+                        better = comp < cur_c - 1e-9 || (fabs(comp - cur_c) <= 1e-9 && worst < cur_w - 1e-9);
+                    else
+                        better = worst < cur_w - 1e-9 || (fabs(worst - cur_w) <= 1e-9 && comp < cur_c - 1e-9);
+                }
+                if (better) {
                     cuts[j].worst[cur] = worst;
+                    cuts[j].compute[cur] = comp;
                     wfrom[at] = (uint16_t)i;
                 }
                 if (!timed || !isfinite(cuts[i].time[prev])) continue;
@@ -3838,12 +4091,17 @@ static psplit slice_split(const splitctx *s, const int *order, int n) {
         for (int j = 0; j < k && by_time; j++)
             by_time = strcmp(SN(s, order[j])->id, SN(s, order[k])->id) != 0;
     }
+    const bool by_cores = !by_time && split_order_hetero_cores(s, order, n);
+    if (by_cores) {
+        for (int k = 0; k < n; k++) share_w[k] = SN(s, order[k])->gpuCores;
+    }
     for (int k = 0; k < n - 1; k++) {
         int share = (L - start) / (n - k);
-        if (by_time) {
+        if (by_time || by_cores) {
             double left = 0;
             for (int j = k; j < n; j++) left += share_w[j];
-            share = (int)((double)(L - start) * share_w[k] / left);
+            share = by_cores ? (int)jround((double)(L - start) * share_w[k] / left)
+                             : (int)((double)(L - start) * share_w[k] / left);
             const int reserve = n - 1 - k;
             if (share > L - start - reserve) share = L - start - reserve;
             if (share < 1) share = 1;
@@ -4406,6 +4664,35 @@ static const jv *tensor_answer(pw *w, const char *model, const char *ranks, doub
     return v;
 }
 
+static void tp_worker_order(const pw *w, const nlist *nodes, int lead, int *out, int *nout) {
+    int n = 0;
+    for (int i = 0; i < nodes->n; i++)
+        if (nodes->idx[i] != lead) out[n++] = nodes->idx[i];
+    bool hetero = false;
+    for (int i = 1; i < n && !hetero; i++) {
+        const pnode *a = &w->nodes[out[0]], *b = &w->nodes[out[i]];
+        if ((a->memBw > 0 || b->memBw > 0) && fabs(a->memBw - b->memBw) > 1.0) hetero = true;
+        if ((a->gpuCores > 0 || b->gpuCores > 0) && fabs(a->gpuCores - b->gpuCores) > 0.5) hetero = true;
+    }
+    if (hetero) {
+        for (int i = 1; i < n; i++) {
+            const int key = out[i];
+            const pnode *kn = &w->nodes[key];
+            int j = i - 1;
+            while (j >= 0) {
+                const pnode *jn = &w->nodes[out[j]];
+                const bool after = kn->memBw > jn->memBw + 1.0 ||
+                    (fabs(kn->memBw - jn->memBw) <= 1.0 && kn->gpuCores > jn->gpuCores + 0.5);
+                if (!after) break;
+                out[j + 1] = out[j];
+                j--;
+            }
+            out[j + 1] = key;
+        }
+    }
+    *nout = n;
+}
+
 static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead, double ctx) {
     tsplit t;
     memset(&t, 0, sizeof(t));
@@ -4413,7 +4700,9 @@ static tsplit tensor_split(pw *w, const nlist *nodes, const prow *row, int lead,
     const char *model = row && row->id[0] ? row->id : (w->c.selected[0] ? w->c.selected : NULL);
     if (!model || lead < 0 || nodes->n < 2) return t;
     t.ranks[t.nranks++] = lead;
-    for (int i = 0; i < nodes->n; i++) if (nodes->idx[i] != lead) t.ranks[t.nranks++] = nodes->idx[i];
+    int ordered[MAXN], nordered = 0;
+    tp_worker_order(w, nodes, lead, ordered, &nordered);
+    for (int i = 0; i < nordered; i++) t.ranks[t.nranks++] = ordered[i];
     char words[2048] = "";
     for (int k = 0; k < t.nranks; k++) {
         const pnode *n = &w->nodes[t.ranks[k]];
@@ -5007,6 +5296,8 @@ static double v41_rank_fixed(const smodel *m, int from, int to, double weights,
                              bool hasVision, bool hasDrafter, bool dflyHere);
 static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks, double bytes, double ctx,
                         bool streamed, phelper *out, ptext *why);
+static bool helpers_plan_size(pw *w, const prow *row, const nlist *nodes, int lead, int blocks, double bytes,
+                              double ctx, bool streamed, phelper *out, ptext *why);
 
 static bool placed_allows_streaming(const pw *w, const prow *row, const nlist *nodes, const char *placed) {
     if (!row || !streams_offered(row)) return false;
@@ -5014,6 +5305,7 @@ static bool placed_allows_streaming(const pw *w, const prow *row, const nlist *n
     const bool multi = nodes && nodes->n > 1;
     if (row_sliced_only(w, row) && !(multi && !strcmp(placed, "pipeline"))) return false;
     if (rule && rule->pipelineStreaming == 0 && multi && !strcmp(placed, "pipeline")) return false;
+    if (strcmp(placed, "single") != 0 && !strcmp(row_arch(row), "qwen4exp")) return false;
     if (multi && !strcmp(placed, "tensor") && !strcmp(row_arch(row), "hy_v4_flash")) return false;
     if (multi && !strcmp(placed, "helper") && helper_refuses_streaming(row)) return false;
     return true;
@@ -5063,14 +5355,12 @@ static bool plan_fits_at_ctx(pw *w, const prow *row, const nlist *nodes, const c
     if (streamed && !placed_allows_streaming(w, row, nodes, placed)) return false;
     const int blocks = (int)row_blocks(row);
     if (helper_mode) {
-        if (nodes->n != 2 || blocks < 1) return false;
+        if (nodes->n < 2 || nodes->n > 8 || blocks < 1) return false;
         const int lead = plan_leader_at(w, row, ctx, streamed);
-        int hidx = -1;
-        if (lead >= 0) for (int i = 0; i < nodes->n; i++) if (nodes->idx[i] != lead) hidx = nodes->idx[i];
-        if (lead < 0 || hidx < 0) return false;
+        if (lead < 0) return false;
         phelper hs = { 0 };
         ptext why = { "" };
-        return helper_size(w, row, lead, hidx, blocks, bytes, ctx, streamed, &hs, &why);
+        return helpers_plan_size(w, row, nodes, lead, blocks, bytes, ctx, streamed, &hs, &why);
     }
     const bool streamSessions = streamed && row_uses_stream_sessions(row);
     const bool streamLegacy = streamed && !streamSessions;
@@ -5717,21 +6007,22 @@ static void helper_refusal(pw *w, const psizing *over, ptext *t) {
     const prow *sel = over && over->on && over->row ? over->row : selected_row(w, &rb);
     if (!sel) return;
     const nlist nodes = plan_nodes(w);
-    if (nodes.n != 2) {
-        tx_catf(t, "Co-Prefill needs exactly two machines. This plan has %d.", nodes.n);
+    if (nodes.n < 2) {
+        tx_catf(t, "Co-Prefill needs at least two machines. This plan has %d.", nodes.n);
+        return;
+    }
+    if (nodes.n > 8) {
+        tx_catf(t, "Co-Prefill works across at most 8 machines. This plan has %d.", nodes.n);
         return;
     }
     const int lead = over && over->on ? plan_leader_at(w, sel, over->ctx, over->streamed) : leader_node(w);
-    int helper = -1;
-    if (lead >= 0)
-        for (int i = 0; i < nodes.n; i++) if (nodes.idx[i] != lead) helper = nodes.idx[i];
-    if (lead < 0 || helper < 0) return;
+    if (lead < 0) return;
     const double bytes = over && over->on ? over->bytes : row_resident_bytes(sel);
     const double ctxTok = over && over->on ? over->ctx : row_context(sel);
     phelper hs;
     ptext why = { "" };
     const bool streamed = over && over->on ? over->streamed : run_streams(w);
-    if (!helper_size(w, sel, lead, helper, (int)row_blocks(sel), bytes, ctxTok, streamed, &hs, &why) && why.s[0])
+    if (!helpers_plan_size(w, sel, &nodes, lead, (int)row_blocks(sel), bytes, ctxTok, streamed, &hs, &why) && why.s[0])
         tx_cat(t, why.s);
 }
 static void placement_refusal(pw *w, const psizing *over, ptext *t) {
@@ -5806,7 +6097,7 @@ typedef struct {
     char layers[24];
     int layerCount;
     int stage;
-    double weights, fileWeights, cost, over, table;
+    double weights, fileWeights, cost, over, table, extraSessions;
     double draftWeights, draftSession;
     bool has_room;
     double room;
@@ -6392,7 +6683,12 @@ static const char *row_ngram_tables(const pw *w, const prow *row) {
     return v && (!strcmp(v, "ram") || !strcmp(v, "ssd")) ? v : "";
 }
 
-static double ngram_ram_budget(const pnode *n) { return 0.70 * Z(n->memTotal); }
+static double ngram_ram_budget(const pnode *n) {
+    if (!n) return 0;
+    if (Z(n->ramCeiling) > 0) return n->ramCeiling;
+    if (Z(n->ceiling) > 0) return n->ceiling;
+    return 0.70 * Z(n->memTotal);
+}
 
 static bool env_value(const char *text, const char *name, char *out, size_t cap) {
     const size_t nl = strlen(name);
@@ -6672,16 +6968,29 @@ static double stream_cache_bytes(const prow *row, const stream_stats *stats, con
     if (total > 0 && safe > 0) total = fmin(total, safe);
     if (largest) {
         const uint64_t slot = ds4_moe_exact_stream_slot_bytes((uint64_t)P, PAGE, true);
-        double requested = asked > 0 ? asked : floor(total / slot);
+        double headroom = asked > 0 ? 0 : 2.0 * N * P;
+        double requested;
+        if (asked > 0) {
+            requested = asked;
+        } else if (total > 0) {
+            if (headroom >= total) headroom = 0;
+            requested = floor((total - headroom) / slot);
+        } else {
+            requested = floor(total / slot);
+        }
         if (asked <= 0 && !(total > 0) && safe > 0) {
             const double target = fmin(floor(rec * 86 / 100), safe);
-            requested = fmax(1, floor(fmax(0, target - nonExpert) / slot));
+            double budget = fmax(0, target - nonExpert);
+            if (headroom >= budget) headroom = 0;
+            else budget -= headroom;
+            requested = fmax(1, floor(budget / slot));
         }
         const uint32_t cached = (uint32_t)fmin(fmin(most, UINT32_MAX), requested);
         const uint64_t cache = ds4_moe_exact_stream_cache_bytes(cached * slot, hy4.rows, USED,
                                                                (uint32_t)N, (uint32_t)layers, cached);
         const uint64_t cold = ds4_moe_exact_stream_cold_bytes((uint64_t)P, LATENT, PAGE);
-        return cache > cold ? cache : cold;
+        const uint64_t peak = cache > cold ? cache : cold;
+        return peak + (uint64_t)headroom;
     }
     if (!(total > 0)) {
         if (!(safe > 0)) return 0;
@@ -6730,7 +7039,7 @@ static double stream_need(const prow *row, const pnode *n, int from, int to, dou
 }
 
 static double stream_over(pissues *is, const pnode *n, double need) {
-    const double room = machine_ceiling(n);
+    const double room = n->streamRoom > 0 ? stream_metal_room(n) : machine_ceiling(n);
     const double over = room > 0 ? fmax(0, need - room) : 0;
     if (over > 0 && !issues_have(is, "error")) {
         ptext t = { "" };
@@ -7068,9 +7377,6 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
     }
     if (!strcmp(mode, "helper")) {
         const int lead = preview ? plan_leader_at(w, row, ctxTok, streamed) : leader_node(w);
-        int helper = -1;
-        if (lead >= 0)
-            for (int i = 0; i < nodes.n; i++) if (nodes.idx[i] != lead) helper = nodes.idx[i];
         if (!blocks) {
             int self = nodes.idx[0];
             for (int i = 0; i < nodes.n; i++) if (w->nodes[nodes.idx[i]].self) { self = nodes.idx[i]; break; }
@@ -7084,8 +7390,8 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
         }
         phelper hs = { 0 };
         ptext why = { "" };
-        const bool fit = lead >= 0 && helper >= 0
-            && helper_size(w, row, lead, helper, blocks, bytes, ctxTok, streamed, &hs, &why);
+        const bool fit = lead >= 0 && nodes.n >= 2 && nodes.n <= 8
+            && helpers_plan_size(w, row, &nodes, lead, blocks, bytes, ctxTok, streamed, &hs, &why);
         P->helper = hs;
         P->helper.on = true;
         if (!fit && why.s[0] && !issues_have_text(is, why.s))
@@ -7105,13 +7411,16 @@ static void topo_plan_sized(pw *w, const char *mode_in, const prow *preview, dou
             if (blocks) { e.has_layers = true; scpy(e.layers, sizeof(e.layers), "0:output"); }
             per_set(P, &e);
         }
-        if (helper >= 0 && hs.k > 0 && hs.k < blocks) {
-            const pnode *H = &w->nodes[helper];
+        for (int hi = 0; hi < hs.count; hi++) {
+            const int hnode = hs.nodes[hi];
+            if (hnode < 0 || hs.start[hi] < 0 || hs.end[hi] < hs.start[hi] || hs.end[hi] >= blocks) continue;
+            const pnode *H = &w->nodes[hnode];
             char slice[24];
-            snprintf(slice, sizeof(slice), "0:%d", hs.k - 1);
-            pper e = { .has_layers = true, .layerCount = hs.k, .stage = 2, .weights = hs.weights, .fileWeights = hs.weights,
-                       .cost = hs.need, .over = streamed ? (streamLegacy ? stream_over(is, H, hs.need) : 0)
-                                                         : fmax(0, hs.need - machine_ceiling(H)) };
+            snprintf(slice, sizeof(slice), "%d:%d", hs.start[hi], hs.end[hi]);
+            pper e = { .has_layers = true, .layerCount = hs.end[hi] - hs.start[hi] + 1, .stage = 2 + hi,
+                       .weights = hs.hweights[hi], .fileWeights = hs.hweights[hi], .cost = hs.hneed[hi],
+                       .over = streamed ? (streamLegacy ? stream_over(is, H, hs.hneed[hi]) : 0)
+                                        : fmax(0, hs.hneed[hi] - machine_ceiling(H)) };
             scpy(e.id, sizeof(e.id), H->id);
             scpy(e.layers, sizeof(e.layers), slice);
             per_set(P, &e);
@@ -7479,7 +7788,7 @@ static void plan_sessions_fit(pw *w, const prow *preview, double ctxRun, pplan *
         const pnode *n = idx >= 0 ? &w->nodes[idx] : NULL;
         const double ceiling = n ? machine_ceiling(n) : 0;
         int from = 0, to = P->blocks - 1;
-        const bool helper = !strcmp(P->mode, "helper") && e->stage == 2;
+        const bool helper = !strcmp(P->mode, "helper") && e->stage >= 2;
         if ((pipeline || helper) && e->has_layers) slice_range(e->layers, P->blocks, &from, &to);
         const bool worker = tensor && idx != lead && m->hyExperts;
         const double each = m->measured && m->hy4 && ctx > 0
@@ -7491,8 +7800,9 @@ static void plan_sessions_fit(pw *w, const prow *preview, double ctxRun, pplan *
                     ? stage_more_session_bytes(m, from, to, ctx, false, false) + ds41_spec_session_bytes(m, false)
                     : stage_more_session_bytes(m, from, to, ctx, pipeline, helper)
                       + stage_session_extra_bytes(m, ctx, tensor ? P->nper : 0, !pipeline && !helper && !streamed, false)));
+        e->extraSessions = P->sessionsAsked > 1 && each > 0 ? (P->sessionsAsked - 1) * each : 0;
         if (e->table > 0) {
-            const double all = e->cost + (P->sessionsAsked > 1 && each > 0 ? (P->sessionsAsked - 1) * each : 0);
+            const double all = e->cost + e->extraSessions;
             if (!n || !round_table_fits(n, all)) {
                 e->cost -= e->table;
                 e->table = 0;
@@ -7533,6 +7843,66 @@ static void plan_ngram_tables(pw *w, const prow *preview, pplan *P) {
     const double resident = row_resident_bytes(row);
     if (!(Z(M(jv_get(row->gguf, "diskOnlyBytes"))) > 0) || !(resident > 0)) return;
     const bool pipeline = !strcmp(P->mode, "pipeline");
+    const bool tensor = !strcmp(P->mode, "tensor");
+    const bool v41 = strcmp(row_arch(row), "deepseek41") == 0;
+    const jv *v41_rows = v41 ? SA(jv_get(row->gguf, "shape"), "engram.rows") : NULL;
+    if (tensor && !P->streamed && P->nper >= 2) {
+        const int lead_idx = P->tensor.nranks > 0 ? P->tensor.ranks[0] : -1;
+        int lead_i = 0;
+        double bases[MAXN] = {0}, budgets[MAXN] = {0}, rooms[MAXN] = {0};
+        const pnode *nodes[MAXN] = {0};
+        for (int i = 0; i < P->nper && i < MAXN; i++) {
+            const pper *e = &P->per[i];
+            const int idx = node_index(w, e->id);
+            if (idx < 0 || !nlist_has(&P->nodes, idx)) continue;
+            if (idx == lead_idx) lead_i = i;
+            const pnode *n = &w->nodes[idx];
+            nodes[i] = n;
+            const bool has_guard = Z(n->ramCeiling) > 0 || Z(n->ceiling) > 0;
+            bases[i] = (has_guard && e->cost > 0) ? fmax(0.0, e->cost - Z(e->table)) + Z(e->extraSessions)
+                     : (e->weights > 0 ? e->weights : resident);
+            budgets[i] = ngram_ram_budget(n);
+            rooms[i] = budgets[i] > bases[i] ? budgets[i] - bases[i] : 0.0;
+        }
+        if (v41 && jv_len(v41_rows) == 2) {
+            const double t0 = SAT(v41_rows, 0) * V41_ENGRAM_ROW_BYTES;
+            const double t1 = SAT(v41_rows, 1) * V41_ENGRAM_ROW_BYTES;
+            int valid = 0;
+            bool fits = false;
+            for (int a = 0; a < P->nper && a < MAXN; a++) {
+                if (!nodes[a]) continue;
+                valid++;
+                if (rooms[a] >= t0 + t1) fits = true;
+                for (int b = 0; b < P->nper && b < MAXN && !fits; b++) {
+                    if (b == a || !nodes[b]) continue;
+                    if (rooms[a] >= t0 && rooms[b] >= t1) fits = true;
+                }
+            }
+            if (fits) return;
+            if (valid >= 2 && nodes[lead_i]) {
+                int other_i = -1;
+                for (int i = 0; i < P->nper && i < MAXN; i++) {
+                    if (i == lead_i || !nodes[i]) continue;
+                    if (other_i < 0 || rooms[i] > rooms[other_i]) other_i = i;
+                }
+                if (other_i >= 0) {
+                    const int order[2] = { lead_i, other_i };
+                    const double share[2] = { t0, t1 };
+                    for (int k = 0; k < 2; k++) {
+                        const int i = order[k];
+                        const pnode *n = nodes[i];
+                        if (!(budgets[i] > 0) || bases[i] + share[k] <= budgets[i]) continue;
+                        ptext t = { "" };
+                        tx_catf(&t, "N-grams in RAM need %s on %s. It can hold %s.", FB(bases[i] + share[k]),
+                                n->name[0] ? n->name : NODE_LABEL(w, n->id), FB(budgets[i]));
+                        pissue *x = issue_add(&P->issues, "error", t.s, false, false, false);
+                        if (x) x->ngrams = true;
+                    }
+                    return;
+                }
+            }
+        }
+    }
     for (int i = 0; i < P->nper; i++) {
         const pper *e = &P->per[i];
         const int idx = node_index(w, e->id);
@@ -7541,13 +7911,16 @@ static void plan_ngram_tables(pw *w, const prow *preview, pplan *P) {
         const double tables = machine_table_bytes(row, e, pipeline);
         const double total = Z(n->memTotal);
         if (!(tables > 0) || !(total > 0)) continue;
-        const double need = (e->weights > 0 ? e->weights : resident) + tables, budget = ngram_ram_budget(n);
+        const bool has_guard = Z(n->ramCeiling) > 0 || Z(n->ceiling) > 0;
+        const double base = (has_guard && e->cost > 0) ? fmax(0.0, e->cost - Z(e->table)) + Z(e->extraSessions)
+                          : (e->weights > 0 ? e->weights : resident);
+        const double need = base + tables, budget = ngram_ram_budget(n);
         if (need <= budget) continue;
         ptext t = { "" };
         tx_catf(&t, "N-grams in RAM need %s on %s. It can hold %s.", FB(need),
                 n->name[0] ? n->name : NODE_LABEL(w, n->id), FB(budget));
-        issue_add(&P->issues, "error", t.s, false, false, false);
-        P->issues.it[P->issues.n - 1].ngrams = true;
+        pissue *x = issue_add(&P->issues, "error", t.s, false, false, false);
+        if (x) x->ngrams = true;
     }
 }
 
@@ -7634,28 +8007,38 @@ static bool placement_body(pw *w, jb *b) {
         prow hb;
         const prow *hsel = selected_row(w, &hb);
         const int hlead = leader_node(w);
-        int hhelper = -1;
-        if (hlead >= 0)
-            for (int i = 0; i < nodes.n; i++) if (nodes.idx[i] != hlead) hhelper = nodes.idx[i];
-        if (nodes.n != 2 || !hsel || hlead < 0 || hhelper < 0) return false;
+        if (nodes.n < 2 || nodes.n > 8 || !hsel || hlead < 0) return false;
         phelper hs;
         ptext why = { "" };
-        if (!helper_size(w, hsel, hlead, hhelper, (int)row_blocks(hsel), row_resident_bytes(hsel),
-                         w->c.ctxRun ? w->c.ctxRun : row_context(hsel), streams, &hs, &why))
+        if (!helpers_plan_size(w, hsel, &nodes, hlead, (int)row_blocks(hsel), row_resident_bytes(hsel),
+                               w->c.ctxRun ? w->c.ctxRun : row_context(hsel), streams, &hs, &why) ||
+            hs.count < 1)
             return false;
-        const pnode *H = &w->nodes[hhelper];
-        char whost[256];
-        int wport = 0;
-        worker_endpoint(w, &w->nodes[hlead], H, whost, sizeof(whost), &wport);
-        jb_printf(b, "\"ssdStreaming\":%s", streams ? "true" : "false");
-        jb_puts(b, ",\"workers\":[{\"host\":");
-        jb_str(b, whost);
-        if (wport) jb_printf(b, ",\"port\":%d", wport);
-        jb_puts(b, ",\"node\":");
-        jb_str(b, H->id);
-        jb_puts(b, ",\"modelId\":");
-        jb_str(b, w->c.selected[0] ? w->c.selected : NULL);
-        jb_printf(b, ",\"role\":\"helper\",\"listen\":\"0.0.0.0 9920\",\"layers\":\"0:%d\"}]", hs.k - 1);
+        jb_printf(b, "\"ssdStreaming\":%s,\"workers\":[", streams ? "true" : "false");
+        for (int hi = 0; hi < hs.count; hi++) {
+            const pnode *H = &w->nodes[hs.nodes[hi]];
+            char whost[256];
+            int wport = 0;
+            worker_endpoint(w, &w->nodes[hlead], H, whost, sizeof(whost), &wport);
+            int lport = 9920;
+            for (int pj = 0; pj < hi; pj++) {
+                char phost[256];
+                int pport = 0;
+                worker_endpoint(w, &w->nodes[hlead], &w->nodes[hs.nodes[pj]], phost, sizeof(phost), &pport);
+                if (strcmp(phost, whost) == 0) lport = 9920 + hi;
+            }
+            if (hi) jb_putc(b, ',');
+            jb_puts(b, "{\"host\":");
+            jb_str(b, whost);
+            if (wport) jb_printf(b, ",\"port\":%d", wport);
+            jb_puts(b, ",\"node\":");
+            jb_str(b, H->id);
+            jb_puts(b, ",\"modelId\":");
+            jb_str(b, w->c.selected[0] ? w->c.selected : NULL);
+            jb_printf(b, ",\"role\":\"helper\",\"listen\":\"0.0.0.0 %d\",\"layers\":\"%d:%d\"}",
+                      lport, hs.start[hi], hs.end[hi]);
+        }
+        jb_putc(b, ']');
         return true;
     }
     if (!strcmp(w->c.placement, "single")) { jb_printf(b, "\"ssdStreaming\":%s", streams ? "true" : "false"); return true; }
@@ -7677,9 +8060,12 @@ static bool placement_body(pw *w, jb *b) {
     jb workers = { 0 };
     jb_putc(&workers, '[');
     int nw = 0;
-    for (int i = 0; i < nodes.n; i++) {
-        if (i == leadPos) continue;
-        const pnode *n = &w->nodes[nodes.idx[i]];
+    int tp_workers[MAXN], ntp_workers = 0;
+    if (tensor) tp_worker_order(w, &nodes, lead, tp_workers, &ntp_workers);
+    const int loop_n = tensor ? ntp_workers : nodes.n;
+    for (int i = 0; i < loop_n; i++) {
+        if (!tensor && i == leadPos) continue;
+        const pnode *n = &w->nodes[tensor ? tp_workers[i] : nodes.idx[i]];
         char whost[256];
         int wport = 0;
         worker_endpoint(w, lead >= 0 ? &w->nodes[lead] : NULL, n, whost, sizeof(whost), &wport);
@@ -8034,8 +8420,9 @@ static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks
     if (!row || lead < 0 || helper < 0) return false;
     const char *arch = row_arch(row);
     if (strcmp(arch, "qwen4exp") != 0 && strcmp(arch, "glm5-next") != 0 && strcmp(arch, "muse-spark") != 0
-        && strcmp(arch, "deepseek41") != 0 && strcmp(arch, "hy_v4_flash") != 0 && strcmp(arch, "ergo") != 0) {
-        tx_cat(why, "Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark, HY4-Flash and Amazon Ergo.");
+        && strcmp(arch, "deepseek41") != 0 && strcmp(arch, "hy_v4_flash") != 0 && strcmp(arch, "ergo") != 0
+        && strcmp(arch, "mistral5") != 0) {
+        tx_cat(why, "Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark, HY4-Flash, Amazon Ergo and Mistral 5.");
         return false;
     }
     if (blocks < 2) {
@@ -8190,7 +8577,223 @@ static bool helper_size(pw *w, const prow *row, int lead, int helper, int blocks
     out->ok = true;
     out->weights = weights;
     out->need = need;
+    out->count = 1;
+    out->nodes[0] = helper;
+    out->start[0] = 0;
+    out->end[0] = chosen - 1;
+    out->hweights[0] = weights;
+    out->hneed[0] = need;
+    out->hrate[0] = out->helperRate;
     return true;
+}
+
+static bool helpers_size_multi(pw *w, const prow *row, const nlist *nodes, int lead, int blocks, double bytes,
+                               double ctx, bool streamed, phelper *out, ptext *why) {
+    memset(out, 0, sizeof(*out));
+    out->k = -1;
+    out->kStar = -1;
+    out->source = "even";
+    out->lead = lead;
+    out->helper = -1;
+    why->s[0] = '\0';
+    if (!row || !nodes || nodes->n < 3 || nodes->n > 8 || lead < 0) return false;
+    const char *arch = row_arch(row);
+    if (strcmp(arch, "qwen4exp") != 0 && strcmp(arch, "glm5-next") != 0 && strcmp(arch, "muse-spark") != 0
+        && strcmp(arch, "deepseek41") != 0 && strcmp(arch, "hy_v4_flash") != 0 && strcmp(arch, "ergo") != 0
+        && strcmp(arch, "mistral5") != 0) {
+        tx_cat(why, "Co-Prefill works only with DeepSeek V4.1 Flash, Qwen3.8, GLM-5.3 Flash, Muse Spark, HY4-Flash, Amazon Ergo and Mistral 5.");
+        return false;
+    }
+    if (blocks < nodes->n) {
+        tx_catf(why, "Co-Prefill gives every machine at least one layer. This model has %d layers for %d machines.",
+                blocks, nodes->n);
+        return false;
+    }
+    const pnode *L = &w->nodes[lead];
+    const double graph = plan_session_bytes(w, row, bytes, ctx, 0, true, streamed);
+    const double buffers = graph + plan_companion_bytes(w, row, bytes, false, streamed);
+    const hy4_stream_cfg hy4Stream = hy4_stream_config(w, row, ctx, streamed);
+    const double leadRoom = fmax(0, machine_ceiling(L) - buffers);
+    out->room = leadRoom;
+    const bool hy4Arch = !strcmp(arch, "hy_v4_flash");
+    const bool streamSessions = streamed && row_uses_stream_sessions(row);
+    const bool streamLegacy = streamed && !streamSessions;
+    const double leadNeed = streamLegacy
+        ? stream_need(row, L, 0, blocks - 1, bytes, true, buffers, graph, hy4Stream)
+        : bytes + buffers;
+    if ((!streamed || streamLegacy) && machine_ceiling(L) > 0 && leadNeed > machine_ceiling(L)) {
+        if (streamed) return false;
+        ptext cap;
+        wired_cap_tail(L, leadRoom, &cap);
+        tx_catf(why, "Co-Prefill needs the whole model on %s: %s. %s can hold %s%s", where_word(L), FB(bytes),
+                Where_word(L), FB(leadRoom), cap.s[0] ? cap.s : ".");
+        return false;
+    }
+    int hnodes[MAXN], H = 0;
+    for (int i = 0; i < nodes->n; i++)
+        if (nodes->idx[i] != lead) hnodes[H++] = nodes->idx[i];
+    if (H < 2) return false;
+    for (int i = 1; i < H; i++) {
+        const int cur = hnodes[i];
+        const double cc = machine_ceiling(&w->nodes[cur]) > 0 ? machine_ceiling(&w->nodes[cur]) : 1e30;
+        const int cg = w->nodes[cur].gpuCores > 0 ? w->nodes[cur].gpuCores : 1000;
+        int j = i - 1;
+        while (j >= 0) {
+            const double pc = machine_ceiling(&w->nodes[hnodes[j]]) > 0 ? machine_ceiling(&w->nodes[hnodes[j]]) : 1e30;
+            const int pg = w->nodes[hnodes[j]].gpuCores > 0 ? w->nodes[hnodes[j]].gpuCores : 1000;
+            if (pc < cc || (pc == cc && pg <= cg)) break;
+            hnodes[j + 1] = hnodes[j];
+            j--;
+        }
+        hnodes[j + 1] = cur;
+    }
+    out->helper = hnodes[0];
+    const bool v41 = !strcmp(arch, "deepseek41");
+    const int span = v41 ? V41_ENCODER_LAYERS : blocks;
+    const double upperExtra = v41 ? V41_UPPER_EXTRA_LAYERS : 0;
+    int usable[64], nu = 0;
+    const famrule *rule = family_rule(arch);
+    if (v41) {
+        const int v41_cuts[4] = { 2, 8, 14, 20 };
+        for (int i = 0; i < 4; i++)
+            if (v41_cuts[i] <= span && v41_cuts[i] < blocks) usable[nu++] = v41_cuts[i];
+    } else if (rule && rule->ncuts) {
+        for (int i = 0; i < rule->ncuts && nu < 64; i++)
+            if (rule->cuts[i] > 0 && rule->cuts[i] < blocks) usable[nu++] = rule->cuts[i];
+    } else {
+        for (int k = 1; k < blocks && nu < 64; k++) usable[nu++] = k;
+    }
+    if (nu < H) {
+        tx_catf(why, "Co-Prefill can't split this model's %d layers across %d machines.", blocks, nodes->n);
+        return false;
+    }
+    double speed[MAXN] = { 0 }, leadSpeed = 0;
+    bool allBench = true, allCores = w->nodes[lead].gpuCores > 0;
+    const jv *lbench = latest_bench_of(w, "single", &lead, 1);
+    for (int i = 0; i < H; i++) {
+        if (w->nodes[hnodes[i]].gpuCores <= 0) allCores = false;
+        const jv *hb = latest_bench_of(w, "single", &hnodes[i], 1);
+        double rl = 0, rh = 0;
+        if (!lbench || !hb || !prefill_pair(lbench, hb, &rl, &rh)) {
+            allBench = false;
+        } else {
+            leadSpeed = rl;
+            speed[i] = rh;
+        }
+    }
+    if (allBench && leadSpeed > 0) {
+        out->source = "singleBenchmark";
+        out->leaderRate = leadSpeed;
+        out->helperRate = speed[0];
+        out->measured = true;
+    } else if (allCores) {
+        out->source = "cores";
+        leadSpeed = (double)w->nodes[lead].gpuCores;
+        for (int i = 0; i < H; i++) speed[i] = (double)w->nodes[hnodes[i]].gpuCores;
+    } else {
+        out->source = "even";
+        leadSpeed = 1.0;
+        for (int i = 0; i < H; i++) speed[i] = 1.0;
+    }
+    for (int i = 0; i < H; i++) {
+        const pnode *Hi = &w->nodes[hnodes[i]];
+        if (!out->measured && !(machine_ceiling(Hi) > 0)) {
+            tx_catf(why, "Waiting for %s to report its available memory before planning Co-Prefill.", mac_word(Hi));
+            return false;
+        }
+    }
+    smodel *model = calloc(1, sizeof(*model));
+    if (!model) return false;
+    stage_model(model, bytes, blocks, row->gguf);
+    const bool helperStreams = streamed && !helper_refuses_streaming(row);
+    stage_companions(model, w, row, helperStreams);
+    stage_helper_companions(model, helperStreams);
+    int cur_start = 0, cur_ui = -1;
+    for (int i = 0; i < H; i++) {
+        const pnode *Hi = &w->nodes[hnodes[i]];
+        const bool known = machine_ceiling(Hi) > 0;
+        double remSpeed = leadSpeed;
+        for (int j = i; j < H; j++) remSpeed += speed[j];
+        const double remUnits = fmax(1.0, ((double)span + upperExtra) - (double)cur_start);
+        const double wantEnd = fmin((double)span, (double)cur_start + remUnits * speed[i] / remSpeed);
+        const int max_ui = nu - (H - i);
+        int snap_ui = cur_ui + 1;
+        double best = INFINITY;
+        for (int ui = cur_ui + 1; ui <= max_ui; ui++) {
+            const double d = fabs((double)usable[ui] - wantEnd);
+            if (d < best) { best = d; snap_ui = ui; }
+        }
+        int chosen_ui = -1;
+        double need = 0, weights = 0;
+        for (int ui = snap_ui; chosen_ui < 0 && ui > cur_ui; ui--) {
+            const int end = usable[ui] - 1;
+            if (hy4Arch || (helperStreams && !stream_uses_sessions(model))) {
+                weights = stage_weights(model, cur_start, end, false, false);
+                const double fixed = stage_fixed_bytes(model, cur_start, end, ctx, false);
+                need = helperStreams ? stream_need(row, Hi, cur_start, end, weights, false, fixed, graph, hy4Stream)
+                                     : weights + fixed;
+                if (!known || !bytes || need <= machine_ceiling(Hi)) chosen_ui = ui;
+            } else if (helperStreams) {
+                const streamcost c = stream_rank_cost(model, cur_start, end, ctx, false, 0, false, false, true);
+                const double native = c.familyFixed > 0 ? stream_family_room(Hi) : INFINITY;
+                need = c.maxSlots < c.minSlots || c.familyFixed + c.first > native ? INFINITY : c.fixed + c.first;
+                weights = c.weights;
+                if (stream_metal_room(Hi) > 0 && need <= stream_metal_room(Hi)) chosen_ui = ui;
+            } else {
+                weights = stage_weights(model, cur_start, end, false, false);
+                need = stage_cost(model, cur_start, end, ctx, false, false);
+                if (!known || need <= machine_ceiling(Hi)) chosen_ui = ui;
+            }
+        }
+        if (chosen_ui < 0) {
+            out->k = usable[cur_ui + 1];
+            out->weights = weights;
+            out->need = need;
+            out->helper = hnodes[i];
+            free(model);
+            if (!helperStreams)
+                tx_catf(why, "Co-Prefill needs %s on %s for even one slice. %s can hold %s.", FB(need),
+                        where_word(Hi), Where_word(Hi), FB(machine_ceiling(Hi)));
+            return false;
+        }
+        out->nodes[i] = hnodes[i];
+        out->start[i] = cur_start;
+        out->end[i] = usable[chosen_ui] - 1;
+        out->hweights[i] = weights;
+        out->hneed[i] = need;
+        out->hrate[i] = out->measured ? speed[i] : 0;
+        cur_start = usable[chosen_ui];
+        cur_ui = chosen_ui;
+    }
+    free(model);
+    out->count = H;
+    out->k = cur_start;
+    out->weights = out->hweights[0];
+    out->need = out->hneed[0];
+    out->ok = true;
+    return true;
+}
+
+static bool helpers_plan_size(pw *w, const prow *row, const nlist *nodes, int lead, int blocks, double bytes,
+                              double ctx, bool streamed, phelper *out, ptext *why) {
+    if (!nodes || nodes->n < 2 || nodes->n > 8 || lead < 0) return false;
+    if (nodes->n == 2) {
+        int helper = -1;
+        for (int i = 0; i < nodes->n; i++) if (nodes->idx[i] != lead) helper = nodes->idx[i];
+        if (helper < 0) return false;
+        if (!helper_size(w, row, lead, helper, blocks, bytes, ctx, streamed, out, why)) return false;
+        if (out->count == 0 && out->k > 0) {
+            out->count = 1;
+            out->nodes[0] = helper;
+            out->start[0] = 0;
+            out->end[0] = out->k - 1;
+            out->hweights[0] = out->weights;
+            out->hneed[0] = out->need;
+            out->hrate[0] = out->helperRate;
+        }
+        return true;
+    }
+    return helpers_size_multi(w, row, nodes, lead, blocks, bytes, ctx, streamed, out, why);
 }
 
 static bool bench_helper_faster(pw *w, const nlist *nodes, int singleOn) {
@@ -8423,6 +9026,16 @@ static void write_plan(pw *w, const pplan *P, jb *b) {
         jb_str(b, P->helper.lead >= 0 ? w->nodes[P->helper.lead].id : NULL);
         jb_puts(b, ",\"helper\":");
         jb_str(b, P->helper.helper >= 0 ? w->nodes[P->helper.helper].id : NULL);
+        if (P->helper.count > 1) {
+            jb_puts(b, ",\"helpers\":[");
+            for (int hi = 0; hi < P->helper.count; hi++) {
+                if (hi) jb_putc(b, ',');
+                jb_puts(b, "{\"node\":");
+                jb_str(b, w->nodes[P->helper.nodes[hi]].id);
+                jb_printf(b, ",\"start\":%d,\"end\":%d}", P->helper.start[hi], P->helper.end[hi]);
+            }
+            jb_putc(b, ']');
+        }
         jb_putc(b, '}');
     }
     jb_putc(b, '}');
@@ -8460,17 +9073,20 @@ char *planner_stage_bytes(const jv *req) {
     muse_shape mu;
     hy4_shape hy;
     ergo_shape eg;
+    mistral5_shape m5;
     const bool v41 = !strcmp(arch, "deepseek41") && v41_shape_read(&s41, sh);
     const bool muse = !strcmp(arch, "muse-spark") && muse_shape_read(&mu, sh);
     const bool hy4 = !strcmp(arch, "hy_v4_flash") && hy4_shape_read(&hy, sh);
     const bool ergo = !strcmp(arch, "ergo") && ergo_shape_read(&eg, sh);
+    const bool mistral5 = !strcmp(arch, "mistral5") && mistral5_shape_read(&m5, sh);
     if (hy4 && switch_is_on(jv_get(req, "hy4KvF32"))) hy.kvElem = 4;
     if (hy4) {
         hy.chunk = Z(M(jv_get(req, "prefillChunk")));
         hy4_topk_settings(&hy, jv_str(jv_get(req, "extraEnv")));
     }
     if (ergo) eg.chunk = Z(M(jv_get(req, "prefillChunk")));
-    if (v41 || muse || hy4 || ergo) {
+    if (mistral5) m5.chunk = Z(M(jv_get(req, "prefillChunk")));
+    if (v41 || muse || hy4 || ergo || mistral5) {
         jb_puts(&b, "{\"graph\":[");
         for (int i = 0; i < jv_len(points); i++) {
             const jv *pt = jv_at(points, i);
@@ -8480,7 +9096,8 @@ char *planner_stage_bytes(const jv *req) {
             jb_num(&b, v41 ? ds41_graph_bytes(&s41, ctx, from, to)
                            : muse ? muse_graph_bytes(&mu, ctx, from, to)
                                   : ergo ? ergo_graph_bytes(&eg, ctx, from, to)
-                                         : hy4_graph_bytes(&hy, ctx, from, to));
+                                         : mistral5 ? mistral5_graph_bytes(&m5, ctx, from, to, false)
+                                                    : hy4_graph_bytes(&hy, ctx, from, to));
         }
         jb_puts(&b, "],\"e4m3\":[");
         for (int i = 0; i < jv_len(points) && v41; i++) {
@@ -8495,8 +9112,9 @@ char *planner_stage_bytes(const jv *req) {
             jb_num(&b, v41 ? ds41_shared_bytes(&s41, jv_num(jv_at(pt, 0), 0), (int)jv_num(jv_at(pt, 2), 0))
                            : muse ? muse_shared_bytes(&mu, jv_num(jv_at(pt, 0), 0))
                                   : ergo ? ergo_shared_bytes(&eg, jv_num(jv_at(pt, 0), 0))
-                                         : hy4_shared_bytes(&hy, jv_num(jv_at(pt, 0), 0), (int)jv_num(jv_at(pt, 1), 0),
-                                                            (int)jv_num(jv_at(pt, 2), 0)));
+                                         : mistral5 ? mistral5_shared_bytes(&m5, jv_num(jv_at(pt, 0), 0), false)
+                                                    : hy4_shared_bytes(&hy, jv_num(jv_at(pt, 0), 0), (int)jv_num(jv_at(pt, 1), 0),
+                                                                       (int)jv_num(jv_at(pt, 2), 0)));
         }
         jb_puts(&b, "],\"sliding\":[");
         const hy4_shape *hs = hy4 ? &hy : NULL;
@@ -8517,7 +9135,7 @@ char *planner_stage_bytes(const jv *req) {
         return b.p;
     }
     if (!strcmp(arch, "deepseek41") || !strcmp(arch, "muse-spark") || !strcmp(arch, "hy_v4_flash") ||
-        !strcmp(arch, "ergo")) return NULL;
+        !strcmp(arch, "ergo") || !strcmp(arch, "mistral5")) return NULL;
     smodel *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
     stage_cache_shape(m, req);
@@ -8748,6 +9366,7 @@ const char *planner_catalog_arch_for_id(const char *id) {
     if (strncmp(id, "hy4", 3) == 0) return "hy_v4_flash";
     if (strncmp(id, "muse", 4) == 0) return "muse-spark";
     if (strncmp(id, "ergo", 4) == 0) return "ergo";
+    if (strncmp(id, "mistral5", 8) == 0) return "mistral5";
     if (strncmp(id, "ds4f", 4) == 0 || strncmp(id, "pro-", 4) == 0) return "deepseek4";
     return "";
 }
@@ -9526,6 +10145,9 @@ bool planner_launch_memory_guard(const jv *world, const char *model_id, const ch
         if (!(exact > 0)) { free(w); return false; }
     }
     const double need = aggressive ? exact + (cost - exact) * 0.5 : exact;
+    out->need_bytes = need;
+    out->cost_bytes = cost;
+    out->exact_bytes = exact;
     const bool over_ceil = ceiling_bytes > 0 && need > ceiling_bytes;
     const bool over_live = live_free_bytes > 0 && need > live_free_bytes;
     if (!over_ceil && !over_live) { free(smod); free(w); return false; }

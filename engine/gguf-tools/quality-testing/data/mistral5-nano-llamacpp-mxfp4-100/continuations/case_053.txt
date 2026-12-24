@@ -1,0 +1,1 @@
+[THINK]I need respond in Italian. User: "Dai uno schema JSON minimo per una tool call con nome e argomenti." Means "Give a minimal JSON schema for a tool call with name and arguments." Should provide minimal JSON schema likely JSON Schema draft for object with name and arguments. Should decide exact output. Could be example

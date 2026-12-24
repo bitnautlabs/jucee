@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Scrivi una checklist per validare che un modello quantizzato segua ancora le istruzioni." I'll write checklist to validate quantized model still follows instructions. I'll provide practical checklist, perhaps structured categories: baseline comparison, test set, instruction following, format, safety,

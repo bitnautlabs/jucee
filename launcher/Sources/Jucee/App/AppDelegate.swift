@@ -29,6 +29,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private weak var quitPromptSheetWindow: NSWindow?
     private var systemPoweringOff = false
     private var didShutdownTeardown = false
+    private var clusterKeyRegistered = false
+
+    private func ensureStartAtLoginIfClustered() {
+        guard !clusterKeyRegistered else { return }
+        let keyURL = StartAtLoginPolicy.clusterKeyURL(home: ServerLauncher.homeDirectory)
+        let hasKey = FileManager.default.fileExists(atPath: keyURL.path)
+        if StartAtLoginPolicy.shouldAutoRegister(
+            arguments: CommandLine.arguments,
+            hasClusterKey: hasKey,
+            optedOut: MenuBarManager.shared.isStartAtLoginOptedOut
+        ) {
+            MenuBarManager.shared.registerStartAtLoginIfNeeded()
+            if hasKey { clusterKeyRegistered = true }
+        }
+    }
 
     private func terminateImmediately() {
         bypassQuitPrompt = true
@@ -39,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let exe = Bundle.main.executableURL else { return }
         let started = Date()
         replacementTimer = Watch.every(5) { [weak self] _ in
+            self?.ensureStartAtLoginIfClustered()
             let fm = FileManager.default
             if !fm.fileExists(atPath: exe.path) {
                 guard let self else { return }
@@ -93,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--background") {
             ThunderboltSetup.shared.leaveOfferToSetup()
         }
+        ensureStartAtLoginIfClustered()
         openConsoleOnReady = FirstRunPolicy.shouldOpenConsoleOnLaunch(
             arguments: CommandLine.arguments,
             isDefaultLaunch: defaultLaunch,

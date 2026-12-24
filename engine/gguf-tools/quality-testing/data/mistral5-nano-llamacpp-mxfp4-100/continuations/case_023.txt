@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user question: "What does backpressure mean in a network server?" I'll explain the concept clearly, perhaps with examples. Should consider network server backpressure: mechanism where consumer/slow downstream signals producer to slow/stop sending, preventing overload, buffer exhaustion, memory, dropped connections.

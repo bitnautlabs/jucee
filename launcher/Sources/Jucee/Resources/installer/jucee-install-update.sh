@@ -256,7 +256,7 @@ done
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/Resources/" 2>/dev/null); do
     exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     case "$exe" in
-        "$OLD"/Contents/Resources/supervisor/*|"$OLD"/Contents/Resources/ds4-server)
+        "$OLD"/Contents/Resources/supervisor/*|"$OLD"/Contents/Resources/jucee-engine|"$OLD"/Contents/Resources/ds4-server)
             /bin/kill "$pid" 2>/dev/null ;;
     esac
 done
@@ -264,7 +264,7 @@ sleep 1
 for pid in $(/usr/bin/pgrep -f "$OLD/Contents/Resources/" 2>/dev/null); do
     exe=$(/bin/ps -o comm= -p "$pid" 2>/dev/null)
     case "$exe" in
-        "$OLD"/Contents/Resources/supervisor/*|"$OLD"/Contents/Resources/ds4-server)
+        "$OLD"/Contents/Resources/supervisor/*|"$OLD"/Contents/Resources/jucee-engine|"$OLD"/Contents/Resources/ds4-server)
             /bin/kill -9 "$pid" 2>/dev/null ;;
     esac
 done

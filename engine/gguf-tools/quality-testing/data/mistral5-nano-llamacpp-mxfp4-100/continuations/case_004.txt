@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Explain why KV cache checkpointing helps agentic sessions." Should infer context. Should explain KV cache checkpointing in LLM inference, agentic sessions multi-turn tool use, long context, repeated prefixes, checkpointing saves key-value tensors at points, resume without recomputing

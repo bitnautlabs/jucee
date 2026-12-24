@@ -32,8 +32,8 @@ HDRS := common.h shared.h supervisor.h engine.h registry.h \
 	gguf.h json.h planner.h util.h launch.h \
 	relay.h cluster.h tensor.h settings.h status.h \
 	plan.h bench.h console.h setup.h update.h \
-	metrics.h access.h pages.h restore.h share.h ../ds4/ds4.h ../ds4/ds4_tp.h ../ds4/core/ds4_core_moe_exact.h \
-	../ds4/models/hy4/ds4_hy4_gpu.h ../ds4/core/ds4_core_indexer_scratch.h ../ds4/gguf-tools/quants.h
+	metrics.h access.h pages.h restore.h share.h ../engine/ds4.h ../engine/ds4_tp.h ../engine/core/ds4_core_moe_exact.h \
+	../engine/models/hy4/ds4_hy4_gpu.h ../engine/core/ds4_core_indexer_scratch.h ../engine/gguf-tools/quants.h
 
 $(BIN): $(SRCS) $(HDRS) $(HEAD_STAMP)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
