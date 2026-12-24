@@ -64,13 +64,6 @@ curl -fsSL https://jucee.ai/install.sh | sh
 Install Jucee on your other Macs the same way, or let the Setup Wizard do it
 for you. Check [Requirements](#requirements) for memory and disk space.
 
-> [!WARNING]
-> Out of the box, a Mac that isn't in a cluster lets anyone on your network use
-> its console and API with no password. On a network you don't fully trust (a
-> café, a shared office), set an API key in **Engine settings**, or add your Macs
-> to a cluster. Traffic is plain HTTP, not encrypted. See
-> [`SECURITY.md`](SECURITY.md).
-
 ## Quick start
 
 1. **Add your Macs.** Macs on the same Apple Account join on their own. For any
