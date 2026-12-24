@@ -2825,6 +2825,41 @@ void registry_stamped(const char *id) {
     conflicts_drop(id);
 }
 
+static bool registry_auto_id(const reg_entry *e) {
+    const char *id = e && e->id ? e->id : "";
+    const char *model = registry_value(e, "model");
+    const char *base = model[0] ? base_name(model) : "";
+    const size_t n = strlen(base);
+    if (!id[0] || n < 6 || strcasecmp(base + n - 5, ".gguf") != 0) return false;
+    char rev[96];
+    rev_of(e, rev, sizeof(rev));
+    return rev_ms(rev) == 0 && strlen(id) == n - 5 && strncmp(id, base, n - 5) == 0;
+}
+
+static void registry_drop_auto_duplicates(void) {
+    registry reg;
+    if (!registry_load(&reg, g_cfg.registry)) return;
+    for (int i = 0; i < reg.count; i++) {
+        const reg_entry *e = &reg.entries[i];
+        if (!e->id || registry_get(&reg, e->id) != e || !registry_auto_id(e)) continue;
+        const char *path = registry_value(e, "model");
+        bool duplicate = false;
+        for (int j = 0; j < reg.count && !duplicate; j++) {
+            const reg_entry *other = &reg.entries[j];
+            if (i == j || !other->id || registry_get(&reg, other->id) != other) continue;
+            if (strcmp(registry_value(other, "model"), path) != 0) continue;
+            char other_rev[96];
+            rev_of(other, other_rev, sizeof(other_rev));
+            duplicate = rev_ms(other_rev) > 0;
+        }
+        if (duplicate && registry_remove(g_cfg.registry, e->id)) {
+            conflicts_drop(e->id);
+            log_line("registry: dropped auto-registered duplicate %s", e->id);
+        }
+    }
+    registry_free(&reg);
+}
+
 int registry_merge(const char *text, const char *node, const char *name, bool ask) {
     registry in;
     if (!registry_load_text(&in, text)) return 0;
@@ -2895,6 +2930,7 @@ int registry_merge(const char *text, const char *node, const char *name, bool as
             changed++;
         }
     }
+    registry_drop_auto_duplicates();
     pthread_mutex_unlock(&g_sync_mu);
     registry_free(&reg);
     registry_free(&gone);
