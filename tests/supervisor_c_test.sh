@@ -17095,6 +17095,49 @@ SUP_SYNC_A=; SUP_SYNC_B=
 sleep 1
 
 echo
+echo "== auto-registration does not duplicate a model the cluster registry already names =="
+AD_A=$((PORT + 480)); AD_B=$((PORT + 481))
+AA="$WORK/ad-a"; AB="$WORK/ad-b"
+AA_ID=aaaa7777aaaa7777; AB_ID=bbbb8888bbbb8888
+mkdir -p "$AA/.jucee" "$AB/.jucee" "$AA/models" "$AB/models"
+python3 "$HERE/make_fake_gguf.py" --set smoke "$AA/models" >/dev/null 2>&1
+cp "$AA/models/DeepSeek-V4-Flash.gguf" "$AB/models/DeepSeek-V4-Flash.gguf"
+printf '{"nodeId":"%s","friendlyName":"Auto A"}\n' "$AA_ID" > "$AA/.jucee/node.json"
+printf '{"nodeId":"%s","friendlyName":"Auto B"}\n' "$AB_ID" > "$AB/.jucee/node.json"
+printf '[{"nodeId":"%s","host":"127.0.0.1","port":%d}]\n' "$AB_ID" "$AD_B" > "$AA/.jucee/nodes.json"
+printf '[{"nodeId":"%s","host":"127.0.0.1","port":%d}]\n' "$AA_ID" "$AD_A" > "$AB/.jucee/nodes.json"
+printf '[canonical]\nmodel = %s/models/DeepSeek-V4-Flash.gguf\nctx = 8192\nrev = 1797000000000-%s\n' \
+  "$AA" "$AA_ID" > "$AA/.jucee/models.ini"
+: > "$AB/.jucee/models.ini"
+ad_start() {
+  HOME="$1" "$BIN" --port "$2" --host 127.0.0.1 --no-advertise \
+    --service "_ds4ad$PORT._tcp" --nodes-file "$1/.jucee/nodes.json" \
+    --dashboard-dir "$HERE/../console" --models-dir "$1/models" \
+    --registry "$1/.jucee/models.ini" --log "$1/.jucee/sup.log" \
+    --allow-control --self "$WORK/child.sh" >> "$1/out" 2>&1 &
+}
+ad_start "$AA" "$AD_A"; SUP_SYNC_A=$!
+ad_start "$AB" "$AD_B"; SUP_SYNC_B=$!
+ad_ok=0
+for _ in $(seq 1 60); do
+  if grep -qxF '[canonical]' "$AB/.jucee/models.ini" \
+    && ! grep -qxF '[DeepSeek-V4-Flash]' "$AB/.jucee/models.ini" \
+    && ! grep -qxF '[DeepSeek-V4-Flash]' "$AA/.jucee/models.ini" \
+    && grep -q 'registry: DeepSeek-V4-Flash auto-registered from DeepSeek-V4-Flash.gguf' "$AB/.jucee/sup.log" \
+    && grep -q 'registry: dropped auto-registered duplicate DeepSeek-V4-Flash' "$AB/.jucee/sup.log"; then
+    ad_ok=1; break
+  fi
+  sleep 0.5
+done
+[ "$ad_ok" = 1 ] \
+  && ok "a fresh empty registry auto-registers after cluster sync and keeps only the canonical id" \
+  || bad "a fresh empty registry auto-registers after cluster sync and keeps only the canonical id" \
+         "$(cat "$AB/.jucee/models.ini")"
+kill "$SUP_SYNC_A" "$SUP_SYNC_B" 2>/dev/null
+wait "$SUP_SYNC_A" "$SUP_SYNC_B" 2>/dev/null
+SUP_SYNC_A=; SUP_SYNC_B=
+
+echo
 echo "== a tensor split of a model held elsewhere is sized from the holder's header =="
 HA="$WORK/held-a"; HB="$WORK/held-b"
 HELD_A=$((PORT + 201)); HELD_B=$((PORT + 202)); HELD_PEER=$((PORT + 200))
