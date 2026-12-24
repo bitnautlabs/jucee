@@ -658,9 +658,11 @@ static void *wizard_add_thread(void *arg) {
             goto done;
         }
     }
-    if (!was_keyed) {
+    if (!was_keyed && has_jucee) {
         arc4random_buf(key_bytes, sizeof(key_bytes));
         hex_of(key_bytes, 32, ours);
+    } else if (!was_keyed) {
+        memset(key_bytes, 0, sizeof(key_bytes));
     }
     if (!has_jucee) {
         wizard_say("copy", "", false, false);
@@ -704,7 +706,7 @@ static void *wizard_add_thread(void *arg) {
     }
     char unkeyed_note[512] = "";
     wizard_say("key", "", false, false);
-    if (!was_keyed) {
+    if (!was_keyed && has_jucee) {
         uint8_t raced[32];
         if (cluster_key(raced)) {
             hex_of(raced, 32, ours);
@@ -722,7 +724,7 @@ static void *wizard_add_thread(void *arg) {
         }
         memset(key_bytes, 0, sizeof(key_bytes));
     }
-    {
+    if (ours[0]) {
         char *const a[] = {"ssh", WIZ_OPTS, target,
                            "umask 077; mkdir -p ~/.jucee && cat > ~/.jucee/cluster.key.new && "
                            "mv -f ~/.jucee/cluster.key.new ~/.jucee/cluster.key", NULL};
@@ -803,7 +805,8 @@ static void *wizard_add_thread(void *arg) {
     for (int i = 0; i < 45 && !ok; i++) {
         char body[16384];
         if (http_get_body(host, g_cfg.port, "/supervisor", body, sizeof(body)) &&
-            strstr(body, "\"clusterKeyed\":true"))
+            (key_there ? strstr(body, "\"clusterKeyed\":true")
+                       : strstr(body, "\"clusterKeyed\":false")))
             ok = true;
         else {
             if (i == 4) {

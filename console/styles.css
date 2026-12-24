@@ -1217,7 +1217,7 @@ dialog#engine-folder-dialog::backdrop { background:#0008; }
 .picker-blend-mark { width: 0.875rem; height: 0.875rem; flex: none; }
 .picker-meta {
   font-family: var(--mono); font-size: var(--fs-xs); color: var(--text-3);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  overflow-wrap: anywhere; white-space: normal;
 }
 .picker-unavailable {
   display: block; width: 100%; padding: 0.5rem 0.75rem; border: 0;
@@ -2301,6 +2301,7 @@ input[type="number"]::-webkit-inner-spin-button {
 .strategy-menu:has(#strategy-auto[aria-pressed="true"]) [aria-checked="true"]::after { color: var(--text-3); }
 
 .config-head { display:grid; gap: 0.625rem; }
+.config-head:not(.has-tier) { grid-template-columns:minmax(0,1fr); }
 .config-head-main { display:grid; gap: 0.625rem; min-width: 0; }
 .config-head h3 { margin: 0 0 0.375rem; font-size: 1.375rem; font-weight:650; letter-spacing:-.01em; }
 .config-rename { display: inline-flex; align-items: center; gap: 0.5rem; max-width: 100%; padding: 0; border: 0;
@@ -2324,7 +2325,10 @@ input[type="number"]::-webkit-inner-spin-button {
 .config-detail-row code { flex:1; min-width:0; font-family:var(--mono); font-size: 0.7813rem; color:var(--text-2); overflow-wrap:anywhere; }
 .config-conflicts { display:grid; gap: 0.875rem; padding-top: 0.25rem; }
 .config-conflict { display:grid; gap: 0.5rem; }
-.config-conflict-head { margin:0; font-size: var(--fs-md); font-weight:550; }
+.config-conflict-head { margin:0; font-size: var(--fs-md); font-weight:550; overflow-wrap:anywhere; }
+.config-conflict-head .state-dot {
+  max-width:100%; min-width:0; white-space:normal; overflow-wrap:anywhere;
+}
 .config-conflict-diff { margin:0; display:grid; gap: 0.25rem; }
 .config-conflict-diff div { display:grid; grid-template-columns: minmax(7.5rem, max-content) 1fr; gap: 0.75rem; }
 .config-conflict-diff dt { font-size: 0.7813rem; color:var(--text-2); }
@@ -2564,12 +2568,18 @@ input[type="number"]::-webkit-inner-spin-button {
 .models-workspace #models-table .model-kind.is-warn,
 .models-workspace #models-table .model-why { color:var(--warn); }
 .models-workspace #models-table .model-why { overflow-wrap:anywhere; }
-.models-workspace #models-table .model-meta .state-dot { font-size: 0.7188rem; color:var(--text-2); }
+.models-workspace #models-table .model-meta .state-dot {
+  font-size: 0.7188rem; color:var(--text-2);
+  max-width:100%; min-width:0; white-space:normal; overflow-wrap:anywhere;
+  align-items:flex-start;
+}
+.models-workspace #models-table .model-meta .state-dot::before { margin-top:0.35em; }
 .models-workspace #models-table .model-actions { gap: 0.375rem; }
 .installed-facts { display:flex; flex-wrap:wrap; gap: 1.125rem; margin:0; font-size: var(--fs-md); }
-.installed-facts div { display:grid; gap: 0.3125rem; }
+.installed-facts div { display:grid; gap: 0.3125rem; min-width:0; }
 .installed-facts dt { color:var(--text-3); }
-.installed-facts dd { margin:0; }
+.installed-facts dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+.installed-facts .state-dot { max-width:100%; min-width:0; white-space:normal; overflow-wrap:anywhere; }
 .dl-rambar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
   gap: 0.625rem 1rem; padding: 0.75rem 1.25rem;

@@ -960,6 +960,7 @@ function fixtureFetch(url, opts) {
     fixture.engineWrites = (fixture.engineWrites || 0) + 1;
     fixture.lastEngineBody = body;
     fixture.engine = body;
+    if (fixture.engineResult) return send(200, Object.assign({}, body, fixture.engineResult));
     return send(200, body);
   }
   if (p === 'models/token' && method === 'POST') {
@@ -1704,6 +1705,35 @@ async function supervisorSuite() {
     ok('a model here and on another machine names both',
       !!both && both.querySelector('.state-dot').textContent === 'on this machine, Mac Studio',
       both ? both.querySelector('.state-dot').textContent : 'no row');
+    const heldModel = fixture.models.models.find((m) => m.id === 'ds4f-studio');
+    const savedHeldHolders = heldModel.holders;
+    heldModel.holders = [
+      { nodeId: 'a41e07c9d5b2803f', name: 'Mac Studio 1 in the upstairs rendering rack' },
+      { nodeId: 'b58f18d0e6c3914a', name: 'Mac Studio 2 beside the living-room television' },
+      { nodeId: 'c69e29e1f7d4a25b', name: 'MacBook Pro that travels with the production team' },
+    ];
+    await sleep(900);
+    const many = rows().find((r) => r.dataset.modelId === 'ds4f-studio');
+    const css = fs.readFileSync(path.join(DIR, '../console/styles.css'), 'utf8');
+    const wraps = many && many.querySelector('.state-dot');
+    const wrapsCss = /\.models-workspace #models-table \.model-meta \.state-dot\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/.test(css)
+      && /\.picker-meta\s*\{[^}]*overflow-wrap:\s*anywhere;[^}]*white-space:\s*normal/.test(css);
+    ok('long computer names wrap in the model list and picker on narrow screens',
+      !!wraps && /upstairs rendering rack/.test(wraps.textContent)
+        && /living-room television/.test(wraps.textContent)
+        && /production team/.test(wraps.textContent) && wrapsCss,
+      (wraps ? wraps.textContent : 'no state dot') + ' | wrapsCss=' + wrapsCss);
+    many.click();
+    await sleep(700);
+    const settingsWraps = $$('#config-facts .state-dot')
+      .find((d) => /upstairs rendering rack/.test(d.textContent));
+    const settingsCss = /\.installed-facts \.state-dot\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/.test(css)
+      && /\.config-head:not\(\.has-tier\)\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(css);
+    ok('the model settings facts also let a long computer name wrap',
+      !!settingsWraps && /living-room television/.test(settingsWraps.textContent)
+        && /production team/.test(settingsWraps.textContent) && settingsCss,
+      (settingsWraps ? settingsWraps.textContent : 'no settings state dot') + ' | css=' + settingsCss);
+    heldModel.holders = savedHeldHolders;
     fixture.models.models.find((m) => m.id === 'glm-4.7-air').holders = savedHolders;
     await sleep(900);
     const toOpen = rows().find((r) => r.dataset.modelId === 'glm-4.7-air');
@@ -3936,7 +3966,8 @@ async function fetchSuite() {
     const savedPull = fixture.pull ? JSON.parse(JSON.stringify(fixture.pull)) : null;
     fixture.pull = {
       active: true, file: 'GLM-5.3-Flash-Q2.gguf', slice: true,
-      percent: 45, bytesPerSecond: 500e6, have: 10 * GIB, total: 22 * GIB, stage: 'copying',
+      percent: 45, bytesPerSecond: 500e6,
+      haveBytes: 10 * GIB, totalBytes: 22 * GIB, stage: 'copying',
     };
     await sleep(1400);
     const xferBar = $('#models-transfers');
@@ -5452,6 +5483,7 @@ async function peersSuite() {
           const localBanner = !$('#banner').hidden
             && $('#banner').dataset.severity === 'warn'
             && /under 5% headroom/.test($('#banner').textContent || '')
+            && /safe max 249036 MB \(95% of 256 GiB\)/.test($('#banner').title || '')
             && /sudo sysctl iogpu\.wired_limit_mb=249036/.test($('#banner').textContent || '');
           $('#tab-engine').click();
           await sleep(400);
@@ -5459,7 +5491,34 @@ async function peersSuite() {
           const copyBtn = warnBox && warnBox.querySelector('button');
           const engineWarn = !!warnBox && !warnBox.hidden
             && /sudo sysctl iogpu\.wired_limit_mb=249036/.test(warnBox.textContent || '')
-            && !!copyBtn && copyBtn.getAttribute('type') === 'button' && copyBtn.textContent === 'Copy';
+            && /Recommended max: 249,036 MB \(95% of RAM\)/.test(warnBox.textContent || '')
+            && !!copyBtn && copyBtn.getAttribute('type') === 'button'
+            && copyBtn.classList.contains('btn-icon') && copyBtn.textContent === ''
+            && !!copyBtn.querySelector('svg')
+            && /Copy the command to lower the GPU memory limit/.test(copyBtn.getAttribute('aria-label') || '');
+          const wiredCopies = [];
+          const hadClipboard = Object.getOwnPropertyDescriptor(win.navigator, 'clipboard');
+          Object.defineProperty(win.navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: async (t) => { wiredCopies.push(t); } },
+          });
+          copyBtn.click();
+          await sleep(60);
+          const firstCopyAria = copyBtn.getAttribute('aria-label');
+          const copyWorks = wiredCopies.length === 1
+            && wiredCopies[0] === 'sudo sysctl iogpu.wired_limit_mb=249036'
+            && copyBtn.classList.contains('is-done') && copyBtn.getAttribute('aria-label') === 'Copied';
+          Object.defineProperty(win.navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: async () => { throw new Error('denied'); } },
+          });
+          copyBtn.click();
+          await sleep(60);
+          const copyFails = copyBtn.classList.contains('is-error')
+            && !copyBtn.classList.contains('is-done')
+            && copyBtn.getAttribute('aria-label') === 'Copy failed';
+          if (hadClipboard) Object.defineProperty(win.navigator, 'clipboard', hadClipboard);
+          else delete win.navigator.clipboard;
           $('#tab-topology').click();
           await sleep(300);
           const dismissedKey = $('#banner').dataset.key || '';
@@ -5501,11 +5560,39 @@ async function peersSuite() {
           try { win.localStorage.removeItem('ds4-banner-dismissed-v1'); } catch (e) {}
           await sleep(1200);
           const cleared = $('#banner').hidden === true;
-          ok('a GPU wired limit above 95% of RAM warns in Engine settings and the banner for this Mac or a peer, holds dismissal across reload, and clears at 95%',
-            localBanner && engineWarn && persisted && stayedShut && stayedShutAfterClear && safeExactCleared && peerBanner && cleared,
+          let halfBanner = false;
+          let halfWarn = false;
+          fixture.host = Object.assign({}, savedHostWired, {
+            memoryPhysicalBytes: 128 * 1024 * MIB,
+            gpuBudgetBytes: 126 * 1024 * MIB,
+          });
+          await sleep(1200);
+          halfBanner = !$('#banner').hidden
+            && $('#banner').dataset.severity === 'warn'
+            && /safe max 124518 MB \(95% of 128 GiB\)/.test($('#banner').title || '')
+            && /sudo sysctl iogpu\.wired_limit_mb=124518/.test($('#banner').textContent || '');
+          $('#tab-engine').click();
+          await sleep(300);
+          halfWarn = !$('#engine-wired-warn').hidden
+            && /Recommended max: 124,518 MB \(95% of RAM\)/.test($('#engine-wired-warn').textContent || '')
+            && /iogpu\.wired_limit_mb=124518/.test($('#engine-wired-warn').textContent || '');
+          fixture.host = Object.assign({}, savedHostWired, {
+            memoryPhysicalBytes: PHYS256,
+            gpuBudgetBytes: 253952 * MIB,
+          });
+          await sleep(1200);
+          $('#tab-topology').click();
+          await sleep(300);
+          ok('a GPU wired limit above 95% of RAM warns for this Mac or a peer, uses a copy icon, computes 5% from each Mac\'s RAM, holds dismissal across reload, and clears at 95%',
+            localBanner && engineWarn && copyWorks && copyFails && persisted && stayedShut
+              && stayedShutAfterClear && safeExactCleared && peerBanner && halfBanner && halfWarn && cleared,
             'local=' + localBanner + ' engine=' + engineWarn + ' persisted=' + persisted + ' shut=' + stayedShut
               + ' resurface=' + stayedShutAfterClear + ' safe95=' + safeExactCleared + ' peer=' + peerBanner
-              + ' cleared=' + cleared + ' text=' + JSON.stringify($('#banner').textContent));
+              + ' copy=' + copyWorks + ' copyFail=' + copyFails + ' copies=' + JSON.stringify(wiredCopies)
+              + ' firstAria=' + firstCopyAria
+              + ' aria=' + (copyBtn ? copyBtn.getAttribute('aria-label') : 'no button')
+              + ' halfBanner=' + halfBanner + ' halfWarn=' + halfWarn + ' cleared=' + cleared
+              + ' text=' + JSON.stringify($('#banner').textContent));
         }
         setPlacement('single');
         fixture.peers = savedPeers;
@@ -8071,7 +8158,7 @@ async function wizardSuite() {
     (states() === 'done,done,done,done,done,done' && $('#add-machines-title').textContent === 'Installed'
       && /RDMA over Thunderbolt is off there: .*Developer Tools on macOS 27 or in macOS Recovery/.test($('#add-machines-note').textContent)
       && presses().join(',') === 'Done' && primaries() === 1)
-    && (shown('#add-machines-after')),
+    && (!shown('#add-machines-after')),
     (states() + ' | ' + $('#add-machines-note').textContent + ' | ' + presses().join(',')) + " | " + ($('#add-machines-after').textContent));
   $('#add-machines-go').click();
   await sleep(200);
@@ -13320,8 +13407,8 @@ async function transfersSuite() {
     ];
     await sleep(2400);
     const slicesHeading = ($('#models-slices h2') && $('#models-slices h2').textContent.trim()) || '';
-    ok('the kept model parts panel heading avoids slice/cached jargon for split-download only-copy parts',
-      slicesHeading === 'Model parts kept here' && !/\bslice|cached\b/i.test(slicesHeading),
+    ok('the kept model parts panel heading is Model Slices',
+      slicesHeading === 'Model Slices',
       JSON.stringify(slicesHeading));
     const sRow = $$('#models-slices-list .partial-row')[0];
     const sTrash = sRow && sRow.querySelector('button.btn-icon');

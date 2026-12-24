@@ -535,6 +535,90 @@ bool community_upload_off(const char *v) {
     return v[0] && strcmp(v, "true") != 0 && strcmp(v, "1") != 0;
 }
 
+static pthread_mutex_t g_upload_policy_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_upload_policy_loaded;
+static long g_upload_policy_epoch;
+
+static void upload_policy_path(char *out, size_t cap) {
+    char path[MAX_PATH_LEN];
+    engine_settings_path(path, sizeof(path));
+    const char *slash = strrchr(path, '/');
+    if (slash) snprintf(out, cap, "%.*s/community-upload-policy", (int)(slash - path), path);
+    else snprintf(out, cap, "community-upload-policy");
+}
+
+static void upload_policy_load_locked(void) {
+    if (g_upload_policy_loaded) return;
+    g_upload_policy_loaded = true;
+    g_upload_policy_epoch = 0;
+    char path[MAX_PATH_LEN];
+    upload_policy_path(path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    long epoch = 0;
+    if (fscanf(f, "%ld", &epoch) == 1 && epoch > 0) g_upload_policy_epoch = epoch;
+    fclose(f);
+}
+
+long community_upload_policy_epoch(void) {
+    pthread_mutex_lock(&g_upload_policy_mu);
+    upload_policy_load_locked();
+    const long epoch = g_upload_policy_epoch;
+    pthread_mutex_unlock(&g_upload_policy_mu);
+    return epoch;
+}
+
+long community_upload_policy_commit(void) {
+    pthread_mutex_lock(&g_upload_policy_mu);
+    upload_policy_load_locked();
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char *s = (const unsigned char *)g_node.node_id; *s; s++) {
+        hash ^= *s;
+        hash *= 1099511628211ULL;
+    }
+    const uint64_t ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    uint64_t next = ms * 1000003ULL + (hash & 0xffffffffULL);
+    if (next <= (uint64_t)g_upload_policy_epoch) next = (uint64_t)g_upload_policy_epoch + 1;
+    char path[MAX_PATH_LEN], text[64];
+    upload_policy_path(path, sizeof(path));
+    const int n = snprintf(text, sizeof(text), "%llu\n", (unsigned long long)next);
+    if (n <= 0 || !write_file_atomic_mode(path, text, (size_t)n, 0600))
+        log_line("engine: failed to write the benchmark upload policy: %s", strerror(errno));
+    const long committed = (long)next;
+    g_upload_policy_epoch = committed;
+    pthread_mutex_unlock(&g_upload_policy_mu);
+    return committed;
+}
+
+bool community_upload_policy_accept(bool off, long epoch) {
+    if (epoch <= 0) return false;
+    pthread_mutex_lock(&g_upload_policy_mu);
+    upload_policy_load_locked();
+    if (epoch <= g_upload_policy_epoch) {
+        pthread_mutex_unlock(&g_upload_policy_mu);
+        return false;
+    }
+    const int i = engine_setting_index("community_upload");
+    if (i < 0) {
+        pthread_mutex_unlock(&g_upload_policy_mu);
+        return false;
+    }
+    pthread_mutex_lock(&g_engine_mu);
+    snprintf(g_engine_values[i], sizeof(g_engine_values[i]), "%s", off ? "false" : "");
+    pthread_mutex_unlock(&g_engine_mu);
+    engine_settings_save();
+    char path[MAX_PATH_LEN], text[64];
+    upload_policy_path(path, sizeof(path));
+    const int n = snprintf(text, sizeof(text), "%ld\n", epoch);
+    if (n <= 0 || !write_file_atomic_mode(path, text, (size_t)n, 0600))
+        log_line("engine: failed to write the benchmark upload policy: %s", strerror(errno));
+    g_upload_policy_epoch = epoch;
+    pthread_mutex_unlock(&g_upload_policy_mu);
+    return true;
+}
+
 static void setting_top(const char *obj, const setting_def *d, char *out, size_t cap) {
     json_top_field(obj, d->body, out, cap);
     if (!out[0]) json_top_field(obj, d->key, out, cap);

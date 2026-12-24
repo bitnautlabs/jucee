@@ -5109,19 +5109,25 @@ function paintEngineSizes() {
         const msg = el('p', 'engine-wired-warn-copy',
           'GPU wired limit is set to ' + fmtBytes(over.gpu) + ' of ' + fmtBytes(over.phys)
           + ', leaving macOS less than 5% headroom. Under heavy loads macOS can force-quit apps and leave '
-          + 'wired GPU memory stuck until a restart. Recommended max: ');
+          + 'wired GPU memory stuck until a restart. Recommended max: ' + fmtInt(over.safeMb)
+          + ' MB (95% of RAM).');
         const cmdRow = el('div', 'engine-wired-warn-cmd');
         cmdRow.append(el('code', null, over.cmd));
-        const copyBtn = el('button', 'btn', 'Copy');
+        const copyBtn = el('button', 'btn btn-icon');
         copyBtn.type = 'button';
+        copyBtn.setAttribute('aria-label', 'Copy the command to lower the GPU memory limit');
+        copyBtn.title = 'Copy the command to lower the GPU memory limit';
+        copyBtn.append(svgIcon('copy'));
         copyBtn.addEventListener('click', async () => {
           const ok = await copyText(over.cmd);
-          if (!ok) return;
-          copyBtn.textContent = 'Copied';
-          copyBtn.classList.add('is-done');
+          copyBtn.classList.toggle('is-done', ok);
+          copyBtn.classList.toggle('is-error', !ok);
+          copyBtn.title = ok ? 'Copied' : 'Copy failed';
+          copyBtn.setAttribute('aria-label', ok ? 'Copied' : 'Copy failed');
           window.setTimeout(() => {
-            copyBtn.textContent = 'Copy';
-            copyBtn.classList.remove('is-done');
+            copyBtn.classList.remove('is-done', 'is-error');
+            copyBtn.title = 'Copy the command to lower the GPU memory limit';
+            copyBtn.setAttribute('aria-label', 'Copy the command to lower the GPU memory limit');
           }, 1800);
         });
         cmdRow.append(copyBtn);
@@ -8186,7 +8192,8 @@ function showLogin(note) {
   const name = wizard.name;
   const what = wizard.hasJucee
     ? name + ' will share this Mac’s cluster key, so only your Macs can use them.'
-    : 'Jucee will be installed on ' + name + ' and share this Mac’s cluster key.';
+    : 'Jucee will be installed on ' + name
+      + (wizard.wasKeyed ? ' and share this Mac’s cluster key.' : '.');
   const how = !wizard.keyLogin ? 'Sign in with an administrator account on ' + name + '.'
     : !wizard.passwordNeeded ? 'Signs in with your SSH key. No password needed.'
     : 'Signs in with your SSH key. Enter ' + name + '’s Mac login password once to set up Thunderbolt.';
@@ -8281,8 +8288,8 @@ function sendByAirDrop() {
   $('add-machines-note').textContent = 'AirDrop needs nearby Macs with Wi-Fi and Bluetooth on (or download Jucee at jucee.ai). Open Jucee there to join.';
 }
 
-function showDone(title, note) {
-  wizardScreen('done', { title, note, go: 'Done', after: !wizard.wasKeyed });
+function showDone(title, note, after = !wizard.wasKeyed) {
+  wizardScreen('done', { title, note, go: 'Done', after });
 }
 
 async function confirmJoin() {
@@ -8367,7 +8374,7 @@ function renderAddSteps(s) {
   const title = $('add-machines-title').textContent;
   if (finished) showDone(wizard.hasJucee ? 'Secured' : 'Installed', name + ' is in this cluster.'
     + (s.thunderbolt ? ' ' + s.thunderbolt : '')
-    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''));
+    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''), !wizard.wasKeyed && wizard.hasJucee);
   else if (s.done) wizardScreen('failed', { title, note: s.said || 'The add stopped.', go: 'Try again' });
   else $('add-machines-note').textContent = s.said || ('Adding ' + name + ' to this cluster.');
 }
@@ -19557,7 +19564,7 @@ function apiAddress() {
 }
 
 async function copyText(text, where) {
-  if (navigator.clipboard && window.isSecureContext) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try { await navigator.clipboard.writeText(text); return true; } catch (_) { }
   }
   const area = document.createElement('textarea');

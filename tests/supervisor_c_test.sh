@@ -18394,10 +18394,20 @@ auto_idle() {
 : > "$AUTO_DIR/got"
 auto_answer 201 '{"id":"abcdefgh34","status":"published","provenance":"official"}'
 auto_stub_start
+cat > "$AUTO_DIR/downloader.sh" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--list-tsv" ]; then
+  "$WORK/fake-downloader.sh" --list-tsv
+  printf 'glm53-q4\tGLM 5.3 Flash Q4_K\t173 GiB\tjucee/GLM-5.3-Flash-GGUF\tGLM-5.3-Flash-Q4_K-AttnQ8.gguf\t\t1\n'
+  exit 0
+fi
+exec "$WORK/fake-downloader.sh" "\$@"
+EOF
+chmod +x "$AUTO_DIR/downloader.sh"
 JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 FAKE_CHAT_SECONDS=0.05 FAKE_TOKENS_BY_WORDS=1 \
 "$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
   --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
-  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$WORK/fake-downloader.sh" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$AUTO_DIR/downloader.sh" \
   --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/auto.log" \
   --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/auto.out" 2>&1 &
 SUP_AUTO=$!
@@ -18745,6 +18755,27 @@ del=$(auto_post "/bench/results/$OK_ID" '' DELETE)
 [ "$del" = 200 ] && [ ! -e "$AUTO_DIR/benchmarks/$OK_ID.upload" ] && [ ! -e "$AUTO_DIR/benchmarks/$OK_ID.json" ] \
   && ok "deleting a run deletes how its upload went" \
   || bad "deleting a run deletes how its upload went" "HTTP $del"
+ALIAS_ID=20200103-000000-autoalias
+python3 - "$AUTO_DIR/benchmarks/$AUTO_ID.json" "$AUTO_DIR/benchmarks/$ALIAS_ID.json" <<'PY'
+import json, sys
+rec = json.load(open(sys.argv[1]))
+rec = json.loads(json.dumps(rec).replace("ds4f-q2", "glm-5.3-flash-q4_k-attnq8")
+                                   .replace("deepseek-q2.gguf", "GLM-5.3-Flash-Q4_K-AttnQ8.gguf"))
+for m in rec.get("machines") or []:
+    m.setdefault("build", {})["git"] = "jucee-supervisor-0000000"
+rec["summary"]["id"] = "20200103-000000-autoalias"
+json.dump(rec, open(sys.argv[2], "w"))
+PY
+: > "$AUTO_DIR/got"
+auto_queue "$ALIAS_ID"
+auto_wait "$ALIAS_ID" published
+alias_export=$(curl -s --noproxy '*' "http://127.0.0.1:$AUTO_PORT/bench/results/$ALIAS_ID/export" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["model"].get("catalogId", ""))' 2>/dev/null)
+[ "$(auto_field "$ALIAS_ID" state)" = published ] && [ "$(auto_got)" = 1 ] \
+  && [ -n "$(auto_field "$ALIAS_ID" run)" ] && [ "$alias_export" = glm53-q4 ] \
+  && ok "an older official GLM file under its legacy registry id auto-uploads as catalog package glm53-q4" \
+  || bad "an older official GLM file under its legacy registry id auto-uploads as catalog package glm53-q4" \
+         "state=$(auto_field "$ALIAS_ID" state) got=$(auto_got) export=$alias_export $(auto_field "$ALIAS_ID" message) build=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([(m.get("build") or {}).get("git") for m in d.get("machines",[])])' "$AUTO_DIR/benchmarks/$ALIAS_ID.json" 2>/dev/null)"
 stop_pid "$SUP_AUTO"
 SUP_AUTO=
 auto_queue "$FIVE_ID"
@@ -21896,10 +21927,12 @@ wz_local=$(head -c 64 "$WORK/wz-reg/cluster.key" 2>/dev/null)
 wz_remote=$(head -c 64 "$WZ_REMOTE/home/.jucee/cluster.key" 2>/dev/null)
 wz_mode=$(stat -f '%Lp' "$WZ_REMOTE/home/.jucee/cluster.key" 2>/dev/null)
 printf '%s' "$wz_state" | grep -q '"ok":true' && [ -d "$WZ_REMOTE/Applications/Jucee.app" ] \
-  && [ -f "$WZ_REMOTE/opened" ] && [ ${#wz_local} = 64 ] && [ "$wz_local" = "$wz_remote" ] && [ "$wz_mode" = 600 ] \
+  && [ -f "$WZ_REMOTE/opened" ] && [ ! -e "$WORK/wz-reg/cluster.key" ] \
+  && [ ! -e "$WZ_REMOTE/home/.jucee/cluster.key" ] \
+  && ! grep -q 'generated cluster key' "$WORK/wz.log" \
   && grep -q 'open -g -a /Applications/Jucee.app --args --background --start-at-login' "$WORK/wz-argv.log" \
-  && ok "an add installs this machine's build there, writes this cluster's key there (0600) and starts the app with start-at-login" \
-  || bad "an add installs this machine's build there, writes this cluster's key there (0600) and starts the app with start-at-login" \
+  && ok "an add to an unkeyed cluster installs this machine's build and starts it without inventing a cluster key" \
+  || bad "an add to an unkeyed cluster installs this machine's build and starts it without inventing a cluster key" \
          "$wz_state / local ${#wz_local} remote ${#wz_remote} mode $wz_mode / $(ls "$WZ_REMOTE/Applications" "$WZ_REMOTE" 2>&1 | tr '\n' ' ')"
 printf '%s' "$wz_state" | grep -q '"steps":\["contact","copy","install","key","thunderbolt","start"\]' \
   && ok "an add to a Mac without Jucee says its steps: the copy and the install among them" \
@@ -21908,10 +21941,10 @@ grep -q 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKE' "$WZ_HOME/.jucee/known_hosts
   && grep -q 'StrictHostKeyChecking=yes' "$WORK/wz-argv.log" \
   && ok "and the host key shown is the one pinned and checked strictly" \
   || bad "and the host key shown is the one pinned and checked strictly" "$(cat "$WZ_HOME/.jucee/known_hosts" 2>/dev/null)"
-[ ${#wz_local} = 64 ] && ! grep -q 's3cret' "$WORK/wz-argv.log" "$WORK/wz.log" "$WORK/wz.out" 2>/dev/null \
-  && ! grep -q "$wz_local" "$WORK/wz-argv.log" 2>/dev/null \
-  && ok "and neither the password nor the key crosses a command line or a log" \
-  || bad "and neither the password nor the key crosses a command line or a log" "$(grep -l 's3cret' "$WORK/wz-argv.log" "$WORK/wz.log" "$WORK/wz.out" 2>/dev/null)"
+[ ! -e "$WORK/wz-reg/cluster.key" ] \
+  && ! grep -q 's3cret' "$WORK/wz-argv.log" "$WORK/wz.log" "$WORK/wz.out" 2>/dev/null \
+  && ok "and the password crosses no command line or log; the unkeyed add has no key to cross" \
+  || bad "and the password crosses no command line or log; the unkeyed add has no key to cross" "$(grep -l 's3cret' "$WORK/wz-argv.log" "$WORK/wz.log" "$WORK/wz.out" 2>/dev/null)"
 code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"token":"'"$(cat "$WORK/wz-token" 2>/dev/null)"'"}' "http://127.0.0.1:$WZ/cluster/askpass")
 [ "$code" = "403" ] && ok "and the password's one-time token is refused the second time" \
@@ -21958,6 +21991,12 @@ printf '%s' "$wz_state" | grep -q '"ok":true' \
   && ok "and when Thunderbolt is already set up, the wizard still allows Jucee in Firewall" \
   || bad "and when Thunderbolt is already set up, the wizard still allows Jucee in Firewall" \
          "$wz_state / $(grep '^sudo' "$WORK/wz-argv.log") / $(cat "$WORK/wz-sudo-pw" 2>/dev/null)"
+wz_secure=$(head -c 64 "$WORK/wz-reg/cluster.key" 2>/dev/null)
+[ ${#wz_secure} = 64 ] && [ "$(head -c 64 "$WZ_REMOTE/home/.jucee/cluster.key")" = "$wz_secure" ] \
+  && grep -q 'generated cluster key' "$WORK/wz.log" \
+  && ok "a Secure add to a Mac already running Jucee makes and shares this cluster's first key" \
+  || bad "a Secure add to a Mac already running Jucee makes and shares this cluster's first key" \
+         "local ${#wz_secure} remote ${#wz_remote} $(grep 'generated cluster key' "$WORK/wz.log" | tail -1)"
 rm -f "$WORK/wz-has-key" "$wz_tb/jucee-thunderbolt-setup.sh"
 python3 -c 'import secrets; print(secrets.token_hex(32))' > "$WZ_REMOTE/home/.jucee/cluster.key"
 rm -f "$WORK/wz-reg/cluster.key"
@@ -21979,8 +22018,8 @@ printf '%s' "$wz_state" | grep -q '"steps":\["contact","key","thunderbolt","star
   && ok "an add to a Mac already running Jucee says it neither copies nor installs there" \
   || bad "an add to a Mac already running Jucee says it neither copies nor installs there" "$wz_state"
 [ ! -f "$WORK/wz-reg/cluster.key" ] \
-  && ok "and the key this machine made for that add is taken back: it is in no cluster alone" \
-  || bad "and the key this machine made for that add is taken back: it is in no cluster alone" "$(ls -l "$WORK/wz-reg/cluster.key")"
+  && ok "and adding a Mac from another cluster leaves this unkeyed Mac without a key" \
+  || bad "and adding a Mac from another cluster leaves this unkeyed Mac without a key" "$(ls -l "$WORK/wz-reg/cluster.key")"
 code=$(curl -s --noproxy '*' -o "$WORK/wz-out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"user":"tester","password":"s3cret pass","macs":[{"host":"other.local","name":"Other","fingerprint":"SHA256:FAKEPRINTforTheWizardTest"}]}' \
   "http://127.0.0.1:$WZ/cluster/thunderbolt")
@@ -22110,6 +22149,27 @@ printf '%s' "$wz_sup" | grep -q '"account":{"status":"noAccount","cluster":"none
   && ok "and a Mac signed out of iCloud shows no proof" \
   || bad "and a Mac signed out of iCloud shows no proof" "$(printf '%s' "$wz_sup" | grep -o '"account":{[^}]*}')"
 rm -f "$WORK/wz-reg/cluster.key"
+rm -f "$WZ_REMOTE/home/.jucee/cluster.key"
+wz_shared=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+printf '%s\n' "$wz_shared" > "$WORK/wz-reg/cluster.key"
+chmod 600 "$WORK/wz-reg/cluster.key"
+curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$WZ/cluster/hostkey?host=127.0.0.1"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"host":"127.0.0.1","user":"tester","password":"s3cret pass","fingerprint":"SHA256:FAKEPRINTforTheWizardTest"}' \
+  "http://127.0.0.1:$WZ/cluster/add"
+for _ in $(seq 1 80); do
+  wz_state=$(curl -s --noproxy '*' "http://127.0.0.1:$WZ/cluster/add")
+  printf '%s' "$wz_state" | grep -q '"done":true' && break
+  sleep 0.25
+done
+wz_remote=$(head -c 64 "$WZ_REMOTE/home/.jucee/cluster.key" 2>/dev/null)
+wz_mode=$(stat -f '%Lp' "$WZ_REMOTE/home/.jucee/cluster.key" 2>/dev/null)
+printf '%s' "$wz_state" | grep -q '"ok":true' && [ "$(head -c 64 "$WORK/wz-reg/cluster.key")" = "$wz_shared" ] \
+  && [ "$wz_remote" = "$wz_shared" ] && [ "$wz_mode" = 600 ] \
+  && ok "an add to a keyed cluster gives the new Mac that existing key (0600) and leaves the key unchanged" \
+  || bad "an add to a keyed cluster gives the new Mac that existing key (0600) and leaves the key unchanged" \
+         "$wz_state / local $(head -c 16 "$WORK/wz-reg/cluster.key") remote ${#wz_remote} mode $wz_mode"
+rm -f "$WORK/wz-reg/cluster.key" "$WZ_REMOTE/home/.jucee/cluster.key"
 stop_pid "$SUP_WZ"
 
 echo
@@ -22258,6 +22318,98 @@ code=$(uk_post "$UK_A/cluster/invite/confirm" '{"host":"127.0.0.1","port":"'"$UK
   || bad "and when an existing unkeyed peer has no trusted SSH key login, it receives no key over HTTP and the wizard prompts to Secure it" \
          "HTTP $code out=$(cat "$WORK/uk-out") b_key=$(ls -l "$WORK/uk-b/home/.jucee/cluster.key" 2>&1)"
 stop_pid "$SUP_UK_A"; stop_pid "$SUP_UK_B"; stop_pid "$SUP_UK_C"
+
+echo
+echo "== turning benchmark uploads off is one choice for the whole cluster =="
+UP_A=$((PORT + 446)); UP_B=$((PORT + 447))
+mkdir -p "$WORK/up-a/home/.jucee" "$WORK/up-b/home/.jucee"
+: > "$WORK/up-a/models.ini"; : > "$WORK/up-b/models.ini"
+printf '{"nodeId":"0000000000000446"}\n' > "$WORK/up-a/home/.jucee/node.json"
+printf '{"nodeId":"0000000000000447"}\n' > "$WORK/up-b/home/.jucee/node.json"
+printf '[{"nodeId":"0000000000000447","host":"127.0.0.1","port":%d}]\n' "$UP_B" > "$WORK/up-a/nodes.json"
+up_start_b() {
+  HOME="$WORK/up-b/home" "$BIN" --port "$UP_B" --host 127.0.0.1 --no-peers --allow-control \
+    --models-dir "$WORK/models" --registry "$WORK/up-b/models.ini" --log "$WORK/up-b.log" \
+    --self "$WORK/child.sh" > "$WORK/up-b.out" 2>&1 &
+  SUP_UP_B=$!
+  for _ in $(seq 1 80); do
+    curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$UP_B/health" && break
+    sleep 0.1
+  done
+}
+up_start_b
+HOME="$WORK/up-a/home" "$BIN" --port "$UP_A" --host 127.0.0.1 --no-advertise --allow-control \
+  --service "_ds4up$PORT._tcp" --nodes-file "$WORK/up-a/nodes.json" --models-dir "$WORK/models" \
+  --registry "$WORK/up-a/models.ini" --log "$WORK/up-a.log" \
+  --self "$WORK/child.sh" > "$WORK/up-a.out" 2>&1 &
+SUP_UP_A=$!
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$UP_A/health" && break
+  sleep 0.1
+done
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$UP_A/peers" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+ok = any(p.get("nodeId") == "0000000000000447" and p.get("member")
+         and (p.get("probe") or {}).get("answered") for p in d.get("peers", []))
+sys.exit(0 if ok else 1)' && break
+  sleep 0.25
+done
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"kvMemCache":"3GB"}' "http://127.0.0.1:$UP_B/engine"
+up_off=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"communityUpload":false}' "http://127.0.0.1:$UP_A/engine")
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$UP_B/engine" | grep -q '"communityUpload":"false"' && break
+  sleep 0.25
+done
+up_b=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_B/engine")
+up_ep_a=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_A/supervisor" | python3 -c 'import json,sys; print(json.load(sys.stdin)["communityUploadEpoch"])' 2>/dev/null)
+up_ep_b=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_B/supervisor" | python3 -c 'import json,sys; print(json.load(sys.stdin)["communityUploadEpoch"])' 2>/dev/null)
+if python3 - "$up_off" "$up_b" "$up_ep_a" "$up_ep_b" <<'PY'
+import json, sys
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert a["communityUpload"] == "false" and a["communityUploadTold"] == 1 and a["communityUploadOthers"] == 1, a
+assert int(a["communityUploadEpoch"]) > 0, a
+assert b["communityUpload"] == "false" and b["kvMemCache"] == "3GB", b
+assert sys.argv[3] == sys.argv[4] and int(sys.argv[3]) > 0, sys.argv[3:]
+PY
+then
+  grep -q '^community_upload = false$' "$WORK/up-b/engine.ini" \
+  && ok "turning uploads off on one Mac saves the same choice and epoch on a peer without changing its other settings" \
+  || bad "turning uploads off on one Mac saves the same choice and epoch on a peer without changing its other settings" \
+         "a=$up_off b=$up_b epochA=$up_ep_a epochB=$up_ep_b ini=$(grep community "$WORK/up-b/engine.ini" 2>/dev/null)"
+fi
+up_stale=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"off":false,"epoch":1}' "http://127.0.0.1:$UP_B/cluster/community-upload/apply")
+up_b2=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_B/engine")
+printf '%s' "$up_stale" | grep -q '"applied":false' && printf '%s' "$up_b2" | grep -q '"communityUpload":"false"' \
+  && ok "a stale upload-policy epoch cannot turn it back on" \
+  || bad "a stale upload-policy epoch cannot turn it back on" "$up_stale / $up_b2"
+curl -s --noproxy '*' -o /dev/null -X POST -H 'Content-Type: application/json' \
+  -d '{"communityUpload":true}' "http://127.0.0.1:$UP_A/engine"
+for _ in $(seq 1 80); do
+  curl -s --noproxy '*' "http://127.0.0.1:$UP_B/engine" | grep -q '"communityUpload":""' && break
+  sleep 0.25
+done
+stop_pid "$SUP_UP_B"
+up_offline=$(curl -s --noproxy '*' -X POST -H 'Content-Type: application/json' \
+  -d '{"communityUpload":false}' "http://127.0.0.1:$UP_A/engine")
+up_ep_a=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_A/supervisor" | python3 -c 'import json,sys; print(json.load(sys.stdin)["communityUploadEpoch"])' 2>/dev/null)
+up_start_b
+for _ in $(seq 1 120); do
+  curl -s --noproxy '*' "http://127.0.0.1:$UP_B/engine" | grep -q '"communityUpload":"false"' && break
+  sleep 0.25
+done
+up_b3=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_B/engine")
+up_ep_b=$(curl -s --noproxy '*' "http://127.0.0.1:$UP_B/supervisor" | python3 -c 'import json,sys; print(json.load(sys.stdin)["communityUploadEpoch"])' 2>/dev/null)
+printf '%s' "$up_offline" | grep -q '"communityUpload":"false"' && printf '%s' "$up_b3" | grep -q '"communityUpload":"false"' \
+  && [ "$up_ep_a" = "$up_ep_b" ] && [ -n "$up_ep_a" ] \
+  && ok "a Mac that was offline when uploads were turned off catches up from the newer epoch" \
+  || bad "a Mac that was offline when uploads were turned off catches up from the newer epoch" \
+         "offline=$up_offline b=$up_b3 epochA=$up_ep_a epochB=$up_ep_b"
+stop_pid "$SUP_UP_A"; stop_pid "$SUP_UP_B"
 
 echo
 echo "== a run across machines in one cluster gives every engine the run's token =="
