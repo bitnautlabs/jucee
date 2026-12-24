@@ -8063,7 +8063,7 @@ function renderAddMachinesList(c, quiet) {
   const remote = new Set(((c && c.remoteLogin) || []).filter((m) => m && m.host).map((m) => lower(m.host)));
   const running = new Set(others.map((p) => lower(p.host)));
   const macs = ((c && c.remoteLogin) || []).filter((m) => m && m.host && !running.has(lower(m.host)));
-  const open = others.filter((p) => !p.probe.supervisor.clusterKeyed && p.member !== true);
+  const open = others.filter((p) => !p.probe.supervisor.clusterKeyed);
   const shownNames = new Set([
     ...others.map((p) => lower(joinName(p))),
     ...macs.map((m) => lower(m.name)),
@@ -8082,7 +8082,8 @@ function renderAddMachinesList(c, quiet) {
   const note = open.length
     ? (wizard.wasKeyed
       ? 'Macs on your network. Secure one to add it to this cluster with your key.'
-      : 'Macs on your network. Add one to this cluster without a cluster key.')
+      : 'Macs on your network. Secure one to lock it to this Mac with a key, or '
+        + (setup.step ? 'click Back' : 'close this') + ' to use them on your local network without a key.')
     : macs.length
       ? 'Macs on your network. Install Jucee on one to add it to this cluster.'
       : nearby.length ? 'Install Jucee on your other Macs from jucee.ai or via AirDrop and open it, '
@@ -8137,7 +8138,7 @@ function renderAddMachinesList(c, quiet) {
       const act = remote.has(lower(p.host))
         ? () => { chooseMac({ name, host: p.host, hasJucee: true }); }
         : () => { joinMac(p); };
-      row(ul, { name, host: p.host, kind, detail: spec(p), press: wizard.wasKeyed ? 'Secure' : 'Add', act });
+      row(ul, { name, host: p.host, kind, detail: spec(p), press: 'Secure', act });
     }
   }
   if (macs.length) {
@@ -8214,18 +8215,15 @@ async function chooseMac(m) {
 function showLogin(note) {
   const name = wizard.name;
   const what = wizard.hasJucee
-    ? (wizard.wasKeyed
-      ? name + ' will share this Mac’s cluster key, so only your Macs can use them.'
-      : name + ' will join this cluster without a cluster key.')
-    : 'Jucee will be installed on ' + name
-      + (wizard.wasKeyed ? ' and share this Mac’s cluster key.' : '.');
+    ? name + ' will share this Mac’s cluster key, so only your Macs can use them.'
+    : 'Jucee will be installed on ' + name + ' and share this Mac’s cluster key.';
   const how = !wizard.keyLogin ? 'Sign in with an administrator account on ' + name + '.'
     : !wizard.passwordNeeded ? 'Signs in with your SSH key. No password needed.'
     : 'Signs in with your SSH key. Enter ' + name + '’s Mac login password once to set up Thunderbolt.';
   wizardScreen('login', {
-    title: wizard.hasJucee ? (wizard.wasKeyed ? 'Secure ' : 'Add ') + name : 'Install on ' + name,
+    title: wizard.hasJucee ? 'Secure ' + name : 'Install on ' + name,
     note: note || what, how,
-    back: true, go: wizard.hasJucee ? (wizard.wasKeyed ? 'Secure' : 'Add') : 'Install' });
+    back: true, go: wizard.hasJucee ? 'Secure' : 'Install' });
   const askUser = !wizard.keyLogin;
   const askPassword = !wizard.keyLogin || wizard.passwordNeeded;
   $('add-machines-user').closest('label').hidden = !askUser;
@@ -8302,7 +8300,7 @@ async function joinMac(p) {
   wizard.join = { host: p.host, port: String(p.port), name, rdma };
   wizard.name = name;
   showJoinCode(r.code);
-  wizardScreen('code', { title: (wizard.wasKeyed ? 'Secure ' : 'Add ') + name, code: true,
+  wizardScreen('code', { title: 'Secure ' + name, code: true,
     note: 'Check that ' + name + '’s screen shows this code.', back: true, go: 'Codes match' });
 }
 
@@ -8314,15 +8312,16 @@ function sendByAirDrop() {
 }
 
 function showDone(title, note) {
-  wizardScreen('done', { title, note, go: 'Done' });
+  wizardScreen('done', { title, note, go: 'Done', after: !wizard.wasKeyed });
 }
 
 async function confirmJoin() {
   const j = wizard.join;
   $('add-machines-go').hidden = true;
   $('add-machines-back').hidden = true;
+  let r = null;
   try {
-    await postJSON('cluster/invite/confirm', { host: j.host, port: j.port });
+    r = await postJSON('cluster/invite/confirm', { host: j.host, port: j.port });
   } catch (err) {
     $('add-machines-note').textContent = err.message;
     $('add-machines-go').hidden = false;
@@ -8330,8 +8329,9 @@ async function confirmJoin() {
     return;
   }
   wizard.join = null;
-  showDone(wizard.wasKeyed ? 'Secured' : 'Added', j.name + ' is in this cluster.'
-    + (j.rdma && j.rdma.status !== 'enabled' ? ' RDMA over Thunderbolt is off there: ' + RDMA_SWITCH : ''));
+  showDone('Secured', j.name + ' is in this cluster.'
+    + (j.rdma && j.rdma.status !== 'enabled' ? ' RDMA over Thunderbolt is off there: ' + RDMA_SWITCH : '')
+    + (r && r.unkeyedNote ? ' ' + r.unkeyedNote : ''));
 }
 
 async function addMachine() {
@@ -8395,8 +8395,9 @@ function renderAddSteps(s) {
   });
   const name = wizard.name || s.host;
   const title = $('add-machines-title').textContent;
-  if (finished) showDone(wizard.hasJucee ? (wizard.wasKeyed ? 'Secured' : 'Added') : 'Installed',
-    name + ' is in this cluster.' + (s.thunderbolt ? ' ' + s.thunderbolt : ''));
+  if (finished) showDone(wizard.hasJucee ? 'Secured' : 'Installed', name + ' is in this cluster.'
+    + (s.thunderbolt ? ' ' + s.thunderbolt : '')
+    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''));
   else if (s.done) wizardScreen('failed', { title, note: s.said || 'The add stopped.', go: 'Try again' });
   else $('add-machines-note').textContent = s.said || ('Adding ' + name + ' to this cluster.');
 }

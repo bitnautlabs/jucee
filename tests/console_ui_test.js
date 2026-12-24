@@ -8053,7 +8053,6 @@ async function wizardSuite() {
     (more && more.sup) || {}) } }, (more && more.peer) || {});
   fixture.peers = Object.assign({}, savedPeers, { peers: (savedPeers.peers || []).concat([
     mac('Mac Studio 1', 'Studio1.local', 'Apple M3 Ultra', 512, false),
-    mac('Already Joined', 'joined.local', 'Apple M3 Ultra', 512, false, { peer: { member: true } }),
     mac('Mac mini', 'mini.local', 'Apple M4', 32, false),
     mac('MacBook Air', 'air.local', 'Apple M3', 24, true),
     mac('Spare Mac', 'spare.local', 'Apple M1', 16, false, { peer: { offline: true } })]) });
@@ -8070,9 +8069,8 @@ async function wizardSuite() {
   const listed = $$('#add-machines-list li').map(said);
   const want = ['Mac Studio 1|Apple M3 Ultra · 512 GiB|Secure', 'Mac mini|Apple M4 · 32 GiB|Secure',
     'Mac mini 2020|Macmini9,1|Install'];
-  ok("only Macs there is something to do on are listed: running Jucee to secure, and to install; none already keyed or already in the cluster (+2 more)",
+  ok("only Macs there is something to do on are listed: running Jucee to secure, and to install; none already keyed (+2 more)",
     (listed.join(' / ') === want.join(' / '))
-    && !rowOf('Already Joined')
     && ($$('#add-machines-list .add-machines-group-title').length === 2
       && !rowOf('Spare Mac'))
     && ($$('#add-machines-list li button').length > 0
@@ -8167,7 +8165,7 @@ async function wizardSuite() {
     (states() === 'done,done,done,done,done,done' && $('#add-machines-title').textContent === 'Installed'
       && /RDMA over Thunderbolt is off there: .*Developer Tools on macOS 27 or in macOS Recovery/.test($('#add-machines-note').textContent)
       && presses().join(',') === 'Done' && primaries() === 1)
-    && (!shown('#add-machines-after')),
+    && (shown('#add-machines-after')),
     (states() + ' | ' + $('#add-machines-note').textContent + ' | ' + presses().join(',')) + " | " + ($('#add-machines-after').textContent));
   $('#add-machines-go').click();
   await sleep(200);
@@ -8202,12 +8200,12 @@ async function wizardSuite() {
     dlg().open === true && /Mac Studio/.test($('#add-machines-title').textContent)
       && $('#add-machines-key').textContent === '654 321' && presses().join(',') === 'Refuse' && primaries() === 0,
     dlg().open + ' | ' + $('#add-machines-title').textContent + ' | ' + presses().join(',') + ' | primaries=' + primaries());
-  fixture.join = { clusterKeyed: false, state: 'joined', from: 'Mac Studio', said: '' };
-  fixture.clusterKeyed = false;
+  fixture.join = { clusterKeyed: true, state: 'joined', from: 'Mac Studio', said: '' };
+  fixture.clusterKeyed = true;
   await untilReal(() => /This Mac is in/.test($('#add-machines-note').textContent), 6000);
-  ok('when an unkeyed join completes, it says whose cluster this Mac is in and does not claim a key was added',
-    /Mac Studio/.test($('#add-machines-note').textContent) && presses().join(',') === 'Done'
-      && !shown('#add-machines-after'),
+  fixture.clusterKeyed = false;
+  ok('when the key arrives, though this Mac is keyed now, it says whose cluster this Mac is in',
+    /Mac Studio/.test($('#add-machines-note').textContent) && presses().join(',') === 'Done',
     $('#add-machines-note').textContent + ' | ' + presses().join(','));
   $('#add-machines-close').click();
   await sleep(200);
