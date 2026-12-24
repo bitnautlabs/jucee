@@ -629,6 +629,9 @@ function fixtureFetch(url, opts) {
           fixture.dlStep = 0;
           return send(200, fixture.dl);
         }
+        if (fixture.dlHoldStep != null && fixture.dlStep >= fixture.dlHoldStep) {
+          return send(200, fixture.dl);
+        }
         fixture.dlStep += 1;
         if (fixture.dl.id === 'tiny-join') {
           if (fixture.dlStep === 1) {
@@ -3552,6 +3555,7 @@ async function fetchSuite() {
     }
     const back = rowFor('ds4f-back');
     const bbtn = back && back.querySelector('button[data-action="fetch"]');
+    fixture.dlHoldStep = 1;
     bbtn.click();
     const fillPct = () => {
       const fill = $('#models-fetch-bar .runprogress-fill');
@@ -3562,10 +3566,12 @@ async function fetchSuite() {
       if (/60 % of 23 GiB/.test($('#models-fetch-bar').textContent)) w1 = fillPct();
       await sleep(20);
     }
+    fixture.dlHoldStep = 2;
     for (let i = 0; i < 200 && w2 === null; i++) {
       if (/12\.5 % of 23 GiB/.test($('#models-fetch-bar').textContent)) w2 = fillPct();
       await sleep(20);
     }
+    fixture.dlHoldStep = null;
     ok('the bar draws the byte figures, not the downloader\u2019s walking percentage',
       w1 !== null && w2 !== null && w2 >= w1 && w1 > 0 && w1 < 0.6,
       'fill at 60% stage=' + w1 + ', at 12.5% stage=' + w2);
