@@ -22251,7 +22251,7 @@ fi
 stop_pid "$SUP_JN_A"; stop_pid "$SUP_JN_B"; stop_pid "$SUP_JN_C"
 
 echo
-echo "== joining an unkeyed cluster leaves every Mac unkeyed =="
+echo "== creating a cluster key for a third Mac propagates to trusted-SSH unkeyed peers and warns on remaining unkeyed peers =="
 UK_A=$((PORT + 441)); UK_B=$((PORT + 442)); UK_C=$((PORT + 443))
 UK_BIN="$WORK/uk-bin"
 mkdir -p "$UK_BIN" "$WORK/uk-a/home/.jucee" "$WORK/uk-b/home/.jucee" "$WORK/uk-c/home/.jucee"
@@ -22290,18 +22290,21 @@ uk_post() { curl -s --noproxy '*' -o "$WORK/uk-out" -w '%{http_code}' -X POST -H
 touch "$WORK/uk-ssh-allow"
 uk_post "$UK_A/cluster/invite" '{"host":"127.0.0.1","port":"'"$UK_C"'","name":"Mac Studio 2"}' > /dev/null
 code=$(uk_post "$UK_A/cluster/invite/confirm" '{"host":"127.0.0.1","port":"'"$UK_C"'"}')
+uk_ka=$(head -c 64 "$WORK/uk-a/home/.jucee/cluster.key" 2>/dev/null)
+uk_kb=$(head -c 64 "$WORK/uk-b/home/.jucee/cluster.key" 2>/dev/null)
+uk_kc=$(head -c 64 "$WORK/uk-c/home/.jucee/cluster.key" 2>/dev/null)
+uk_mb=$(stat -f '%Lp' "$WORK/uk-b/home/.jucee/cluster.key" 2>/dev/null)
 for _ in $(seq 1 30); do
-  curl -s --noproxy '*' "http://127.0.0.1:$UK_A/peers" | grep -q '"clusterKeyed":false' && break
+  curl -s --noproxy '*' "http://127.0.0.1:$UK_A/peers" | grep -q '"clusterKeyed":true' && break
   sleep 0.1
 done
-[ "$code" = 200 ] && [ ! -e "$WORK/uk-a/home/.jucee/cluster.key" ] \
-  && [ ! -e "$WORK/uk-b/home/.jucee/cluster.key" ] && [ ! -e "$WORK/uk-c/home/.jucee/cluster.key" ] \
+[ "$code" = 200 ] && [ ${#uk_ka} = 64 ] && [ "$uk_ka" = "$uk_kb" ] && [ "$uk_ka" = "$uk_kc" ] && [ "$uk_mb" = 600 ] \
   && ! grep -q 'unkeyedNote' "$WORK/uk-out" \
-  && curl -s --noproxy '*' "http://127.0.0.1:$UK_C/cluster/join" | grep -q '"state":"joined"' \
-  && ! grep -q 'generated cluster key' "$WORK/uk-a.log" "$WORK/uk-c.log" 2>/dev/null \
-  && ok "joining an unkeyed cluster completes without creating a key on any Mac" \
-  || bad "joining an unkeyed cluster completes without creating a key on any Mac" \
-         "HTTP $code out=$(cat "$WORK/uk-out") keyfiles=$(ls "$WORK"/uk-*/home/.jucee/cluster.key 2>&1)"
+  && ! grep -q "$uk_ka" "$WORK/uk-ssh.log" "$WORK/uk-a.log" "$WORK/uk-b.log" 2>/dev/null \
+  && curl -s --noproxy '*' "http://127.0.0.1:$UK_A/peers" | grep -q '"member":true' \
+  && ok "generating a new cluster key automatically propagates it (0600) to existing unkeyed peers over trusted BatchMode SSH without locking them out" \
+  || bad "generating a new cluster key automatically propagates it (0600) to existing unkeyed peers over trusted BatchMode SSH without locking them out" \
+         "HTTP $code out=$(cat "$WORK/uk-out") ka=${#uk_ka} kb=${#uk_kb} kc=${#uk_kc} mode=$uk_mb peers=$(curl -s --noproxy '*' "http://127.0.0.1:$UK_A/peers")"
 rm -f "$WORK/uk-ssh-allow" "$WORK/uk-a/home/.jucee/cluster.key" "$WORK/uk-b/home/.jucee/cluster.key" "$WORK/uk-c/home/.jucee/cluster.key"
 for _ in $(seq 1 40); do
   curl -s --noproxy '*' "http://127.0.0.1:$UK_A/peers" | grep -q '"clusterKeyed":false' && break
@@ -22310,12 +22313,10 @@ done
 uk_post "$UK_A/cluster/invite" '{"host":"127.0.0.1","port":"'"$UK_C"'","name":"Mac Studio 2"}' > /dev/null
 code=$(uk_post "$UK_A/cluster/invite/confirm" '{"host":"127.0.0.1","port":"'"$UK_C"'"}')
 [ "$code" = 200 ] && [ ! -f "$WORK/uk-b/home/.jucee/cluster.key" ] \
-  && [ ! -e "$WORK/uk-a/home/.jucee/cluster.key" ] && [ ! -e "$WORK/uk-c/home/.jucee/cluster.key" ] \
-  && ! grep -q 'unkeyedNote' "$WORK/uk-out" \
-  && curl -s --noproxy '*' "http://127.0.0.1:$UK_A/peers" | grep -q '"clusterKeyed":false' \
-  && ok "and another unkeyed join with no trusted SSH login still completes without inventing a key" \
-  || bad "and another unkeyed join with no trusted SSH login still completes without inventing a key" \
-         "HTTP $code out=$(cat "$WORK/uk-out") keyfiles=$(ls "$WORK"/uk-*/home/.jucee/cluster.key 2>&1)"
+  && grep -q '"unkeyedNote":".*still has no cluster key.*Open Add machines and click Secure' "$WORK/uk-out" \
+  && ok "and when an existing unkeyed peer has no trusted SSH key login, it receives no key over HTTP and the wizard prompts to Secure it" \
+  || bad "and when an existing unkeyed peer has no trusted SSH key login, it receives no key over HTTP and the wizard prompts to Secure it" \
+         "HTTP $code out=$(cat "$WORK/uk-out") b_key=$(ls -l "$WORK/uk-b/home/.jucee/cluster.key" 2>&1)"
 stop_pid "$SUP_UK_A"; stop_pid "$SUP_UK_B"; stop_pid "$SUP_UK_C"
 
 echo
