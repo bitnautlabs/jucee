@@ -3147,7 +3147,7 @@ function renderTransfers() {
     const pct = transferPercent(d);
     const from = machineAt(d.from);
     const stats = [];
-    if (d.have > 0 && d.total > 0) stats.push(['Downloaded', fmtBytesPair(d.have, d.total)]);
+    if (d.have > 0 && d.total > 0) stats.push([d.slice ? 'Copied' : 'Downloaded', fmtBytesPair(d.have, d.total)]);
     if (d.rate !== null && d.rate > 0) {
       stats.push(['Speed', fmtBytes(d.rate) + '/s']);
       if (d.total > d.have) stats.push(['Time left', fmtDuration((d.total - d.have) / d.rate)]);
@@ -3195,7 +3195,7 @@ function renderTransfers() {
     live.name.textContent = d.file || 'a model';
     live.name.title = d.file || '';
     live.sliceTag.hidden = !d.slice;
-    live.sliceTag.textContent = d.slice ? 'part' : '';
+    live.sliceTag.textContent = d.slice ? 'its share' : '';
     live.stepTag.hidden = !d.steps;
     live.stepTag.textContent = d.steps ? ('file ' + d.step + ' of ' + d.steps) : '';
     live.pctEl.hidden = pct === null;
@@ -3219,9 +3219,13 @@ function renderTransfers() {
       + 'will not come.';
     live.track.classList.toggle('indeterminate', pct === null);
     live.fill.style.transform = 'scaleX(' + (pct === null ? 1 : Math.max(0, Math.min(100, pct)) / 100) + ')';
-    live.stage.hidden = !d.reconnecting;
+    live.stage.hidden = !(d.reconnecting || d.slice);
     live.stage.textContent = d.reconnecting
-      ? ('Reconnecting to ' + (from || 'the sender') + ', what has arrived is kept') : '';
+      ? ('Reconnecting to ' + (from || 'the sender') + ', what has arrived is kept')
+      : d.slice
+        ? 'This is a copy of its share from ' + (from || (t.self ? 'another Mac' : 'this Mac'))
+          + (route ? ' over ' + route : '') + ', not an Internet download.'
+        : '';
     live.statsEl.hidden = stats.length === 0;
     populateFetchStats(live.statsEl, stats);
     ordered.push(bar);
@@ -4563,8 +4567,8 @@ const ENGINE_FIELDS = [
     tip: 'How many concurrent conversations the model keeps in memory, each with its own state. 1 keeps one.' },
   { key: 'memoryGuardAggressive', group: 'ram', label: 'Aggressive memory guard', type: 'checkbox',
     tip: 'Gives every launch more of this machine’s memory: macOS keeps 4 GiB free instead of 6, other apps keep a fifth of their memory instead of half, and the balanced guard’s 10 GiB minimum is off.' },
-  { key: 'communityUpload', group: 'community', label: 'Upload finished benchmarks', type: 'checkbox', defaultOn: true, keepOnReset: true,
-    tip: 'Sends each finished benchmark to Community Benchmarks on jucee.ai.' },
+  { key: 'communityUpload', group: 'community', label: 'Upload finished benchmarks — all Macs', type: 'checkbox', defaultOn: true, keepOnReset: true,
+    tip: 'Sends each finished benchmark to Community Benchmarks on jucee.ai. One choice applies to every Mac in this cluster; offline Macs catch up when they return.' },
   { key: 'kvDiskDir', group: 'disk', label: 'Cache folder', placeholder: KV_DISK_DEFAULT_DIR, wide: true,
     tip: 'Where saved conversations are kept, so an earlier conversation resumes without re-reading it.' },
   { key: 'kvDiskSpaceMb', group: 'disk', label: 'On disk', placeholder: '4', unit: 'GB',
@@ -5109,19 +5113,25 @@ function paintEngineSizes() {
         const msg = el('p', 'engine-wired-warn-copy',
           'GPU wired limit is set to ' + fmtBytes(over.gpu) + ' of ' + fmtBytes(over.phys)
           + ', leaving macOS less than 5% headroom. Under heavy loads macOS can force-quit apps and leave '
-          + 'wired GPU memory stuck until a restart. Recommended max: ');
+          + 'wired GPU memory stuck until a restart. Recommended max: ' + fmtInt(over.safeMb)
+          + ' MB (95% of RAM).');
         const cmdRow = el('div', 'engine-wired-warn-cmd');
         cmdRow.append(el('code', null, over.cmd));
-        const copyBtn = el('button', 'btn', 'Copy');
+        const copyBtn = el('button', 'btn btn-icon');
         copyBtn.type = 'button';
+        copyBtn.setAttribute('aria-label', 'Copy the command to lower the GPU memory limit');
+        copyBtn.title = 'Copy the command to lower the GPU memory limit';
+        copyBtn.append(svgIcon('copy'));
         copyBtn.addEventListener('click', async () => {
           const ok = await copyText(over.cmd);
-          if (!ok) return;
-          copyBtn.textContent = 'Copied';
-          copyBtn.classList.add('is-done');
+          copyBtn.classList.toggle('is-done', ok);
+          copyBtn.classList.toggle('is-error', !ok);
+          copyBtn.title = ok ? 'Copied' : 'Copy failed';
+          copyBtn.setAttribute('aria-label', ok ? 'Copied' : 'Copy failed');
           window.setTimeout(() => {
-            copyBtn.textContent = 'Copy';
-            copyBtn.classList.remove('is-done');
+            copyBtn.classList.remove('is-done', 'is-error');
+            copyBtn.title = 'Copy the command to lower the GPU memory limit';
+            copyBtn.setAttribute('aria-label', 'Copy the command to lower the GPU memory limit');
           }, 1800);
         });
         cmdRow.append(copyBtn);
@@ -5649,11 +5659,31 @@ async function doEngineSave(event) {
   if (engineSaving || engineLoading || !engineIsDirty() || !(registry && registry.canControl)) return;
   const body = Object.fromEntries(ENGINE_FIELDS.map(f => [f.key, engineFieldValue(f)]));
   const submitted = engineValues();
+  const uploadChanged = Object.fromEntries(JSON.parse(engineBaseline)).communityUpload
+    !== body.communityUpload;
   engineSaving = true; engineError = ''; engineSaved = ''; syncEngineActions();
   try {
-    await postJSON('engine', body);
+    const result = await postJSON('engine', body);
     engineBaseline = submitted;
-    engineSaved = 'Settings saved. The TTL and Upload finished benchmarks apply right away; the engine reads the rest on the next start.';
+    if (uploadChanged) {
+      const off = body.communityUpload === 'false';
+      const told = result && Number.isFinite(Number(result.communityUploadTold))
+        ? Number(result.communityUploadTold) : null;
+      const others = result && Number.isFinite(Number(result.communityUploadOthers))
+        ? Number(result.communityUploadOthers) : null;
+      const tail = off ? 'off' : 'on';
+      engineSaved = told !== null && others !== null
+        ? told < others
+          ? 'Settings saved for this Mac. Upload finished benchmarks is ' + tail + ' here; '
+            + (others - told) + (others - told === 1 ? ' Mac did' : ' Macs did')
+            + ' not answer and will catch up when they return.'
+          : 'Settings saved. Upload finished benchmarks is ' + tail
+            + ' on every Mac that is online; any Mac that is offline catches up when it returns.'
+        : 'Settings saved. Upload finished benchmarks is ' + tail
+          + ' on this Mac; online peers receive this choice too.';
+    } else {
+      engineSaved = 'Settings saved. The TTL and Upload finished benchmarks apply right away; the engine reads the rest on the next start.';
+    }
   } catch (err) {
     engineError = err.message;
   } finally {
@@ -8052,8 +8082,7 @@ function renderAddMachinesList(c, quiet) {
   const note = open.length
     ? (wizard.wasKeyed
       ? 'Macs on your network. Secure one to add it to this cluster with your key.'
-      : 'Macs on your network. Secure one to lock it to this Mac with a key, or '
-        + (setup.step ? 'click Back' : 'close this') + ' to use them on your local network without a key.')
+      : 'Macs on your network. Add one to this cluster without a cluster key.')
     : macs.length
       ? 'Macs on your network. Install Jucee on one to add it to this cluster.'
       : nearby.length ? 'Install Jucee on your other Macs from jucee.ai or via AirDrop and open it, '
@@ -8108,7 +8137,7 @@ function renderAddMachinesList(c, quiet) {
       const act = remote.has(lower(p.host))
         ? () => { chooseMac({ name, host: p.host, hasJucee: true }); }
         : () => { joinMac(p); };
-      row(ul, { name, host: p.host, kind, detail: spec(p), press: 'Secure', act });
+      row(ul, { name, host: p.host, kind, detail: spec(p), press: wizard.wasKeyed ? 'Secure' : 'Add', act });
     }
   }
   if (macs.length) {
@@ -8185,15 +8214,18 @@ async function chooseMac(m) {
 function showLogin(note) {
   const name = wizard.name;
   const what = wizard.hasJucee
-    ? name + ' will share this Mac’s cluster key, so only your Macs can use them.'
-    : 'Jucee will be installed on ' + name + ' and share this Mac’s cluster key.';
+    ? (wizard.wasKeyed
+      ? name + ' will share this Mac’s cluster key, so only your Macs can use them.'
+      : name + ' will join this cluster without a cluster key.')
+    : 'Jucee will be installed on ' + name
+      + (wizard.wasKeyed ? ' and share this Mac’s cluster key.' : '.');
   const how = !wizard.keyLogin ? 'Sign in with an administrator account on ' + name + '.'
     : !wizard.passwordNeeded ? 'Signs in with your SSH key. No password needed.'
     : 'Signs in with your SSH key. Enter ' + name + '’s Mac login password once to set up Thunderbolt.';
   wizardScreen('login', {
-    title: wizard.hasJucee ? 'Secure ' + name : 'Install on ' + name,
+    title: wizard.hasJucee ? (wizard.wasKeyed ? 'Secure ' : 'Add ') + name : 'Install on ' + name,
     note: note || what, how,
-    back: true, go: wizard.hasJucee ? 'Secure' : 'Install' });
+    back: true, go: wizard.hasJucee ? (wizard.wasKeyed ? 'Secure' : 'Add') : 'Install' });
   const askUser = !wizard.keyLogin;
   const askPassword = !wizard.keyLogin || wizard.passwordNeeded;
   $('add-machines-user').closest('label').hidden = !askUser;
@@ -8270,7 +8302,7 @@ async function joinMac(p) {
   wizard.join = { host: p.host, port: String(p.port), name, rdma };
   wizard.name = name;
   showJoinCode(r.code);
-  wizardScreen('code', { title: 'Secure ' + name, code: true,
+  wizardScreen('code', { title: (wizard.wasKeyed ? 'Secure ' : 'Add ') + name, code: true,
     note: 'Check that ' + name + '’s screen shows this code.', back: true, go: 'Codes match' });
 }
 
@@ -8282,16 +8314,15 @@ function sendByAirDrop() {
 }
 
 function showDone(title, note) {
-  wizardScreen('done', { title, note, go: 'Done', after: !wizard.wasKeyed });
+  wizardScreen('done', { title, note, go: 'Done' });
 }
 
 async function confirmJoin() {
   const j = wizard.join;
   $('add-machines-go').hidden = true;
   $('add-machines-back').hidden = true;
-  let r = null;
   try {
-    r = await postJSON('cluster/invite/confirm', { host: j.host, port: j.port });
+    await postJSON('cluster/invite/confirm', { host: j.host, port: j.port });
   } catch (err) {
     $('add-machines-note').textContent = err.message;
     $('add-machines-go').hidden = false;
@@ -8299,9 +8330,8 @@ async function confirmJoin() {
     return;
   }
   wizard.join = null;
-  showDone('Secured', j.name + ' is in this cluster.'
-    + (j.rdma && j.rdma.status !== 'enabled' ? ' RDMA over Thunderbolt is off there: ' + RDMA_SWITCH : '')
-    + (r && r.unkeyedNote ? ' ' + r.unkeyedNote : ''));
+  showDone(wizard.wasKeyed ? 'Secured' : 'Added', j.name + ' is in this cluster.'
+    + (j.rdma && j.rdma.status !== 'enabled' ? ' RDMA over Thunderbolt is off there: ' + RDMA_SWITCH : ''));
 }
 
 async function addMachine() {
@@ -8365,9 +8395,8 @@ function renderAddSteps(s) {
   });
   const name = wizard.name || s.host;
   const title = $('add-machines-title').textContent;
-  if (finished) showDone(wizard.hasJucee ? 'Secured' : 'Installed', name + ' is in this cluster.'
-    + (s.thunderbolt ? ' ' + s.thunderbolt : '')
-    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''));
+  if (finished) showDone(wizard.hasJucee ? (wizard.wasKeyed ? 'Secured' : 'Added') : 'Installed',
+    name + ' is in this cluster.' + (s.thunderbolt ? ' ' + s.thunderbolt : ''));
   else if (s.done) wizardScreen('failed', { title, note: s.said || 'The add stopped.', go: 'Try again' });
   else $('add-machines-note').textContent = s.said || ('Adding ' + name + ' to this cluster.');
 }
@@ -17607,8 +17636,11 @@ function benchRanWithFacts(r) {
 }
 
 const BENCH_TABLE_READS = new Map([
-  ['memory', 'RAM'], ['ssd', 'SSD'], ['ssd uncached', 'SSD (uncached)'],
-  ['leader', 'From the leader'], ['peer', 'From another Mac'],
+  ['memory', 'kept warm in RAM (page cache)'],
+  ['ssd', 'read from SSD on demand'],
+  ['ssd uncached', 'read from SSD uncached'],
+  ['leader', 'read from the lead Mac’s RAM over the link'],
+  ['peer', 'read from another Mac’s RAM over the link'],
 ]);
 
 function benchTableStorageFacts(data) {
@@ -17619,9 +17651,9 @@ function benchTableStorageFacts(data) {
     const machine = m.name || (m.node || {}).friendlyName || m.nodeId || '';
     for (const t of tables) {
       const mode = t && BENCH_TABLE_READS.get(t.read);
-      if (!mode) continue;
-      const name = /engram/i.test(t.table) ? 'Engram table storage' : /n-gram/i.test(t.table)
-        ? 'N-gram table storage' : 'Table storage';
+      if (!mode || !t.table) continue;
+      const name = /engram/i.test(t.table) ? 'Engram table' : /n-gram/i.test(t.table)
+        ? 'N-gram table' : 'Lookup table';
       if (!groups.has(name)) groups.set(name, new Map());
       const reads = groups.get(name);
       if (!reads.has(machine)) reads.set(machine, new Set());
@@ -17635,10 +17667,40 @@ function benchTableStorageFacts(data) {
   });
 }
 
+function benchDecodeStorageFacts(data) {
+  const machines = (data && data.machines) || [];
+  if (!machines.length) return [];
+  const nameOf = (m) => m.name || (m.node && m.node.friendlyName) || m.nodeId || 'machine';
+  const known = [];
+  for (const m of machines) {
+    const rw = m && m.instance && m.instance.ranWith;
+    if (rw && typeof rw.ssdStreaming === 'boolean') known.push([nameOf(m), rw.ssdStreaming]);
+  }
+  if (!known.length) return [];
+  const allRam = known.every(([, streamed]) => !streamed);
+  const allSsd = known.every(([, streamed]) => streamed);
+  const storage = allRam
+    ? 'held in RAM on every Mac (SSD streaming off)'
+    : allSsd ? 'read from SSD on every Mac'
+      : known.map(([who, streamed]) => who + ': ' + (streamed ? 'read from SSD' : 'held in RAM')).join(' · ');
+  const facts = [['Decode weights', storage]];
+  const resident = machines.map((m) => {
+    const bytes = measured(m && m.residentModelBytes);
+    return bytes === null ? null : nameOf(m) + ' ' + fmtBytes(bytes);
+  }).filter(Boolean);
+  if (resident.length === machines.length) facts.push(['Resident model', resident.join(' · ')]);
+  if (data && data.summary && data.summary.strategy === 'tensor') {
+    facts.push(['Decode work', data.summary.decodeLeader
+      ? 'one Mac decodes for the whole run' : 'every Mac decodes the experts it holds']);
+  }
+  return facts;
+}
+
 function benchSettingsFacts(data) {
   const atOnce = data && data.tests && data.tests.performance && measured(data.tests.performance.atOnce);
   return benchRanWithFacts(benchRanWith(data))
-    .concat(atOnce > 1 ? [['Concurrent requests', fmtInt(atOnce)]] : [], benchTableStorageFacts(data));
+    .concat(atOnce > 1 ? [['Concurrent requests', fmtInt(atOnce)]] : [],
+      benchDecodeStorageFacts(data), benchTableStorageFacts(data));
 }
 
 function benchPromptScheme(summary) {
@@ -19557,7 +19619,7 @@ function apiAddress() {
 }
 
 async function copyText(text, where) {
-  if (navigator.clipboard && window.isSecureContext) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try { await navigator.clipboard.writeText(text); return true; } catch (_) { }
   }
   const area = document.createElement('textarea');

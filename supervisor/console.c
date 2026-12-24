@@ -257,6 +257,7 @@ void payload_supervisor(buf *b) {
                    cepoch, cactive ? "true" : "false");
         if (cconflict) buf_puts(b, ",\"clusterHostConflict\":true");
     }
+    buf_printf(b, ",\"communityUploadEpoch\":%ld", community_upload_policy_epoch());
     {
         uint8_t probe[32];
         const bool keyed = cluster_key(probe);

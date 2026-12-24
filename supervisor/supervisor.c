@@ -894,6 +894,34 @@ static void *client_thread(void *arg) {
                 buf_free(&b);
             }
         }
+    } else if (strcmp(path, "/cluster/community-upload/apply") == 0) {
+        if (strcmp(method, "POST") != 0) {
+            respond_error(fd, 405, "method", "POST");
+        } else if (!g_cfg.allow_control) {
+            respond_error(fd, 403, "read_only", "This Jucee is read-only.");
+        } else {
+            char offtext[16] = "", etext[32] = "";
+            if (body) {
+                json_field(body, "off", offtext, sizeof(offtext));
+                json_field(body, "epoch", etext, sizeof(etext));
+            }
+            const long epoch = etext[0] ? strtol(etext, NULL, 10) : 0;
+            const bool off = !strcmp(offtext, "true") || !strcmp(offtext, "1");
+            if (epoch < 1) {
+                respond_error(fd, 400, "bad_epoch",
+                              "A benchmark upload update requires a positive epoch.");
+            } else {
+                const bool applied = community_upload_policy_accept(off, epoch);
+                buf b = {0};
+                buf_printf(&b, "{\"ok\":true,\"applied\":%s,\"epoch\":%ld}",
+                           applied ? "true" : "false", community_upload_policy_epoch());
+                if (applied)
+                    log_line("engine settings: upload finished benchmarks %s from a cluster peer",
+                             off ? "off" : "on");
+                respond_json(fd, 200, &b);
+                buf_free(&b);
+            }
+        }
     } else if (strcmp(path, "/cluster/port") == 0 || strcmp(path, "/cluster/port/check") == 0 ||
                strcmp(path, "/cluster/port/apply") == 0) {
         char ptext[16] = "";
@@ -2196,6 +2224,7 @@ static void *client_thread(void *arg) {
             if (!g_cfg.allow_control) {
                 respond_error(fd, 403, "read_only", "This Jucee is read-only.");
             } else {
+                bool was_upload_off = false;
                 pthread_mutex_lock(&g_engine_mu);
                 for (int i = 0; i < ENGINE_SETTING_COUNT; i++) {
                     char value[256] = "";
@@ -2208,6 +2237,7 @@ static void *client_thread(void *arg) {
                                            num, sizeof(num));
                         snprintf(value, sizeof(value), "%s", num);
                     } else if (strcmp(g_engine_settings[i].key, "community_upload") == 0) {
+                        was_upload_off = community_upload_off(g_engine_values[i]);
                         const bool off = json_top_has(body, blen, g_engine_settings[i].body)
                             ? community_upload_off(value) : community_upload_off(g_engine_values[i]);
                         snprintf(value, sizeof(value), "%s", off ? "false" : "");
@@ -2222,8 +2252,32 @@ static void *client_thread(void *arg) {
                 pthread_mutex_unlock(&g_engine_mu);
                 engine_settings_save();
                 log_line("engine settings: saved");
+                char upload_value[32] = "";
+                engine_setting_copy("community_upload", upload_value, sizeof(upload_value));
+                const bool upload_off = community_upload_off(upload_value);
+                const bool upload_changed = upload_off != was_upload_off;
+                long upload_epoch = 0;
+                int upload_told = 0, upload_others = 0;
+                if (upload_changed) {
+                    upload_epoch = community_upload_policy_commit();
+                    buf msg = {0};
+                    buf_printf(&msg, "{\"off\":%s,\"epoch\":%ld}",
+                               upload_off ? "true" : "false", upload_epoch);
+                    cluster_tell_members("/cluster/community-upload/apply", msg.ptr,
+                                         &upload_told, &upload_others);
+                    buf_free(&msg);
+                    log_line("engine settings: upload finished benchmarks %s on this Mac; told %d of %d peers",
+                             upload_off ? "off" : "on", upload_told, upload_others);
+                }
                 buf b = {0};
                 payload_engine_settings(&b);
+                if (upload_changed && b.len > 0 && b.ptr[b.len - 1] == '}') {
+                    b.len--;
+                    buf_printf(&b,
+                               ",\"communityUploadEpoch\":%ld,\"communityUploadTold\":%d,"
+                               "\"communityUploadOthers\":%d}",
+                               upload_epoch, upload_told, upload_others);
+                }
                 respond_json(fd, 200, &b);
                 buf_free(&b);
             }

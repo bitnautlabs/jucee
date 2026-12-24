@@ -431,7 +431,9 @@ int peer_post(const char *host, int port, const char *path, const char *body,
                      buf *reply);
 static void cluster_epoch_catch_up(const char *host, int port, const char *supervisor_body);
 static void cluster_host_catch_up(const char *host, int port, const char *supervisor_body);
+static void cluster_community_upload_catch_up(const char *host, int port, const char *supervisor_body);
 void cluster_tell_all(const char *path, const char *body, int *told, int *others);
+void cluster_tell_members(const char *path, const char *body, int *told, int *others);
 static void worker_watch_free(worker_watch *w);
 static void worker_watch_refused(const worker_watch *w, const char *reason);
 static bool worker_watch_joined(const worker_watch *w);
@@ -1733,7 +1735,10 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
         p->member_seen = true;
         p->ever_member = member;
     }
-    if (p->member && p->ip[0]) cluster_host_catch_up(p->ip, p->port, answer);
+    if (p->member && p->ip[0]) {
+        cluster_host_catch_up(p->ip, p->port, answer);
+        cluster_community_upload_catch_up(p->ip, p->port, answer);
+    }
     const bool usable = strlen(answer) + 1 < sizeof(answer) && json_object_whole(answer);
     if (usable) {
         snprintf(p->supervisor, sizeof(p->supervisor), "%s", answer);
@@ -4525,6 +4530,25 @@ static void cluster_host_catch_up(const char *host, int port, const char *superv
     buf_free(&body);
 }
 
+static void cluster_community_upload_catch_up(const char *host, int port,
+                                               const char *supervisor_body) {
+    const char *needle = "\"communityUploadEpoch\":";
+    const char *at = supervisor_body ? strstr(supervisor_body, needle) : NULL;
+    if (!at) return;
+    const long theirs = strtol(at + strlen(needle), NULL, 10);
+    const long mine = community_upload_policy_epoch();
+    if (mine <= 0 || theirs >= mine) return;
+    char upload[32] = "";
+    engine_setting_copy("community_upload", upload, sizeof(upload));
+    const bool off = community_upload_off(upload);
+    buf body = {0};
+    buf_printf(&body, "{\"off\":%s,\"epoch\":%ld}", off ? "true" : "false", mine);
+    if (peer_post(host, port, "/cluster/community-upload/apply", body.ptr, NULL) == 200)
+        log_line("cluster: %s:%d had the benchmark upload choice at epoch %ld; sent %s (epoch %ld)",
+                 host, port, theirs, off ? "off" : "on", mine);
+    buf_free(&body);
+}
+
 void cluster_tell_all(const char *path, const char *body, int *told, int *others) {
     int count = 0;
     *told = *others = 0;
@@ -4534,6 +4558,23 @@ void cluster_tell_all(const char *path, const char *body, int *told, int *others
         if (!q->answered || q->offline || q->port <= 0 || !strstr(q->supervisor, "\"clusterKeyed\":true")) continue;
         (*others)++;
         if (peer_post(q->ip[0] ? q->ip : q->host, q->port, path, body, NULL) == 200) (*told)++;
+    }
+    free(snap);
+}
+
+void cluster_tell_members(const char *path, const char *body, int *told, int *others) {
+    int count = 0;
+    *told = *others = 0;
+    peer *snap = peers_snapshot(&count);
+    for (int i = 0; snap && i < count; i++) {
+        const peer *q = &snap[i];
+        if (!q->answered || q->offline || q->port <= 0 || !q->member) continue;
+        if (q->node_id[0] && g_node.node_id[0] && !strcmp(q->node_id, g_node.node_id)) continue;
+        (*others)++;
+        buf reply = {0};
+        const int st = peer_post(q->ip[0] ? q->ip : q->host, q->port, path, body, &reply);
+        if (st == 200 && !(reply.ptr && strstr(reply.ptr, "\"applied\":false"))) (*told)++;
+        buf_free(&reply);
     }
     free(snap);
 }

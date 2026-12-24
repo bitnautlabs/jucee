@@ -99,6 +99,7 @@ int peer_post(const char *host, int port, const char *path, const char *body,
                      buf *reply);
 int peer_post_loopback_instance(const char *ip, int port, const char *body, buf *reply);
 void cluster_tell_all(const char *path, const char *body, int *told, int *others);
+void cluster_tell_members(const char *path, const char *body, int *told, int *others);
 bool peer_ip(const char *host, int port, char *out, size_t cap);
 bool peer_log_address(const char *host, int port, char *out, size_t cap);
 bool peer_address_query(const char *query, char *host, size_t cap, int *port);
