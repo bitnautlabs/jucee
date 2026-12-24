@@ -8311,8 +8311,8 @@ function sendByAirDrop() {
   $('add-machines-note').textContent = 'AirDrop needs nearby Macs with Wi-Fi and Bluetooth on (or download Jucee at jucee.ai). Open Jucee there to join.';
 }
 
-function showDone(title, note) {
-  wizardScreen('done', { title, note, go: 'Done', after: !wizard.wasKeyed });
+function showDone(title, note, after = !wizard.wasKeyed) {
+  wizardScreen('done', { title, note, go: 'Done', after });
 }
 
 async function confirmJoin() {
@@ -8397,7 +8397,7 @@ function renderAddSteps(s) {
   const title = $('add-machines-title').textContent;
   if (finished) showDone(wizard.hasJucee ? 'Secured' : 'Installed', name + ' is in this cluster.'
     + (s.thunderbolt ? ' ' + s.thunderbolt : '')
-    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''));
+    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''), !wizard.wasKeyed && wizard.hasJucee);
   else if (s.done) wizardScreen('failed', { title, note: s.said || 'The add stopped.', go: 'Try again' });
   else $('add-machines-note').textContent = s.said || ('Adding ' + name + ' to this cluster.');
 }

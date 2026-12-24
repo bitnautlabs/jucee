@@ -8165,7 +8165,7 @@ async function wizardSuite() {
     (states() === 'done,done,done,done,done,done' && $('#add-machines-title').textContent === 'Installed'
       && /RDMA over Thunderbolt is off there: .*Developer Tools on macOS 27 or in macOS Recovery/.test($('#add-machines-note').textContent)
       && presses().join(',') === 'Done' && primaries() === 1)
-    && (shown('#add-machines-after')),
+    && (!shown('#add-machines-after')),
     (states() + ' | ' + $('#add-machines-note').textContent + ' | ' + presses().join(',')) + " | " + ($('#add-machines-after').textContent));
   $('#add-machines-go').click();
   await sleep(200);
