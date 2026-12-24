@@ -140,6 +140,8 @@ typedef struct {
     char chip_id[128];
     char os_version[32];
     char product_name[128];
+    int gpu_cores;
+    double mem_bw_gbs;
     bool identity_persisted;
 } node;
 
@@ -313,8 +315,9 @@ typedef struct {
 } sup_g_tp_workers;
 
 typedef struct {
-    char host[128];
-    int port;
+    int count;
+    char host[EXPECTED_WORKERS_MAX][128];
+    int port[EXPECTED_WORKERS_MAX];
 } sup_g_helper;
 
 #define TP_CABLES_MAX 32
@@ -818,6 +821,8 @@ typedef struct placement {
     char tp_pf_dense[96];
     char tp_pf_rows[96];
     char tp_windows[128];
+    char tp_engram_mask[8];
+    char tp_engram_masks[32];
     bool tp_follow;
     bool tp_decode_leader;
     bool tp_rows_home;
@@ -829,6 +834,8 @@ typedef struct placement {
     char sessions_fit[8];
     char sessions_asked[8];
     char ngram_tables[8];
+    char kv_mem_cache[64];
+    char inherited_kv_mem_cache[64];
     char ctx[16];
     bool tensor;
     bool stream;
@@ -836,7 +843,7 @@ typedef struct placement {
     bool batch_log;
     placement_worker workers[EXPECTED_WORKERS_MAX];
     int worker_count;
-    char helper[192];
+    char helper[2048];
 } placement;
 
 typedef struct {
@@ -881,6 +888,8 @@ typedef struct {
     int rows_home_short;
     double rows_home_spare;
     unsigned experts, window_first[8], window_count[8];
+    bool engram_mask_set;
+    unsigned engram_mask[8];
 } tp_split;
 
 typedef struct {
@@ -970,6 +979,7 @@ typedef struct {
     char reg[128];
     char id[V1_MODELS_ID];
     char base[V1_MODELS_ID];
+    bool running;
     bool vision;
     int ctx;
 } v1_row;

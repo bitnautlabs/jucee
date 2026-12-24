@@ -1,6 +1,6 @@
 # Cluster Setup & Security Model
 
-Trust boundaries, authentication, and multi-Mac onboarding (`supervisor/{cluster.c,access.c,setup.c}`, `ds4/ds4_link_auth.h`, `launcher/Sources/Jucee/Server/AppleAccountTrust.swift`). Verified by `tests/supervisor_c_test.sh`, `tests/console_ui_test.js`, and `launcher/scripts/test-account-decision.swift`.
+Trust boundaries, authentication, and multi-Mac onboarding (`supervisor/{cluster.c,access.c,setup.c}`, `engine/ds4_link_auth.h`, `launcher/Sources/Jucee/Server/AppleAccountTrust.swift`). Verified by `tests/supervisor_c_test.sh`, `tests/console_ui_test.js`, and `launcher/scripts/test-account-decision.swift`.
 
 ## Threat Model
 

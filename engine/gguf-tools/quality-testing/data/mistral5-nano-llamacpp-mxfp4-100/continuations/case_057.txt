@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Descrivi la differenza tra righe KV raw e righe KV compresse." Should infer context. KV rows raw vs compressed likely database storage? Could be key-value rows raw and compressed. Should describe difference. Should be careful ambiguity. Could be in context of LSM trees?

@@ -287,7 +287,7 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
             "ergo",
             "pipeline",
             no_draft,
-            ["ds4-server", "--layers", "0:43"],
+            ["jucee-engine", "--layers", "0:43"],
         )
         self.assertEqual(len(res_fails), 1)
         self.assertIn("--dspark", res_fails[0])
@@ -300,7 +300,7 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
             "ergo",
             "pipeline",
             no_draft,
-            ["ds4-server", "--layers", "0:62", "--ssd-streaming"],
+            ["jucee-engine", "--layers", "0:62", "--ssd-streaming"],
             streamed=True,
         )
         self.assertEqual(streamed_fails, [], out)
@@ -314,7 +314,7 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
             "ergo",
             "pipeline",
             no_draft,
-            ["ds4-server", "--layers", "0:62", "--ssd-streaming", "--dspark"],
+            ["jucee-engine", "--layers", "0:62", "--ssd-streaming", "--dspark"],
             streamed=True,
         )
         self.assertEqual(len(enabled_but_zero), 1)
@@ -327,7 +327,7 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
             "glm-dsa",
             "pipeline",
             with_draft,
-            ["ds4-server", "--ssd-streaming"],
+            ["jucee-engine", "--ssd-streaming"],
             streamed=True,
         )
         self.assertEqual(len(unwanted), 1)
@@ -365,7 +365,7 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
         self.patch(self.lpg, "pipeline_launch", lambda mid: (("lead", "0:62 | 63:output", True), None))
         self.patch(self.lpg, "log_text", lambda host: "")
         self.patch(self.lpg, "arch_of", lambda host, mid: "ergo")
-        self.patch(self.lpg, "last_launch", lambda host: ["ds4-server", "--layers", "0:62", "--ssd-streaming"])
+        self.patch(self.lpg, "last_launch", lambda host: ["jucee-engine", "--layers", "0:62", "--ssd-streaming"])
         self.patch(self.lpg, "stop", lambda hosts, mid: None)
         self.patch(
             self.lpg,
@@ -504,7 +504,7 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
                     return 409, {"error": {"code": "launch_refused", "message": "Tensor needs 239.6 GiB on Mac Studio. Mac Studio can hold 236.9 GiB."}}
                 return 202, {"ok": True}
             if path == "/instance":
-                return 200, {"state": "ready", "modelId": "ergo-q2", "lastLaunch": ["ds4-server", "--dspark"]}
+                return 200, {"state": "ready", "modelId": "ergo-q2", "lastLaunch": ["jucee-engine", "--dspark"]}
             if path == "/logs":
                 return 200, {"text": ""}
             return 200, {}
@@ -958,6 +958,59 @@ class LongPathGateHarnessTests(PatchMixin, unittest.TestCase):
                 self.assertEqual(len(plan_reqs), 2, name)
                 self.assertEqual(plan_reqs[1].get("ctx"), 65536, name)
 
+    def test_coprefill_launch_scopes_members_on_three_mac_cluster(self):
+        plan_reqs = []
+        members = ["studio1-node", "mbp-node"]
+        initial_refusal = {
+            "leader": "studio1-node",
+            "savedCtxFits": False,
+            "refusal": "Co-Prefill needs the whole model on Mac Studio 1: 210 GiB. Mac Studio 1 can hold 208 GiB.",
+            "savedCtx": 262144,
+            "bestFitCtx": 65536,
+            "body": None,
+        }
+        retry_ok = {
+            "leader": "studio1-node",
+            "refusal": "",
+            "savedCtx": 262144,
+            "requestedCtx": 65536,
+            "body": {
+                "ctx": "65536",
+                "workers": [{"node": "mbp-node", "host": "10.0.0.1", "port": 8000, "layers": "0:9"}],
+            },
+        }
+
+        def fake_call(host, path, body=None, method=None, timeout=60, headers=None):
+            if path == "/plan":
+                plan_reqs.append(dict(body or {}))
+                if "ctx" in (body or {}):
+                    return 200, retry_ok
+                return 200, initial_refusal
+            if path == "/peers":
+                return 200, {
+                    "peers": [
+                        {"nodeId": "studio1-node", "route": {"addr": "10.0.0.2"}, "port": 8000},
+                        {"nodeId": "mbp-node", "self": True, "port": 8000},
+                        {"nodeId": "studio2-node", "route": {"addr": "10.0.0.3"}, "port": 8000},
+                    ]
+                }
+            if path == "/logs":
+                return 200, {"text": "line0\n"}
+            if path == "/cluster/launch":
+                return 202, {"ok": True}
+            if path == "/instance":
+                return 200, {"state": "ready", "modelId": "ds41f-q2", "engine": {"state": "seated"}}
+            return 200, {}
+
+        self.patch(self.lpg, "call", fake_call)
+        (got, why), _ = run_capture(self.lpg.coprefill_launch, "ds41f-q2", members)
+        self.assertIsNone(why)
+        self.assertEqual(got, ("10.0.0.2", "0:9", ["line0"]))
+        self.assertEqual(len(plan_reqs), 2)
+        self.assertEqual(plan_reqs[0].get("members"), members)
+        self.assertEqual(plan_reqs[1].get("members"), members)
+        self.assertEqual(plan_reqs[1].get("ctx"), 65536)
+
 
 class QualityGateAndJwArmsTests(PatchMixin, unittest.TestCase):
     def setUp(self):
@@ -970,7 +1023,7 @@ class QualityGateAndJwArmsTests(PatchMixin, unittest.TestCase):
     def _make_ergo_repo(self):
         repo = Path(self.tmp.name) / "repo"
         (repo / "bench" / "data").mkdir(parents=True)
-        (repo / "ds4" / "models" / "ergo").mkdir(parents=True)
+        (repo / "engine" / "models" / "ergo").mkdir(parents=True)
         git_run(repo, "init", "-q", "-b", "main")
         (repo / "bench" / "sets.tsv").write_text(
             "ergo-official\tErgo official\tscore\t2\tdata/score-ergo-official.jsonl\tergo\t100\n"
@@ -979,12 +1032,12 @@ class QualityGateAndJwArmsTests(PatchMixin, unittest.TestCase):
             json.dumps({"id": "c1", "prompt": "p1", "continuation": "k1"}) + "\n"
             + json.dumps({"id": "c2", "prompt": "p2", "continuation": "k2"}) + "\n"
         )
-        (repo / "ds4" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 1;\n")
+        (repo / "engine" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 1;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "base")
         base = git_run(repo, "rev-parse", "main")
         git_run(repo, "checkout", "-qb", "candidate")
-        (repo / "ds4" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 2;\n")
+        (repo / "engine" / "models" / "ergo" / "ds4_ergo.c").write_text("int ergo_v = 2;\n")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "cand")
         cand = git_run(repo, "rev-parse", "HEAD")
@@ -993,7 +1046,7 @@ class QualityGateAndJwArmsTests(PatchMixin, unittest.TestCase):
     def _ergo_detail(self, bid, build, *, dspark_on=True):
         started = 1795255200 if dspark_on else 1795255300
         lead_argv = [
-            "ds4-server", "--model", "/models/Ergo-Q2.gguf", "--ctx", "131072",
+            "jucee-engine", "--model", "/models/Ergo-Q2.gguf", "--ctx", "131072",
             "--port", "62000", "--role", "coordinator", "--tensor-parallel",
             "--tp-workers", "2", "--tp-expert-shares", "174,82",
             "--listen", "0.0.0.0", "9911", "--transport", "auto",
@@ -1488,7 +1541,7 @@ class SpeedGateMemoryGuardTests(PatchMixin, unittest.TestCase):
         ordered_tiered, moved_tiered = self.sg.order_models(
             cli_order,
             entries.get,
-            ["ds4/models/qwen4/a.c", "ds4/models/dsv41/b.c"],
+            ["engine/models/qwen4/a.c", "engine/models/dsv41/b.c"],
         )
         self.assertEqual(
             ordered_tiered,
@@ -2020,23 +2073,23 @@ class GateReachNonEngineTests(unittest.TestCase):
 
     def test_non_engine_ds4_and_catalog_files_reach_no_gpu_gates(self):
         non_engine = [
-            "ds4/download_model.sh",
-            "ds4/block_hashes.json",
-            "ds4/gguf-tools/muse_spark_mxfp4_convert.py",
-            "ds4/gguf-tools/generate_block_hashes.py",
-            "ds4/gguf-tools/tests/test_muse_spark_mxfp4_convert.py",
-            "ds4/gguf-tools/gguf_join_split.c",
-            "ds4/speed-bench/metal_decode_schedule_bench.m",
-            "ds4/probes/probe.c",
-            "ds4/scripts/helper.sh",
-            "ds4/dir-steering/notes.json",
-            "ds4/licenses/THIRD_PARTY",
-            "ds4/misc/tool.py",
-            "ds4/logo.svg",
-            "ds4/LICENSE",
-            "ds4/.gitignore",
-            "ds4/.gitattributes",
-            "ds4/models/muse/README.md",
+            "engine/download_model.sh",
+            "engine/block_hashes.json",
+            "engine/gguf-tools/muse_spark_mxfp4_convert.py",
+            "engine/gguf-tools/generate_block_hashes.py",
+            "engine/gguf-tools/tests/test_muse_spark_mxfp4_convert.py",
+            "engine/gguf-tools/gguf_join_split.c",
+            "engine/speed-bench/metal_decode_schedule_bench.m",
+            "engine/probes/probe.c",
+            "engine/scripts/helper.sh",
+            "engine/dir-steering/notes.json",
+            "engine/licenses/THIRD_PARTY",
+            "engine/misc/tool.py",
+            "engine/logo.svg",
+            "engine/LICENSE",
+            "engine/.gitignore",
+            "engine/.gitattributes",
+            "engine/models/muse/README.md",
             "supervisor/catalog_meta.c",
         ]
         for path in non_engine:
@@ -2044,19 +2097,19 @@ class GateReachNonEngineTests(unittest.TestCase):
                 for family in (None, "muse", "dsv41", "ergo"):
                     self.assertFalse(self.gr.reaches(path, family, gate), (path, family, gate))
         self.assertTrue(self.gr.reaches_console_ui("supervisor/catalog_meta.c"))
-        self.assertEqual(self.gr.direct_families(["ds4/models/muse/README.md"]), set())
+        self.assertEqual(self.gr.direct_families(["engine/models/muse/README.md"]), set())
         self.assertEqual(
-            self.gr.direct_families(["ds4/models/muse/ds4_muse.c", "ds4/models/ergo/README.md"]),
+            self.gr.direct_families(["engine/models/muse/ds4_muse.c", "engine/models/ergo/README.md"]),
             {"muse"},
         )
 
     def test_shared_engine_and_quants_header_still_reach_gpu_gates(self):
         for gate in ("long-path", "speed"):
-            self.assertTrue(self.gr.reaches("ds4/gguf-tools/quants.h", "muse", gate))
-            self.assertTrue(self.gr.reaches("ds4/gguf-tools/quants.h", "ergo", gate))
-            self.assertTrue(self.gr.reaches("ds4/models/muse/ds4_muse.c", "muse", gate))
-            self.assertFalse(self.gr.reaches("ds4/models/muse/ds4_muse.c", "ergo", gate))
-            self.assertTrue(self.gr.reaches("ds4/ds4.c", "ergo", gate))
+            self.assertTrue(self.gr.reaches("engine/gguf-tools/quants.h", "muse", gate))
+            self.assertTrue(self.gr.reaches("engine/gguf-tools/quants.h", "ergo", gate))
+            self.assertTrue(self.gr.reaches("engine/models/muse/ds4_muse.c", "muse", gate))
+            self.assertFalse(self.gr.reaches("engine/models/muse/ds4_muse.c", "ergo", gate))
+            self.assertTrue(self.gr.reaches("engine/ds4.c", "ergo", gate))
             self.assertTrue(self.gr.reaches("supervisor/settings.c", "ergo", gate))
 
 
@@ -2237,6 +2290,229 @@ class GatePreGpuStartStallDiagnosticTests(PatchMixin, unittest.TestCase):
         self.assertEqual(len(spec_failures), 1, spec_failures)
         self.assertIn("did not compress the prompt", spec_failures[0])
         self.assertIn("OS VM/IOGPU pre-GPU-start stalls on studio: 2 waits >300 ms totaling 7.82s", spec_failures[0])
+
+
+class TestRooflineReporting(unittest.TestCase):
+    def setUp(self):
+        self.gr = load_module("gate_reach_roofline_under_test", SCRIPTS_DIR / "gate_reach.py")
+        self.lpg = load_module("long_path_gate_roofline_under_test", SCRIPTS_DIR / "long-path-gate.py")
+        self.sg = load_module("speed_gate_roofline_under_test", SCRIPTS_DIR / "speed-gate.py")
+        self._patches = []
+
+    def tearDown(self):
+        for obj, name, orig in reversed(self._patches):
+            setattr(obj, name, orig)
+
+    def patch(self, obj, name, val):
+        self._patches.append((obj, name, getattr(obj, name)))
+        setattr(obj, name, val)
+
+    def test_chip_peak_bw_and_ambiguous_omission(self):
+        self.assertEqual(self.gr.chip_peak_bw_gbs("Apple M5 Ultra"), 1228.8)
+        self.assertEqual(self.gr.chip_peak_bw_gbs("  apple  m5  max "), 614.4)
+        self.assertEqual(self.gr.chip_peak_bw_gbs("Apple M3 Ultra"), 819.2)
+        self.assertIsNone(self.gr.chip_peak_bw_gbs("Apple M4 Max"))
+        self.assertIsNone(self.gr.chip_peak_bw_gbs(None))
+
+    def test_active_weight_bytes_edge_cases_and_tied_head(self):
+        moe_gguf = {
+            "residentBytes": 100_000_000_000,
+            "embedBytes": 1_000_000_000,
+            "headBytes": 700_000_000,
+            "expertBytes": 90_000_000_000,
+            "expertCount": 256,
+            "shape": {"expert_used_count": 8},
+        }
+        self.assertAlmostEqual(self.gr.active_weight_bytes_from_gguf(moe_gguf), 11_812_500_000.0)
+        dense_gguf = {
+            "residentBytes": 12_000_000_000,
+            "embedBytes": 500_000_000,
+            "headBytes": 500_000_000,
+            "expertCount": 0,
+            "expertBytes": 0,
+        }
+        self.assertAlmostEqual(self.gr.active_weight_bytes_from_gguf(dense_gguf), 11_500_000_000.0)
+        tied_gguf = {
+            "residentBytes": 12_000_000_000,
+            "embedBytes": 500_000_000,
+            "headBytes": 0,
+            "expertCount": 0,
+        }
+        self.assertAlmostEqual(self.gr.active_weight_bytes_from_gguf(tied_gguf), 12_000_000_000.0)
+        bad_cases = [
+            {"residentBytes": 55e9, "expertCount": 512, "expertBytes": 0, "shape": {"expert_used_count": 10}},
+            {"residentBytes": 55e9, "expertCount": -4, "expertBytes": 10e9, "shape": {"expert_used_count": 2}},
+            {"residentBytes": 55e9, "expertCount": 8, "expertBytes": 10e9, "shape": {"expert_used_count": -2}},
+            {"residentBytes": 55e9, "expertCount": 8, "expertBytes": 10e9, "shape": {"expert_used_count": 16}},
+            {"residentBytes": 55e9, "expertCount": [8], "expertBytes": 10e9, "shape": {"expert_used_count": 2}},
+            {"residentBytes": 55e9, "expertCount": 8, "expertBytes": 10e9, "shape": {"expert_used_count": [2, 4]}},
+            {"residentBytes": True, "expertCount": 0},
+            {"residentBytes": 55e9, "embedBytes": float("nan"), "expertCount": 0},
+            {"residentBytes": float("inf"), "expertCount": 0},
+        ]
+        for bad in bad_cases:
+            self.assertIsNone(self.gr.active_weight_bytes_from_gguf(bad), bad)
+
+    def test_format_roofline_note_and_tp_warning(self):
+        note = self.gr.format_roofline_note(61.44, 10_000_000_000.0, 1228.8)
+        self.assertIn("614.4 GB/s", note)
+        self.assertIn("50.0% of 1228.8 GB/s 1-tok BW", note)
+        self.assertIn("1-tok roof 122.9 t/s", note)
+        self.assertEqual(self.gr.format_roofline_note(True, 10e9, 1228.8), "")
+        self.assertEqual(self.gr.format_roofline_note(float("inf"), 10e9, 1228.8), "")
+        self.assertEqual(self.gr.format_roofline_note(61.44, None, 1228.8), "")
+        self.assertEqual(self.gr.format_roofline_note(61.44, 10e9, None), "")
+
+        warn = self.lpg.tp_vs_single_warning("qwen38-q4k", 86.9, 116.5)
+        self.assertIn("WARNING: TP decode (86.9 t/s) is 0.75x", warn)
+        self.assertEqual(self.lpg.tp_vs_single_warning("ds41f-q2", 87.5, 85.1), "")
+        self.assertEqual(self.lpg.tp_vs_single_warning("ergo-q2", 22.9, None), "")
+        self.assertEqual(self.lpg.tp_vs_single_warning("ergo-q2", True, 50.0), "")
+
+    def test_long_path_helpers_and_model_wiring(self):
+        def fake_call(host, path, body=None, method=None, timeout=60, headers=None):
+            if path == "/supervisor":
+                if host in ("studio", "studio-alt"):
+                    return 200, {"node": {"nodeId": "n-studio", "chipId": "Apple M5 Ultra"}}
+                if host == "mbp":
+                    return 200, {"node": {"nodeId": "n-mbp", "chipId": "Apple M5 Max"}}
+                return 200, {"node": "bad"}
+            if path == "/models":
+                return 200, {"models": [{"id": "qwen38-q4k", "ctx": 131072, "gguf": {
+                    "arch": "qwen4exp", "residentBytes": 10_000_000_000, "embedBytes": 0,
+                    "headBytes": 500_000_000, "expertCount": 0}}]}
+            if path == "/logs":
+                return 200, {"text": ""}
+            return 200, {}
+
+        self.patch(self.lpg, "call", fake_call)
+        self.assertAlmostEqual(self.lpg.hosts_peak_bw_gbs(["studio", "studio-alt", "mbp"]), 1843.2)
+        self.assertIsNone(self.lpg.hosts_peak_bw_gbs("studio"))
+        self.assertIsNone(self.lpg.hosts_peak_bw_gbs(["bad-host"]))
+        self.assertAlmostEqual(self.lpg.model_active_bytes("studio", "qwen38-q4k"), 10_000_000_000.0)
+
+        self.patch(self.lpg, "settings", lambda *a, **kw: None)
+        self.patch(self.lpg, "launch", lambda *a, **kw: True)
+        self.patch(self.lpg, "stop", lambda *a, **kw: None)
+        self.patch(self.lpg, "drafter_check", lambda *a, **kw: None)
+        self.patch(self.lpg, "gate_waits_check", lambda *a, **kw: None)
+        self.patch(self.lpg, "pair_logs_check", lambda *a, **kw: None)
+        self.patch(self.lpg, "score", lambda *a, **kw: (200, {"mean_nll": 1.0, "tokens": 10}, {}))
+        self.patch(self.lpg, "chat", lambda *a, **kw: (200, "ok", "", 10000, 10000, 3.0, {}, {"prompt": {"raw": 10000, "evaluated": 10000}}))
+        self.patch(self.lpg, "followup", lambda *a, **kw: 86.9)
+        self.patch(self.lpg, "pipeline_check", lambda *a, **kw: None)
+        self.patch(self.lpg, "coprefill_check", lambda *a, **kw: 116.5)
+        self.patch(self.lpg, "spec_draft", lambda h: None)
+        self.patch(self.lpg, "SPEC_PREFILL_ARCHES", set())
+
+        buf = io.StringIO()
+        failures = []
+        refs = {"qwen38-q4k": {"continuation": "ok", "nll_alone": 1.0, "nll_anchor": 1.0, "spec_prefill": False}}
+        with redirect_stdout(buf):
+            self.lpg.model("check", "studio", ["studio", "mbp"], "qwen38-q4k", refs, "/dev/null", failures)
+        out = buf.getvalue()
+        self.assertEqual(failures, [])
+        self.assertIn("roofline 869.0 GB/s (47.1% of 1843.2 GB/s combined 1-tok BW", out)
+        self.assertIn("qwen38-q4k: WARNING: TP decode (86.9 t/s) is 0.75x of single-Mac co-prefill decode (116.5 t/s)", out)
+
+    def test_speed_gate_prints_roofline_resident_and_skips_stream(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store_path = Path(tmp.name) / "speed-gate.json"
+        store_path.write_text(json.dumps({
+            "qwen38-q4k": {"previous": {"decodeTexts": 100.0, "prefill": 4000.0},
+                           "history": [{"decodeTexts": 100.0, "prefill": 4000.0}]}
+        }))
+        flag_path = Path(tmp.name) / "FLAG"
+
+        def fake_call(host, path, body=None, method=None, timeout=60, headers=None):
+            if path == "/supervisor":
+                return 200, {
+                    "build": {"app": "abc123"},
+                    "node": {"chipId": "Apple M5 Ultra"},
+                    "host": {"memoryTotalBytes": 256 * 1024 ** 3},
+                    "kvMemCache": "",
+                }
+            if path == "/models":
+                return 200, {"models": [{"id": "qwen38-q4k", "gguf": {
+                    "arch": "qwen4exp", "residentBytes": 10_000_000_000, "embedBytes": 0,
+                    "headBytes": 500_000_000, "expertCount": 0}}]}
+            if path == "/instance":
+                return 200, {"state": "off"}
+            return 200, {}
+
+        self.patch(self.sg, "call", fake_call)
+        self.patch(self.sg, "quality_baselines", lambda *a, **kw: True)
+        self.patch(self.sg.gate_reach, "passed_before", lambda *a, **kw: None)
+        self.patch(self.sg.gate_reach, "record_pass", lambda *a, **kw: None)
+        self.patch(self.sg.gate_reach, "builds_of", lambda *a, **kw: {"studio": "abc123"})
+        self.patch(self.sg, "entry_state", lambda *a, **kw: {})
+        self.patch(self.sg, "stop_own", lambda *a, **kw: None)
+        self.patch(self.sg, "put_back", lambda *a, **kw: True)
+        self.patch(self.sg, "measure", lambda *a, **kw: ({"decodeTexts": 100.0, "decodeRuns": [100.0], "prefill": 4000.0}, None))
+
+        buf_res = io.StringIO()
+        with redirect_stdout(buf_res):
+            rc_res = self.sg.main(["check", "qwen38-q4k", "--leader", "studio", "--settle", "0",
+                                   "--file", str(store_path), "--flag", str(flag_path)])
+        self.assertEqual(rc_res, 0, buf_res.getvalue())
+        self.assertIn("roofline 1000.0 GB/s (81.4% of 1228.8 GB/s 1-tok BW", buf_res.getvalue())
+
+        buf_stream = io.StringIO()
+        with redirect_stdout(buf_stream):
+            rc_stream = self.sg.main(["check", "qwen38-q4k:stream", "--leader", "studio", "--settle", "0",
+                                      "--file", str(store_path), "--flag", str(flag_path)])
+        self.assertEqual(rc_stream, 0, buf_stream.getvalue())
+        self.assertNotIn("roofline ", buf_stream.getvalue())
+
+
+class TestWorkerSliceAutoCleanup(PatchMixin, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lpg = load_module("test_lpg_slice_cleanup", SCRIPTS_DIR / "long-path-gate.py")
+
+    def test_long_path_gate_auto_cleans_worker_slices_and_preserves_whole_and_only_copy(self):
+        deleted = []
+
+        def fake_call(host, path, body=None, method=None, timeout=60, headers=None):
+            if host == "studio" and path == "/models":
+                return 200, {"models": [
+                    {"id": "ds41f-q2", "model": "/m/DeepSeek-V4.1-Q2.gguf", "onDisk": True, "sliced": None},
+                    {"id": "qwen38-q4k", "model": "/m/Qwen3.8-Q4.gguf", "onDisk": True, "sliced": None},
+                    {"id": "split-only", "model": "/m/SplitOnly.gguf", "onDisk": False, "sliced": True},
+                ]}
+            if host == "mbp" and path == "/models":
+                return 200, {"models": [
+                    {"id": "ds41f-q2", "model": "/m/DeepSeek-V4.1-Q2.gguf", "onDisk": False, "sliced": True},
+                    {"id": "qwen38-q4k", "model": "/m/Qwen3.8-Q4.gguf", "onDisk": True, "sliced": None},
+                    {"id": "split-only", "model": "/m/SplitOnly.gguf", "onDisk": False, "sliced": True},
+                ]}
+            if host == "mbp" and path == "/models/slices" and method in (None, "GET"):
+                return 200, {"slices": [
+                    {"modelId": "ds41f-q2", "model": "DeepSeek-V4.1-Q2.gguf", "bytes": 300 * 1024 ** 3, "inUse": False},
+                    {"modelId": "qwen38-q4k", "model": "Qwen3.8-Q4.gguf", "bytes": 165 * 1024 ** 3, "inUse": False},
+                    {"modelId": "split-only", "model": "SplitOnly.gguf", "bytes": 90 * 1024 ** 3, "inUse": False},
+                    {"modelId": "ds41f-q2", "model": "DeepSeek-V4.1-Q2.gguf", "bytes": 50 * 1024 ** 3, "inUse": False, "onlyCopy": True},
+                ]}
+            if host == "mbp" and path.startswith("/models/slices?model=") and method == "DELETE":
+                deleted.append(path)
+                return 200, {"slices": []}
+            return 200, {}
+
+        self.patch(self.lpg, "call", fake_call)
+        os.environ["JUCEE_KEEP_WORKER_SLICES"] = "1"
+        try:
+            self.assertEqual(self.lpg.cleanup_worker_slices("studio", ["mbp"], {"ds41f-q2", "qwen38-q4k", "split-only"}), 0)
+            self.assertEqual(deleted, [])
+        finally:
+            os.environ.pop("JUCEE_KEEP_WORKER_SLICES", None)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            n = self.lpg.cleanup_worker_slices("studio", ["mbp"], {"ds41f-q2", "qwen38-q4k", "split-only"})
+        self.assertEqual(n, 1)
+        self.assertEqual(deleted, ["/models/slices?model=DeepSeek-V4.1-Q2.gguf"])
+        self.assertIn("mbp: cleaned worker slice DeepSeek-V4.1-Q2.gguf (300.0 GiB)", buf.getvalue())
 
 
 if __name__ == "__main__":

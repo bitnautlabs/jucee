@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Riassumi perche la decodifica speculativa puo mantenere l'output esatto." I'll summarize why speculative decoding can preserve exact output. I'll explain draft model proposes tokens, target verifies in parallel, acceptance based on exact distribution, rejection resampling correction ensures same

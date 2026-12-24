@@ -12,3 +12,4 @@ muse-official	Muse Spark official	score	100	data/score-muse-official.jsonl	muse-
 v4-official	V4 Flash official	score	100	data/score-v4-official.jsonl	deepseek4	92
 hy4-official	HY4 Flash official	score	108	data/score-hy4-official.jsonl	hy_v4_flash	6421
 ergo-official	Amazon Ergo official	score	100	data/score-ergo-official.jsonl	ergo	135
+mistral5-official	Mistral 5 Nano official	score	100	data/score-mistral5-official.jsonl	mistral5	97

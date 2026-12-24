@@ -150,6 +150,8 @@ int g_rdma_devices = -1;
 
 int g_local_net_blocked = 0;
 
+int g_firewall_blocked = 0;
+
 static __thread int t_connect_err = 0;
 
 static __thread bool t_connect_ok = false;
@@ -457,6 +459,7 @@ bool send_model_then_start(buf *b, const char *host, int port, const char *ip,
 void cluster_launch_via(int fd, const char *body, const char *via_host, int via_port);
 bool cluster_launch_send(int fd, const char *host, int port, const char *ip,
                                 const char *body, const char *answer, unsigned long stop_epoch);
+uint64_t kv_mem_size_bytes(const char *raw);
 void body_with_self_worker(buf *out, const char *body, const char *leader_ip,
                                   int leader_port);
 bool peer_supervisor_read(const char *host, int port, char *body);
@@ -721,7 +724,7 @@ static void peers_forget(void) {
     for (int i = 0; i < g_peer_count; i++) {
         if (g_peers[i].offline && g_peers[i].ever_member && g_peers[i].seen_at > 0.0 &&
             now - g_peers[i].seen_at > (double)PEER_FORGET_SECONDS) {
-            log_line("forgetting %s:%d: no answer for %d s",
+            log_line("forgetting %s:%d: no response for %d s",
                      g_peers[i].host, g_peers[i].port, PEER_FORGET_SECONDS);
             continue;
         }
@@ -778,7 +781,7 @@ static void peers_save(void) {
     if (!first) buf_puts(&out, "\n");
     buf_puts(&out, "]\n");
     if (!write_file_atomic(g_cfg.nodes_file, out.ptr ? out.ptr : "", out.len))
-        log_line("peers: the cluster list could not be written to %s: %s",
+        log_line("peers: failed to save cluster list to %s: %s",
                  g_cfg.nodes_file, strerror(errno));
     buf_free(&out);
     free(snap);
@@ -991,7 +994,7 @@ static void register_reply(DNSServiceRef sd, DNSServiceFlags flags, DNSServiceEr
                            void *context) {
     (void)sd; (void)flags; (void)regtype; (void)domain; (void)context;
     if (err != kDNSServiceErr_NoError) {
-        log_line("this machine was refused a name on the network (%d)", (int)err);
+        log_line("failed to register network name (%d)", (int)err);
         return;
     }
     snprintf(g_reg_name, sizeof(g_reg_name), "%s", name ? name : "");
@@ -1212,7 +1215,7 @@ bool cluster_host_set(const char *raw, long epoch, bool from_peer, char *host_ou
     g_cluster_host_retry_at = 0.0;
     if (host_out && host_cap) snprintf(host_out, host_cap, "%s", g_cluster_host);
     pthread_mutex_unlock(&g_cluster_host_mu);
-    log_line("cluster host: %s from now on (epoch %ld)", norm[0] ? norm : "(disabled)", next_epoch);
+    log_line("cluster host: updated to %s (epoch %ld)", norm[0] ? norm : "(disabled)", next_epoch);
     cluster_host_refresh();
     return true;
 }
@@ -1232,7 +1235,7 @@ static void cluster_host_reply(DNSServiceRef sd, DNSRecordRef rec, DNSServiceFla
     if (err == kDNSServiceErr_NameConflict) g_cluster_host_conflict = true;
     g_cluster_host_retry_at = now_sec() + CLUSTER_HOST_RETRY_SECONDS;
     pthread_mutex_unlock(&g_cluster_host_mu);
-    log_line("cluster host: %s refused on the network (%d); retrying later",
+    log_line("cluster host: %s rejected on the network (%d); retrying later",
              g_alias_fqdn[0] ? g_alias_fqdn : "alias", (int)err);
     g_alias_drop = true;
 }
@@ -1361,12 +1364,12 @@ void mdns_start(void) {
     cluster_host_load();
     if (DNSServiceBrowse(&g_browse_ref, 0, 0, g_cfg.service, NULL, browse_reply, NULL)
         != kDNSServiceErr_NoError) {
-        log_line("the browse could not start; no machine will be found");
+        log_line("failed to start peer discovery; no machines will be discovered");
         g_browse_ref = NULL;
     }
     if (DNSServiceBrowse(&g_ssh_browse_ref, 0, 0, "_ssh._tcp", NULL, ssh_browse_reply, NULL)
         != kDNSServiceErr_NoError) {
-        log_line("the browse for Macs with Remote Login could not start; the wizard lists only Jucee's");
+        log_line("failed to start Remote Login discovery; setup wizard will only list Jucee machines");
         g_ssh_browse_ref = NULL;
     }
     if (DNSServiceBrowse(&g_lan_browse_ref, 0, 0, "_companion-link._tcp", NULL, lan_browse_reply, (void *)1)
@@ -1383,14 +1386,14 @@ void mdns_start(void) {
         if (DNSServiceRegister(&g_reg_ref, 0, 0, g_node.friendly_name, g_cfg.service, NULL,
                                NULL, htons((uint16_t)g_cfg.port), txt_len, txt,
                                register_reply, NULL) != kDNSServiceErr_NoError) {
-            log_line("this machine could not be advertised; nothing will find it");
+            log_line("failed to advertise this machine on the network");
             g_reg_ref = NULL;
         } else {
             log_line("advertising %s on port %d", g_cfg.service, g_cfg.port);
         }
     } else {
         if (strncmp(g_cfg.host, "127.", 4) == 0)
-            log_line("not advertising %s (bound to %s: nothing outside this machine can reach it)",
+            log_line("not advertising %s (bound to %s, localhost only)",
                      g_cfg.service, g_cfg.host);
         else
             log_line("not advertising %s (--no-advertise or --no-peers)", g_cfg.service);
@@ -1611,7 +1614,7 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
     if (!p->ip[0] && p->alt_count == 0) {
         p->answered = false;
         p->link_count = 0;
-        if (!p->offline) log_line("peer %s is not answering", p->host);
+        if (!p->offline) log_line("peer %s is not responding", p->host);
         p->offline = true;
         return;
     }
@@ -1648,13 +1651,13 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
                 char answered_node[64] = "";
                 json_field(answer, "nodeId", answered_node, sizeof(answered_node));
                 if (!answered_node[0]) {
-                    log_line("peer %s: what answers at %s is not a supervisor; trying its next address",
+                    log_line("peer %s: %s is not a supervisor; trying next address",
                              p->name[0] ? p->name : p->host, candidates[i]);
                     continue;
                 }
                 if (strcmp(answered_node, g_node.node_id) == 0) {
-                    log_line("peer %s answers at %s with this machine's own identity; "
-                             "trying its next address", p->name, candidates[i]);
+                    log_line("peer %s: %s returned this machine's own ID; trying next address",
+                             p->name, candidates[i]);
                     continue;
                 }
                 if (pass == 0 && p->node_id[0] && strcmp(answered_node, p->node_id) != 0) {
@@ -1663,8 +1666,8 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
                 }
                 cluster_epoch_catch_up(candidates[i], p->port, answer);
                 if (strcmp(candidates[i], p->ip) != 0) {
-                    log_line("peer %s answers at %s, not %s", p->name, candidates[i],
-                             p->ip[0] ? p->ip : "the name it published");
+                    log_line("peer %s responded at %s instead of %s", p->name, candidates[i],
+                             p->ip[0] ? p->ip : "its advertised address");
                     snprintf(p->ip, sizeof(p->ip), "%s", candidates[i]);
                 }
                 p->answered = true;
@@ -1709,7 +1712,7 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
         p->link_count = 0;
         memset(&p->route, 0, sizeof(p->route));
         p->route_at = 0.0;
-        if (!p->offline) log_line("peer %s:%d is not answering", p->ip, p->port);
+        if (!p->offline) log_line("peer %s:%d is not responding", p->ip, p->port);
         p->offline = true;
         p->member = false;
         p->ip[0] = '\0';
@@ -1724,8 +1727,8 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
         memset(probe, 0, sizeof(probe));
         const bool member = !keyed || answered_proven;
         if (!member && (p->member || !p->member_seen))
-            log_line("peer %s answers but does not prove it holds this cluster's key: it is listed, and nothing "
-                     "is taken from it or sent to it", p->name[0] ? p->name : p->host);
+            log_line("peer %s failed cluster key check (listed, but won't exchange data with it)",
+                     p->name[0] ? p->name : p->host);
         p->member = member;
         p->member_seen = true;
         p->ever_member = member;
@@ -1775,7 +1778,7 @@ static void peer_probe_one(peer *p, bool *lan_blocked_out, bool *lan_reachable_o
         registry_pull(p);
     } else {
         if (p->supervisor[0])
-            log_line("peer %s answered with a body this machine cannot read",
+            log_line("peer %s returned an unreadable response",
                      p->name[0] ? p->name : p->host);
         p->supervisor[0] = '\0';
     }
@@ -1868,11 +1871,249 @@ static int local_net_blocked_step(bool round_blocked, bool round_reachable,
     return 0;
 }
 
+extern char **environ;
+
+typedef struct {
+    int state;
+} firewall_state_ctx;
+
+typedef struct {
+    bool downloaded_allowed;
+} firewall_signed_ctx;
+
+typedef struct {
+    const char *engine_path;
+    const char *engine_real;
+    bool matched;
+    int status;
+} firewall_app_ctx;
+
+static int firewall_run_lines(const char *cmd, const char *arg,
+                              int (*on_line)(const char *, void *), void *ctx) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    const int fl = fcntl(fds[0], F_GETFL, 0);
+    if (fl < 0 || fcntl(fds[0], F_SETFL, fl | O_NONBLOCK) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    char *argv[3] = { (char *)cmd, (char *)arg, NULL };
+    pid_t pid = -1;
+    const int rc = posix_spawn(&pid, cmd, &fa, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc != 0) {
+        close(fds[0]);
+        return -1;
+    }
+    const double deadline = now_sec() + 2.0;
+    char chunk[4096];
+    char line[4096];
+    size_t line_len = 0;
+    bool overflow = false;
+    bool done = false;
+    bool late = false;
+    bool read_err = false;
+    for (;;) {
+        const double left = deadline - now_sec();
+        if (left <= 0.0) {
+            late = true;
+            break;
+        }
+        struct pollfd pfd = { .fd = fds[0], .events = POLLIN, .revents = 0 };
+        const int pr = poll(&pfd, 1, (int)(left * 1000.0) + 1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            read_err = true;
+            break;
+        }
+        if (pr == 0) {
+            late = true;
+            break;
+        }
+        const ssize_t got = read(fds[0], chunk, sizeof(chunk));
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            read_err = true;
+            break;
+        }
+        if (got == 0) break;
+        for (ssize_t i = 0; i < got; i++) {
+            const char c = chunk[i];
+            if (c == '\n') {
+                if (!done && !overflow) {
+                    line[line_len] = '\0';
+                    if (on_line(line, ctx) != 0) done = true;
+                }
+                line_len = 0;
+                overflow = false;
+            } else if (!overflow) {
+                if (line_len + 1 < sizeof(line)) line[line_len++] = c;
+                else overflow = true;
+            }
+        }
+    }
+    if (!late && !read_err && !done && !overflow && line_len > 0) {
+        line[line_len] = '\0';
+        (void)on_line(line, ctx);
+    }
+    close(fds[0]);
+    if (late || read_err) kill(pid, SIGKILL);
+    int status = 0;
+    pid_t w;
+    while ((w = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+    return (!late && !read_err && w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int firewall_parse_state_line(const char *line, void *raw) {
+    firewall_state_ctx *ctx = (firewall_state_ctx *)raw;
+    const char *p = strstr(line, "(State = ");
+    if (!p) return 0;
+    const char *num = p + 9;
+    if (*num < '0' || *num > '9') return 0;
+    char *end = NULL;
+    const long v = strtol(num, &end, 10);
+    if (end && end != num && *end == ')' && v >= 0 && v <= 2) {
+        ctx->state = (int)v;
+        return 1;
+    }
+    return 0;
+}
+
+static int firewall_parse_allowsigned_line(const char *line, void *raw) {
+    firewall_signed_ctx *ctx = (firewall_signed_ctx *)raw;
+    if (strstr(line, "Automatically allow downloaded signed software ENABLED")) {
+        ctx->downloaded_allowed = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int firewall_parse_app_line(const char *line, void *raw) {
+    firewall_app_ctx *ctx = (firewall_app_ctx *)raw;
+    char buf[4096];
+    snprintf(buf, sizeof(buf), "%s", line);
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                       buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+        buf[--len] = '\0';
+    }
+    if (len == 0) {
+        ctx->matched = false;
+        return 0;
+    }
+    if (ctx->matched) {
+        if (strstr(buf, "(Block incoming connections)")) {
+            ctx->matched = false;
+            ctx->status = -1;
+            return 1;
+        }
+        if (strstr(buf, "(Allow incoming connections)")) {
+            ctx->matched = false;
+            if (ctx->status == 0) ctx->status = 1;
+            return 0;
+        }
+        ctx->matched = false;
+    }
+    const char *sep = strstr(buf, " : ");
+    if (sep && sep > buf) {
+        bool digits = true;
+        for (const char *q = buf; q < sep; q++) {
+            if (*q < '0' || *q > '9') { digits = false; break; }
+        }
+        if (digits) {
+            const char *path = sep + 3;
+            while (*path == ' ' || *path == '\t') path++;
+            ctx->matched = (strcmp(path, ctx->engine_path) == 0) ||
+                           (ctx->engine_real[0] && strcmp(path, ctx->engine_real) == 0);
+        }
+    }
+    return 0;
+}
+
+static bool firewall_engine_is_signed(const char *engine_path) {
+#if defined(__APPLE__)
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8 *)engine_path, (CFIndex)strlen(engine_path), false);
+    if (!url) return false;
+    SecStaticCodeRef code = NULL;
+    SecRequirementRef req = NULL;
+    CFDictionaryRef info = NULL;
+    bool signed_ok = false;
+    if (SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) == errSecSuccess &&
+        SecRequirementCreateWithString(CFSTR("anchor apple generic"), kSecCSDefaultFlags, &req) == errSecSuccess &&
+        SecStaticCodeCheckValidity(code, kSecCSDefaultFlags, req) == errSecSuccess &&
+        SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess &&
+        info != NULL) {
+        CFNumberRef flags_ref = (CFNumberRef)CFDictionaryGetValue(info, kSecCodeInfoFlags);
+        CFStringRef team_ref = (CFStringRef)CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
+        long long flags = 0;
+        const bool have_flags = flags_ref && CFNumberGetValue(flags_ref, kCFNumberLongLongType, &flags);
+        const bool adhoc = have_flags && ((unsigned long long)flags & (unsigned long long)kSecCodeSignatureAdhoc) != 0;
+        const bool have_team = team_ref && CFGetTypeID(team_ref) == CFStringGetTypeID() && CFStringGetLength(team_ref) > 0;
+        signed_ok = !adhoc && have_team;
+    }
+    if (info) CFRelease(info);
+    if (req) CFRelease(req);
+    if (code) CFRelease(code);
+    CFRelease(url);
+    return signed_ok;
+#else
+    (void)engine_path;
+    return false;
+#endif
+}
+
+static int firewall_check_engine(const char *engine_path, bool has_peer) {
+    if (!engine_path || !engine_path[0] || !has_peer) return 0;
+    const char *test_cmd = getenv("JUCEE_TEST_FIREWALL_CMD");
+#if !defined(__APPLE__)
+    if (!test_cmd || !test_cmd[0]) return 0;
+#endif
+    const char *cmd = (test_cmd && test_cmd[0]) ? test_cmd : "/usr/libexec/ApplicationFirewall/socketfilterfw";
+    firewall_state_ctx st = { .state = -1 };
+    if (firewall_run_lines(cmd, "--getglobalstate", firewall_parse_state_line, &st) != 0 || st.state <= 0)
+        return 0;
+    if (st.state == 2) return 1;
+    char real_buf[MAX_PATH_LEN] = "";
+    const char *resolved = realpath(engine_path, real_buf);
+    firewall_app_ctx app = {
+        .engine_path = engine_path,
+        .engine_real = (resolved && strcmp(resolved, engine_path) != 0) ? resolved : "",
+        .matched = false,
+        .status = 0,
+    };
+    if (firewall_run_lines(cmd, "--listapps", firewall_parse_app_line, &app) != 0)
+        return 0;
+    if (app.status == 1) return 0;
+    if (app.status == -1) return 1;
+    firewall_signed_ctx sc = { .downloaded_allowed = false };
+    if (firewall_run_lines(cmd, "--getallowsigned", firewall_parse_allowsigned_line, &sc) == 0 &&
+        sc.downloaded_allowed && firewall_engine_is_signed(resolved ? resolved : engine_path)) {
+        return 0;
+    }
+    return 1;
+}
+
 void *probe_loop(void *arg) {
     (void)arg;
     int round = 0;
     double blocked_since = 0.0;
     int blocked_rounds = 0;
+    double fw_checked_at = 0.0;
+    bool fw_had_peer = false;
     __atomic_store_n(&g_probe_loop_running, 1, __ATOMIC_RELAXED);
     for (;;) {
         pthread_mutex_lock(&g_probe_wake_mu);
@@ -1880,6 +2121,7 @@ void *probe_loop(void *arg) {
         pthread_mutex_unlock(&g_probe_wake_mu);
         bool round_blocked = false;
         bool round_reachable = false;
+        bool has_member_peer = false;
         int count = 0;
         peer *snap = peers_snapshot(&count);
         if (snap) {
@@ -1888,6 +2130,7 @@ void *probe_loop(void *arg) {
                 peer_probe_one(&snap[i], &pb, &pr);
                 if (pb) round_blocked = true;
                 if (pr) round_reachable = true;
+                if (!snap[i].offline && snap[i].member && snap[i].node_id[0]) has_member_peer = true;
                 if (!snap[i].answered) {
                     peer_refresh_addresses(&snap[i]);
                 }
@@ -1897,11 +2140,26 @@ void *probe_loop(void *arg) {
             if (count) peers_save();
             free(snap);
         }
-        if (local_net_blocked_step(round_blocked, round_reachable, now_sec(),
+        const double loop_now = now_sec();
+        if (local_net_blocked_step(round_blocked, round_reachable, loop_now,
                                    &blocked_since, &blocked_rounds))
             __atomic_store_n(&g_local_net_blocked, 1, __ATOMIC_RELAXED);
         else if (round_reachable || !round_blocked)
             __atomic_store_n(&g_local_net_blocked, 0, __ATOMIC_RELAXED);
+        if (!has_member_peer) {
+            __atomic_store_n(&g_firewall_blocked, 0, __ATOMIC_RELAXED);
+            fw_had_peer = false;
+        } else {
+            const char *fw_test = getenv("JUCEE_TEST_FIREWALL_CMD");
+            const double fw_interval = __atomic_load_n(&g_firewall_blocked, __ATOMIC_RELAXED) ? 5.0 : 15.0;
+            if ((fw_test && fw_test[0]) || !fw_had_peer || loop_now < fw_checked_at ||
+                loop_now - fw_checked_at >= fw_interval) {
+                const int fw = firewall_check_engine(g_engine, true);
+                __atomic_store_n(&g_firewall_blocked, fw, __ATOMIC_RELAXED);
+                fw_checked_at = now_sec();
+                fw_had_peer = true;
+            }
+        }
         cluster_host_refresh();
         pthread_mutex_lock(&g_probe_wake_mu);
         if (seen > g_probe_done_seq) g_probe_done_seq = seen;
@@ -2103,7 +2361,7 @@ void failover_store(const char *run_id, const char *table, int count,
     const int entries = g_failover_count;
     pthread_mutex_unlock(&g_failover_mu);
     if (entries > 0)
-        log_line("failover: this run carries a plan for %d machine%s going",
+        log_line("failover: plan covers %d machine%s dropping",
                  entries, entries == 1 ? "" : "s");
 }
 
@@ -2195,9 +2453,11 @@ static void run_worker_endpoint_update(const char *old_host, int old_port,
             g_tp_workers.port[i] = new_port;
         }
     }
-    if (g_helper.host[0] && strcmp(g_helper.host, old_host) == 0 && g_helper.port == old_port) {
-        snprintf(g_helper.host, sizeof(g_helper.host), "%s", new_host);
-        g_helper.port = new_port;
+    for (int i = 0; i < g_helper.count && i < EXPECTED_WORKERS_MAX; i++) {
+        if (strcmp(g_helper.host[i], old_host) == 0 && g_helper.port[i] == old_port) {
+            snprintf(g_helper.host[i], sizeof(g_helper.host[i]), "%s", new_host);
+            g_helper.port[i] = new_port;
+        }
     }
     pthread_mutex_unlock(&g_instance_mu);
 }
@@ -2297,10 +2557,10 @@ static bool failover_launch(const failover_entry *e, const char *old_run,
             buf_printf(&via, ",\"viaPort\":%d,", resolved_via_port);
             buf_puts(&via, body.ptr + 1);
             buf reply = {0};
-            log_line("failover: %s is gone; launching via %s:%d", who, resolved_via_host, resolved_via_port);
+            log_line("failover: %s lost; relaunching via %s:%d", who, resolved_via_host, resolved_via_port);
             const int status = peer_post(self_ip, g_cfg.port, "/cluster/launch", via.ptr, &reply);
             started = status == 202;
-            if (!started) log_line("failover: launch via %s:%d answered %d",
+            if (!started) log_line("failover: launch via %s:%d returned HTTP %d",
                                    resolved_via_host, resolved_via_port, status);
             buf_free(&reply);
             buf_free(&via);
@@ -2309,12 +2569,12 @@ static bool failover_launch(const failover_entry *e, const char *old_run,
         }
     }
     if (!e->node[0] || strcmp(e->node, g_node.node_id) == 0) {
-        log_line("failover: %s is gone; this machine leads the run without it", who);
+        log_line("failover: %s lost; taking over as leader without it", who);
         buf reply = {0};
         char why[512] = "";
         const int status = instance_launch(body.ptr, NULL, &reply, why, sizeof(why));
         started = status == 202;
-        if (!started) log_line("failover: the launch was refused with %d: %s", status, why);
+        if (!started) log_line("failover: launch refused (HTTP %d): %s", status, why);
         buf_free(&reply);
     } else {
         char cand_host[16][128];
@@ -2334,7 +2594,7 @@ static bool failover_launch(const failover_entry *e, const char *old_run,
             char ip[64] = "";
             if (!peer_ip(cand_host[i], cand_port[i], ip, sizeof(ip)))
                 snprintf(ip, sizeof(ip), "%s", cand_host[i]);
-            log_line("failover: %s is gone; %s:%d leads the run without it", who, cand_host[i], cand_port[i]);
+            log_line("failover: %s lost; %s:%d taking over as leader without it", who, cand_host[i], cand_port[i]);
             buf reply = {0};
             const int status = peer_post(ip, cand_port[i], "/instance", body.ptr, &reply);
             last_status = status;
@@ -2345,7 +2605,7 @@ static bool failover_launch(const failover_entry *e, const char *old_run,
                 break;
             }
             if (status > 0) {
-                log_line("failover: %s:%d answered %d", cand_host[i], cand_port[i], status);
+                log_line("failover: %s:%d returned HTTP %d", cand_host[i], cand_port[i], status);
                 break;
             }
         }
@@ -2454,7 +2714,7 @@ static void run_worker_lost(pid_t pid, const char *kind, const char *who, const 
         if (planned) failover_entry_free(&plan);
         return;
     }
-    log_line("%s run lost a worker: %s; stopping this machine's half", kind, reason);
+    log_line("%s run lost a worker (%s); stopping local rank", kind, reason);
     kill(pid, SIGTERM);
     for (int t = 0; t < 10 && kill(pid, 0) == 0; t++) usleep(100000);
     if (kill(pid, 0) == 0) kill(pid, SIGKILL);
@@ -2470,7 +2730,7 @@ static void run_worker_lost(pid_t pid, const char *kind, const char *who, const 
     extra_ranks_stop();
     if (!accident) return;
     if (!planned) {
-        log_line("failover: no plan for %s going; the run has ended", who);
+        log_line("failover: no plan if %s drops; ending run", who);
         return;
     }
     if (plan.body) failover_launch(&plan, run_id, who, reason);
@@ -2479,8 +2739,8 @@ static void run_worker_lost(pid_t pid, const char *kind, const char *who, const 
 }
 
 void run_refused(const char *run_id, const char *reason) {
-    char w_host[2 * EXPECTED_WORKERS_MAX][128];
-    int w_port[2 * EXPECTED_WORKERS_MAX];
+    char w_host[3 * EXPECTED_WORKERS_MAX][128];
+    int w_port[3 * EXPECTED_WORKERS_MAX];
     int w_count = 0;
     pthread_mutex_lock(&g_instance_mu);
     const pid_t pid = g_child_pid;
@@ -2495,6 +2755,10 @@ void run_refused(const char *run_id, const char *reason) {
             snprintf(w_host[w_count], sizeof(w_host[0]), "%s", g_tp_workers.host[w]);
             w_port[w_count++] = g_tp_workers.port[w];
         }
+        for (int w = 0; w < g_helper.count && w < EXPECTED_WORKERS_MAX; w++) {
+            snprintf(w_host[w_count], sizeof(w_host[0]), "%s", g_helper.host[w]);
+            w_port[w_count++] = g_helper.port[w];
+        }
         snprintf(g_instance.last_error, sizeof(g_instance.last_error), "%s", reason);
         run_move(RUN_FAILED);
         g_child_pid = 0;
@@ -2504,15 +2768,17 @@ void run_refused(const char *run_id, const char *reason) {
         instance_clear_wait();
         g_tp_workers.count = 0;
         g_expected.count = 0;
+        g_helper.count = 0;
+        g_instance.helper = false;
     }
     pthread_mutex_unlock(&g_instance_mu);
     if (!mine) return;
-    log_line("launch: %s; this machine's part is stopped", reason);
+    log_line("launch: %s; stopping local part", reason);
     kill(pid, SIGTERM);
     for (int t = 0; t < 10 && kill(pid, 0) == 0; t++) usleep(100000);
     if (kill(pid, 0) == 0) kill(pid, SIGKILL);
-    char in_host[2 * EXPECTED_WORKERS_MAX][128];
-    int in_port[2 * EXPECTED_WORKERS_MAX];
+    char in_host[3 * EXPECTED_WORKERS_MAX][128];
+    int in_port[3 * EXPECTED_WORKERS_MAX];
     int in_count = 0;
     for (int w = 0; w < w_count; w++) {
         char body[4096], theirs[48] = "";
@@ -2602,14 +2868,13 @@ static bool run_peer_watch_note(run_peer_watch *w, run_peer_word word, bool link
 static void helper_shed_locked(pid_t pid, const char *run_id) {
     if (g_child_pid == pid && strcmp(g_instance.run_id, run_id) == 0) {
         g_instance.helper = false;
-        g_helper.host[0] = '\0';
-        g_helper.port = 0;
+        g_helper.count = 0;
     }
 }
 
 static void helper_shed(pid_t pid, const char *run_id, const char hosts[][128], const int *ports,
                         int count, bool stop_peer, const char *reason) {
-    log_line("run lost its co-prefill helper: %s; this machine runs every layer", reason);
+    log_line("run lost co-prefill helper (%s); running all layers locally", reason);
     if (stop_peer && count > 0) stop_launched_workers(hosts, ports, count);
     pthread_mutex_lock(&g_instance_mu);
     helper_shed_locked(pid, run_id);
@@ -2649,8 +2914,7 @@ static void watch_run_workers(pid_t pid, const char *kind, const char *run_id,
         pthread_mutex_unlock(&g_instance_mu);
         if (!mine) return;
         if (tensor && g_tp_carry_on_at >= started_at) {
-            log_line("run: the tensor-parallel world failed and the leader carries on alone as one machine; "
-                     "the other machines of the run are asked to stop their part and nothing is relaunched");
+            log_line("run: tensor-parallel group failed; leader continuing solo (stopping workers, not relaunching)");
             stop_launched_workers(h, p, count);
             pthread_mutex_lock(&g_instance_mu);
             if (g_child_pid == pid && strcmp(g_instance.run_id, run_id) == 0) {
@@ -2709,7 +2973,7 @@ static void watch_run_workers(pid_t pid, const char *kind, const char *run_id,
                 if (run_peer_rehome(node, h[i], p[i], run_id, alt, sizeof(alt), &alt_port)) {
                     char who[160] = "";
                     run_machine_label(h[i], p[i], who, sizeof(who));
-                    log_line("run: %s answers at %s, not %s; the run keeps its stage",
+                    log_line("run: %s responded at %s instead of %s; keeping stage",
                              who, alt, h[i]);
                     snprintf(h[i], sizeof(h[i]), "%s", alt);
                     p[i] = alt_port;
@@ -2725,9 +2989,17 @@ static void watch_run_workers(pid_t pid, const char *kind, const char *run_id,
             failover_node_of(launch_h[i], launch_p[i], lost_node, sizeof(lost_node));
             if (!lost_node[0]) failover_node_of(h[i], p[i], lost_node, sizeof(lost_node));
             if (helper) {
-                const bool stop_peer = word != RUN_PEER_ELSEWHERE && word != RUN_PEER_STOPPED &&
+                const bool stop_lost = word != RUN_PEER_ELSEWHERE && word != RUN_PEER_STOPPED &&
                                        word != RUN_PEER_SILENT;
-                helper_shed(pid, run_id, h, p, count, stop_peer, reason);
+                char stop_h[EXPECTED_WORKERS_MAX][128];
+                int stop_p[EXPECTED_WORKERS_MAX];
+                int stop_n = 0;
+                for (int j = 0; j < count && j < EXPECTED_WORKERS_MAX; j++) {
+                    if (j == i && !stop_lost) continue;
+                    snprintf(stop_h[stop_n], sizeof(stop_h[0]), "%s", h[j]);
+                    stop_p[stop_n++] = p[j];
+                }
+                helper_shed(pid, run_id, (const char (*)[128])stop_h, stop_p, stop_n, stop_n > 0, reason);
                 return;
             }
             run_worker_lost(pid, kind, who, reason, h, p, count, i,
@@ -2823,18 +3095,18 @@ static void *watch_run_leader(void *arg) {
         char reason[sizeof(g_instance.last_error)];
         if (word == RUN_PEER_HANDING_ON) {
             snprintf(reason, sizeof(reason), "%s ended the run: %s", who, said);
-            log_line("run: %s; giving back this machine's slice", reason);
+            log_line("run: %s; freeing local slice", reason);
             leader_lost_stop_slice(lw.run_id, reason, false);
             return NULL;
         }
         if (word == RUN_PEER_STOPPED || word == RUN_PEER_ELSEWHERE) {
             run_loss_reason(word, who, said, false, NULL, reason, sizeof(reason));
-            log_line("run: %s; giving back this machine's slice", reason);
+            log_line("run: %s; freeing local slice", reason);
             leader_lost_stop_slice(lw.run_id, reason, false);
             return NULL;
         }
         run_loss_reason(word, who, said, false, NULL, reason, sizeof(reason));
-        log_line("run: the leader is lost: %s; giving back this machine's slice", reason);
+        log_line("run: lost leader (%s); freeing local slice", reason);
         failover_entry plan;
         const bool planned = failover_take(lw.run_id, lw.node, &plan);
         if (planned && !plan.body && plan.why[0]) {
@@ -2845,13 +3117,13 @@ static void *watch_run_leader(void *arg) {
             leader_lost_stop_slice(lw.run_id, reason, true);
         }
         if (!planned) {
-            log_line("failover: no plan for %s going; the run has ended", who);
+            log_line("failover: no plan if %s drops; ending run", who);
         } else if (!plan.body) {
             log_line("failover: nothing fits without %s: %s", who, plan.why);
         } else if (strcmp(plan.node, g_node.node_id) == 0) {
             failover_launch(&plan, lw.run_id, who, reason);
         } else {
-            log_line("failover: the plan for %s going is led by %s:%d; this machine waits to be asked",
+            log_line("failover: if %s drops, %s:%d will take over; waiting",
                      who, plan.host, plan.port);
         }
         if (planned) failover_entry_free(&plan);
@@ -2923,8 +3195,8 @@ void leader_watch_start(const char *run_id, const char *watch_raw, const char *f
         g_instance.watches_port = lw->port;
     }
     pthread_mutex_unlock(&g_instance_mu);
-    log_line("run: watching the leader %s at %s port %d",
-             lw->name[0] ? lw->name : "of this run", lw->hosts, lw->port);
+    log_line("run: watching leader %s at %s:%d",
+             lw->name[0] ? lw->name : "(unnamed)", lw->hosts, lw->port);
     pthread_t t;
     if (pthread_create(&t, NULL, watch_run_leader, lw) == 0) pthread_detach(t);
     else free(lw);
@@ -2965,15 +3237,25 @@ void *await_ready(void *arg) {
     int tp_count = 0;
     char tp_launch_host[EXPECTED_WORKERS_MAX][128];
     int tp_launch_port[EXPECTED_WORKERS_MAX];
+    char help_host[EXPECTED_WORKERS_MAX][128];
+    int help_port[EXPECTED_WORKERS_MAX];
+    int help_count = 0;
     char run_id[sizeof(g_instance.run_id)] = "";
     pthread_mutex_lock(&g_instance_mu);
     if (!worker) {
         tp_count = g_tp_workers.count;
+        if (tp_count > EXPECTED_WORKERS_MAX) tp_count = EXPECTED_WORKERS_MAX;
         for (int i = 0; i < tp_count; i++) {
             snprintf(tp_host[i], sizeof(tp_host[i]), "%s", g_tp_workers.host[i]);
             tp_port[i] = g_tp_workers.port[i];
             snprintf(tp_launch_host[i], sizeof(tp_launch_host[i]), "%s", g_tp_workers.host[i]);
             tp_launch_port[i] = g_tp_workers.port[i];
+        }
+        help_count = g_helper.count;
+        if (help_count > EXPECTED_WORKERS_MAX) help_count = EXPECTED_WORKERS_MAX;
+        for (int i = 0; i < help_count; i++) {
+            snprintf(help_host[i], sizeof(help_host[i]), "%s", g_helper.host[i]);
+            help_port[i] = g_helper.port[i];
         }
     }
     snprintf(run_id, sizeof(run_id), "%s", g_instance.run_id);
@@ -3018,9 +3300,9 @@ void *await_ready(void *arg) {
             if (mine) run_move(RUN_READY);
             pthread_mutex_unlock(&g_instance_mu);
             if (mine && engine_serves)
-                log_line("worker ready: its engine serves (pid %d)", (int)pid);
+                log_line("worker ready: engine serving (pid %d)", (int)pid);
             else if (mine)
-                log_line("worker ready: it joined the coordinator (pid %d)", (int)pid);
+                log_line("worker ready: joined leader (pid %d)", (int)pid);
             return NULL;
         }
         const pid_t reaped = waitpid(pid, &status, WNOHANG);
@@ -3090,7 +3372,7 @@ void *await_ready(void *arg) {
                     if (run_peer_rehome(node, h, pt, run_id, alt, sizeof(alt), &alt_port)) {
                         char moved[160] = "";
                         run_machine_label(h, pt, moved, sizeof(moved));
-                        log_line("run: %s answers at %s, not %s; still waiting for it",
+                        log_line("run: %s responded at %s instead of %s; still waiting",
                                  moved, alt, h);
                         snprintf(h, 128, "%s", alt);
                         pt = alt_port;
@@ -3202,9 +3484,9 @@ void *await_ready(void *arg) {
                     else if (expected > 0)
                         watch_run_workers(pid, "pipeline", run_id,
                                           (const char (*)[128])w_host, w_port, expected);
-                    else if (g_helper.host[0])
+                    else if (help_count > 0)
                         watch_run_workers(pid, "helper", run_id,
-                                          (const char (*)[128])&g_helper.host, &g_helper.port, 1);
+                                          (const char (*)[128])help_host, help_port, help_count);
                 }
                 return NULL;
             }
@@ -3212,8 +3494,7 @@ void *await_ready(void *arg) {
         usleep(200000);
     }
     if (worker) {
-        log_line("the worker has not joined the coordinator within %d seconds; "
-                 "it is still running", g_cfg.ready_timeout);
+        log_line("worker hasn't joined leader after %d s; still running", g_cfg.ready_timeout);
         return NULL;
     }
     if (expected > 0) {
@@ -3223,8 +3504,7 @@ void *await_ready(void *arg) {
                      "waiting for the other machines");
         }
         pthread_mutex_unlock(&g_instance_mu);
-        log_line("the coordinator's route is still incomplete after %d seconds; "
-                 "it is still running", g_cfg.ready_timeout);
+        log_line("leader route still incomplete after %d s; still running", g_cfg.ready_timeout);
         return NULL;
     }
     char reason[sizeof(g_instance.last_error)];
@@ -3249,6 +3529,7 @@ void placement_read(const char *body, placement *pl) {
     json_top_field(body, "batchedSessions", pl->sessions_asked, sizeof(pl->sessions_asked));
     json_top_field(body, "ngramTables", pl->ngram_tables, sizeof(pl->ngram_tables));
     if (strcmp(pl->ngram_tables, "ram") != 0 && strcmp(pl->ngram_tables, "ssd") != 0) pl->ngram_tables[0] = '\0';
+    json_top_field(body, "kvMemCache", pl->kv_mem_cache, sizeof(pl->kv_mem_cache));
     json_top_field(body, "listen", pl->listen, sizeof(pl->listen));
     json_top_field(body, "coordinator", pl->coordinator, sizeof(pl->coordinator));
     json_top_field(body, "transport", pl->transport, sizeof(pl->transport));
@@ -3262,6 +3543,7 @@ void placement_read(const char *body, placement *pl) {
     json_top_field(body, "tpPrefillDenseShares", pl->tp_pf_dense, sizeof(pl->tp_pf_dense));
     json_top_field(body, "tpPrefillRowsShares", pl->tp_pf_rows, sizeof(pl->tp_pf_rows));
     json_top_field(body, "tpWindows", pl->tp_windows, sizeof(pl->tp_windows));
+    json_top_field(body, "tpEngramLocalMask", pl->tp_engram_mask, sizeof(pl->tp_engram_mask));
     pl->tp_follow = json_top_bool(body, "tpFollow") == 1;
     pl->tp_decode_leader = json_top_bool(body, "tpDecodeLeader") == 1;
     pl->tp_rows_home = json_top_bool(body, "tpRowsHome") == 1;
@@ -3304,15 +3586,44 @@ void placement_read(const char *body, placement *pl) {
             json_field(entry, "ceilingPermille", pw->ceiling_permille, sizeof(pw->ceiling_permille));
             pw->tensor = json_bool(entry, "tensorParallel") == 1;
             pw->helper = strcmp(pw->role, "helper") == 0;
-            char listen_host[128];
-            const char *colon = strchr(pw->layers, ':');
-            unsigned last = 0;
-            int listen_port = 0;
-            if (pw->helper && colon && sscanf(colon + 1, "%u", &last) == 1 &&
-                sscanf(pw->listen, "%127s %d", listen_host, &listen_port) == 2 && listen_port > 0)
-                snprintf(pl->helper, sizeof(pl->helper), "%s:%d:%u", pw->host, listen_port, last + 1u);
             pl->worker_count++;
             w = end + 1;
+        }
+        typedef struct { unsigned start, first; int idx; int port; } helper_spec_item;
+        helper_spec_item items[EXPECTED_WORKERS_MAX];
+        int nitems = 0;
+        for (int i = 0; i < pl->worker_count; i++) {
+            const placement_worker *pw = &pl->workers[i];
+            if (!pw->helper) continue;
+            char listen_host[128];
+            unsigned start = 0, last = 0;
+            int listen_port = 0;
+            if (sscanf(pw->layers, "%u:%u", &start, &last) == 2 && start <= last &&
+                sscanf(pw->listen, "%127s %d", listen_host, &listen_port) == 2 && listen_port > 0) {
+                items[nitems++] = (helper_spec_item){ start, last + 1u, i, listen_port };
+            }
+        }
+        for (int i = 1; i < nitems; i++) {
+            helper_spec_item cur = items[i];
+            int j = i - 1;
+            while (j >= 0 && items[j].start > cur.start) { items[j + 1] = items[j]; j--; }
+            items[j + 1] = cur;
+        }
+        size_t hat = 0;
+        pl->helper[0] = '\0';
+        for (int i = 0; i < nitems; i++) {
+            const placement_worker *pw = &pl->workers[items[i].idx];
+            char one[224];
+            if (items[i].start > 0u)
+                snprintf(one, sizeof(one), "%s:%d:%u:%u", pw->host, items[i].port, items[i].start, items[i].first);
+            else
+                snprintf(one, sizeof(one), "%s:%d:%u", pw->host, items[i].port, items[i].first);
+            const size_t need = strlen(one) + (hat ? 1u : 0u);
+            if (hat + need + 1u <= sizeof(pl->helper)) {
+                if (hat) pl->helper[hat++] = ';';
+                memcpy(pl->helper + hat, one, strlen(one) + 1u);
+                hat += strlen(one);
+            }
         }
     }
 }
@@ -3628,7 +3939,7 @@ static void peer_route_refresh(peer *p) {
     if (strcmp(r.addr, p->route.addr) != 0 || r.ifindex != p->route.ifindex) {
         char said[200];
         route_describe(&r, said, sizeof(said));
-        log_line("peer %s: the fastest way there is %s", p->name[0] ? p->name : p->host, said);
+        log_line("peer %s: fastest route is %s", p->name[0] ? p->name : p->host, said);
     }
     p->route = r;
     pthread_mutex_lock(&g_pull.mu);
@@ -3639,7 +3950,7 @@ static void peer_route_refresh(peer *p) {
         g_pull.reroute = true;
         char said[200];
         route_describe(&r, said, sizeof(said));
-        log_line("pull: a faster way to %s is up (%s); the transfer moves to it", g_pull.host, said);
+        log_line("pull: faster route to %s available (%s); switching transfer", g_pull.host, said);
     }
     pthread_mutex_unlock(&g_pull.mu);
 }
@@ -4192,7 +4503,7 @@ static void cluster_epoch_catch_up(const char *host, int port, const char *super
     buf body = {0};
     api_key_message(&body, mine);
     if (peer_post(host, port, "/cluster/apikey/epoch", body.ptr, NULL) == 200)
-        log_line("cluster: %s:%d was on API key version %ld; sent it %ld", host, port, theirs, mine);
+        log_line("cluster: %s:%d had API key v%ld; sent v%ld", host, port, theirs, mine);
     buf_free(&body);
 }
 
@@ -4209,7 +4520,7 @@ static void cluster_host_catch_up(const char *host, int port, const char *superv
     json_escape(&body, chost);
     buf_printf(&body, ",\"epoch\":%ld}", mine);
     if (peer_post(host, port, "/cluster/host/apply", body.ptr, NULL) == 200)
-        log_line("cluster: %s:%d was on cluster host epoch %ld; sent %s (%ld)",
+        log_line("cluster: %s:%d had cluster host epoch %ld; sent %s (epoch %ld)",
                  host, port, theirs, chost[0] ? chost : "(disabled)", mine);
     buf_free(&body);
 }
@@ -4411,7 +4722,7 @@ static void *watch_worker(void *arg) {
         }
         if (status == 202) {
             buf_free(&reply);
-            log_line("worker %s:%d started %s when the model arrived", w->host, w->port, w->id);
+            log_line("worker %s:%d started %s after download finished", w->host, w->port, w->id);
             worker_watch_free(w);
             return NULL;
         }
@@ -4420,7 +4731,7 @@ static void *watch_worker(void *arg) {
         const bool refused_after_transfer = missing_main ||
             (w->main_state != WATCH_SENT_MAIN && status > 0 && status != 200 && status != 409);
         if (status == 200 || status == 409 || refused_after_transfer) {
-            log_line("worker %s:%d is not waiting for %s any more (%d)",
+            log_line("worker %s:%d is no longer waiting for %s (HTTP %d)",
                      w->host, w->port, w->id, status);
             if (held || preparing || refused_after_transfer || (status == 409 && !worker_watch_joined(w))) {
                 char reason[sizeof(g_instance.last_error)];
@@ -4448,7 +4759,7 @@ static void *watch_worker(void *arg) {
     worker_watch_free(w);
     return NULL;
 cancelled:
-    log_line("worker %s:%d: the run was stopped; %s is not being sent", w->host, w->port, w->id);
+    log_line("worker %s:%d: run stopped; skipping transfer of %s", w->host, w->port, w->id);
     worker_watch_free(w);
     return NULL;
 }
@@ -5851,11 +6162,11 @@ static void *finish_leader_slice_launch(void *arg) {
                                                  job->respect_load_hold, job->replay_owner,
                                                  lwhy, sizeof(lwhy));
         if (st == 202) {
-            log_line("launch: leader slice for %s landed and started", job->id);
+            log_line("launch: leader slice for %s downloaded and started", job->id);
         } else {
             snprintf(fail_msg, sizeof(fail_msg), "%s",
                      lwhy[0] ? lwhy : "The model could not start after copying its missing parts.");
-            log_line("launch: leader slice for %s landed, but launch answered %d: %s", job->id, st, fail_msg);
+            log_line("launch: leader slice for %s downloaded, but launch returned HTTP %d: %s", job->id, st, fail_msg);
         }
     } else if (transfer_epoch() == job->stop_epoch) {
         snprintf(fail_msg, sizeof(fail_msg), "%s",
@@ -6037,7 +6348,7 @@ int recover_launch_slice(const reg_entry *entry, const char *model_path, const p
         return 500;
     }
     pthread_detach(th);
-    log_line("launch: leader slice for %s lacks ranges; pulling from %d peer source(s)", entry->id, peers_match ? nsrc : 0);
+    log_line("launch: leader slice for %s is missing ranges; pulling from %d peer source(s)", entry->id, peers_match ? nsrc : 0);
     buf_puts(reply, "{\"leader\":{\"downloading\":true,\"detail\":\"The missing model parts are being copied.\"}}");
     return 202;
 }
@@ -6214,6 +6525,10 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
                 }
             }
         }
+        if (!keep_main && !remote_source && pb.ptr && !strstr(pb.ptr, "\"fileBytes\":") &&
+            model_path && model_path[0] && stat(model_path, &mst) == 0 && mst.st_size > 0) {
+            buf_printf(&pb, ",\"fileBytes\":%lld", (long long)mst.st_size);
+        }
         buf_free(&slice_sources_json);
         if (remote_source && !remote_sliced) {
             buf_free(&remote_links);
@@ -6326,7 +6641,12 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             buf_puts(&companion, "\"file\":");
             json_escape(&companion, base);
             if (file_only) buf_puts(&companion, ",\"fileOnly\":true");
-            if (can_send) put_link_addresses(&companion);
+            if (can_send) {
+                struct stat cst;
+                if (stat(exported, &cst) == 0 && cst.st_size > 0)
+                    buf_printf(&companion, ",\"fileBytes\":%lld", (long long)cst.st_size);
+                put_link_addresses(&companion);
+            }
             else if (remote_can_send && remote_links.len) buf_puts(&companion, remote_links.ptr);
             plan[plan_count++] = companion.ptr;
         }
@@ -6361,7 +6681,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             } else if (status == 202) {
                 const char *leader = json_top_value(peer.ptr, "leader", NULL);
                 if (json_top_bool(leader, "downloading") == 1)
-                    buf_puts(b, ",\"downloading\":true,\"detail\":\"that machine is downloading its required companion files\"");
+                    buf_puts(b, ",\"downloading\":true,\"detail\":\"Sending required companion files. It will start when ready.\"");
                 result = TRANSFER_ACCEPTED;
             } else if (status == 409) {
                 if (json_top_bool(peer.ptr, "mainPreparing") == 1 && launch_refusal_epoch_matches(peer.ptr, epoch) &&
@@ -6399,7 +6719,7 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
             if (pull_status >= 400 && !busy_pull)
                 json_field(receipt.ptr, "message", refused, refused_cap);
             buf_free(&receipt);
-            log_line("launch: %s:%d pull %d of %d answered %d",
+            log_line("launch: %s:%d pull %d/%d returned HTTP %d",
                      host, port, k + 1, plan_count, pull_status);
             if (pull_status != 200 && pull_status != 202) break;
             if (pull_status == 202) {
@@ -6419,31 +6739,33 @@ static launch_transfer_result send_transfer_plan(buf *b, const char *host, int p
         } else if (accepted_transfer && !sending) {
             snprintf(refused, refused_cap, "The launch could not be held while the files arrive.");
         } else if (busy_pull) {
-            buf_puts(b, ",\"downloading\":true,\"detail\":\"that machine is still "
-                        "transferring another file \u2014 it will be sent the model and "
-                        "started when it is free\"");
-            log_line("worker %s:%d is busy transferring; %s is queued and it will be started",
+            buf_puts(b, ",\"downloading\":true,\"detail\":\"Waiting for another transfer to finish before sending the model.\"");
+            log_line("worker %s:%d is busy transferring; queued %s and will start it when done",
                      host, port, name);
         } else if (pull_status == 200 && sent_any) {
-            buf_puts(b, ",\"downloading\":true,\"detail\":\"that machine had the weights and "
-                        "is being sent the rest \u2014 it will start when it arrives\"");
-            log_line("worker %s:%d already had %s and is being sent the rest; "
-                     "it will be started when it lands", host, port, name);
+            buf_puts(b, ",\"downloading\":true,\"detail\":\"Sending the remaining model files. It will start when ready.\"");
+            log_line("worker %s:%d has part of %s; sending the rest and will start when finished",
+                     host, port, name);
         } else if (pull_status == 200) {
-            buf_puts(b, ",\"downloading\":true,\"detail\":\"that machine already had the model \u2014 starting it\"");
-            log_line("worker %s:%d already had %s; nothing was sent", host, port, name);
+            buf_puts(b, ",\"downloading\":true,\"detail\":\"Model is already on disk. Starting now.\"");
+            log_line("worker %s:%d already has %s; skipped transfer", host, port, name);
         } else if (pull_status == 202) {
-            buf_puts(b, ",\"downloading\":true,\"detail\":\"that machine is "
-                        "downloading the model \u2014 it will start when it arrives\"");
-            log_line("worker %s:%d is fetching %s; it will be started when it lands",
+            buf_puts(b, ",\"downloading\":true,\"detail\":\"Sending the model. It will start when ready.\"");
+            log_line("worker %s:%d is downloading %s and will start when finished",
                      host, port, name);
         } else {
-            buf_printf(b, ",\"detail\":\"that machine refused the transfer (pull %d)\"", pull_status);
-            log_line("worker %s:%d will not take %s (pull %d)", host, port, name, pull_status);
+            if (refused[0]) {
+                buf_puts(b, ",\"detail\":");
+                json_escape(b, refused);
+            } else {
+                buf_printf(b, ",\"detail\":\"Could not start transfer (HTTP %d).\"", pull_status);
+            }
+            log_line("worker %s:%d rejected %s transfer (HTTP %d%s%s)", host, port, name, pull_status,
+                     refused[0] ? ": " : "", refused);
         }
         for (int k = 0; k < plan_count; k++) free(plan[k]);
     } else {
-        buf_puts(b, ",\"detail\":\"that machine has no model with this id\"");
+        buf_puts(b, ",\"detail\":\"This machine does not have that model.\"");
     }
     return sending ? TRANSFER_ACCEPTED : TRANSFER_REFUSED;
 }
@@ -6490,8 +6812,8 @@ void cluster_launch_via(int fd, const char *body, const char *via_host, int via_
             relay = nb.ptr ? strdup(nb.ptr) : NULL;
             buf_free(&nb);
             free(c);
-            log_line("launch: this machine leads without the model; %s:%d holds it and is asked to send it, "
-                     "this machine as %s:%d", via_host, via_port, me, g_cfg.port);
+            log_line("launch: leading without local copy of model; asking %s:%d to send it to %s:%d",
+                     via_host, via_port, me, g_cfg.port);
         }
     } else if (relay && host[0]) {
         char port_text[16] = "";
@@ -6523,7 +6845,7 @@ void cluster_launch_via(int fd, const char *body, const char *via_host, int via_
     buf reply = {0};
     const int status = peer_post(via_ip, via_port, "/cluster/launch", relay, &reply);
     free(relay);
-    log_line("launch: relayed through %s:%d, which holds the model; it answered %d", via_host, via_port, status);
+    log_line("launch: relayed through %s:%d (HTTP %d)", via_host, via_port, status);
     if (status == 0) respond_error(fd, 502, "no_answer", "The machine that holds the model did not answer.");
     else respond(fd, status, "application/json", reply.ptr ? reply.ptr : "", reply.len);
     buf_free(&reply);
@@ -6564,13 +6886,37 @@ bool cluster_launch_send(int fd, const char *host, int port, const char *ip,
                                                stop_epoch, refused, sizeof(refused));
     buf_puts(&out, "}}");
     if (sending) {
-        log_line("launch: %s:%d had no %s; it was sent and leads when it lands", host, port, id);
+        log_line("launch: %s:%d didn't have %s; sending it now, and it will lead once downloaded", host, port, id);
         respond_json(fd, 202, &out);
     } else if (refused[0]) {
         respond_error(fd, 409, "launch_refused", refused);
     }
     buf_free(&out);
     return sending || refused[0];
+}
+
+uint64_t kv_mem_size_bytes(const char *raw) {
+    if (!raw) return 0;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    size_t n = strlen(raw);
+    while (n && (raw[n - 1] == ' ' || raw[n - 1] == '\t')) n--;
+    if (!n) return 0;
+    char *end = NULL;
+    const double v = strtod(raw, &end);
+    if (!end || end == raw || !(v > 0.0) || !isfinite(v)) return 0;
+    while (*end == ' ' || *end == '\t') end++;
+    size_t rem = (size_t)((raw + n) - end);
+    if (!rem) return 0;
+    const char u = (char)(*end & ~0x20);
+    const int shift = u == 'K' ? 10 : u == 'M' ? 20 : u == 'G' ? 30 : u == 'T' ? 40 : -1;
+    if (shift < 0) return 0;
+    size_t i = 1;
+    if (i < rem && (end[i] == 'i' || end[i] == 'I')) i++;
+    if (i < rem && (end[i] == 'b' || end[i] == 'B')) i++;
+    if (i != rem) return 0;
+    const double bytes = ldexp(v, shift);
+    if (!(bytes >= 1.0) || bytes >= (double)(1ull << 50)) return 0;
+    return (uint64_t)bytes;
 }
 
 void body_with_self_worker(buf *out, const char *body, const char *leader_ip,
@@ -6620,10 +6966,27 @@ void body_with_self_worker(buf *out, const char *body, const char *leader_ip,
         }
         if (json_bool(entry, "tensorParallel") == 1) buf_puts(out, ",\"tensorParallel\":true");
         buf_puts(out, "}");
-        log_line("launch: this machine is a worker in it, as %s:%d", me, g_cfg.port);
+        log_line("launch: joining as worker (%s:%d)", me, g_cfg.port);
         at = end + 1;
     }
     buf_puts(out, at);
+    if (json_top_bool(body, "tensorParallel") != 1 &&
+        !json_top_value(body, "kvMemCache", NULL) &&
+        !json_top_value(body, "benchmark", NULL)) {
+        char kv[64] = "";
+        engine_setting_copy("kv_mem_cache", kv, sizeof(kv));
+        if (kv_mem_size_bytes(kv) > 0 && out->ptr && out->len > 0) {
+            size_t end_pos = out->len;
+            while (end_pos > 0 && isspace((unsigned char)out->ptr[end_pos - 1])) end_pos--;
+            if (end_pos > 1 && out->ptr[end_pos - 1] == '}') {
+                out->len = end_pos - 1;
+                out->ptr[out->len] = '\0';
+                buf_puts(out, ",\"kvMemCache\":");
+                json_escape(out, kv);
+                buf_puts(out, "}");
+            }
+        }
+    }
 }
 
 bool peer_supervisor_read(const char *host, int port, char *body) {
@@ -6692,6 +7055,7 @@ void placement_engine_launch(engine_launch *el, const char *model_path, const ch
         .tp_pf_dense = pl ? pl->tp_pf_dense : "",
         .tp_pf_rows = pl ? pl->tp_pf_rows : "",
         .tp_windows = pl ? pl->tp_windows : "",
+        .tp_engram_mask = pl ? pl->tp_engram_mask : "",
         .tp_follow = pl && pl->tensor && pl->tp_follow,
         .tp_decode_leader = pl && pl->tensor && pl->tp_decode_leader,
         .tp_rows_home = pl && pl->tensor && pl->tp_rows_home,
@@ -6707,8 +7071,12 @@ void placement_engine_launch(engine_launch *el, const char *model_path, const ch
         .sessions_cap = pl ? atoi(pl->sessions_fit) : 0,
         .sessions_asked = pl ? atoi(pl->sessions_asked) : 0,
         .ngram_tables = pl ? pl->ngram_tables : "",
+        .kv_mem_cache_fallback = pl ? pl->inherited_kv_mem_cache : "",
         .batch_log = pl && pl->batch_log,
     };
+    if (engine_streams(el))
+        el->memory_ceiling_bytes = rank_streaming_budget(pl ? atoi(pl->ranks_here) : 1,
+                                                         pl ? atoi(pl->ceiling_permille) : 0);
 }
 
 int probe_serving_page(int port, const char *path, char *head, size_t head_cap) {
@@ -7335,7 +7703,7 @@ void serve_model_file(int cfd, const char *query) {
     if (sliced) slice_reads_in_flight_leave(read_slot);
     const long long want = want_bytes;
     if (sent < want) {
-        log_line("model file: sent %lld of %lld bytes of %s — the peer stopped reading",
+        log_line("model file: sent %lld/%lld bytes of %s; peer disconnected",
                  sent, want, base);
     }
 }
@@ -7398,7 +7766,7 @@ void resolve_engine(void) {
             if (access(cand, X_OK) != 0) {
                 snprintf(cand, sizeof(cand), "%s", engine_server_program);
                 if (access(cand, X_OK) != 0) {
-                    log_line("no engine beside %s/%s: a launch will refuse",
+                    log_line("no engine found at %s/%s; launches will fail",
                              real, engine_server_program);
                     return;
                 }
@@ -7446,6 +7814,6 @@ void resolve_engine(void) {
     if (!g_engine_cli[0] && cli_is_program(engine_worker_program))
         snprintf(g_engine_cli, sizeof(g_engine_cli), "%s", engine_worker_program);
     if (!g_engine_cli[0])
-        log_line("no %s beside the engine: tensor-parallel workers will refuse",
+        log_line("no %s found beside engine; tensor-parallel workers will fail",
                  engine_worker_program);
 }

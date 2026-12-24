@@ -1,0 +1,1 @@
+[THINK]I'll respond to the question. Should explain eventual consistency distributed database. Should be clear concise but enough. Define replicas converge if no new updates, reads may return stale temporarily, propagation async, tradeoffs availability/latency, examples, not eventual forever, conflicts resolution, consistency models. Perhaps mention Dynamo/Cassandra

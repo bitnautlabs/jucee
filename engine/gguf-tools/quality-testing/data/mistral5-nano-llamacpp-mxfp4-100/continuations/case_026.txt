@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Write a brief plan for testing long-context prompt chunking." I'll produce a brief plan. Should infer context: testing long-context prompt chunking likely software/LLM prompt chunking. I'll outline objectives, test cases, metrics, procedure. Keep it concise. Could include

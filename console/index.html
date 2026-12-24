@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#121110">
 <title>Jucee</title>
-<meta name="description" content="Operator console for a ds4-server process: cluster topology, throughput, requests, pre-flight.">
+<meta name="description" content="Operator console for a jucee-engine process: cluster topology, throughput, requests, pre-flight.">
 <link rel="icon" type="image/png" href="favicon.png?v=2">
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=2">
 <link rel="stylesheet" href="styles.css">
@@ -58,6 +58,22 @@
       </button>
     </div>
     <div class="rail-foot">
+      <div class="rail-notice-wrap" id="rail-notice-wrap" hidden>
+        <button class="rail-btn rail-notice-trigger" id="rail-notice-toggle" type="button"
+                aria-label="Announcement" aria-haspopup="dialog" aria-expanded="false" aria-controls="rail-notice">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span class="rail-notice-dot" aria-hidden="true"></span>
+          <span class="rail-tip" id="rail-notice-tip">Announcement</span>
+        </button>
+        <aside class="rail-notice" id="rail-notice" role="region" aria-label="Announcement">
+          <div class="rail-notice-head">
+            <span class="rail-notice-title" id="rail-notice-title"></span>
+            <button class="rail-notice-x" id="rail-notice-close" type="button" aria-label="Dismiss announcement" title="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+          </div>
+          <p class="rail-notice-text" id="rail-notice-text"></p>
+          <a class="rail-notice-cta" id="rail-notice-cta" target="_blank" rel="noreferrer" hidden></a>
+        </aside>
+      </div>
       <button class="rail-btn rail-update" id="rail-update" type="button" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>
         <span class="rail-tip" id="rail-update-label">Update</span>
@@ -102,7 +118,7 @@
               <button type="button" role="radio" data-placement="single" aria-checked="false" tabindex="-1"><b>Single</b><small>One Mac runs it</small></button>
               <button type="button" role="radio" data-placement="pipeline" aria-checked="false" tabindex="-1"><b>Pipeline</b><small>Each Mac runs some of the layers</small></button>
               <button type="button" role="radio" data-placement="tensor" aria-checked="false" tabindex="-1"><b>Tensor</b><small>Every Mac shares every layer</small></button>
-              <button type="button" role="radio" data-placement="helper" aria-checked="false" tabindex="-1"><b>Co-Prefill</b><small>A second Mac reads long prompts</small></button>
+              <button type="button" role="radio" data-placement="helper" aria-checked="false" tabindex="-1"><b>Co-Prefill</b><small>Other Macs help read long prompts</small></button>
             </div>
           </div>
         </div>
@@ -314,6 +330,11 @@
                   </div>
                 </details>
                 <div class="config-conflicts" id="config-conflicts" hidden></div>
+                <div class="config-missing" id="config-missing" hidden>
+                  <span class="config-missing-note" id="config-missing-note"></span>
+                  <button class="btn btn-quiet" type="button" id="config-missing-remove"
+                          data-action="remove-model">Remove</button>
+                </div>
               </div>
             </header>
             <form class="field-form sec-cards" id="models-config-form">
@@ -574,6 +595,11 @@
           </div>
 
           <div class="models-table-panel" id="models-table-panel">
+            <div class="models-missing-strip" id="models-missing-strip" hidden>
+              <span class="models-missing-text" id="models-missing-text"></span>
+              <span class="models-missing-sep" aria-hidden="true">&middot;</span>
+              <button class="models-missing-link" type="button" id="models-missing-clean">Clean up</button>
+            </div>
             <table class="table" id="models-table">
                 <caption class="sr-only">Registered models</caption>
                 <thead>
@@ -747,7 +773,7 @@
               <select id="logs-voice" title="Source">
                 <option value="all">All sources</option>
                 <option value="supervisor">jucee-supervisor</option>
-                <option value="model">ds4-server</option>
+                <option value="model">jucee-engine</option>
               </select>
               <label class="sr-only" for="logs-scope">Run</label>
               <select id="logs-scope" title="Run"><option value="current">Current run</option><option value="all">All runs</option></select>

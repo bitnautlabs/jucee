@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Scrivi un progetto conciso per un server TCP echo con client lenti." Means write concise project for TCP echo server with slow clients. Should infer likely wants code/project design handling slow clients. I'll provide concise project perhaps Python asyncio server with timeouts, per-client tasks

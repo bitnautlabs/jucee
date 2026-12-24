@@ -59,12 +59,16 @@ int pull_companion(const char *body, const char *expected_model, const char *exp
                    char ticket[COMPANION_TICKET_SIZE], struct stat *confirmed, char *why, size_t why_cap);
 int companion_transfer_status(const char *ticket, struct stat *confirmed, char *why, size_t why_cap);
 bool cancel_active_pull(const char *ticket, bool only_owned);
+int pull_preflight_disk(const char *dest, const char *file, const char *body, bool slice,
+                        char *why, size_t why_cap);
 int start_pull(const char *host, int port, const char *file, const char *id,
                       const char *settings, bool slice, char *why, size_t why_cap);
 int slices_delete(const char *model, const char *layers, char *why, size_t why_cap);
 void app_archive_path(char *path, size_t cap);
 void serve_app_bundle(int cfd);
 void *release_loop(void *arg);
+void *notice_loop(void *arg);
+void payload_notice_fields(buf *b);
 int release_check_now(char *why, size_t cap);
 int release_stage(char *why, size_t cap);
 

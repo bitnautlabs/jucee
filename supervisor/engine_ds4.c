@@ -7,7 +7,7 @@
 #include <string.h>
 
 const char engine_name[] = "ds4";
-const char engine_server_program[] = "ds4-server";
+const char engine_server_program[] = "jucee-engine";
 const char engine_worker_program[] = "ds4";
 
 int engine_child_environment(const char **names, const char **values, int cap) {
@@ -89,8 +89,8 @@ static const char *batched_sessions_value(const engine_launch *l, const char *v,
     if (l->sessions_cap <= 0 || asked <= l->sessions_cap) return v;
     snprintf(out, cap, "%d", l->sessions_cap);
     if (!l->quiet)
-        log_line("launch: batched sessions: %d asked, %d fit on every machine of this run (the plan)", asked,
-                 l->sessions_cap);
+        log_line("launch: batched sessions capped to %d (requested %d, limited by cluster memory)",
+                 l->sessions_cap, asked);
     return out;
 }
 
@@ -107,7 +107,7 @@ static bool machine_passes(const engine_launch *l, const char *key) {
 
 typedef struct {
     const char *key;
-    const char *env[4];
+    const char *env[5];
 } engine_env_switch;
 
 static const char g_hy4_attn_split_env[] = "DS4_HY4_TP_ATTN_SPLIT";
@@ -116,9 +116,11 @@ static const engine_env_switch g_model_env[] = {
     { "tp_kda_split",     { "DS4_GLM_TP_KDA_SPLIT", NULL } },
     { "tp_dense_split",   { "DS4_GLM_TP_DENSE_SPLIT", NULL } },
     { "tp_vocab_split",   { "DS4_GLM_TP_VOCAB_SPLIT", "DS4_QWEN4_TP_VOCAB_SPLIT",
-                            "DS4_MUSE_TP_VOCAB_SPLIT", "DS4_ERGO_TP_VOCAB_SPLIT" } },
+                            "DS4_MUSE_TP_VOCAB_SPLIT", "DS4_ERGO_TP_VOCAB_SPLIT",
+                            "DS4_M5_TP_VOCAB_SPLIT" } },
     { "tp_attn_split",    { "DS4_QWEN4_TP_ATTN_SPLIT", "DS4_MUSE_TP_ATTN_SPLIT",
-                            g_hy4_attn_split_env, "DS4_ERGO_TP_ATTN_SPLIT" } },
+                            g_hy4_attn_split_env, "DS4_ERGO_TP_ATTN_SPLIT",
+                            "DS4_M5_TP_ATTN_SPLIT" } },
     { "hy4_kv_f32",       { g_hy4_kv_f32_env, NULL } },
     { "tp_shared_split",  { "DS4_QWEN4_TP_SHARED_SPLIT", NULL } },
     { "tp_delta_split",   { "DS4_QWEN4_TP_DELTA_SPLIT", NULL } },
@@ -243,7 +245,7 @@ int engine_launch_environment(const engine_launch *l, char *buf, size_t buf_cap,
             : (!strcmp(v, "on") || !strcmp(v, "true") || !strcmp(v, "1")) ? "1"
             : (!strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "0")) ? "0" : NULL;
         if (!to) continue;
-        for (int k = 0; k < 4 && g_model_env[i].env[k] && n < cap; k++) {
+        for (int k = 0; k < 5 && g_model_env[i].env[k] && n < cap; k++) {
             if (hy4 && (g_model_env[i].env[k] == g_hy4_attn_split_env ||
                         g_model_env[i].env[k] == g_hy4_kv_f32_env)) continue;
             names[n] = g_model_env[i].env[k];
@@ -363,15 +365,20 @@ bool engine_streams_from_ssd(const engine_launch *l) {
 
 bool engine_streamed_drafters(const engine_launch *l) {
     static const char key[] = "DS4_STREAMED_DRAFTERS=";
-    bool on = false;
+    bool on = false, given = false;
     for (const char *p = l->model_value(l->model_ctx, "extra_env"); *p; ) {
         p += strspn(p, " \t");
         const size_t len = strcspn(p, " \t");
-        if (len >= sizeof(key) - 1 && strncmp(p, key, sizeof(key) - 1) == 0)
+        if (len >= sizeof(key) - 1 && strncmp(p, key, sizeof(key) - 1) == 0) {
             on = len == sizeof(key) && p[sizeof(key) - 1] == '1';
+            given = true;
+        }
         p += len;
     }
-    return on;
+    if (given) return on;
+    const char *arch = l->arch ? l->arch : "";
+    return !strcmp(arch, "muse-spark") ||
+           !strcmp(arch, "glm-dsa") || !strcmp(arch, "ergo");
 }
 
 static const char *streamed_external_switch(const engine_launch *l) {
@@ -460,14 +467,14 @@ bool engine_uses_companion(const engine_launch *l, const char *key, const char *
 }
 
 static bool helper_serve_arg(const engine_launch *l, char *out, size_t cap) {
-    const char *colon = strchr(l->layers, ':');
-    unsigned end = 0;
+    unsigned start = 0, end = 0;
     char host[128] = "";
     int port = 0;
-    if (!colon || sscanf(colon + 1, "%u", &end) != 1 || sscanf(l->listen, "%127s %d", host, &port) != 2 ||
-        port <= 0)
+    if (sscanf(l->layers, "%u:%u", &start, &end) != 2 || start > end ||
+        sscanf(l->listen, "%127s %d", host, &port) != 2 || port <= 0)
         return false;
-    snprintf(out, cap, "%s:%d:%u", host, port, end + 1u);
+    if (start > 0u) snprintf(out, cap, "%s:%d:%u:%u", host, port, start, end + 1u);
+    else snprintf(out, cap, "%s:%d:%u", host, port, end + 1u);
     return true;
 }
 
@@ -481,7 +488,13 @@ static void add_placement(argv_list *v, const engine_launch *l, bool streamed) {
         if (l->listen[0] && !is_tensor_worker(l)) argv_add_host_port(v, "--listen", l->listen);
         if (l->coordinator[0]) argv_add_host_port(v, "--coordinator", l->coordinator);
     }
-    if (l->helper && l->helper[0]) argv_add_pair(v, "--co-prefill", l->helper);
+    if (l->helper && l->helper[0]) {
+        char list[2048];
+        snprintf(list, sizeof(list), "%s", l->helper);
+        char *save = NULL;
+        for (char *item = strtok_r(list, ";", &save); item; item = strtok_r(NULL, ";", &save))
+            if (item[0]) argv_add_pair(v, "--co-prefill", item);
+    }
     if (l->transport[0]) argv_add_pair(v, "--transport", l->transport);
     if (l->tensor) {
         argv_add(v, "--tensor-parallel");
@@ -493,6 +506,7 @@ static void add_placement(argv_list *v, const engine_launch *l, bool streamed) {
         }
         if (l->tp_shares && l->tp_shares[0]) argv_add_pair(v, "--tp-expert-shares", l->tp_shares);
         if (l->tp_windows && l->tp_windows[0]) argv_add_pair(v, "--tp-expert-windows", l->tp_windows);
+        if (l->tp_engram_mask && l->tp_engram_mask[0]) argv_add_pair(v, "--tp-engram-local-mask", l->tp_engram_mask);
         if (l->tp_dense && l->tp_dense[0]) argv_add_pair(v, "--tp-dense-shares", l->tp_dense);
         if (l->tp_pf && l->tp_pf[0]) argv_add_pair(v, "--tp-prefill-expert-shares", l->tp_pf);
         if (l->tp_pf_dense && l->tp_pf_dense[0]) argv_add_pair(v, "--tp-prefill-dense-shares", l->tp_pf_dense);
@@ -513,6 +527,16 @@ static void add_placement(argv_list *v, const engine_launch *l, bool streamed) {
             char cap[32];
             snprintf(cap, sizeof(cap), "%llu", (unsigned long long)units);
             argv_add_pair(v, streamed ? "--kv-mem-ceiling-bytes" : "--kv-mem-ceiling-mb", cap);
+        }
+    } else if (!l->restore_check && l->kv_memory_ceiling_bytes &&
+               l->kv_memory_ceiling_bytes > l->memory_ceiling_bytes) {
+        const uint64_t units = streamed
+            ? l->kv_memory_ceiling_bytes
+            : l->kv_memory_ceiling_bytes / (1024ull * 1024ull);
+        if (units) {
+            char cap[32];
+            snprintf(cap, sizeof(cap), "%llu", (unsigned long long)units);
+            argv_add_pair(v, streamed ? "--ram-ceiling-bytes" : "--ram-ceiling-mb", cap);
         }
     }
 }
@@ -551,7 +575,8 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
     }
     const bool scoring_here = scores_here(l);
     const bool hy4_arch = gguf_arch_is_hy4(l->arch);
-    const bool embedded_mtp = (strcmp(l->arch, "glm5-next") == 0 || strcmp(l->arch, "glm-dsa") == 0) &&
+    const bool embedded_mtp = (strcmp(l->arch, "glm5-next") == 0 || strcmp(l->arch, "glm-dsa") == 0 ||
+                               strcmp(l->arch, "mistral5") == 0) &&
         (!l->role[0] || l->tensor);
     const char *external_drafter = streamed ? streamed_external_switch(l) : "";
     const bool use_embedded_mtp = embedded_mtp && !external_drafter[0];
@@ -585,14 +610,13 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
                              : "This machine holds a later part of the model, so the run takes no images. "
                                "The machine that starts the run reads them.");
                 }
-                if (!l->quiet) log_line("launch: --vision stays home: %s", l->vision_why);
+                if (!l->quiet) log_line("launch: skipping --vision: %s", l->vision_why);
             } else if (scoring_here && strcmp(f->key, "mtp_model") == 0) {
                 const char *drafter = drafter_off(l, path);
                 if (!l->quiet && streamed && !external_drafter[0])
-                    log_line("launch: --mtp-model stays home: the run streams from SSD, and the engine says "
-                             "\"--ssd-streaming is not compatible with --mtp-model yet\"");
+                    log_line("launch: skipping --mtp-model: incompatible with SSD streaming");
                 else if (!l->quiet && drafter)
-                    log_line("launch: --mtp-model stays home: %s is switched off on this model",
+                    log_line("launch: skipping --mtp-model: %s is turned off for this model",
                              strcmp(drafter, "dflash") == 0 ? "DFlash" :
                              strcmp(drafter, "dspark") == 0 ? "DSpark" : "MTP");
             } else if (!scoring_here) {
@@ -614,12 +638,13 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
             continue;
         const bool mtp_travels = strcmp(f->key, "mtp") == 0 &&
                                  (strcmp(l->arch, "qwen4exp") == 0 ||
-                                  strcmp(l->arch, "glm5-next") == 0);
+                                  strcmp(l->arch, "glm5-next") == 0 ||
+                                  strcmp(l->arch, "mistral5") == 0);
         const bool dspark_travels = dspark_stage && strcmp(f->key, "dspark") == 0;
         if (l->role[0] && strcmp(l->arch, "glm-dsa") == 0 &&
             (dflash_travels || strcmp(f->key, "mtp") == 0)) {
             if (!full_glm_strip && !l->quiet)
-                log_line("launch: the full GLM-5.3's drafter stays home: its verify rows on a share are not exact yet (plan 11.2.1)");
+                log_line("launch: skipping drafter on full GLM-5.3 split run (verify rows not yet exact)");
             full_glm_strip = true;
             skipped_speculative = true;
             continue;
@@ -647,13 +672,13 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
             continue;
         if (strcmp(f->key, "max_tokens") == 0 && !scoring_here) continue;
         if (one_session_only && strcmp(f->key, "batched_session") == 0) {
-            if (!l->quiet) log_line("launch: --batched-session stays home: %s", one_session_why);
+            if (!l->quiet) log_line("launch: skipping --batched-session: %s", one_session_why);
             continue;
         }
         if (v41_stage && strncmp(f->key, "ssd_streaming", 13) == 0) {
             if (!l->quiet)
-                log_line("launch: --%s stays home: the engine holds a V4.1 "
-                         "pipeline stage's layers resident", f->flag + 2);
+                log_line("launch: skipping --%s: V4.1 pipeline stages keep layers resident",
+                         f->flag + 2);
             continue;
         }
         if (f->shape == TAKES_WORDS) {
@@ -696,29 +721,29 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
     if (drafter_on && scoring_here && !cli_worker) argv_add(cmd, "--mtp-exact-sampling");
     if (skipped_speculative && !full_glm_strip && !l->quiet)
         log_line(strcmp(l->role, "helper") == 0
-                 ? "helper: drafters and speculative prefill stay on the machine that decodes; a helper runs its layers only"
+                 ? "helper: skipping drafters and speculative prefill (helper only runs its layers)"
                  : streamed_target_only_worker
-                 ? "worker: the coordinator holds the drafter; this worker checks its target tokens with the coordinator"
+                 ? "worker: drafter runs on the leader; this worker verifies target tokens"
                  : tensor_worker
-                 ? "worker: speculative prefill stays on the coordinator; MTP and DSpark run on both ranks"
+                 ? "worker: skipping speculative prefill (leader only); MTP and DSpark run on all ranks"
                  : switched_on(l->model_value(l->model_ctx, "dflash"))
-                 ? "worker: speculative prefill, MTP and DSpark stay on the coordinator; DFlash runs on every stage"
+                 ? "worker: skipping speculative prefill, MTP, and DSpark (leader only); DFlash runs on every stage"
                  : strcmp(l->arch, "qwen4exp") == 0 ||
+                   strcmp(l->arch, "mistral5") == 0 ||
                    (strcmp(l->arch, "glm5-next") == 0 && switched_on(l->model_value(l->model_ctx, "mtp")))
-                 ? "worker: speculative prefill stays on the coordinator; the predictor runs on every stage"
+                 ? "worker: skipping speculative prefill (leader only); predictor runs on every stage"
                  : dspark_stage && switched_on(l->model_value(l->model_ctx, "dspark"))
-                 ? "worker: speculative prefill stays on the coordinator; DSpark runs on every stage, its file on the head"
-                 : "worker: the speculative settings stay on the coordinator");
+                 ? "worker: skipping speculative prefill (leader only); DSpark runs on every stage (model file stays on leader)"
+                 : "worker: skipping speculative settings (leader only)");
 
     if (cli_worker) {
         if (!l->quiet)
-            log_line("worker: the machine's KV cache settings are the server's; "
-                     "a ds4 worker takes none of them");
+            log_line("worker: skipping KV cache settings (leader only)");
         return;
     }
     if (!streamed && l->sessions_asked > 1) {
         if (one_session_only) {
-            if (!l->quiet) log_line("launch: --batched-session stays home: %s", one_session_why);
+            if (!l->quiet) log_line("launch: skipping --batched-session: %s", one_session_why);
         } else {
             char asked[16], capped[16];
             snprintf(asked, sizeof(asked), "%d", l->sessions_asked);
@@ -738,7 +763,7 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
             (!scoring_here || l->model_value(l->model_ctx, "max_tokens")[0]))
             continue;
         if (one_session_only && strcmp(f->key, "batched_session") == 0) {
-            if (!l->quiet) log_line("launch: --batched-session stays home: %s", one_session_why);
+            if (!l->quiet) log_line("launch: skipping --batched-session: %s", one_session_why);
             continue;
         }
         const char *v = l->machine_value(l->machine_ctx, f->key);
@@ -759,8 +784,19 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
         argv_add_pair(cmd, f->flag, v);
     }
     if (skipped_kv && !l->quiet)
-        log_line("%s: the machine's KV cache settings stay home; only the coordinator keeps checkpoints",
+        log_line("%s: skipping KV cache settings (only the leader saves checkpoints)",
                  strcmp(l->role, "helper") == 0 ? "helper" : "worker");
+    if (scoring_here && l->kv_mem_cache_fallback && l->kv_mem_cache_fallback[0] &&
+        !is_zero(l->kv_mem_cache_fallback)) {
+        const char *local_kv = l->machine_value(l->machine_ctx, "kv_mem_cache");
+        const char *local_disk = l->machine_value(l->machine_ctx, "kv_disk_dir");
+        if ((!local_kv || !local_kv[0]) && (!local_disk || !local_disk[0])) {
+            argv_add_pair(cmd, "--kv-mem-cache", l->kv_mem_cache_fallback);
+            if (!l->quiet)
+                log_line("launch: --kv-mem-cache %s inherited for pipeline coordinator (local kv_mem_cache is unset)",
+                         l->kv_mem_cache_fallback);
+        }
+    }
     const char *machine_sessions = l->machine_value(l->machine_ctx, "batched_session");
     const char *model_sessions = l->model_value(l->model_ctx, "batched_session");
     if (!streamed && !one_session_only && l->sessions_asked == 0 && (!machine_sessions || !machine_sessions[0]) &&
@@ -771,8 +807,7 @@ void engine_command_line(argv_list *cmd, engine_launch *l) {
         if (atoi(given) > 1) {
             argv_add_pair(cmd, "--batched-session", given);
             if (!l->quiet)
-                log_line("launch: %s sessions, the default: a second conversation keeps its own state beside the "
-                         "first (the machine's Batched sessions is not set)", given);
+                log_line("launch: defaulting to %s batched sessions (not set in machine settings)", given);
         }
     }
 }
@@ -828,6 +863,7 @@ static const maker_sampling g_maker_sampling[] = {
     { "qwen4exp",   "1.0", "0.95", "20", "0" },
     { "muse-spark", "1.0", "1.0",  "0",  NULL },
     { "ergo",       "1.0", "1.0",  NULL, NULL },
+    { "mistral5",   "1.0", "1.0",  "0",  "0.005" },
     { GGUF_HY4_LEGACY_ARCH, "0.9", "1.0", "0", NULL },
 };
 

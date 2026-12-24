@@ -17,9 +17,9 @@ def staged(path):
 
 
 def owner(path):
-    m = re.match(r"ds4/models/(\w+)/", path)
+    m = re.match(r"engine/models/(\w+)/", path)
     if m: return m.group(1)
-    if path.startswith("ds4/core/"): return "core"
+    if path.startswith("engine/core/"): return "core"
     return "shared"
 
 
@@ -53,7 +53,7 @@ def tokens(name, body):
 
 
 def main():
-    files = [f for f in git("ls-files", "-s", "ds4/core", "ds4/models", "ds4/ds4_metal.m").split("\n") if f]
+    files = [f for f in git("ls-files", "-s", "engine/core", "engine/models", "engine/ds4_metal.m").split("\n") if f]
     files = [f.split("\t", 1)[1] for f in files]
     files = [f for f in files if f.endswith((".metal", ".m", ".c")) and "/tests/" not in f]
     changed = set(git("diff", "--cached", "--name-only", "--diff-filter=AMR").split())
@@ -67,7 +67,9 @@ def main():
         added_lines[f] = nums
     corpus = {}
     new_defs = []
-    head_text = git("grep", "-h", "-o", "-E", r"(kernel\s+void\s+kernel_\w+|ds4_gpu_\w+\s*\()", "HEAD", "--", "ds4")
+    head_text = git("grep", "-h", "-o", "-E",
+                    r"(kernel[[:space:]]+void[[:space:]]+kernel_[[:alnum:]_]+|ds4_gpu_[[:alnum:]_]+[[:space:]]*\()",
+                    "HEAD", "--", "engine", "ds4")
     head_names = set(re.findall(r"(kernel_\w+|ds4_gpu_\w+)", head_text))
     for f in files:
         text = staged(f)
@@ -84,14 +86,14 @@ def main():
                      and (owner(p) == "core" or owner(p) not in ("shared",))]
             if twins:
                 p, n = twins[0]
-                refusals.append(f"{f}: {name} is {n} in {p} token for token -- call the shared one (in ds4/core/, "
+                refusals.append(f"{f}: {name} is {n} in {p} token for token -- call the shared one (in engine/core/, "
                                 f"moved there first if it is another family's)")
         if mine not in ("core", "shared") and name not in head_names:
             above = "\n".join(lines[max(0, i - 4):i + 1])
             if not TAG.search(above):
                 refusals.append(f"{f}: {name} is new in a family's folder with no reason tag on the lines above it "
                                 f"('layer: own: <the family's own math or format>' or 'layer: faster than core: "
-                                f"<measurement>'); shared work goes in ds4/core/")
+                                f"<measurement>'); shared work goes in engine/core/")
     for r in refusals: print("layer-guard: " + r)
     return 1 if refusals else 0
 

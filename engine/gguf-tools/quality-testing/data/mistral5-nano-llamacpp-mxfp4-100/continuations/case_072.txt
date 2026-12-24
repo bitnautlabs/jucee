@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Che cosa significa consistenza eventuale in un database distribuito?" I'll explain eventual consistency. Should be clear concise but enough. Define replicas, writes accepted, propagation asynchronous, reads may return stale temporarily, converges if no new writes and updates propagate. Contrast strong consistency. Example

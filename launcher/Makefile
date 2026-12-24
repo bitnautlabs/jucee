@@ -27,11 +27,11 @@ APP_ENTITLEMENTS := $(BUILD_DIR)/Jucee.entitlements
 APP_ENTITLEMENT_ARG := $(if $(PROVISION_PROFILE),--entitlements $(APP_ENTITLEMENTS),)
 RESOURCE_DIR := Sources/Jucee/Resources
 
-DS4_ENGINE ?= $(abspath $(CURDIR)/../ds4)
+DS4_ENGINE ?= $(abspath $(CURDIR)/../engine)
 ENGINE_PROBE_FLAGS := --model /nonexistent.gguf --ctx 32768 --port 65535
-DS4_SERVER ?= $(DS4_ENGINE)/ds4-server
+DS4_SERVER ?= $(DS4_ENGINE)/jucee-engine
 DS4_CLI ?= $(DS4_ENGINE)/ds4
-DS4_JOINER ?= $(DS4_ENGINE)/ds4-gguf-join
+DS4_JOINER ?= $(DS4_ENGINE)/jucee-gguf-join
 CLI_PROBE_FLAGS := --model /nonexistent.gguf --ctx 32768 --role worker \
 	--coordinator 127.0.0.1 9911 --transport auto --tensor-parallel
 DS4_CONSOLE ?= $(abspath $(CURDIR)/../console)
@@ -51,14 +51,31 @@ build:
 	@echo "Building $(BINARY_NAME)..."
 	swift build -c release
 
+INSTALLED_OMP_BIN ?= /Applications/Jucee.app/Contents/Resources/omp/omp
+INSTALLED_OMP_LICENSE ?= /Applications/Jucee.app/Contents/Resources/licenses/OMP-LICENSE
+
 omp:
 	@mkdir -p "$(dir $(OMP_BIN))" "$(dir $(OMP_LICENSE))"
-	@if [ ! -f "$(OMP_BIN)" ]; then curl -fsSL "$(OMP_URL)" -o "$(OMP_BIN)"; fi
+	@if [ ! -f "$(OMP_BIN)" ] && [ -f "$(INSTALLED_OMP_BIN)" ]; then \
+	  inst_sha=$$(shasum -a 256 "$(INSTALLED_OMP_BIN)" | awk '{print $$1}'); \
+	  if [ "$$inst_sha" = "$(OMP_SHA256)" ]; then cp "$(INSTALLED_OMP_BIN)" "$(OMP_BIN)"; fi; \
+	fi
+	@if [ ! -f "$(OMP_BIN)" ]; then \
+	  rm -f "$(OMP_BIN).tmp"; \
+	  curl -fsSL --connect-timeout 15 --max-time 180 --retry 2 "$(OMP_URL)" -o "$(OMP_BIN).tmp" && mv "$(OMP_BIN).tmp" "$(OMP_BIN)" || { rm -f "$(OMP_BIN).tmp"; exit 1; }; \
+	fi
 	@actual=$$(shasum -a 256 "$(OMP_BIN)" | awk '{print $$1}'); \
-	 [ "$$actual" = "$(OMP_SHA256)" ] || { echo "OMP binary SHA-256 does not match $(OMP_VERSION)"; exit 1; }
-	@if [ ! -f "$(OMP_LICENSE)" ]; then curl -fsSL "$(OMP_LICENSE_URL)" -o "$(OMP_LICENSE)"; fi
+	 [ "$$actual" = "$(OMP_SHA256)" ] || { rm -f "$(OMP_BIN)"; echo "OMP binary SHA-256 does not match $(OMP_VERSION)"; exit 1; }
+	@if [ ! -f "$(OMP_LICENSE)" ] && [ -f "$(INSTALLED_OMP_LICENSE)" ]; then \
+	  inst_lic_sha=$$(shasum -a 256 "$(INSTALLED_OMP_LICENSE)" | awk '{print $$1}'); \
+	  if [ "$$inst_lic_sha" = "$(OMP_LICENSE_SHA256)" ]; then cp "$(INSTALLED_OMP_LICENSE)" "$(OMP_LICENSE)"; fi; \
+	fi
+	@if [ ! -f "$(OMP_LICENSE)" ]; then \
+	  rm -f "$(OMP_LICENSE).tmp"; \
+	  curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 "$(OMP_LICENSE_URL)" -o "$(OMP_LICENSE).tmp" && mv "$(OMP_LICENSE).tmp" "$(OMP_LICENSE)" || { rm -f "$(OMP_LICENSE).tmp"; exit 1; }; \
+	fi
 	@actual=$$(shasum -a 256 "$(OMP_LICENSE)" | awk '{print $$1}'); \
-	 [ "$$actual" = "$(OMP_LICENSE_SHA256)" ] || { echo "OMP license SHA-256 does not match $(OMP_VERSION)"; exit 1; }
+	 [ "$$actual" = "$(OMP_LICENSE_SHA256)" ] || { rm -f "$(OMP_LICENSE)"; echo "OMP license SHA-256 does not match $(OMP_VERSION)"; exit 1; }
 	@chmod +x "$(OMP_BIN)"
 
 test:
@@ -178,7 +195,7 @@ app: omp build
 	@# with DS4_SKIP_ENGINE=1, which then requires an existing binary.
 	@if [ -z "$(DS4_SKIP_ENGINE)" ]; then \
 		echo "Building the engine in $(DS4_ENGINE)"; \
-		$(MAKE) -s -C $(DS4_ENGINE) MACOS_MIN='$(MACOS_MIN)' NATIVE_CPU_FLAG='$(NATIVE_CPU_FLAG)' ds4-server ds4 ds4-gguf-join || exit 1; \
+		$(MAKE) -s -C $(DS4_ENGINE) MACOS_MIN='$(MACOS_MIN)' NATIVE_CPU_FLAG='$(NATIVE_CPU_FLAG)' jucee-engine ds4 jucee-gguf-join || exit 1; \
 	fi
 	@# Every input is checked before anything is copied: a bundle that
 	@# half-works is worse than a build that stops here.
@@ -188,9 +205,9 @@ app: omp build
 	done
 	@[ -f "$(DS4_DOWNLOADER)" ] || { echo "No downloader at $(DS4_DOWNLOADER) — set DS4_DOWNLOADER=/path/to/download_model.sh"; exit 1; }
 	@[ -f "$(DS4_BLOCK_HASHES)" ] || { echo "No block hashes manifest at $(DS4_BLOCK_HASHES)"; exit 1; }
-	@[ -x "$(DS4_SERVER)" ] || { echo "No built ds4-server at $(DS4_SERVER) — run make -C $(DS4_ENGINE) ds4-server (or make ds4-server from the repo root) and re-run"; exit 1; }
+	@[ -x "$(DS4_SERVER)" ] || { echo "No built jucee-engine at $(DS4_SERVER) — run make -C $(DS4_ENGINE) jucee-engine (or make jucee-engine from the repo root) and re-run"; exit 1; }
 	@[ -x "$(DS4_CLI)" ] || { echo "No built ds4 at $(DS4_CLI) — run make -C $(DS4_ENGINE) ds4 and re-run"; exit 1; }
-	@[ -x "$(DS4_JOINER)" ] || { echo "No built ds4-gguf-join at $(DS4_JOINER): run make -C $(DS4_ENGINE) ds4-gguf-join and re-run"; exit 1; }
+	@[ -x "$(DS4_JOINER)" ] || { echo "No built jucee-gguf-join at $(DS4_JOINER): run make -C $(DS4_ENGINE) jucee-gguf-join and re-run"; exit 1; }
 	@[ -x "$(OMP_BIN)" ] || { echo "No OMP binary at $(OMP_BIN)"; exit 1; }
 	@[ -f "$(OMP_LICENSE)" ] || { echo "No OMP license at $(OMP_LICENSE)"; exit 1; }
 	@# The engine's `make cpu` writes the same two names without Metal, and
@@ -244,9 +261,9 @@ app: omp build
 	@cp $(DS4_CLIENT_EXT) $(APP_NAME)/Contents/Resources/clients/jucee-models.ts
 	@mkdir -p $(APP_NAME)/Contents/Resources/omp
 	@cp $(OMP_BIN) $(APP_NAME)/Contents/Resources/omp/omp
-	@cp $(DS4_SERVER) $(APP_NAME)/Contents/Resources/ds4-server
+	@cp $(DS4_SERVER) $(APP_NAME)/Contents/Resources/jucee-engine
 	@cp $(DS4_CLI) $(APP_NAME)/Contents/Resources/ds4
-	@cp $(DS4_JOINER) $(APP_NAME)/Contents/Resources/ds4-gguf-join
+	@cp $(DS4_JOINER) $(APP_NAME)/Contents/Resources/jucee-gguf-join
 	@# The supervisor: the registry, launches, peers, transfers and the app
 	@# update. This repository's own program, compiled here and copied in as a
 	@# binary — the bundle runs it directly, with no interpreter in between.
@@ -254,7 +271,7 @@ app: omp build
 	@[ -x "$(DS4_SUPERVISOR)/jucee-supervisor" ] || { echo "No supervisor at $(DS4_SUPERVISOR) — set DS4_SUPERVISOR=/path/to/supervisor"; exit 1; }
 	@mkdir -p $(APP_NAME)/Contents/Resources/supervisor
 	@cp $(DS4_SUPERVISOR)/jucee-supervisor $(APP_NAME)/Contents/Resources/supervisor/
-	@[ -d "$(DS4_ENGINE)/core" ] || { echo "No Metal sources at $(DS4_ENGINE)/core — set DS4_ENGINE=/path/to/ds4"; exit 1; }
+	@[ -d "$(DS4_ENGINE)/core" ] || { echo "No Metal sources at $(DS4_ENGINE)/core — set DS4_ENGINE=/path/to/engine"; exit 1; }
 	@rm -rf $(APP_NAME)/Contents/Resources/metal
 	@mkdir -p $(APP_NAME)/Contents/Resources/metal
 	@cp $(DS4_ENGINE)/models/*/*.metal $(DS4_ENGINE)/core/*.metal $(APP_NAME)/Contents/Resources/metal/
@@ -295,7 +312,7 @@ app: omp build
 	@rm -rf $(APP_NAME)/Contents/Resources/gguf-tools
 	@mkdir -p $(APP_NAME)/Contents/Resources/gguf-tools
 	@cp $(dir $(DS4_DOWNLOADER))gguf-tools/*.py $(APP_NAME)/Contents/Resources/gguf-tools/
-	@chmod +x $(APP_NAME)/Contents/Resources/ds4-server $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/ds4-gguf-join $(APP_NAME)/Contents/Resources/download_model.sh $(APP_NAME)/Contents/Resources/omp/omp
+	@chmod +x $(APP_NAME)/Contents/Resources/jucee-engine $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/jucee-gguf-join $(APP_NAME)/Contents/Resources/download_model.sh $(APP_NAME)/Contents/Resources/omp/omp
 	@printf '%s\n' \
 	  'import plistlib, subprocess, sys' \
 	  'ver = lambda s: tuple(([int(x) for x in s.strip().split(".")] + [0, 0, 0])[:3])' \
@@ -314,9 +331,9 @@ app: omp build
 	  '        if ver(v) > lim: sys.exit(f"{b} requires macOS {v} (expected <= {lim_s}): rebuild with MACOS_MIN={lim_s}")' \
 	| python3 - "$(MACOS_MIN)" "$(APP_NAME)/Contents/Info.plist" \
 	  "$(APP_NAME)/Contents/MacOS/$(BINARY_NAME)" \
-	  "$(APP_NAME)/Contents/Resources/ds4-server" \
+	  "$(APP_NAME)/Contents/Resources/jucee-engine" \
 	  "$(APP_NAME)/Contents/Resources/ds4" \
-	  "$(APP_NAME)/Contents/Resources/ds4-gguf-join" \
+	  "$(APP_NAME)/Contents/Resources/jucee-gguf-join" \
 	  "$(APP_NAME)/Contents/Resources/supervisor/jucee-supervisor" \
 	  "$(APP_NAME)/Contents/Resources/omp/omp"
 	@[ -z "$(PROVISION_PROFILE)" ] || { \
@@ -332,8 +349,8 @@ app: omp build
 	@# writing into.
 	@rm -rf $(APP_NAME)/Contents/Resources/app
 	@mkdir -p $(APP_NAME)/Contents/Resources/app
-	@[ "$(SIGN_ID)" = "-" ] && [ -z "$(HARDENED)" ] || $(CODESIGN) $(APP_NAME)/Contents/Resources/ds4-server \
-	   $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/ds4-gguf-join $(APP_NAME)/Contents/Resources/supervisor/jucee-supervisor
+	@[ "$(SIGN_ID)" = "-" ] && [ -z "$(HARDENED)" ] || $(CODESIGN) $(APP_NAME)/Contents/Resources/jucee-engine \
+	   $(APP_NAME)/Contents/Resources/ds4 $(APP_NAME)/Contents/Resources/jucee-gguf-join $(APP_NAME)/Contents/Resources/supervisor/jucee-supervisor
 	@[ "$(SIGN_ID)" = "-" ] && [ -z "$(HARDENED)" ] || $(CODESIGN) --preserve-metadata=entitlements \
 	   $(APP_NAME)/Contents/Resources/omp/omp
 	@$(CODESIGN) $(APP_ENTITLEMENT_ARG) $(APP_NAME)

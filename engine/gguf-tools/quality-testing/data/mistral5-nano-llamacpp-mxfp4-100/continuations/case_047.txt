@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Describe the difference between raw KV rows and compressed KV rows." Should infer context? No context. Should explain general key-value storage raw vs compressed. Could be specific system? Terms raw KV rows and compressed KV rows perhaps in database storage, e.g. TiKV? RocksDB

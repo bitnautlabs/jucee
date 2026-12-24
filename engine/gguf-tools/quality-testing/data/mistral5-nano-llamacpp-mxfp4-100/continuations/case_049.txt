@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Explain why evaluating 50 prompts is more informative than one favorite prompt." Should infer context? User asks general explanation. I'll articulate statistical robustness, coverage, variability, avoid cherry-picking, estimate performance distribution, detect failure modes, compare models, confidence, representative sample.

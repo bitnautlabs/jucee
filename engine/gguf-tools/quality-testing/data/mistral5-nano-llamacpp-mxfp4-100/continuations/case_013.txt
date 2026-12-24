@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Deriva perche RMSNorm richiede somma dei quadrati e riscalamento." User wants derivation why RMSNorm requires sum of squares and rescaling. I'll explain RMS normalization, derive from RMS, scale invariance, variance perhaps. Should be clear. I should derive:

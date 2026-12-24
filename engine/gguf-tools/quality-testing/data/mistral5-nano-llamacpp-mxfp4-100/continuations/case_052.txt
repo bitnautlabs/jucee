@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega online softmax nell'attenzione con variabili semplici." Likely typo "online" perhaps "online softmax" specifically online softmax in attention with simple variables. I'll explain online softmax in attention, simple variables. I should clarify perhaps explain both softmax and

@@ -26,44 +26,44 @@ SUPERVISOR_CONTROL_ONLY = frozenset({
     "supervisor/update.c",
 })
 ALLOWED_CPP = frozenset({
-    "ds4/gguf-tools/quality-testing/score_llama.cpp",
+    "engine/gguf-tools/quality-testing/score_llama.cpp",
 })
 ALLOWED_SOURCES_DUPE_PAIRS = 4
 ALLOWED_MOE_WALK = frozenset({
-    "ds4/ds4_gpu.h",
-    "ds4/ds4_metal.m",
+    "engine/ds4_gpu.h",
+    "engine/ds4_metal.m",
 })
 ALLOWED_CONSOLE_UPPERCASE = 8
 DS4_ROOT_ALLOWED_SRCS = frozenset({
-    "ds4/ds4.c",
-    "ds4/ds4_agent.c",
-    "ds4/ds4_bench.c",
-    "ds4/ds4_cli.c",
-    "ds4/ds4_coprefill.c",
-    "ds4/ds4_dflash_proof.c",
-    "ds4/ds4_distributed.c",
-    "ds4/ds4_engram.c",
-    "ds4/ds4_eval.c",
-    "ds4/ds4_eval_cases.c",
-    "ds4/ds4_help.c",
-    "ds4/ds4_image.c",
-    "ds4/ds4_kvstore.c",
-    "ds4/ds4_layer_pack.c",
-    "ds4/ds4_metal.m",
-    "ds4/ds4_prompt_prefix.c",
-    "ds4/ds4_qwen_lifecycle.c",
-    "ds4/ds4_qwen_runtime.c",
-    "ds4/ds4_qwen_scorer.c",
-    "ds4/ds4_request_stats.c",
-    "ds4/ds4_server.c",
-    "ds4/ds4_spec_prefill.c",
-    "ds4/ds4_ssd.c",
-    "ds4/ds4_status.c",
-    "ds4/ds4_tp.c",
-    "ds4/ds4_unity.c",
-    "ds4/ds4_web.c",
-    "ds4/linenoise.c",
-    "ds4/rax.c",
+    "engine/ds4.c",
+    "engine/ds4_agent.c",
+    "engine/ds4_bench.c",
+    "engine/ds4_cli.c",
+    "engine/ds4_coprefill.c",
+    "engine/ds4_dflash_proof.c",
+    "engine/ds4_distributed.c",
+    "engine/ds4_engram.c",
+    "engine/ds4_eval.c",
+    "engine/ds4_eval_cases.c",
+    "engine/ds4_help.c",
+    "engine/ds4_image.c",
+    "engine/ds4_kvstore.c",
+    "engine/ds4_layer_pack.c",
+    "engine/ds4_metal.m",
+    "engine/ds4_prompt_prefix.c",
+    "engine/ds4_qwen_lifecycle.c",
+    "engine/ds4_qwen_runtime.c",
+    "engine/ds4_qwen_scorer.c",
+    "engine/ds4_request_stats.c",
+    "engine/ds4_server.c",
+    "engine/ds4_spec_prefill.c",
+    "engine/ds4_ssd.c",
+    "engine/ds4_status.c",
+    "engine/ds4_tp.c",
+    "engine/ds4_unity.c",
+    "engine/ds4_web.c",
+    "engine/linenoise.c",
+    "engine/rax.c",
 })
 POISON_RE = re.compile(
     r"memset\s*\([^,]+,\s*0x[1-9a-fA-F][0-9a-fA-F]*\b|0xdead|0x7fc|\bNAN\b|\bpoison",
@@ -76,6 +76,7 @@ FAMILY_GRAPH_FIXTURES = {
     "muse": "tests/muse_graph_bytes.json",
     "hy4": "tests/hy4_graph_bytes.json",
     "ergo": "tests/ergo_graph_bytes.json",
+    "mistral5": "tests/mistral5_graph_bytes.json",
 }
 CATALOG_PREFIX_TO_FAMILY = (
     ("ds41f-", "dsv41"),
@@ -84,6 +85,7 @@ CATALOG_PREFIX_TO_FAMILY = (
     ("hy4-", "hy4"),
     ("muse-spark-", "muse"),
     ("ergo-", "ergo"),
+    ("mistral5-", "mistral5"),
 )
 
 
@@ -114,10 +116,10 @@ def git_ls(*patterns):
 
 
 def check_arch_parity(errors):
-    ds4_c = read_text("ds4/ds4.c")
+    ds4_c = read_text("engine/ds4.c")
     m = re.search(r"ds4_families\[\]\s*=\s*\{(.*?)\};", ds4_c, re.S)
     if not m:
-        errors.append("ds4/ds4.c: could not locate ds4_families[] table")
+        errors.append("engine/ds4.c: could not locate ds4_families[] table")
         return
     ds4_arches = set(re.findall(r'\{\s*"([^"]+)"\s*,', m.group(1))) | {"deepseek4"}
 
@@ -138,31 +140,31 @@ def check_arch_parity(errors):
 
     qg = load_module("quality_gate_lint", "scripts/quality-gate.py")
     model_dirs = {
-        entry for entry in os.listdir(os.path.join(REPO, "ds4", "models"))
-        if os.path.isdir(os.path.join(REPO, "ds4", "models", entry))
+        entry for entry in os.listdir(os.path.join(REPO, "engine", "models"))
+        if os.path.isdir(os.path.join(REPO, "engine", "models", entry))
     }
     qg_dirs = set(qg.RELEASE_FAMILIES) | set(qg.NONRELEASE_DIRS)
     if model_dirs != qg_dirs:
         errors.append(
             f"scripts/quality-gate.py: RELEASE_FAMILIES|NONRELEASE_DIRS ({sorted(qg_dirs)}) "
-            f"!= ds4/models/* ({sorted(model_dirs)})"
+            f"!= engine/models/* ({sorted(model_dirs)})"
         )
     overlap = set(qg.RELEASE_FAMILIES) & set(qg.NONRELEASE_DIRS)
     if overlap:
         errors.append(f"scripts/quality-gate.py: families in both RELEASE and NONRELEASE: {sorted(overlap)}")
 
-    unity = read_text("ds4/ds4_unity.c")
+    unity = read_text("engine/ds4_unity.c")
     unity_dirs = set(re.findall(r'#include\s+"models/([^/]+)/', unity))
     main_dirs = model_dirs - {"qwen35"}
     if unity_dirs != main_dirs:
-        errors.append(f"ds4/ds4_unity.c: includes {sorted(unity_dirs)} != main model dirs {sorted(main_dirs)}")
+        errors.append(f"engine/ds4_unity.c: includes {sorted(unity_dirs)} != main model dirs {sorted(main_dirs)}")
 
-    ds4_mk = read_text("ds4/Makefile")
+    ds4_mk = read_text("engine/Makefile")
     m_fo = re.search(r"^FAMILY_OBJS\s*=\s*(.+)$", ds4_mk, re.M)
     if m_fo:
         mk_dirs = set(re.findall(r"models/([^/]+)/", m_fo.group(1)))
         if mk_dirs != main_dirs:
-            errors.append(f"ds4/Makefile: FAMILY_OBJS {sorted(mk_dirs)} != main model dirs {sorted(main_dirs)}")
+            errors.append(f"engine/Makefile: FAMILY_OBJS {sorted(mk_dirs)} != main model dirs {sorted(main_dirs)}")
 
     layer_sh = read_text("scripts/layer-guard.sh")
     m_lg = re.search(r"\(kernel\|ds4_gpu\)_\(([^)]+)\)_", layer_sh)
@@ -248,50 +250,50 @@ def check_console_contracts(errors):
 
 def check_ds4_invariants(errors):
     cpp_files = [
-        f for f in git_ls("ds4")
+        f for f in git_ls("engine")
         if f.endswith((".cpp", ".cc", ".cxx", ".mm")) and f not in ALLOWED_CPP
     ]
     for f in cpp_files:
-        errors.append(f"{f}: C++ source file forbidden under ds4/ (C, minimal Objective-C, and Metal only)")
+        errors.append(f"{f}: C++ source file forbidden under engine/ (C, minimal Objective-C, and Metal only)")
 
     cuda_re = re.compile(r"\b(?:USE_CUDA|USE_ROCM|__CUDACC__|__HIP__)\b")
-    for f in git_ls("ds4"):
+    for f in git_ls("engine"):
         if not f.endswith((".c", ".h", ".m", ".metal")):
             continue
         text = read_text(f)
         if cuda_re.search(text):
             errors.append(f"{f}: leftover CUDA/ROCm macro found; Apple Silicon only")
 
-    for f in git_ls("ds4/tests/*_graph_bytes.c", "ds4/tests/*_dfly2_gguf.c"):
+    for f in git_ls("engine/tests/*_graph_bytes.c", "engine/tests/*_dfly2_gguf.c"):
         text = read_text(f)
         if '#include "model_header.h"' not in text:
             errors.append(f"{f}: header-only tool must include model_header.h")
         if re.search(r"\bmodel_open\s*\(", text):
             errors.append(f"{f}: header-only tool must not call model_open() (maps full GGUF)")
 
-    ds4_mk = read_text("ds4/Makefile")
+    ds4_mk = read_text("engine/Makefile")
     cur_target = ""
     for lineno, line in enumerate(ds4_mk.splitlines(), 1):
         if line and not line.startswith(("\t", " ", "#")) and ":" in line:
             cur_target = line.split(":", 1)[0].strip()
         if "verbs-stub" in line and cur_target not in ("tests/test_tp_rdma_stub.o", "tests/test_tp_rdma_stub", "test-tp-rdma-stub"):
-            errors.append(f"ds4/Makefile:{lineno}: verbs-stub referenced under target `{cur_target}`")
+            errors.append(f"engine/Makefile:{lineno}: verbs-stub referenced under target `{cur_target}`")
 
-    for f in git_ls("ds4"):
-        if f.startswith("ds4/tests/") or f in ALLOWED_MOE_WALK or not f.endswith((".c", ".h", ".m")):
+    for f in git_ls("engine"):
+        if f.startswith("engine/tests/") or f in ALLOWED_MOE_WALK or not f.endswith((".c", ".h", ".m")):
             continue
         if re.search(r"\bds4_gpu_test_set_flags\s*\(", read_text(f)):
             errors.append(f"{f}: production code must not call ds4_gpu_test_set_flags()")
 
     lut_res = subprocess.run(
-        [sys.executable, os.path.join(REPO, "ds4/core/generate_mxfp4_half_lut.py"), "--check"],
+        [sys.executable, os.path.join(REPO, "engine/core/generate_mxfp4_half_lut.py"), "--check"],
         capture_output=True, text=True,
     )
     if lut_res.returncode != 0:
-        errors.append(f"ds4/core/generate_mxfp4_half_lut.py --check failed: {lut_res.stderr.strip() or lut_res.stdout.strip()}")
+        errors.append(f"engine/core/generate_mxfp4_half_lut.py --check failed: {lut_res.stderr.strip() or lut_res.stdout.strip()}")
 
     ds4_root = subprocess.run(
-        ["git", "-C", REPO, "ls-files", "-co", "--exclude-standard", "ds4/*.c", "ds4/*.m"],
+        ["git", "-C", REPO, "ls-files", "-co", "--exclude-standard", "engine/*.c", "engine/*.m"],
         capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     for f in sorted(set(ds4_root)):
@@ -299,11 +301,11 @@ def check_ds4_invariants(errors):
             continue
         if f not in DS4_ROOT_ALLOWED_SRCS:
             errors.append(
-                f"{f}: new ds4/ root source file is forbidden; place shared multi-family modules in ds4/core/ or family code in ds4/models/<family>/"
+                f"{f}: new engine/ root source file is forbidden; place shared multi-family modules in engine/core/ or family code in engine/models/<family>/"
             )
 
     core_tests = subprocess.run(
-        ["git", "-C", REPO, "ls-files", "-co", "--exclude-standard", "ds4/tests/test_core_*.c"],
+        ["git", "-C", REPO, "ls-files", "-co", "--exclude-standard", "engine/tests/test_core_*.c"],
         capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     for f in sorted(set(core_tests)):
@@ -314,7 +316,7 @@ def check_ds4_invariants(errors):
                 f"{f}: core unit test must poison output buffers (e.g. memset(..., 0xA5, ...)) before verifying outputs"
             )
 
-    models_root = os.path.join(REPO, "ds4", "models")
+    models_root = os.path.join(REPO, "engine", "models")
     for fam in sorted(os.listdir(models_root)):
         fdir = os.path.join(models_root, fam)
         if not os.path.isdir(fdir) or fam in ("vision", "qwen35"):
@@ -326,7 +328,7 @@ def check_ds4_invariants(errors):
         joined = "\n".join(src_texts)
         if "ds4_tp_batch_block_begin" not in joined:
             errors.append(
-                f"ds4/models/{fam}/: missing RDMA verify window (ds4_tp_batch_block_begin) required for family optimization parity"
+                f"engine/models/{fam}/: missing RDMA verify window (ds4_tp_batch_block_begin) required for family optimization parity"
             )
 
     qg = load_module("quality_gate_parity", "scripts/quality-gate.py")
@@ -391,8 +393,8 @@ def check_launcher_and_notices(errors):
             if ver and f"v{ver}" not in notices and ver not in notices:
                 errors.append(f"THIRD_PARTY_NOTICES.md: missing SwiftTerm version {ver} from launcher/Package.resolved")
 
-    for rel in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "ds4/LICENSE",
-                "ds4/third_party/iris/LICENSE", "console/OFL-Fredoka.txt", "bench/code-LICENSE.txt"):
+    for rel in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "engine/LICENSE",
+                "engine/third_party/iris/LICENSE", "console/OFL-Fredoka.txt", "bench/code-LICENSE.txt"):
         if not os.path.exists(os.path.join(REPO, rel)):
             errors.append(f"missing bundled license file: {rel}")
 
@@ -491,7 +493,7 @@ def parse_package_replaces():
 
 
 def ds4_vision_families():
-    models_root = os.path.join(REPO, "ds4", "models")
+    models_root = os.path.join(REPO, "engine", "models")
     fams = set()
     for fam in sorted(os.listdir(models_root)):
         fdir = os.path.join(models_root, fam)
@@ -509,11 +511,11 @@ def ds4_vision_families():
 
 def check_downloader_and_catalogs(errors):
     real = subprocess.run(
-        ["sh", os.path.join(REPO, "ds4/download_model.sh"), "--list-tsv"],
+        ["sh", os.path.join(REPO, "engine/download_model.sh"), "--list-tsv"],
         capture_output=True, text=True, check=True,
     )
     parked = subprocess.run(
-        ["sh", os.path.join(REPO, "ds4/download_model.sh"), "--list-tsv-parked"],
+        ["sh", os.path.join(REPO, "engine/download_model.sh"), "--list-tsv-parked"],
         capture_output=True, text=True, check=True,
     )
     fake = subprocess.run(
@@ -522,7 +524,7 @@ def check_downloader_and_catalogs(errors):
     )
     real_rows = [line.split("\t") for line in real.stdout.splitlines() if line]
     if not real_rows:
-        errors.append("ds4/download_model.sh --list-tsv returned no rows")
+        errors.append("engine/download_model.sh --list-tsv returned no rows")
         return
     expected_cols = len(real_rows[0])
     real_ids = []
@@ -530,7 +532,7 @@ def check_downloader_and_catalogs(errors):
     runnable_ids = []
     for row in real_rows:
         if len(row) != expected_cols or row[-1] not in ("0", "1"):
-            errors.append(f"ds4/download_model.sh --list-tsv malformed row: {row[0] if row else row}")
+            errors.append(f"engine/download_model.sh --list-tsv malformed row: {row[0] if row else row}")
         else:
             real_ids.append(row[0])
             if row[-1] == "1":
@@ -538,7 +540,7 @@ def check_downloader_and_catalogs(errors):
                 fam = next((f for p, f in CATALOG_PREFIX_TO_FAMILY if row[0].startswith(p)), None)
                 if not fam:
                     errors.append(
-                        f"ds4/download_model.sh: runnable catalog target `{row[0]}` has no family mapping in scripts/repo-lint.py"
+                        f"engine/download_model.sh: runnable catalog target `{row[0]}` has no family mapping in scripts/repo-lint.py"
                     )
                 else:
                     catalog_fams.setdefault(fam, []).append(row[0])
@@ -589,11 +591,11 @@ def check_downloader_and_catalogs(errors):
                 continue
             if vision_id not in all_dl_ids:
                 errors.append(
-                    f"supervisor/catalog_meta.c: package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh"
+                    f"supervisor/catalog_meta.c: package `{pid}` references vision target `{vision_id}` missing from engine/download_model.sh"
                 )
             elif pid in offered_id_set and vision_id not in offered_id_set:
                 errors.append(
-                    f"supervisor/catalog_meta.c: shipped package `{pid}` references vision target `{vision_id}` missing from ds4/download_model.sh --list-tsv"
+                    f"supervisor/catalog_meta.c: shipped package `{pid}` references vision target `{vision_id}` missing from engine/download_model.sh --list-tsv"
                 )
         for tid in runnable_ids:
             if tid not in packages:
@@ -605,7 +607,7 @@ def check_downloader_and_catalogs(errors):
             vision_id, _ = packages[tid]
             if fam in vision_fams and not vision_id:
                 errors.append(
-                    f"supervisor/catalog_meta.c: shipped package `{tid}` (family `{fam}` implements vision in ds4/models/{fam}/) has empty vision download ID"
+                    f"supervisor/catalog_meta.c: shipped package `{tid}` (family `{fam}` implements vision in engine/models/{fam}/) has empty vision download ID"
                 )
 
     replaces = parse_package_replaces()
@@ -615,7 +617,7 @@ def check_downloader_and_catalogs(errors):
         for rid, role, fname in replaces:
             if rid not in all_dl_ids:
                 errors.append(
-                    f"supervisor/catalog_meta.c: package_replaces[] target `{rid}` missing from ds4/download_model.sh"
+                    f"supervisor/catalog_meta.c: package_replaces[] target `{rid}` missing from engine/download_model.sh"
                 )
             if role not in ("model", "support", "vision"):
                 errors.append(
@@ -630,7 +632,7 @@ def check_downloader_and_catalogs(errors):
                     f"supervisor/catalog_meta.c: package_replaces[] file `{fname}` collides with an active download_model.sh output"
                 )
 
-    for doc in ("SUPPORT_MATRIX.md", "ds4/docs/MODELS.md"):
+    for doc in ("SUPPORT_MATRIX.md", "engine/docs/MODELS.md"):
         if not os.path.exists(os.path.join(REPO, doc)):
             continue
         text = read_text(doc)
@@ -646,10 +648,10 @@ def check_downloader_and_catalogs(errors):
             if rel not in recipes_doc and os.path.basename(rel) not in recipes_doc:
                 errors.append(f"recipes/README.md: missing recipe script `{rel}`")
 
-    bh_mod = load_module("generate_block_hashes_lint", "ds4/gguf-tools/generate_block_hashes.py")
+    bh_mod = load_module("generate_block_hashes_lint", "engine/gguf-tools/generate_block_hashes.py")
     errors.extend(bh_mod.verify_manifest(
-        os.path.join(REPO, "ds4/block_hashes.json"),
-        os.path.join(REPO, "ds4/download_model.sh"),
+        os.path.join(REPO, "engine/block_hashes.json"),
+        os.path.join(REPO, "engine/download_model.sh"),
     ))
 
 

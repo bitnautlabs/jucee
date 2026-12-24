@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Explain why a GPU prefill path can be faster than single-token decode." Should interpret likely LLM inference prefill vs decode throughput/latency. I'll explain prefill processes many tokens in parallel, matrix-matrix operations, high GPU utilization, amortizes weights, while decode one

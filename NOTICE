@@ -3,7 +3,7 @@ Copyright 2026 Bitnaut, LLC
 https://github.com/bitnautlabs/jucee
 
 Jucee is licensed under the Apache License, Version 2.0 (LICENSE). The engine
-in ds4/ keeps its own MIT terms and copyright holders in ds4/LICENSE.
+in engine/ keeps its own MIT terms and copyright holders in engine/LICENSE.
 Third-party code and its licenses are listed in THIRD_PARTY_NOTICES.md.
 
 Jucee, the Jucee logo and the jelly mascot are trademarks of Bitnaut, LLC.

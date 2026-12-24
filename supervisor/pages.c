@@ -297,6 +297,16 @@ static void write_part_total(const char *sidecar, long long total) {
 }
 
 long long disk_free_bytes(const char *path) {
+    if (path && g_cfg.models_dir[0] &&
+        (strcmp(path, g_cfg.models_dir) == 0 || path_under(path, g_cfg.models_dir))) {
+        const char *env = getenv("JUCEE_TEST_PULL_DISK_FREE");
+        if (env && env[0]) {
+            char *end = NULL;
+            const unsigned long long v = strtoull(env, &end, 10);
+            if (end && *end == '\0')
+                return v > (unsigned long long)LLONG_MAX ? LLONG_MAX : (long long)v;
+        }
+    }
     struct statvfs vfs;
     if (statvfs(path, &vfs) == 0) return (long long)vfs.f_bavail * (long long)vfs.f_frsize;
     char dir[PATH_MAX];
@@ -358,19 +368,19 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
         return -2;
     }
     if (whole && from > 0) {
-        log_line("transfer: %s:%d sent the whole file rather than the rest; starting %s over",
+        log_line("transfer: %s:%d sent the full file instead of resuming; restarting %s",
                  host, port, dest);
         from = 0;
     }
     const char *cl = strcasestr(head, "Content-Length:");
     if (!cl) {
-        log_line("transfer: %s:%d answered without a Content-Length", host, port);
+        log_line("transfer: %s:%d response missing Content-Length", host, port);
         close(fd);
         return -7;
     }
     const long long length = strtoll(cl + 15, NULL, 10);
     if (length <= 0) {
-        log_line("transfer: %s:%d answered with Content-Length: %s", host, port, cl + 15);
+        log_line("transfer: %s:%d invalid Content-Length: %s", host, port, cl + 15);
         close(fd);
         return -7;
     }
@@ -386,7 +396,7 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
     const long long free_bytes = disk_free_bytes(dest);
     *total = length;
     if (free_bytes >= 0 && free_bytes < length) {
-        log_line("transfer: the disk cannot take %s: %lld bytes free, %lld to arrive",
+        log_line("transfer: not enough disk space for %s (%lld bytes free, need %lld)",
                  dest, free_bytes, length);
         close(fd);
         return -11;
@@ -397,8 +407,8 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
         if (cr) sscanf(cr + 14, " bytes %lld-%lld/%lld", &a, &b, &size);
         if (a != from || size <= 0 || size != read_part_total(sidecar) ||
             length != size - from) {
-            log_line("transfer: %s:%d answered the resume of %s with another file "
-                     "(bytes %lld-%lld/%lld); starting over", host, port, dest, a, b, size);
+            log_line("transfer: %s:%d returned a different file when resuming %s "
+                     "(bytes %lld-%lld/%lld); restarting", host, port, dest, a, b, size);
             close(fd);
             return -9;
         }
@@ -437,7 +447,7 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
         ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
         if (n <= 0) break;
         if (fwrite(chunk, 1, (size_t)n, out) != (size_t)n) {
-            log_line("transfer: %s could not be written (%s); %lld of %lld bytes arrived",
+            log_line("transfer: write failed for %s (%s) after %lld/%lld bytes",
                      dest, strerror(errno), *have, *total);
             fclose(out);
             close(fd);
@@ -460,7 +470,7 @@ int fetch_to_file(const char *host, int port, unsigned ifindex, const char *url_
     fclose(out);
     close(fd);
     if (*total > 0 && *have != *total) {
-        log_line("transfer: %s ended early (%lld of %lld bytes)",
+        log_line("transfer: %s ended early (%lld/%lld bytes received)",
                  dest, *have, *total);
         errno = EIO;
         return -6;

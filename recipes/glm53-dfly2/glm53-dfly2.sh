@@ -93,9 +93,9 @@ do
     fi
 done
 
-make -C "$ROOT/ds4/gguf-tools" quants-shared
+make -C "$ROOT/engine/gguf-tools" quants-shared
 if [ -n "$MODE" ]; then
-    python3 "$ROOT/ds4/gguf-tools/glm53_dfly2_convert.py" "$SRC" "$DST" "$MODE" --name "GLM-5.3-Flash-DFly2-$WEIGHTS"
+    python3 "$ROOT/engine/gguf-tools/glm53_dfly2_convert.py" "$SRC" "$DST" "$MODE" --name "GLM-5.3-Flash-DFly2-$WEIGHTS"
 else
-    python3 "$ROOT/ds4/gguf-tools/glm53_dfly2_convert.py" "$SRC" "$DST" --name "GLM-5.3-Flash-DFly2-$WEIGHTS"
+    python3 "$ROOT/engine/gguf-tools/glm53_dfly2_convert.py" "$SRC" "$DST" --name "GLM-5.3-Flash-DFly2-$WEIGHTS"
 fi

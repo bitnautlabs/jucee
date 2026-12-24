@@ -132,6 +132,7 @@ typedef struct {
     const char *tp_pf_dense;
     const char *tp_pf_rows;
     const char *tp_windows;
+    const char *tp_engram_mask;
     bool tp_follow;
     bool tp_decode_leader;
     bool tp_rows_home;
@@ -147,6 +148,7 @@ typedef struct {
     int sessions_cap;
     int sessions_asked;
     const char *ngram_tables;
+    const char *kv_mem_cache_fallback;
     uint64_t memory_ceiling_bytes;
     uint64_t kv_memory_ceiling_bytes;
     const char *restore_cache;

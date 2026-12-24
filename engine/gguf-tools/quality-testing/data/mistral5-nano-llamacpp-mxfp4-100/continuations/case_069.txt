@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Write a short checklist for reviewing a pull request that touches memory lifetimes." I'll produce a short checklist. Should consider context: likely code review checklist for memory lifetimes, C/C++/Rust etc. Keep it concise. Could include ownership, bounds, initialization,

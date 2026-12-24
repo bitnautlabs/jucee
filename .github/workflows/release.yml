@@ -190,9 +190,9 @@ jobs:
           /usr/bin/codesign --verify --deep --strict "$DMG_APP"
           python3 - "$DMG_APP/Contents/Info.plist" \
             "$DMG_APP/Contents/MacOS/Jucee" \
-            "$DMG_APP/Contents/Resources/ds4-server" \
+            "$DMG_APP/Contents/Resources/jucee-engine" \
             "$DMG_APP/Contents/Resources/ds4" \
-            "$DMG_APP/Contents/Resources/ds4-gguf-join" \
+            "$DMG_APP/Contents/Resources/jucee-gguf-join" \
             "$DMG_APP/Contents/Resources/supervisor/jucee-supervisor" \
             "$DMG_APP/Contents/Resources/omp/omp" <<'PY'
           import plistlib, subprocess, sys
@@ -251,11 +251,11 @@ jobs:
           [ "$ver" = "$TAG" ] || { echo "Jucee --version returned '$ver', expected '$TAG'"; exit 1; }
 
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            "$APP/Contents/Resources/ds4-server" --help >/dev/null
+            "$APP/Contents/Resources/jucee-engine" --help >/dev/null
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             "$APP/Contents/Resources/ds4" --help >/dev/null
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            "$APP/Contents/Resources/ds4-gguf-join" --done "$WORK/none.json" | /usr/bin/grep -qx 0
+            "$APP/Contents/Resources/jucee-gguf-join" --done "$WORK/none.json" | /usr/bin/grep -qx 0
           env -i DEVELOPER_DIR="$DEVTOOLS" HOME="$HOME_DIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             "$APP/Contents/Resources/omp/omp" --version >/dev/null
 
@@ -416,14 +416,15 @@ jobs:
           python3 - "$APP/Contents/Resources/metal" "$WORK/ds4_all.metal" <<'PY'
           import ast, pathlib, re, sys
           app_metal = pathlib.Path(sys.argv[1])
-          src = pathlib.Path("ds4/ds4_metal.m").read_text()
+          src = pathlib.Path("engine/ds4_metal.m").read_text()
           m_base = re.search(r'static const char \*ds4_gpu_source =\n((?:"(?:\\.|[^"\\])*"\n)*"(?:\\.|[^"\\])*");', src)
           assert m_base, "ds4_gpu_source not found"
           prelude = "".join(ast.literal_eval(line) for line in m_base.group(1).splitlines())
-          m_req = re.search(r'required_sources\s*=\s*@\[(.*?)\];', src, re.S)
+          m_req = re.search(r'required_sources\[\]\s*=\s*\{(.*?)\};', src, re.S)
           assert m_req, "required_sources not found"
-          names = [pathlib.Path(p).name for p in re.findall(r'@"([^"]+\.metal)"', m_req.group(1))]
+          names = [pathlib.Path(p).name for p in re.findall(r'"((?:core|models)/[^"]+\.metal)"', m_req.group(1))]
           assert len(names) >= 40, len(names)
+          assert (app_metal / "core_moe_routed.metal").is_file(), "missing bundled lazy shader: core_moe_routed.metal"
           parts = [prelude]
           for name in names:
               p = app_metal / name

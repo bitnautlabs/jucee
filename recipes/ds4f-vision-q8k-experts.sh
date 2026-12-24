@@ -7,10 +7,10 @@ REV=e46e16bf6035c6f317eb2ac7458eb0362926d402
 SRC=$MODELS/DeepSeek-V4-Flash-Vision-Exp-Layers37-42Q4KExperts-OtherExpertLayersIQ2XXSGateUp-Q2KDown-AProjQ8-SExpQ8-OutQ8.gguf
 DST=$MODELS/DeepSeek-V4-Flash-Vision-Exp-Q8KExperts-AProjQ8-SExpQ8-OutQ8.gguf
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-T=$HERE/ds4/gguf-tools
+T=$HERE/engine/gguf-tools
 
 for f in "$SRC" "$HF_SRC/model.safetensors.index.json"; do
-    [ -f "$f" ] || { echo "$f is not there (the template: ./ds4/download_model.sh ds4f-vision-q2-q4; the source: HF_SRC)" >&2; exit 1; }
+    [ -f "$f" ] || { echo "$f is not there (the template: ./engine/download_model.sh ds4f-vision-q2-q4; the source: HF_SRC)" >&2; exit 1; }
 done
 if [ -f "$DST" ]; then
     echo "$DST already exists" >&2

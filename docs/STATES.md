@@ -45,7 +45,7 @@ own is marked `awaited`, not given a state.
 
 ## An engine process
 
-Owner: the engine (`ds4_status` in `ds4/ds4_status.c`). It holds one kind and
+Owner: the engine (`ds4_status` in `engine/ds4_status.c`). It holds one kind and
 one state, moves them in `ds4_status_move` against the table below, and reports
 each move as one framed event on the private channel its supervisor hands it at
 fd 3 (`DS4_STATUS_FD`). The supervisor publishes what it last heard on
@@ -124,7 +124,7 @@ A refused move is logged `launcher state: <from> to <to> refused`.
 
 ## A request
 
-Owner: the engine (`request_log` in `ds4/ds4_server.c`). The supervisor keeps a
+Owner: the engine (`request_log` in `engine/ds4_server.c`). The supervisor keeps a
 request from the `request` record the engine sends over the status channel
 (`docs/ENGINE.md`, "Its records"): both the live figures and the finished one.
 

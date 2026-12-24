@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks write small Python function returns median of three numbers. Keep it concise, perhaps with code and explanation. Make sure it's correct. Could use sorted: def mediana(a,b,c): return sorted([a,b,c])[1]. Small. Perhaps type hints? Not necessary. Provide

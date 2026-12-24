@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Che cosa significa backpressure in un server di rete?" I'll explain concept. Should be clear concise but enough. Backpressure = pressure exerted upstream when downstream consumer can't keep up, slowing/stopping production, buffering, flow control. In network server examples:

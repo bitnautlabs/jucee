@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Explain why a page cache can make a second file read faster." Keep it concise but sufficient. Explain OS page cache stores recently read file data in RAM, first read disk, second cache hit avoids disk I/O, memcpy from RAM, less latency, perhaps mmap etc.

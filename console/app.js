@@ -70,6 +70,8 @@ const ui = {
   workspaceEmpty: null,
   busyAction: null,
   fetchingRun: null,
+  fetchingRunAt: 0,
+  pendingTransfer: null,
   addOpen: false,
   fetchOpen: false,
   fetchTouched: false,
@@ -100,6 +102,7 @@ const ui = {
   selected: null,
   pickerOpen: false,
   pickerSearch: '',
+  pickerShowUnavailable: false,
   modelHover: null,
   machOpen: false,
 
@@ -236,6 +239,30 @@ function releaseSelectionForRunElsewhere(runIncludesHere) {
   clearRunCtx();
   ui.selected = null;
   saveSelected(null);
+}
+
+const BANNER_DISMISSED_KEY = 'ds4-banner-dismissed-v1';
+
+function isPersistentBannerKey(key) {
+  return typeof key === 'string' && key.startsWith('wired-high:');
+}
+
+function readDismissedBanners() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(BANNER_DISMISSED_KEY) || '[]');
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x) : []);
+  } catch (e) {
+    return new Set();
+  }
+}
+
+function dismissPersistentBanner(key) {
+  if (!isPersistentBannerKey(key)) return;
+  try {
+    const arr = Array.from(readDismissedBanners());
+    if (!arr.includes(key)) arr.push(key);
+    localStorage.setItem(BANNER_DISMISSED_KEY, JSON.stringify(arr.slice(-32)));
+  } catch (e) { }
 }
 
 function bannerKey(severity, text) {
@@ -1082,6 +1109,7 @@ async function tick() {
       renderModelPicker();
       renderLaunchNote();
       renderBanner();
+      renderNotice();
       if (ui.tab === 'logs') renderLogs();
       if (ui.tab === 'chat') renderChatMeta();
       return;
@@ -1125,7 +1153,7 @@ async function tick() {
       ui.errorDetail = 'It responds to /v1/models but not /state, so it\'s older '
         + 'than the console expects. Telemetry, topology, logs and the model picker '
           + 'won\'t have anything to show. Chat should still work if it serves '
-            + '/v1/chat/completions. To fix this, run a ds4-server that provides '
+            + '/v1/chat/completions. To fix this, run a jucee-engine that provides '
               + '/state, or point ?api= at one.';
     } else {
       setLive('down');
@@ -1509,7 +1537,86 @@ function renderRunPlacement() {
   chip.title = inst.role ? ('Running as the ' + inst.role) : 'Running';
 }
 
+function pullStateForNode(nodeId) {
+  if (!nodeId) return { active: false, error: null, gen: null };
+  const self = nodeId === selfId();
+  const peer = self ? null : peerForNode(nodeId);
+  const sources = [];
+  if (self) {
+    sources.push({ pull: selfPull, inst: sup && sup.instance });
+  } else if (peer) {
+    const payload = peerPayload(peer);
+    if (payload) sources.push({ pull: payload.pull, inst: payload.instance });
+    const probeSup = peer.probe && peer.probe.supervisor;
+    if (probeSup && probeSup !== payload) {
+      sources.push({ pull: probeSup.pull, inst: probeSup.instance });
+    }
+  }
+  let gen = null;
+  for (const s of sources) {
+    if (s.pull && typeof s.pull.generation === 'number' && Number.isFinite(s.pull.generation) && gen === null) {
+      gen = s.pull.generation;
+    }
+    if (s.pull && s.pull.active) return { active: true, error: null, gen };
+  }
+  for (const s of sources) {
+    if (s.pull && s.pull.stage === 'failed' && typeof s.pull.error === 'string' && s.pull.error.trim()) {
+      return { active: false, error: s.pull.error.trim(), gen };
+    }
+    if (s.inst && s.inst.state === 'off' && typeof s.inst.pullError === 'string' && s.inst.pullError.trim()) {
+      return { active: false, error: s.inst.pullError.trim(), gen };
+    }
+  }
+  return { active: false, error: null, gen };
+}
+
+function reconcilePendingTransfer() {
+  const pt = ui.pendingTransfer;
+  if (pt) {
+    const running = clusterRuns().some((r) => r.machines.some((m) => m.id === pt.nodeId));
+    if (running) {
+      ui.pendingTransfer = null;
+      ui.fetchingRun = null;
+      return;
+    }
+    const active = modelTransfers().some((t) => t.id === pt.nodeId);
+    if (active) {
+      pt.sawActive = true;
+      return;
+    }
+    const st = pullStateForNode(pt.nodeId);
+    if (st.active) {
+      pt.sawActive = true;
+      return;
+    }
+    if (!st.error) {
+      pt.sawClear = true;
+    } else {
+      const genChanged = st.gen !== null && pt.priorGen !== null && st.gen !== pt.priorGen;
+      const freshErr = pt.sawActive || pt.sawClear || genChanged || st.error !== pt.priorError;
+      if (freshErr) {
+        ui.pendingTransfer = null;
+        ui.fetchingRun = null;
+        if (!ui.selected && pt.modelId) {
+          ui.selected = pt.modelId;
+          saveSelected(pt.modelId);
+        }
+        ui.actionError = { message: (pt.name ? pt.name + ': ' : '') + st.error, at: Date.now() };
+        return;
+      }
+    }
+    if ((pt.sawActive && Date.now() - pt.at > 5000) || Date.now() - pt.at > 20000) {
+      ui.pendingTransfer = null;
+      ui.fetchingRun = null;
+    }
+  } else if (ui.fetchingRun && Date.now() - ui.fetchingRunAt > 8000
+      && modelTransfers().length === 0 && !liveRun()) {
+    ui.fetchingRun = null;
+  }
+}
+
 function renderBanner() {
+  reconcilePendingTransfer();
   const banner = $('banner');
   const main = $('banner-main');
   const inst = (sup && sup.instance) || null;
@@ -1528,7 +1635,7 @@ function renderBanner() {
   const down = ui.live === 'down';
   const failed = !!(inst && inst.state === 'failed');
   const moving = modelTransfers();
-  const failedAction = !!actionErr && !/downloading the model/.test(actionErr);
+  const failedAction = !!actionErr;
   const handOn = failoverRun();
   const handedOn = handOn && (!failed || failoverCoversFailure(handOn, inst)) ? handOn : null;
   const clamped = clampedGpus();
@@ -1537,6 +1644,12 @@ function renderBanner() {
       && p.probe.supervisor.localNetworkBlocked === true)
     .map((p) => joinName(p));
   if (sup && sup.localNetworkBlocked === true) blockedLocalNet.unshift('this Mac');
+  const blockedFirewall = ((peers && Array.isArray(peers.peers)) ? peers.peers : [])
+    .filter((p) => p && !p.self && !p.offline && p.member !== false && p.probe && p.probe.supervisor
+      && p.probe.supervisor.firewallBlocked === true)
+    .map((p) => joinName(p));
+  if (sup && sup.firewallBlocked === true) blockedFirewall.unshift('this Mac');
+  const highWired = highWiredLimits();
   let severity = null, text = '', go = null, title = '', customKey = null;
 
   const silence = ui.downSince ? Date.now() - ui.downSince : 0;
@@ -1591,9 +1704,10 @@ function renderBanner() {
     title = 'Open the Models screen for the figures.';
     go = 'models';
   } else if (moving.length && !failedAction) {
-  } else if (actionErr && /downloading the model/.test(actionErr)) {
+  } else if (ui.pendingTransfer && !failedAction) {
     severity = 'warn';
-    text = actionErr.replace(/^[^:]*:\s*/, '');
+    const who = ui.pendingTransfer.name;
+    text = (who ? who + ': ' : '') + ui.pendingTransfer.detail;
   } else if (actionErr) {
     severity = 'error';
     text = 'Failed: ' + actionErr;
@@ -1610,15 +1724,38 @@ function renderBanner() {
     customKey = 'gpu-clamp:' + clamped.map((c) => c.id).sort().join(',');
   } else if (blockedLocalNet.length) {
     const names = blockedLocalNet.join(', ');
+    const canOpen = blockedLocalNet.includes('this Mac') && canOpenLocalNetHere();
     severity = 'warn';
-    text = 'Allow Local Network access for Jucee on ' + names
-      + ' (click Allow on its screen or enable Jucee in System Settings > Privacy & Security > Local Network)';
+    text = canOpen
+      ? 'Allow Local Network access for Jucee on ' + names
+      : 'Allow Local Network access for Jucee on ' + names
+        + ' (click Allow on its screen or enable Jucee in System Settings > Privacy & Security > Local Network)';
     title = 'macOS is blocking Jucee on ' + names + ' from reaching your other Macs on the local network.';
+    if (canOpen) go = 'sys:localNetwork';
     customKey = 'local-net:' + blockedLocalNet.slice().sort().join(',');
+  } else if (blockedFirewall.length) {
+    const names = blockedFirewall.join(', ');
+    const canFix = blockedFirewall.includes('this Mac') && canFixFirewallHere();
+    severity = 'warn';
+    text = canFix
+      ? 'Allow incoming connections for jucee-engine on ' + names
+      : 'Allow incoming connections for jucee-engine on ' + names
+        + ' (open Jucee there and click Allow in Firewall, or click Allow when macOS prompts)';
+    title = 'macOS Firewall is blocking incoming connections to jucee-engine on ' + names
+      + ', which multi-Mac runs need.';
+    if (canFix) go = 'sys:firewall';
+    customKey = 'firewall:' + blockedFirewall.slice().sort().join(',');
+  } else if (highWired.length) {
+    severity = 'warn';
+    text = highWiredNotice(highWired);
+    title = highWiredTitle(highWired);
+    if (highWired.some((w) => w.self) && isSupervisor(sup) && ui.tab !== 'engine') go = 'engine';
+    customKey = 'wired-high:' + highWired.map((w) => w.id + ':' + w.wiredMb).sort().join(',');
   }
 
   const key = severity ? (customKey || bannerKey(severity, text)) : '';
-  if (!severity || ui.bannerShut === key) {
+  const shut = !!key && (ui.bannerShut === key || (isPersistentBannerKey(key) && readDismissedBanners().has(key)));
+  if (!severity || shut) {
     banner.hidden = true;
     clear(main);
     if (!severity) ui.bannerShut = null;
@@ -1631,7 +1768,12 @@ function renderBanner() {
   main.append(el('span', 'banner-dot'));
   main.append(el('span', null, text));
   if (go) main.append(el('span', 'banner-action',
-    go === 'logs' ? 'Logs' : go === 'models' ? 'Models' : 'Plan'));
+    go === 'logs' ? 'Logs'
+      : go === 'models' ? 'Models'
+      : go === 'engine' ? 'Engine'
+      : go === 'sys:localNetwork' ? 'Open Settings'
+      : go === 'sys:firewall' ? 'Allow in Firewall'
+      : 'Plan'));
   banner.title = title;
   banner.dataset.go = go || '';
   banner.dataset.run = handedOn && !go ? handedOn.run.runId || '' : '';
@@ -1703,6 +1845,58 @@ function gpuClampTitle(list) {
     const cap = c.maxMHz > 0 ? ' of ' + fmtInt(c.maxMHz) : '';
     return who + ': ' + fmtInt(c.clockMHz) + cap + ' MHz';
   }).join('; ') + '.';
+}
+
+function wiredLimitOverSafe(phys, gpu) {
+  if (phys === null || gpu === null || phys <= 0 || gpu <= 0) return null;
+  const mib = 1024 * 1024;
+  const safeMb = Math.floor((phys - Math.floor(phys / 20)) / mib);
+  const wiredMb = Math.round(gpu / mib);
+  if (wiredMb <= safeMb) return null;
+  return { phys, gpu, wiredMb, safeMb, cmd: 'sudo sysctl iogpu.wired_limit_mb=' + safeMb };
+}
+
+function highWiredLimits() {
+  const out = [];
+  const add = (id, name, self, host) => {
+    if (!host) return;
+    const over = wiredLimitOverSafe(measured(host.memoryPhysicalBytes), measured(host.gpuBudgetBytes));
+    if (!over) return;
+    out.push(Object.assign({ id, name, self }, over));
+  };
+  const sid = selfId() || 'self';
+  add(sid, selfId() ? nodeLabel(selfId()) : 'this Mac', true, sup && sup.host);
+  for (const p of (peers && Array.isArray(peers.peers)) ? peers.peers : []) {
+    if (!p || p.self || p.offline || p.member === false) continue;
+    const pid = peerNodeId(p);
+    if (!pid || out.some((x) => x.id === pid)) continue;
+    const info = peerPayload(p);
+    const host = (info && info.host) || (p.probe && p.probe.supervisor && p.probe.supervisor.host);
+    const ident = nodeIdentity(pid);
+    add(pid, ident.friendlyName || p.name || nodeLabel(pid), false, host);
+  }
+  return out;
+}
+
+function highWiredNotice(list) {
+  if (list.length === 1) {
+    const w = list[0];
+    const who = w.self ? 'this Mac' : w.name;
+    return 'GPU wired limit on ' + who + ' (' + fmtBytes(w.gpu) + ' of ' + fmtBytes(w.phys)
+      + ') leaves macOS under 5% headroom. Lower it with ' + w.cmd + ' to avoid memory-pressure kills.';
+  }
+  const names = list.map((w) => (w.self ? 'this Mac' : w.name)).join(' and ');
+  const first = list[0];
+  const firstWho = first.self ? 'this Mac' : first.name;
+  return 'GPU wired limit leaves macOS under 5% headroom on ' + names
+    + '. Lower iogpu.wired_limit_mb to 95% of RAM (e.g. ' + first.cmd + ' on ' + firstWho
+    + ') to avoid memory-pressure kills.';
+}
+
+function highWiredTitle(list) {
+  return list.map((w) => (w.self ? 'This Mac' : w.name) + ': ' + w.wiredMb + ' MB set, safe max '
+    + w.safeMb + ' MB (95% of ' + fmtBytes(w.phys) + ')').join('; ')
+    + '. Running too close to 100% can cause macOS to force-quit apps and leave GPU memory stuck until a restart.';
 }
 
 function transferNotice(moving) {
@@ -2059,6 +2253,7 @@ function renderView() {
   }
   $('tab-engine').hidden = !isSupervisor(sup);
   renderRelease();
+  renderNotice();
   for (const key of Object.keys(TABS)) {
     const view = $('view-' + key);
     if (view) view.hidden = key !== ui.tab;
@@ -2099,6 +2294,89 @@ function deriveId(file) {
   const cleaned = base.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^[-._]+/, '').replace(/[-._]+$/, '');
   return cleaned || 'model';
+}
+
+const RAIL_NOTICE_KEY = 'ds4-rail-notice-dismissed-v1';
+const RAIL_NOTICE_TABS = new Set(['topology', 'models', 'chat', 'bench', 'metrics', 'requests', 'logs', 'engine']);
+
+function railNoticeHref(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.length >= 256 || /[\s"'<>]/.test(s)) return '';
+  if (/^https:\/\/[^/]+/.test(s)) return s;
+  if (s.startsWith('#') && RAIL_NOTICE_TABS.has(s.slice(1))) return s;
+  return '';
+}
+
+function readDismissedNotices() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(RAIL_NOTICE_KEY) || '[]');
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x) : []);
+  } catch (e) {
+    return new Set();
+  }
+}
+
+function dismissRailNotice(id) {
+  if (!id) return;
+  try {
+    const arr = Array.from(readDismissedNotices());
+    if (!arr.includes(id)) arr.push(id);
+    localStorage.setItem(RAIL_NOTICE_KEY, JSON.stringify(arr.slice(-32)));
+  } catch (e) { }
+  ui.noticePop = false;
+  renderNotice();
+}
+
+function renderNotice() {
+  const wrap = $('rail-notice-wrap');
+  const card = $('rail-notice');
+  const toggle = $('rail-notice-toggle');
+  if (!wrap || !card || !toggle) return;
+  const n = (sup && sup.notice && typeof sup.notice === 'object') ? sup.notice : null;
+  const id = n && typeof n.id === 'string' ? n.id.trim() : '';
+  const text = n && typeof n.text === 'string' ? n.text.trim() : '';
+  const show = !!(id && text && !readDismissedNotices().has(id));
+  if (wrap.hidden !== !show) wrap.hidden = !show;
+  if (!show) {
+    ui.noticePop = false;
+    card.classList.remove('is-pop');
+    toggle.setAttribute('aria-expanded', 'false');
+    card.dataset.noticeId = '';
+    return;
+  }
+  const titleText = n && typeof n.title === 'string' ? n.title.trim() : '';
+  const titleEl = $('rail-notice-title');
+  const textEl = $('rail-notice-text');
+  const tipEl = $('rail-notice-tip');
+  const ctaEl = $('rail-notice-cta');
+  if (card.dataset.noticeId !== id) card.dataset.noticeId = id;
+  titleEl.hidden = !titleText;
+  card.classList.toggle('no-title', !titleText);
+  if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
+  if (textEl.textContent !== text) textEl.textContent = text;
+  const tip = titleText || 'Announcement';
+  if (tipEl.textContent !== tip) tipEl.textContent = tip;
+  const href = railNoticeHref(n.href);
+  if (href) {
+    const cta = (typeof n.cta === 'string' && n.cta.trim()) ? n.cta.trim() : 'Learn more';
+    ctaEl.hidden = false;
+    if (ctaEl.textContent !== cta) ctaEl.textContent = cta;
+    if (ctaEl.getAttribute('href') !== href) ctaEl.setAttribute('href', href);
+    if (href.startsWith('#')) {
+      ctaEl.removeAttribute('target');
+      ctaEl.removeAttribute('rel');
+    } else {
+      ctaEl.setAttribute('target', '_blank');
+      ctaEl.setAttribute('rel', 'noreferrer');
+    }
+  } else {
+    ctaEl.hidden = true;
+    ctaEl.removeAttribute('href');
+  }
+  const collapsed = document.body.classList.contains('rail-closed');
+  const popOpen = collapsed && !!ui.noticePop;
+  card.classList.toggle('is-pop', popOpen);
+  toggle.setAttribute('aria-expanded', String(popOpen));
 }
 
 function renderRelease() {
@@ -2193,6 +2471,7 @@ function renderModelPicker() {
     tierEl.hidden = false;
     toggle.classList.add('has-tier');
   };
+  reconcilePendingTransfer();
   const row = selectedRow();
   const blend = blendEntry();
   const inst = (sup && sup.instance) || null;
@@ -2202,7 +2481,7 @@ function renderModelPicker() {
 
   if (!row && !blend) {
     setPickerTier(null, false);
-    const fetching = ui.fetchingRun;
+    const fetching = ui.fetchingRun || (ui.pendingTransfer && ui.pendingTransfer.modelId) || null;
     const receiving = modelTransfers().length > 0;
     const chosenNode = ui.node
       ? (clusterNodes().find((n) => n.id === ui.node)
@@ -2484,6 +2763,8 @@ function renderPickerList() {
     .map((m) => m.blend));
 
   const all = pickerRows();
+  const missingIds = new Set(all.filter((m) => missingEverywhere(m)).map((m) => m.id));
+  const missingCount = missingIds.size;
   const verdicts = new Map(((mainAnswer() || {}).rows || []).map((r) => [r.id, r.runnable]));
   const runsNow = clusterRuns();
   const pickerNodes = planNodes();
@@ -2502,7 +2783,10 @@ function renderPickerList() {
               + ' ' + (m.blend ? 'blend ' + (target ? modelLabel(target) : m.blend) : '')
               + ' ' + holders).toLowerCase().indexOf(needle) >= 0;
     }
-    return modelKind(m) === 'chat' || modelKind(m) === 'blend';
+    return (modelKind(m) === 'chat' || modelKind(m) === 'blend')
+      && (ui.pickerShowUnavailable
+        || !missingIds.has(m.id)
+        || (ui.selected === m.id && !m.blend));
   }).sort((a, b) => {
     const rank = (m) => (runningId === m.id ? 0 : 1);
     return rank(a) - rank(b) || String(a.id).localeCompare(String(b.id));
@@ -2528,10 +2812,9 @@ function renderPickerList() {
   if (!shown.length) {
     box.append(el('div', 'empty', needle
       ? 'No model matches "' + ui.pickerSearch + '".'
-      : 'This server doesn\'t have any models available.'));
-    return;
-  }
-  shown.forEach((m) => {
+      : missingCount ? 'Every model is missing from disk.'
+        : 'This server doesn\'t have any models available.'));
+  } else shown.forEach((m) => {
     const row = el('button', 'picker-row');
     row.type = 'button';
     row.dataset.id = m.id;
@@ -2627,14 +2910,14 @@ function renderPickerList() {
     const away = !isSelfRunning && !activeRun && elsewhere(m);
     const localUnreadable = !elsewhere(m) && g.readable === false;
     const holders = entryHolders(m);
-    const missingEverywhere = away && holders.length === 0 && !isSlicedOnlyRow(m);
+    const missing = missingIds.has(m.id);
     const planRefused = verdicts.get(m.id) === false;
     const modeAllowsStream = pickerAuto
       ? (!isSlicedOnlyRow(m) || m.pipelineStreamsOffered === true)
       : (pickerMode !== 'helper'
         && (pickerMode !== 'pipeline' || m.pipelineStreamsOffered !== false)
         && (!isSlicedOnlyRow(m) || (pickerMode === 'pipeline' && m.pipelineStreamsOffered === true)));
-    const streamCat = planRefused && !m.ssdStreaming && streamsOffered(m) && !missingEverywhere && modeAllowsStream
+    const streamCat = planRefused && !m.ssdStreaming && streamsOffered(m) && !missing && modeAllowsStream
       ? catalogItemForModel(m) : null;
     const streamMinGb = streamCat ? catalogStreamGb(streamCat.memory) : 0;
     const selfNode = pickerNodes.find((n) => n.self) || null;
@@ -2662,7 +2945,7 @@ function renderPickerList() {
       row.classList.add('is-unrunnable');
       dotState = 'err';
       dotLabel = 'unreadable';
-    } else if (missingEverywhere) {
+    } else if (missing) {
       row.classList.add('is-unrunnable');
       dotState = 'err';
       dotLabel = 'not on any machine';
@@ -2680,6 +2963,15 @@ function renderPickerList() {
     row.append(stateDot(dotState, dotLabel));
     box.append(row);
   });
+  if (!needle && missingCount) {
+    const more = el('button', 'picker-unavailable');
+    more.type = 'button';
+    more.dataset.pickerMore = '1';
+    more.setAttribute('aria-expanded', String(!!ui.pickerShowUnavailable));
+    more.textContent = (ui.pickerShowUnavailable ? 'Hide ' : 'Show ')
+      + missingCount + ' unavailable';
+    box.append(more);
+  }
 }
 
 function opensOnDownloads() {
@@ -2698,6 +2990,7 @@ function renderModels() {
   renderTransfers();
   renderRunBar();
   renderRegistry();
+  renderMissingStrip();
   renderConfigPanel();
   renderAddPanel();
   const blendsView = ui.kind === 'blend' && !ui.fetchOpen && !ui.addOpen;
@@ -3277,6 +3570,57 @@ function peerReportsHere(node) {
   return !!(pay && pay.reachable && pay.here);
 }
 
+function modelIsRunning(row) {
+  if (!row || row.blend) return false;
+  if (row.running === true) return true;
+  if (!row.id) return false;
+  if (selfRunningId() === row.id) return true;
+  return clusterRuns().some((run) => run.model === row.id);
+}
+
+function missingEverywhere(row) {
+  return !!(row && row.configured && modelKind(row) !== 'blend'
+    && row.onDisk === false
+    && entryHolders(row).length === 0
+    && !isSlicedOnlyRow(row)
+    && !modelIsRunning(row));
+}
+
+function missingCanRemoveDirectly(row) {
+  return missingEverywhere(row) && !((row && row.files) || []).length;
+}
+
+function pairedPeerIds() {
+  const self = selfId();
+  if (!self) return [];
+  const ids = [];
+  for (const p of ((peers && Array.isArray(peers.peers)) ? peers.peers : [])) {
+    if (!p || p.self || !peerInCluster(p)) continue;
+    const id = peerNodeId(p);
+    if (!id || id === self) continue;
+    if (ids.indexOf(id) < 0) ids.push(id);
+  }
+  return ids;
+}
+
+function offlinePairedPeers() {
+  const out = [];
+  for (const id of pairedPeerIds()) {
+    const p = peerForNode(id);
+    const read = p ? peerReadState(p) : { ok: false, why: 'unreachable' };
+    if (!p || p.offline || !read.ok) {
+      out.push({ id, name: (p && p.name) || nodeLabel(id),
+                 why: p ? read.why : 'unreachable' });
+    }
+  }
+  return out;
+}
+
+function pairedPeersReachable() {
+  if (!peers || !Array.isArray(peers.peers) || !selfId()) return false;
+  return offlinePairedPeers().length === 0;
+}
+
 function leaderLacksWeights(row, node) {
   if (!row || !node) return false;
   if (elsewhere(row)) {
@@ -3371,6 +3715,27 @@ function renderRegistry() {
   ui.workspaceEmpty = null;
   for (const m of list) {
     tbody.append(m.blend ? blendRow(m, canControl) : modelRow(m, canControl));
+  }
+}
+
+function renderMissingStrip() {
+  const strip = $('models-missing-strip');
+  if (!strip) return;
+  const text = $('models-missing-text');
+  const button = $('models-missing-clean');
+  const missing = modelRows().filter(missingCanRemoveDirectly);
+  const installed = !ui.addOpen && !ui.fetchOpen && ui.kind !== 'blend'
+    && (ui.kind === 'configured' || ui.kind === 'all');
+  const show = installed && !!(registry && registry.canControl)
+    && missing.length >= 2 && pairedPeersReachable();
+  const sig = show ? missing.map((m) => m.id).join('\u0000') + '|' + String(ui.busyAction) : '';
+  if (strip.dataset.draw === sig) return;
+  strip.dataset.draw = sig;
+  strip.hidden = !show;
+  if (text) text.textContent = show ? missing.length + ' missing from disk' : '';
+  if (button) {
+    button.hidden = !show;
+    button.disabled = !show || ui.busyAction !== null;
   }
 }
 
@@ -3514,11 +3879,22 @@ function modelRow(m, canControl) {
     return tr;
   }
 
+  const missing = missingEverywhere(m);
   const rm = el('button', 'btn btn-icon btn-danger');
   rm.setAttribute('aria-label', 'Remove ' + m.id);
   rm.title = running
     ? 'Stop this model before you remove it from the registry.'
-    : 'Remove "' + m.id + '" from the registry, and say which files go with it';
+    : missing && missingCanRemoveDirectly(m)
+      ? 'Remove "' + m.id + '" from the registry. No weights are on disk.'
+      : 'Remove "' + m.id + '" from the registry, and say which files go with it';
+  if (missing) {
+    rm.classList.add('is-missing-remove');
+    const offline = offlinePairedPeers().map((p) => p.name).filter(Boolean);
+    if (offline.length) {
+      rm.title += ' ' + offline.join(', ') + (offline.length === 1 ? ' is' : ' are')
+        + ' offline, so the file may still be on ' + (offline.length === 1 ? 'it.' : 'them.');
+    }
+  }
   rm.append(svgIcon('trash'));
   rm.type = 'button';
   rm.dataset.action = 'remove-model';
@@ -4339,6 +4715,12 @@ function buildEngineSheet() {
       lastGroup = f.group;
     }
     groups[f.group].append(row);
+    if (f.key === 'memoryGuardAggressive') {
+      const wiredWarn = el('div', 'engine-wired-warn');
+      wiredWarn.id = 'engine-wired-warn';
+      wiredWarn.hidden = true;
+      groups[f.group].append(wiredWarn);
+    }
   }
 }
 
@@ -4711,6 +5093,39 @@ function paintEngineSizes() {
       if (key) {
         line.append(el('span', null, 'Volume '), el('b', null, name),
           el('span', null, ' · '), el('b', null, fmtBytes(free)), el('span', null, ' free'));
+      }
+    }
+  }
+  const wiredWarn = $('engine-wired-warn');
+  if (wiredWarn) {
+    const hostPhys = measured(sup && sup.host ? sup.host.memoryPhysicalBytes : null);
+    const over = wiredLimitOverSafe(hostPhys !== null ? hostPhys : memory.total, memory.budget);
+    const key = over ? (over.wiredMb + ':' + over.safeMb + ':' + over.phys) : '';
+    if (wiredWarn.dataset.paint !== key) {
+      wiredWarn.dataset.paint = key;
+      clear(wiredWarn);
+      wiredWarn.hidden = !over;
+      if (over) {
+        const msg = el('p', 'engine-wired-warn-copy',
+          'GPU wired limit is set to ' + fmtBytes(over.gpu) + ' of ' + fmtBytes(over.phys)
+          + ', leaving macOS less than 5% headroom. Under heavy loads macOS can force-quit apps and leave '
+          + 'wired GPU memory stuck until a restart. Recommended max: ');
+        const cmdRow = el('div', 'engine-wired-warn-cmd');
+        cmdRow.append(el('code', null, over.cmd));
+        const copyBtn = el('button', 'btn', 'Copy');
+        copyBtn.type = 'button';
+        copyBtn.addEventListener('click', async () => {
+          const ok = await copyText(over.cmd);
+          if (!ok) return;
+          copyBtn.textContent = 'Copied';
+          copyBtn.classList.add('is-done');
+          window.setTimeout(() => {
+            copyBtn.textContent = 'Copy';
+            copyBtn.classList.remove('is-done');
+          }, 1800);
+        });
+        cmdRow.append(copyBtn);
+        wiredWarn.append(msg, cmdRow);
       }
     }
   }
@@ -5266,8 +5681,8 @@ const DRAFTER_SWITCHES = [
 const TP_SWITCHES = [
   { id: 'config-tp-kda', key: 'tpKdaSplit', families: ['glm'] },
   { id: 'config-tp-dense', key: 'tpDenseSplit', families: ['glm'] },
-  { id: 'config-tp-vocab', key: 'tpVocabSplit', families: ['glm', 'qwen', 'muse', 'ergo'] },
-  { id: 'config-tp-attn', key: 'tpAttnSplit', families: ['qwen', 'muse', 'hy4', 'ergo'] },
+  { id: 'config-tp-vocab', key: 'tpVocabSplit', families: ['glm', 'qwen', 'muse', 'ergo', 'mistral5'] },
+  { id: 'config-tp-attn', key: 'tpAttnSplit', families: ['qwen', 'muse', 'hy4', 'ergo', 'mistral5'] },
   { id: 'config-kv-f32', key: 'hy4KvF32', families: ['hy4'] },
   { id: 'config-tp-shared', key: 'tpSharedSplit', families: ['qwen'] },
   { id: 'config-tp-delta', key: 'tpDeltaSplit', families: ['qwen'] },
@@ -5288,6 +5703,7 @@ function tpSwitchFamily(row) {
   if (arch === 'muse-spark') return 'muse';
   if (arch === 'hy_v4_flash') return 'hy4';
   if (arch === 'ergo') return 'ergo';
+  if (arch === 'mistral5') return 'mistral5';
   return null;
 }
 
@@ -5429,6 +5845,33 @@ function renderConfigTier(row) {
   head.classList.add('has-tier');
 }
 
+function syncConfigMissing(row) {
+  const box = $('config-missing');
+  if (!box) return;
+  const show = !!(row && missingEverywhere(row) && registry && registry.canControl);
+  box.hidden = !show;
+  const button = $('config-missing-remove');
+  if (!button) return;
+  button.hidden = !show;
+  if (!show) {
+    button.dataset.id = '';
+    return;
+  }
+  const offline = offlinePairedPeers().map((p) => p.name).filter(Boolean);
+  const note = $('config-missing-note');
+  if (note) {
+    note.textContent = offline.length
+      ? offline.join(', ') + (offline.length === 1 ? ' is' : ' are')
+        + ' offline, so this file may still be on ' + (offline.length === 1 ? 'it.' : 'them.')
+      : '';
+  }
+  button.dataset.id = row.id;
+  button.disabled = ui.busyAction !== null;
+  button.title = missingCanRemoveDirectly(row)
+    ? 'Remove "' + row.id + '" from the registry. No weights are on disk.'
+    : 'Remove "' + row.id + '" from the registry, and say which files go with it';
+}
+
 function renderConfigPanel() {
   const panel = $('models-config');
   const id = ui.configId;
@@ -5436,11 +5879,13 @@ function renderConfigPanel() {
   if (!panel) return;
   if (!row) {
     panel.hidden = true;
+    syncConfigMissing(null);
     ui.configId = null;
     ui.configBuiltFor = null;
     return;
   }
   panel.hidden = ui.addOpen || ui.fetchOpen;
+  syncConfigMissing(row);
   renderConfigConflicts(row);
   renderConfigTier(row);
   if (ui.configBuiltFor === id) {
@@ -6853,6 +7298,7 @@ async function doRun(id, opts) {
   ui.busyAction = 'run:' + id;
   setActionError(null);
   let fetchStarted = false;
+  let transfersRefreshed = false;
   renderModelPicker();
   renderModels();
   renderPlanningTab();
@@ -6877,6 +7323,10 @@ async function doRun(id, opts) {
         : 'tensor needs a second machine, and this is the only one on your network');
     }
     ui.fetchingRun = placement.ssdStreaming ? id : null;
+    ui.fetchingRunAt = ui.fetchingRun ? Date.now() : 0;
+    ui.pendingTransfer = null;
+    const leadId = fresh.leader || (leaderNode() || {}).id;
+    const priorPull = pullStateForNode(leadId);
     const failover = fresh.failover || null;
     const started = await launchOnLeader(Object.assign({ modelId: id }, placement,
       failover ? { failover } : {}), fresh);
@@ -6891,21 +7341,36 @@ async function doRun(id, opts) {
     if (ui.ngramRunFor === id) ui.ngramRun = ui.ngramRunFor = null;
     if (ui.ctxRunFor === id) clearRunCtx();
     const leading = started && started.leader;
-    if (leading && leading.downloading && /downloading the model/.test(leading.detail || '')) {
-      setActionError(nodeLabel(fresh.leader || (leaderNode() || {}).id) + ': ' + leading.detail);
+    if (leading && leading.downloading) {
+      ui.pendingTransfer = {
+        nodeId: leadId,
+        name: nodeLabel(leadId),
+        modelId: id,
+        detail: leading.detail || 'Sending the model. It will start when ready.',
+        priorError: priorPull.error,
+        priorGen: priorPull.gen,
+        sawActive: false,
+        sawClear: false,
+        at: Date.now(),
+      };
     }
-    const leadId = fresh.leader || (leaderNode() || {}).id;
     if (!fetchStarted && leadId && leadId !== selfId() && !planIncludes(fresh, selfId())) {
       ui.startAsked.set(leadId, { at: Date.now(), modelId: id });
     }
     await refreshControlPlane();
-    releaseSelectionForRunElsewhere(planIncludes(fresh, selfId()));
+    await refreshTransfers(fetchStarted);
+    transfersRefreshed = true;
+    reconcilePendingTransfer();
+    if (!actionErrorText()) {
+      releaseSelectionForRunElsewhere(planIncludes(fresh, selfId()));
+    }
   } catch (e) {
     ui.fetchingRun = null;
+    ui.pendingTransfer = null;
     setActionError(e.message);
   } finally {
     ui.busyAction = null;
-    await refreshTransfers(fetchStarted);
+    if (!transfersRefreshed) await refreshTransfers(fetchStarted);
     renderModelPicker();
     renderModels();
     tick();
@@ -7824,8 +8289,9 @@ async function confirmJoin() {
   const j = wizard.join;
   $('add-machines-go').hidden = true;
   $('add-machines-back').hidden = true;
+  let r = null;
   try {
-    await postJSON('cluster/invite/confirm', { host: j.host, port: j.port });
+    r = await postJSON('cluster/invite/confirm', { host: j.host, port: j.port });
   } catch (err) {
     $('add-machines-note').textContent = err.message;
     $('add-machines-go').hidden = false;
@@ -7833,8 +8299,9 @@ async function confirmJoin() {
     return;
   }
   wizard.join = null;
-  showDone('Secured', j.name + ' is in this cluster.' + (j.rdma && j.rdma.status !== 'enabled'
-    ? ' RDMA over Thunderbolt is off there: ' + RDMA_SWITCH : ''));
+  showDone('Secured', j.name + ' is in this cluster.'
+    + (j.rdma && j.rdma.status !== 'enabled' ? ' RDMA over Thunderbolt is off there: ' + RDMA_SWITCH : '')
+    + (r && r.unkeyedNote ? ' ' + r.unkeyedNote : ''));
 }
 
 async function addMachine() {
@@ -7898,9 +8365,11 @@ function renderAddSteps(s) {
   });
   const name = wizard.name || s.host;
   const title = $('add-machines-title').textContent;
-  if (finished) showDone(wizard.hasJucee ? 'Secured' : 'Installed', name + ' is in this cluster.' + (s.thunderbolt ? ' ' + s.thunderbolt : ''));
+  if (finished) showDone(wizard.hasJucee ? 'Secured' : 'Installed', name + ' is in this cluster.'
+    + (s.thunderbolt ? ' ' + s.thunderbolt : '')
+    + (s.unkeyedNote ? ' ' + s.unkeyedNote : ''));
   else if (s.done) wizardScreen('failed', { title, note: s.said || 'The add stopped.', go: 'Try again' });
-  else $('add-machines-note').textContent = 'Adding ' + name + ' to this cluster.';
+  else $('add-machines-note').textContent = s.said || ('Adding ' + name + ' to this cluster.');
 }
 
 function closeAddMachines() {
@@ -8055,7 +8524,9 @@ function setupMacs() {
   const h = (sup && sup.host) || {};
   out.push({ self: true, name: n.friendlyName || 'This Mac', product: n.productName, chip: n.chipId,
     mem: h.memoryPhysicalBytes, rdma: sup && sup.rdma, os: n.osVersion, tb: sup && sup.thunderbolt,
-    localNetBlocked: !!(sup && sup.localNetworkBlocked) });
+    localNetBlocked: !!(sup && sup.localNetworkBlocked),
+    firewallBlocked: !!(sup && sup.firewallBlocked),
+    firewallEnginePath: sup && sup.firewallEnginePath });
   const seen = new Set([selfId()]);
   for (const p of ((peers && Array.isArray(peers.peers)) ? peers.peers : [])) {
     if (!p || p.self || p.offline || p.member === false || !p.probe || !p.probe.answered || !p.probe.supervisor) continue;
@@ -8064,9 +8535,21 @@ function setupMacs() {
     const ps = p.probe.supervisor;
     out.push({ self: false, name: joinName(p), host: p.host, product: (ps.node || {}).productName,
       chip: (ps.node || {}).chipId, mem: (ps.host || {}).memoryPhysicalBytes, rdma: ps.rdma,
-      os: (ps.node || {}).osVersion, tb: ps.thunderbolt, localNetBlocked: !!ps.localNetworkBlocked });
+      os: (ps.node || {}).osVersion, tb: ps.thunderbolt, localNetBlocked: !!ps.localNetworkBlocked,
+      firewallBlocked: !!ps.firewallBlocked,
+      firewallEnginePath: ps.firewallEnginePath });
   }
   return out;
+}
+
+function canOpenLocalNetHere() {
+  const s = window.juceeSystemSettings;
+  return !!s && (s === true || s.localNetwork !== false) && pageIsOwnWindow();
+}
+
+function canFixFirewallHere() {
+  const s = window.juceeSystemSettings;
+  return !!s && (s === true || !!s.firewall) && pageIsOwnWindow();
 }
 
 function setupMacRow(m) {
@@ -8099,10 +8582,33 @@ function setupMacRow(m) {
   }
   if (flags.childNodes.length) who.append(flags);
   if (m.localNetBlocked) {
-    const ln = el('span', 'setup-mac-ready',
-      'Allow Local Network access on ' + m.name + ' (System Settings > Privacy & Security > Local Network)');
+    const canOpen = m.self && canOpenLocalNetHere();
+    const ln = el('span', 'setup-mac-ready', canOpen
+      ? 'Allow Local Network access on ' + m.name
+      : 'Allow Local Network access on ' + m.name + ' (System Settings > Privacy & Security > Local Network)');
     ln.dataset.on = 'false';
     who.append(ln);
+    if (canOpen) {
+      const btn = el('button', 'btn', 'Open Settings');
+      btn.type = 'button';
+      btn.addEventListener('click', () => sendSystemSettings('localNetwork'));
+      who.append(btn);
+    }
+  }
+  if (m.firewallBlocked) {
+    const canFix = m.self && canFixFirewallHere();
+    const fw = el('span', 'setup-mac-ready', canFix
+      ? 'Allow incoming connections for jucee-engine on ' + m.name
+      : 'Allow incoming connections for jucee-engine on ' + m.name
+        + ' (open Jucee there and click Allow in Firewall, or click Allow when macOS prompts)');
+    fw.dataset.on = 'false';
+    who.append(fw);
+    if (canFix) {
+      const btn = el('button', 'btn', 'Allow in Firewall');
+      btn.type = 'button';
+      btn.addEventListener('click', () => sendSystemSettings('firewall'));
+      who.append(btn);
+    }
   }
   li.append(who);
   return li;
@@ -8281,6 +8787,7 @@ const PACKAGE_TIERS = {
   'ds41f-mxfp4': 'pure',
   'hy4-flash-q8': 'pure',
   'ergo-mxfp4': 'pure',
+  'mistral5-mxfp4': 'pure',
   'glm53-q4': 'fresh',
   'qwen38-q4k': 'fresh',
   'hy4-flash-q4km': 'fresh',
@@ -8573,6 +9080,11 @@ function setupThunderbolt(body, foot) {
     bridge.postMessage('setup');
     renderSetup();
   }, 'primary');
+}
+
+function sendSystemSettings(action) {
+  const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.juceeSystemSettings;
+  if (bridge && typeof bridge.postMessage === 'function') bridge.postMessage(action);
 }
 
 window.juceeThunderboltChanged = (state) => {
@@ -8951,7 +9463,8 @@ function renderSetup() {
 function setupSig() {
   const run = setup.choice ? setupRun(setup.choice) : null;
   const fetching = dl;
-  return JSON.stringify([setup.step, setupMacs().map((m) => [m.name, m.mem, m.rdma && m.rdma.status, m.tb && m.tb.ready, !!m.localNetBlocked]),
+  return JSON.stringify([setup.step, setupMacs().map((m) => [m.name, m.mem, m.rdma && m.rdma.status, m.tb && m.tb.ready, !!m.localNetBlocked, !!m.firewallBlocked, m.firewallEnginePath || '']),
+    canOpenLocalNetHere(), canFixFirewallHere(),
     sup && sup.account,
     fetching && [fetching.id, fetching.state, fetching.stage, fetching.error,
       fetching.have, fetching.total, fetching.percent, (fetching.queue || []).length],
@@ -8997,6 +9510,65 @@ async function doRemoveModel(withFiles) {
   } finally {
     ui.busyAction = null;
     renderRemoveDialog();
+    renderModelPicker();
+    renderModels();
+  }
+}
+
+function requestRemoveModel(id) {
+  const row = modelRows().find((m) => m.id === id);
+  if (!row) return;
+  if (missingCanRemoveDirectly(row)) {
+    doRemoveMissingModel(id);
+    return;
+  }
+  askRemoveModel(id);
+}
+
+async function doRemoveMissingModel(id) {
+  if (ui.busyAction !== null || !(registry && registry.canControl)) return;
+  const row = () => modelRows().find((m) => m.id === id);
+  if (!missingCanRemoveDirectly(row())) {
+    if (row()) askRemoveModel(id);
+    return;
+  }
+  ui.busyAction = 'remove-model';
+  setActionError(null);
+  renderModelPicker();
+  renderModels();
+  try {
+    await postJSON('models/' + encodeURIComponent(id), undefined, 'DELETE');
+    await refreshControlPlane();
+  } catch (e) {
+    setActionError(e.message);
+  } finally {
+    ui.busyAction = null;
+    renderModelPicker();
+    renderModels();
+  }
+}
+
+async function doCleanMissingModels() {
+  if (ui.busyAction !== null || !(registry && registry.canControl)) return;
+  if (!pairedPeersReachable()) return;
+  const ids = modelRows().filter(missingCanRemoveDirectly).map((m) => m.id);
+  if (ids.length < 2) return;
+  ui.busyAction = 'remove-model';
+  setActionError(null);
+  renderModelPicker();
+  renderModels();
+  try {
+    for (const id of ids) {
+      const row = modelRows().find((m) => m.id === id);
+      if (!row || !missingCanRemoveDirectly(row)) continue;
+      await postJSON('models/' + encodeURIComponent(id), undefined, 'DELETE');
+    }
+    await refreshControlPlane();
+  } catch (e) {
+    setActionError(e.message);
+    await refreshControlPlane().catch(() => {});
+  } finally {
+    ui.busyAction = null;
     renderModelPicker();
     renderModels();
   }
@@ -10034,8 +10606,10 @@ function topoShortRole(m, entry, plan) {
     return entry.over > 0 ? 'does not fit' : 'full model';
   if (!entry.layers) return 'no layers';
   const hit = /^(\d+):(output|\d+)$/.exec(String(entry.layers));
-  if (plan.mode === 'helper' && hit && hit[1] === '0' && hit[2] !== 'output')
-    return 'helper · first ' + (Number(hit[2]) + 1) + ' layers';
+  if (plan.mode === 'helper' && hit && hit[2] !== 'output') {
+    if (hit[1] === '0') return 'helper \u00b7 first ' + (Number(hit[2]) + 1) + ' layers';
+    return hit[1] === hit[2] ? 'helper \u00b7 layer ' + hit[1] : 'helper \u00b7 layers ' + hit[1] + '\u2013' + hit[2];
+  }
   if (!hit) return String(entry.layers);
   if (hit[2] === 'output') return 'layers ' + hit[1] + '\u2013out';
   return 'layers ' + hit[1] + '\u2013' + hit[2];
@@ -10807,9 +11381,11 @@ function renderTopoGraph(machines, layout, links, plan, byId, runs, insts, picke
       svg.append(line);
     }
     }
-    const labelled = machines.length >= 3
-      ? (focused || isMiss || l.failed || short)
-      : (focused || isAct || isMiss || l.required);
+    const labelled = route
+      ? true
+      : (machines.length >= 3
+        ? (focused || isMiss || l.failed || short)
+        : (focused || isAct || isMiss || l.required));
     if (labelled && route) {
       const full = linkText;
       const short0 = isMiss ? { text: full, plug: false } : topoPillText(source, speed, byId);
@@ -11400,7 +11976,7 @@ function renderTopoLegend(layout) {
   links.append(legLine('line-dim', 'Idle link'));
   links.append(legLine('line-miss', 'No connection'));
   box.append(links);
-  const press = shownPlacement() === 'helper'
+  const press = shownPlacement() === 'helper' && freeNodes().length <= 2
     ? 'Tap: main, then helper \u00b7 tap a picked one to swap'
     : tapToggles() ? 'Tap: add or remove \u00b7 hold or right-click: lead from it'
       : 'Tap: run it here \u00b7 hold: add or remove';
@@ -11517,15 +12093,30 @@ function planMemoryRow(plan, byId, leaderId) {
 function helperPlanWords(plan, lead, byId) {
   const h = plan.helper || null;
   if (!h) return null;
-  const helperId = h.helper || null;
-  const helperNode = helperId ? byId.get(helperId) : null;
-  const helperEntry = helperId ? plan.per.get(helperId) : null;
-  const helperName = helperNode ? helperNode.label : helperId;
   const leadId = h.leader || (lead && lead.id) || null;
   const leadNode = leadId ? byId.get(leadId) : null;
   const leadName = leadNode ? leadNode.label : leadId;
   const words = ['Co-Prefill'];
   if (leadName) words.push(leadName + ' runs the model and writes every answer');
+  if (Array.isArray(h.helpers) && h.helpers.length > 1) {
+    for (const item of h.helpers) {
+      const hNode = item && item.node ? byId.get(item.node) : null;
+      const hName = hNode ? hNode.label : (item && item.node);
+      if (!hName) continue;
+      if (item.start === 0) {
+        words.push(hName + ' runs the first ' + (Number(item.end) + 1) + ' layers of each prompt');
+      } else if (item.start === item.end) {
+        words.push(hName + ' runs layer ' + item.start + ' of each prompt');
+      } else {
+        words.push(hName + ' runs layers ' + item.start + '\u2013' + item.end + ' of each prompt');
+      }
+    }
+    return words.join(' \u00b7 ');
+  }
+  const helperId = h.helper || null;
+  const helperNode = helperId ? byId.get(helperId) : null;
+  const helperEntry = helperId ? plan.per.get(helperId) : null;
+  const helperName = helperNode ? helperNode.label : helperId;
   const firstLayers = helperEntry && /^0:(\d+)$/.exec(helperEntry.layers || '');
   if (helperName) words.push(helperName + (firstLayers
     ? ' runs the first ' + (Number(firstLayers[1]) + 1) + ' layers of each prompt'
@@ -13218,7 +13809,7 @@ function logNodes() {
 let logShownRaw = '', logRenderKey = '', logUnseen = 0;
 function splitLogLine(raw) {
   const time = raw.match(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/);
-  const engine = /\b(ds4-server|ds4):\s*/.exec(raw);
+  const engine = /\b(jucee-engine|ds4-server|ds4):\s*/.exec(raw);
   const source = engine || /\b(jucee-supervisor|ds4-supervisor):\s*/.exec(raw);
   return { raw, time: time ? time[0] : '', source: source ? source[1] : '',
     voice: engine ? 'model' : source ? 'supervisor' : 'other',
@@ -17016,7 +17607,8 @@ function benchRanWithFacts(r) {
 }
 
 const BENCH_TABLE_READS = new Map([
-  ['memory', 'RAM'], ['ssd', 'SSD'], ['ssd uncached', 'SSD (uncached)'], ['leader', 'From the leader'],
+  ['memory', 'RAM'], ['ssd', 'SSD'], ['ssd uncached', 'SSD (uncached)'],
+  ['leader', 'From the leader'], ['peer', 'From another Mac'],
 ]);
 
 function benchTableStorageFacts(data) {
@@ -17053,7 +17645,7 @@ function benchPromptScheme(summary) {
   return (summary && summary.promptScheme) || 'run-id';
 }
 
-const BENCH_PERF_HEAD = ['Prompt', 'Text', 'Prompt tokens', 'Spec prefill', 'First token', 'Prefill', 'Disk wait', 'Decode', 'Per stream', 'Drafts', 'Generated'];
+const BENCH_PERF_HEAD = ['Prompt', 'Text', 'Prompt tokens', 'Spec prefill', 'First token', 'Prefill', 'Engram wait', 'Decode', 'Per stream', 'Drafts', 'Generated'];
 
 function renderBenchLatest(r) {
   const builds = benchBuilds(r);
@@ -17490,8 +18082,24 @@ function benchReportRow(r, L, x) {
     && (x === null || benchTextOf(p) === x)) || null;
 }
 
+function benchRunSSDStreaming(r) {
+  const machines = (r && r.data && r.data.machines) || [];
+  if (!machines.length) return null;
+  let known = true;
+  let streamed = false;
+  for (const m of machines) {
+    const rw = m && m.instance && m.instance.ranWith;
+    if (!rw || typeof rw.ssdStreaming !== 'boolean') { known = false; continue; }
+    if (rw.ssdStreaming) streamed = true;
+  }
+  return streamed ? true : (known ? false : null);
+}
+
 function benchReportCards(runs) {
   const two = runs.length === 2;
+  const runSSD = runs.map((r) => benchRunSSDStreaming(r));
+  const ssdKnown = runSSD.every((x) => x !== null);
+  const ssdStreamed = runSSD.some((x) => x === true);
   const targets = [...new Set(runs.flatMap((r) => (r.summary.performance || []).map((p) => p.target)))]
     .sort((a, b) => a - b);
   const mixedScheme = two && benchPromptScheme(runs[0].summary) !== benchPromptScheme(runs[1].summary);
@@ -17509,11 +18117,11 @@ function benchReportCards(runs) {
   const sharedConc = concs.length === 1 && concs[0] > 1 ? concs[0] : 0;
   const cards = [];
   for (const [key, name] of [['tokensPerSecond', 'Decode'], ['prefillTokensPerSecond', 'Prefill'],
-                             ['prefillOffDisk', 'Prefill (GPU only)'], ['ttftSeconds', 'First token']]) {
+                             ['prefillOffDisk', 'Prefill (Engram wait excluded)'], ['ttftSeconds', 'First token']]) {
     if (key === 'tokensPerSecond' && mixedScheme) continue;
     const unit = key === 'ttftSeconds' ? 's' : 'tok/s';
     const note = key === 'ttftSeconds' ? 'seconds · lower is faster'
-      : key === 'prefillOffDisk' ? 'tok/s · higher is faster · excludes SSD read wait'
+      : key === 'prefillOffDisk' ? 'tok/s · higher is faster · excludes Engram SSD wait'
       : (key === 'tokensPerSecond' || key === 'prefillTokensPerSecond') && sharedConc
         ? fmtInt(sharedConc) + ' concurrent · tok/s · higher is faster'
         : 'tok/s · higher is faster';
@@ -17521,7 +18129,7 @@ function benchReportCards(runs) {
       : !two ? [[null, name, ['prose', 'code']]]
       : [['prose', name + ' · prose', null], ['code', name + ' · code', null]];
     for (const [x, title, kinds] of passes) {
-      if (key === 'prefillOffDisk' && !waitedAt(kinds || [x])) continue;
+      if (key === 'prefillOffDisk' && (!ssdKnown || ssdStreamed || !waitedAt(kinds || [x]))) continue;
       const groups = targets.map((L) => ({ label: fmtTokens(L), target: L, values: kinds
         ? kinds.map((k) => valueAt(runs[0], L, k, key)) : runs.map((r) => valueAt(r, L, x, key)) }));
       if (!groups.some((g) => g.values.some((v) => v !== null))) continue;
@@ -19354,7 +19962,7 @@ function tapToggles() {
 }
 
 function memberHint(what) {
-  if (shownPlacement() === 'helper')
+  if (shownPlacement() === 'helper' && freeNodes().length <= 2)
     return 'Tap to pick the main machine, then its helper; tap a picked one to swap them';
   if (tapToggles()) return 'Tap to ' + what + '; hold or right-click to lead from it';
   return 'Hold to ' + what;
@@ -19362,7 +19970,7 @@ function memberHint(what) {
 
 function holdPress(id) {
   const mode = shownPlacement();
-  if (mode === 'helper') {
+  if (mode === 'helper' && freeNodes().length <= 2) {
     const { main, helper } = helperPair();
     if (id === main) return;
     if (id === helper) { helperTap(id); return; }
@@ -19390,6 +19998,10 @@ function helperPair() {
 function helperTap(id) {
   const { offered, main, helper } = helperPair();
   if (offered.indexOf(id) < 0) return;
+  if (offered.length > 2) {
+    toggleMember(id);
+    return;
+  }
   if (ui.blend) dropBlend();
   if ((id === main || id === helper) && main && helper) {
     ui.node = helper;
@@ -19413,7 +20025,16 @@ function helperTap(id) {
 
 function helperSeed() {
   const { offered, main, helper } = helperPair();
-  if (offered.length < 2 || (main && helper)) return;
+  if (offered.length < 2) return;
+  if (offered.length > 2) {
+    if (main && (!ui.members || ui.members.length >= 2)) return;
+    const lead = main || offered.slice().sort((a, b) => (nodeFree(b) - nodeFree(a)))[0];
+    ui.node = lead;
+    ui.leaderPicked = true;
+    if (ui.members && ui.members.length < 2) ui.members = null;
+    return;
+  }
+  if (main && helper) return;
   const lead = main || offered.slice().sort((a, b) => (nodeFree(b) - nodeFree(a)))[0];
   const rest = offered.filter((id) => id !== lead).sort((a, b) => nodeFree(b) - nodeFree(a));
   ui.node = lead;
@@ -19515,7 +20136,7 @@ function layerCount() {
   return (entry && entry.gguf && entry.gguf.blockCount) || 0;
 }
 
-const MTP_ARCHS = ['glm5-next', 'glm-dsa', 'qwen4exp'];
+const MTP_ARCHS = ['glm5-next', 'glm-dsa', 'qwen4exp', 'mistral5'];
 function mtpOfferedFor(row) {
   if (!row) return false;
   const arch = row.gguf && row.gguf.readable ? row.gguf.arch : '';
@@ -19656,10 +20277,44 @@ function wire() {
   try { railSaved = localStorage.getItem(RAIL_KEY); } catch (e) { }
   setRailOpen(railSaved !== 'closed');
   $('rail-update').addEventListener('click', doReleaseInstall);
+  $('rail-notice-close').addEventListener('click', () => {
+    const id = $('rail-notice') && $('rail-notice').dataset.noticeId;
+    dismissRailNotice(id);
+  });
+  $('rail-notice-toggle').addEventListener('click', (e) => {
+    e.stopPropagation();
+    ui.noticePop = !ui.noticePop;
+    renderNotice();
+  });
+  $('rail-notice-cta').addEventListener('click', (e) => {
+    const href = $('rail-notice-cta').getAttribute('href') || '';
+    if (href.startsWith('#') && RAIL_NOTICE_TABS.has(href.slice(1))) {
+      e.preventDefault();
+      setTab(href.slice(1));
+      ui.noticePop = false;
+      renderNotice();
+    }
+  });
+  document.addEventListener('click', (e) => {
+    if (!ui.noticePop) return;
+    const wrap = $('rail-notice-wrap');
+    if (wrap && !wrap.contains(e.target)) {
+      ui.noticePop = false;
+      renderNotice();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && ui.noticePop) {
+      ui.noticePop = false;
+      renderNotice();
+    }
+  });
   $('api-addr').addEventListener('click', copyApiAddress);
   $('rail-collapse').addEventListener('click', () => {
     const open = document.body.classList.contains('rail-closed');
+    if (open) ui.noticePop = false;
     setRailOpen(open);
+    renderNotice();
     try { localStorage.setItem(RAIL_KEY, open ? 'open' : 'closed'); } catch (e) { }
   });
   const chartViews = $('view-prefill').parentNode;
@@ -19974,7 +20629,7 @@ function wire() {
     }
     else if (btn.dataset.action === 'stop') doStop();
     else if (btn.dataset.action === 'remove-blend') askRemoveBlend(btn.dataset.id);
-    else if (btn.dataset.action === 'remove-model') askRemoveModel(btn.dataset.id);
+    else if (btn.dataset.action === 'remove-model') requestRemoveModel(btn.dataset.id);
     else if (btn.dataset.action === 'fetch') doFetch(btn.dataset.id);
     else if (btn.dataset.action === 'open-update') {
       openModelUpdateInDownloads(btn.dataset.target || btn.dataset.id);
@@ -20088,6 +20743,8 @@ function wire() {
     if (e.target === $('remove-model-dialog')) closeRemoveDialog();
   });
   $('remove-model-dialog').addEventListener('close', () => { ui.removeModel = null; });
+  $('models-config').addEventListener('click', modelsClick);
+  $('models-missing-clean').addEventListener('click', () => doCleanMissingModels());
   $('pull-weights-go').addEventListener('click', () => {
     const job = ui.pullWeights;
     closePullWeights();
@@ -20178,6 +20835,7 @@ function wire() {
     e.stopPropagation();
     ui.pickerOpen = !ui.pickerOpen;
     ui.pickerSearch = '';
+    ui.pickerShowUnavailable = false;
     const search = $('model-picker-search');
     if (search) search.value = '';
     invalidateRegistry();
@@ -20205,6 +20863,12 @@ function wire() {
   });
   $('model-picker-list').addEventListener('mouseleave', () => setModelHover(null));
   $('model-picker-list').addEventListener('click', (e) => {
+    const more = e.target.closest ? e.target.closest('button[data-picker-more]') : null;
+    if (more) {
+      ui.pickerShowUnavailable = !ui.pickerShowUnavailable;
+      renderPickerList();
+      return;
+    }
     const row = e.target.closest ? e.target.closest('button[data-id]') : null;
     if (!row) return;
     const blend = modelRows().find((x) => x.blend && x.id === row.dataset.id);
@@ -20363,10 +21027,16 @@ function wire() {
   $('banner').addEventListener('click', (e) => {
     const banner = $('banner');
     const shut = !!(e.target.closest && e.target.closest('#banner-close'));
-    if (shut) ui.bannerShut = banner.dataset.key || null;
+    if (shut) {
+      ui.bannerShut = banner.dataset.key || null;
+      dismissPersistentBanner(ui.bannerShut);
+    }
     else if (ui.staleBuild) { location.reload(); return; }
     const go = banner.dataset.go;
-    if (go && !shut) setTab(go);
+    if (go && !shut) {
+      if (go.startsWith('sys:')) { sendSystemSettings(go.slice(4)); return; }
+      setTab(go);
+    }
     else if (banner.dataset.run) { ui.failoverSeen = banner.dataset.run; renderBanner(); }
     else if (actionErrorText()) setActionError(null);
     else renderBanner();

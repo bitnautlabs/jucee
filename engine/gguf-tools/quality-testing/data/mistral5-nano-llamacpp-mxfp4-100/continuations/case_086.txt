@@ -1,0 +1,1 @@
+[THINK]I'll respond with one paragraph explaining why checksums catch accidental corruption. Keep it concise and clear. Should mention checksum computed from data, transmitted/stored, recomputed, mismatch indicates changes. Accidental errors alter bits, usually change sum; not guarantee all errors, especially coordinated/multiple errors, but good for random

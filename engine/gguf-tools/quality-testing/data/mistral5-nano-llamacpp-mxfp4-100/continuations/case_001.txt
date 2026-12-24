@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Write a concise design for a TCP echo server that handles slow clients." I'll produce concise design. Should think about what expected: likely architecture with nonblocking I/O, event loop, per-connection buffers, backpressure, read/write limits, timeouts, fairness,

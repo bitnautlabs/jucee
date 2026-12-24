@@ -1,0 +1,1 @@
+[THINK]I'll respond to user: "Write a short C function that clamps an integer to a range." I'll provide concise code. Should consider signature int clamp(int value, int min, int max) { if (value < min) return min; if (value > max) return max; return value;

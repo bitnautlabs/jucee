@@ -947,3 +947,11 @@ madvise(2) -- man:madvise(2)
 ## darwin-mlock-eagain
 mlock(2) -- man:mlock(2)
 - "Locking the indicated range would exceed either the system or per-process limit for locked memory." -- read 2026-12-12, text 15e653d7882ee7ed
+
+## iokit-get-matching-service
+IOServiceGetMatchingService(_:_:) -- https://developer.apple.com/documentation/iokit/1514535-ioservicegetmatchingservice
+- "Look up a registered IOService object that matches a matching dictionary." -- read 2026-12-23, text 9ed3390f9ca3d32f
+
+## iokit-service-matching
+IOServiceMatching(_:) -- https://developer.apple.com/documentation/iokit/1514687-ioservicematching
+- "Create a matching dictionary that specifies an IOService class match." -- read 2026-12-23, text 1f4281bfe28f5a01

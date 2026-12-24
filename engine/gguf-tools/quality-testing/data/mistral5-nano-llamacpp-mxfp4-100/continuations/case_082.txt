@@ -1,0 +1,1 @@
+[THINK]I'll respond to user: "Complete this Italian sentence: Il vantaggio principale della cache e" Need complete Italian sentence. Should consider accents: "è". Sentence: "Il vantaggio principale della cache è quello di accelerare l'accesso ai dati, memorizzandoli temporaneamente in una memoria più veloce." Perhaps just completion

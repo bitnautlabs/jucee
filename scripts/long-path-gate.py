@@ -64,7 +64,7 @@ launches a model:
       so the pair's score moves only when the arithmetic does; the planner's
       split when they pin none. A failure is appended to the flag file; exit 1.
       A model that passed on the same machines, with no file changed since
-      that reaches its family, is not run again (ds4/docs/TESTING.md, "A gate
+      that reaches its family, is not run again (engine/docs/TESTING.md, "A gate
       model that passed before").
   long-path-gate.py refs MODEL...      the leading machine alone, the
       speculative prefill off: the stored score made again, the machine's
@@ -97,7 +97,7 @@ launches a model:
 Every launch goes through the supervisors' own API, as the console's does.
 """
 from contextlib import ExitStack, contextmanager
-import json, os, re, signal, sys, time, urllib.error, urllib.request
+import json, os, re, signal, sys, time, urllib.error, urllib.parse, urllib.request
 import gate_reach
 
 def jucee_port():
@@ -193,7 +193,30 @@ def peer_by_node(node):
     return ("127.0.0.1" if row.get("self") else ((row.get("route") or {}).get("addr") or row.get("host"))), row
 
 
-COPREFILL_ARCHES = ("deepseek41", "qwen4exp", "glm5-next", "muse-spark", "hy_v4_flash", "hy4", "ergo")
+def host_node_ids(hosts):
+    ids = []
+    for h in hosts or ():
+        s, d = call(h, "/supervisor")
+        nid = (d or {}).get("nodeId") if s == 200 and isinstance(d, dict) else None
+        if isinstance(nid, str) and nid and nid not in ids:
+            ids.append(nid)
+    return ids
+
+
+def cluster_worker_hosts(leader, hosts):
+    out = [h for h in hosts if h and h != leader]
+    s, d = call(leader, "/peers")
+    peers = (d or {}).get("peers") if s == 200 and isinstance(d, dict) else ()
+    for p in peers if isinstance(peers, list) else ():
+        if not isinstance(p, dict) or p.get("self") or p.get("offline") or not p.get("member"):
+            continue
+        addr = (p.get("route") or {}).get("addr") or p.get("ip") or p.get("host")
+        if addr and addr != leader and addr not in out:
+            out.append(addr)
+    return out
+
+
+COPREFILL_ARCHES = ("deepseek41", "qwen4exp", "glm5-next", "muse-spark", "hy_v4_flash", "hy4", "ergo", "mistral5")
 COPREFILL_DROP_LINES = ("no co-prefill helper", "co-prefill helper dropped", "run lost its co-prefill helper")
 COPREFILL_CHUNKS = re.compile(
     r"ds4: co-prefill: (\d+) chunks of up to (\d+) rows in ([\d.]+) ms: the helper ([\d.]+) ms a chunk on layers "
@@ -547,9 +570,12 @@ def launch_with_sender(lead, row, body, plan):
     return call("127.0.0.1", "/cluster/launch", {"host": lead, "port": row.get("port", jucee_port()), **body})
 
 
-def coprefill_launch(mid):
+def coprefill_launch(mid, members=None):
+    plan_base = {"model": mid, "placement": "helper", "mode": "helper"}
+    if members:
+        plan_base["members"] = list(members)
     for _ in range(30):
-        s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "helper", "mode": "helper"})
+        s, plan = call("127.0.0.1", "/plan", dict(plan_base))
         if not planner_busy_refusal(plan): break
         time.sleep(2)
     fb = coprefill_ctx_fallback(s, plan)
@@ -568,7 +594,7 @@ def coprefill_launch(mid):
             flush=True,
         )
         for _ in range(30):
-            s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "helper", "mode": "helper", "ctx": fallback_ctx})
+            s, plan = call("127.0.0.1", "/plan", {**plan_base, "ctx": fallback_ctx})
             if not planner_busy_refusal(plan): break
             time.sleep(2)
     else:
@@ -584,7 +610,7 @@ def coprefill_launch(mid):
                 flush=True,
             )
             for _ in range(30):
-                s, plan = call("127.0.0.1", "/plan", {"model": mid, "placement": "helper", "mode": "helper", "ctx": fallback_ctx})
+                s, plan = call("127.0.0.1", "/plan", {**plan_base, "ctx": fallback_ctx})
                 if not planner_busy_refusal(plan): break
                 time.sleep(2)
     if s != 200 or not isinstance(plan, dict) or not plan.get("body"):
@@ -596,14 +622,17 @@ def coprefill_launch(mid):
     body = {"modelId": mid, **plan["body"]}
     workers = body.get("workers") or []
     if not workers: return None, "the co-prefill plan named no helper worker"
-    helper_layers = workers[0].get("layers", "?")
-    helper_host, _ = peer_by_node(workers[0].get("node"))
-    if not helper_host: helper_host = workers[0].get("host")
+    helper_layers = ",".join(w.get("layers", "?") for w in workers)
+    helper_hosts = []
+    for w in workers:
+        hh, _ = peer_by_node(w.get("node"))
+        if not hh: hh = w.get("host")
+        if hh and hh not in helper_hosts: helper_hosts.append(hh)
     before_lead = log_text(lead).splitlines()
     s, d = launch_with_sender(lead, row, body, plan)
     if s not in (200, 202): return None, f"the launch (helper {helper_layers}) was refused, HTTP {s}: {str(d)[:300]}"
     if wait(lead, SERVING, 1200) not in SERVING: return None, f"the launch (helper {helper_layers}) did not serve"
-    if helper_host:
+    for helper_host in helper_hosts:
         deadline = time.time() + 30
         hst = est = None
         while True:
@@ -769,6 +798,66 @@ def stop(hosts, mid):
     ours = [h for h in hosts if loaded_model(h) == mid]
     for h in ours: call(h, "/instance", {"by": "long-path-gate"}, "DELETE")
     for h in ours: wait(h, ("off",), 300)
+
+
+def cleanup_worker_slices(leader, worker_hosts, model_ids=None):
+    if os.environ.get("JUCEE_KEEP_WORKER_SLICES") == "1" or not leader or not worker_hosts:
+        return 0
+    s_lead, d_lead = call(leader, "/models", timeout=15)
+    lead_models = (d_lead or {}).get("models") if s_lead == 200 and isinstance(d_lead, dict) else None
+    if not isinstance(lead_models, list):
+        return 0
+    whole_by_id = {}
+    for m in lead_models:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        mfile = os.path.basename(str(m.get("model") or ""))
+        if mid and mfile and m.get("onDisk") is True and not m.get("sliced"):
+            whole_by_id[mid] = mfile
+    if not whole_by_id:
+        return 0
+    wanted_ids = set(model_ids) if model_ids is not None else set(whole_by_id)
+    wanted_whole = {mid: whole_by_id[mid] for mid in wanted_ids if mid in whole_by_id}
+    if not wanted_whole:
+        return 0
+    wanted_files = set(wanted_whole.values())
+    cleaned = 0
+    for wh in dict.fromkeys(worker_hosts):
+        if not wh or wh == leader:
+            continue
+        s_wm, d_wm = call(wh, "/models", timeout=15)
+        w_models = (d_wm or {}).get("models") if s_wm == 200 and isinstance(d_wm, dict) else []
+        worker_whole_files = {
+            os.path.basename(str(m.get("model") or ""))
+            for m in (w_models if isinstance(w_models, list) else ())
+            if isinstance(m, dict) and m.get("onDisk") is True and not m.get("sliced")
+        }
+        s_sl, d_sl = call(wh, "/models/slices", timeout=15)
+        slices = (d_sl or {}).get("slices") if s_sl == 200 and isinstance(d_sl, dict) else None
+        if not isinstance(slices, list):
+            continue
+        for sl in slices:
+            if not isinstance(sl, dict) or sl.get("onlyCopy"):
+                continue
+            sl_file = sl.get("model")
+            sl_id = sl.get("modelId")
+            if not isinstance(sl_file, str) or not sl_file or sl_file in worker_whole_files:
+                continue
+            if sl_id:
+                if sl_id not in wanted_whole or wanted_whole[sl_id] != sl_file:
+                    continue
+            elif sl_file not in wanted_files:
+                continue
+            if sl.get("inUse"):
+                wait(wh, ("off", "failed"), 30)
+            ds, _ = call(wh, f"/models/slices?model={urllib.parse.quote(sl_file, safe='')}",
+                         method="DELETE", timeout=60)
+            if ds == 200:
+                gib = float(sl.get("bytes") or 0) / (1024 ** 3)
+                print(f"{wh}: cleaned worker slice {sl_file} ({gib:.1f} GiB)", flush=True)
+                cleaned += 1
+    return cleaned
 
 
 def load_refs(path):
@@ -1015,6 +1104,61 @@ def followup(ask, text, what, failures, streamed=False):
         base_note = f" from {float(base_rate):.1f} t/s baseline" if base_rate is not None and float(base_rate) > 0.0 else ""
         failures.append(f"{what}, the follow-up decoded at {rate:.1f} t/s (under {floor:.1f} t/s floor{base_note}): "
                         f"something rebuilt the context inside the decode (a rewind past a stop token took ~8 s once)")
+    return float(rate) if gate_reach.is_positive_finite(rate) else None
+
+
+def hosts_peak_bw_gbs(hosts):
+    if not hosts or isinstance(hosts, (str, bytes)):
+        return None
+    total = 0.0
+    seen = set()
+    for h in hosts:
+        if not isinstance(h, str) or not h:
+            return None
+        try:
+            s, d = call(h, "/supervisor")
+            if s != 200 or not isinstance(d, dict):
+                return None
+            node = d.get("node")
+            if not isinstance(node, dict):
+                return None
+            nid = node.get("nodeId")
+            key = nid if isinstance(nid, str) and nid else h
+            if key in seen:
+                continue
+            bw = gate_reach.chip_peak_bw_gbs(node.get("chipId"))
+            if not bw:
+                return None
+            seen.add(key)
+            total += bw
+        except Exception:
+            return None
+    return total if total > 0.0 else None
+
+
+def model_active_bytes(host, mid):
+    try:
+        s, d = call(host, "/models")
+        if s != 200 or not isinstance(d, dict):
+            return None
+        models = d.get("models")
+        if not isinstance(models, list):
+            return None
+        entry = next((m for m in models if isinstance(m, dict) and m.get("id") == mid), None)
+        return gate_reach.active_weight_bytes_from_gguf(entry.get("gguf") if isinstance(entry, dict) else None)
+    except Exception:
+        return None
+
+
+def tp_vs_single_warning(mid, tp_rate, single_rate):
+    if not (gate_reach.is_positive_finite(tp_rate) and gate_reach.is_positive_finite(single_rate)):
+        return ""
+    if float(tp_rate) >= float(single_rate):
+        return ""
+    return (
+        f"{mid}: WARNING: TP decode ({float(tp_rate):.1f} t/s) is {float(tp_rate) / float(single_rate):.2f}x "
+        f"of single-Mac co-prefill decode ({float(single_rate):.1f} t/s)"
+    )
 
 def pipeline_check(hosts, mid, ref, failures):
     before_failures = len(failures)
@@ -1079,7 +1223,8 @@ def coprefill_check(hosts, mid, ref, failures):
         print(f"{mid} as co-prefill: {why}; does not apply", flush=True)
         return
     what = f"{mid} as co-prefill, the speculative prefill off"
-    got, why = coprefill_launch(mid)
+    members = host_node_ids(hosts) if len(hosts) >= 2 else None
+    got, why = coprefill_launch(mid, members=members) if members and len(members) >= 2 else coprefill_launch(mid)
     if not got:
         failures.append(f"{what}: {why}"); stop(hosts, mid); return
     lead, helper_layers, before_lead = got
@@ -1132,7 +1277,7 @@ def coprefill_check(hosts, mid, ref, failures):
         record = (d or {}).get("timings") if isinstance(d, dict) else None
         return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
                 record if isinstance(record, dict) else {})
-    followup(ask, open(PROMPT).read(), what, failures)
+    coprefill_rate = followup(ask, open(PROMPT).read(), what, failures)
     after_followup = log_new(before_lead, log_text(lead).splitlines())
     rewind_rebuild_check(failures, what, lead, after_followup)
     if not dropped:
@@ -1141,6 +1286,7 @@ def coprefill_check(hosts, mid, ref, failures):
             failures.append(f"{what}: {dropped[-1].strip()}")
     annotate_pre_gpu_stalls(failures, before_failures, {lead: after_followup})
     stop(hosts, mid)
+    return coprefill_rate
 
 
 def model(mode, leader, hosts, mid, refs, refs_path, failures):
@@ -1152,6 +1298,7 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
     settings(hosts, mid, False)
     before_failures = len(failures)
     before_logs = {h: log_text(h).splitlines() for h in (hosts if pair else [leader])}
+    tp_rate = None
     with ExitStack() as stack:
         LAST_LAUNCH_RESULT.update({"status": 0, "answer": None, "worker_node": None})
         launched = launch(leader, mid, pair, split)
@@ -1237,7 +1384,14 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
                     record = (d or {}).get("timings") if isinstance(d, dict) else None
                     return (s, msg.get("content") or "", msg.get("reasoning_content") or msg.get("reasoning") or "",
                             record if isinstance(record, dict) else {})
-                followup(ask, open(PROMPT).read(), what, failures)
+                tp_rate = followup(ask, open(PROMPT).read(), what, failures)
+                if tp_rate:
+                    label = "combined 1-tok BW" if len(hosts) > 1 else "1-tok BW"
+                    roof = gate_reach.format_roofline_note(
+                        tp_rate, model_active_bytes(leader, mid), hosts_peak_bw_gbs(hosts), label=label
+                    )
+                    if roof:
+                        print(f"{what}{roof}", flush=True)
                 new_logs = {h: log_new(before_logs.get(h, []), log_text(h).splitlines()) for h in hosts}
                 pair_logs_check(failures, what, new_logs)
                 annotate_pre_gpu_stalls(failures, before_failures, new_logs)
@@ -1248,7 +1402,10 @@ def model(mode, leader, hosts, mid, refs, refs_path, failures):
             stop(hosts, mid)
     if not pair: return
     pipeline_check(hosts, mid, ref, failures)
-    coprefill_check(hosts, mid, ref, failures)
+    coprefill_rate = coprefill_check(hosts, mid, ref, failures)
+    tp_warn = tp_vs_single_warning(mid, tp_rate, coprefill_rate)
+    if tp_warn:
+        print(tp_warn, flush=True)
     what = f"{mid} on {where}, the speculative prefill on"
     arch = arch_of(leader, mid)
     if arch not in SPEC_PREFILL_ARCHES:
@@ -1371,6 +1528,8 @@ def main(argv):
             stop(hosts, mid)
             for h in put_back(hosts, mid, was):
                 failures.append(f"{mid}: {h}: its settings could not be put back")
+            if mode == "check" and len(hosts) > 1:
+                cleanup_worker_slices(leader, cluster_worker_hosts(leader, hosts), {mid})
             STOP_REQUEST["deferred"] = STOP_REQUEST["seen"]
             if STOP_REQUEST["seen"]: failures.append("stopped by SIGTERM")
         print(f"{mid}: {time.time() - t0:.0f}s", flush=True)

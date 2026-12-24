@@ -3,25 +3,26 @@ set -u
 ROOT=$(git rev-parse --show-toplevel) || exit 2
 BASE=$ROOT/scripts/layer-guard.baseline
 scan() {
-  git -C "$ROOT" grep --cached -n -E "(kernel|ds4_gpu)_(qwen4|glm53|glm|dsv41|dsv4|deepseek4|muse|hy4|ergo|qwen35)_[A-Za-z0-9_]+" -- \
-      'ds4/*.c' 'ds4/*.m' 'ds4/*.h' 'ds4/*.metal' 'ds4/core/*' 'ds4/metal/*' 'ds4/models/*' 2>/dev/null |
+  git -C "$ROOT" grep --cached -n -E "(kernel|ds4_gpu)_(qwen4|glm53|glm|dsv41|dsv4|deepseek4|muse|hy4|ergo|qwen35|mistral5|m5)_[A-Za-z0-9_]+" -- \
+      'engine/*.c' 'engine/*.m' 'engine/*.h' 'engine/*.metal' 'engine/core/*' 'engine/metal/*' 'engine/models/*' 2>/dev/null |
   python3 -c '
 import sys, re
 def fam_of_id(i):
     for tok, fam in (("_qwen4_", "qwen"), ("_qwen35_", "qwen35"), ("_dsv41_", "v41"),
                      ("_glm53_", "glm"), ("_glm_", "glm"), ("_muse_", "muse"),
-                     ("_hy4_", "hy4"), ("_ergo_", "ergo")):
+                     ("_hy4_", "hy4"), ("_ergo_", "ergo"), ("_mistral5_", "mistral5"),
+                     ("_m5_", "mistral5")):
         if tok in i: return fam
     return "v4"
 def fam_of_file(f):
-    if f == "ds4/ds4_qwen_runtime.c": return "qwen35"
-    m = re.match(r"ds4/models/(\w+)/", f)
+    if f == "engine/ds4_qwen_runtime.c": return "qwen35"
+    m = re.match(r"engine/models/(\w+)/", f)
     return {"qwen4": "qwen", "glm53": "glm", "dsv4": "v4", "dsv41": "v41"}.get(m.group(1), m.group(1)) if m else "shared"
 seen = set()
-pat = re.compile(r"\b(?:kernel|ds4_gpu)_(?:qwen4|glm53|glm|dsv41|dsv4|deepseek4|muse|hy4|ergo|qwen35)_\w+")
+pat = re.compile(r"\b(?:kernel|ds4_gpu)_(?:qwen4|glm53|glm|dsv41|dsv4|deepseek4|muse|hy4|ergo|qwen35|mistral5|m5)_\w+")
 for line in sys.stdin:
     f, _, text = line.rstrip("\n").split(":", 2)
-    if f.startswith("ds4/tests/") or f.endswith(".h"): continue
+    if f.startswith("engine/tests/") or f.endswith(".h"): continue
     code = text.split("//", 1)[0]
     if code.lstrip().startswith(("*", "/*")): continue
     ff = fam_of_file(f)
@@ -40,7 +41,7 @@ case ${1:-check} in
     if [ -n "$NEW" ]; then
       echo "layer-guard: a family-named kernel or GPU call is reached from another family or the shared files:"
       printf "  %s\n" $NEW | sed 's/\t/  /'
-      echo "Move the operation into ds4/core/ under a core name (CONTRIBUTING.md, \"Keep shared GPU operations in ds4/core/\")."
+      echo "Move the operation into engine/core/ under a core name (CONTRIBUTING.md, \"Keep shared GPU operations in engine/core/\")."
       exit 1
     fi
     python3 "$ROOT/scripts/layer_guard_defs.py" || exit 1 ;;

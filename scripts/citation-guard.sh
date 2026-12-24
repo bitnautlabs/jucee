@@ -1,7 +1,7 @@
 #!/bin/bash
 set -u
 MODE=${1:-}; shift || true
-PLATFORM_FILES='^ds4/(ds4_metal\.m|ds4_gpu[A-Za-z0-9_]*\.h|ds4_tp\.[ch]|ds4_peer_socket\.h|metal/[^/]+\.metal|models/[^/]+/[^/]+\.metal|models/[^/]+/ds4_metal_[^/]+\.m|core/[^/]+\.(metal|m))$'
+PLATFORM_FILES='^(engine|ds4)/(ds4_metal\.m|ds4_gpu[A-Za-z0-9_]*\.h|ds4_tp\.[ch]|ds4_peer_socket\.h|metal/[^/]+\.metal|models/[^/]+/[^/]+\.metal|models/[^/]+/ds4_metal_[^/]+\.m|core/[^/]+\.(metal|m))$'
 PLATFORM_CALLS='\b(setsockopt|getsockopt|ioctl|sysctl|sysctlbyname|RTM_[A-Z]+|getifaddrs|if_nametoindex|ibv_[a-z_]+|IOService[A-Za-z]*|mach_[a-z_]+|mlock|madvise|posix_spawn[a-z]*|SMAppService|ds4_gpu_tensor_copy4?|ds4_gpu_(begin|end|flush)_commands|ds4_gpu_synchronize|ds4_gpu_batch_hold_[a-z]+|ds4_gpu_tp_[a-z_]*(gate|publish|wait|release)[a-z_]*|ds4_gpu_set_verify_concurrent|ds4_gpu_tape_[a-z]+)[[:space:]]*\('
 NAMED_SOURCES='Metal documentation|Apple.s documentation|Apple documentation|Metal Shading Language|\bMSL\b|TN3205|\bXNU\b|man page|developer\.apple\.com'
 CODE_FILES='\.(c|h|m|metal|swift|py|sh)$'

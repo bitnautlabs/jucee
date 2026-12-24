@@ -375,18 +375,44 @@ final class MenuBarManager: NSObject {
         NSWorkspace.shared.open(url)
     }
 
+    private static let optedOutKey = "startAtLoginOptedOut"
+
+    var isStartAtLoginOptedOut: Bool {
+        UserDefaults.standard.bool(forKey: Self.optedOutKey)
+    }
+
+    func registerStartAtLoginIfNeeded() {
+        if isStartAtLoginOptedOut { return }
+        let service = SMAppService.mainApp
+        switch service.status {
+        case .notRegistered, .notFound:
+            do {
+                try service.register()
+                os_log(.info, "Start at login: registered automatically for cluster Mac")
+            } catch {
+                os_log(.error, "Start at login auto-register failed: %{public}@", error.localizedDescription)
+            }
+            refreshLoginItem()
+        default:
+            break
+        }
+    }
+
     @objc private func toggleStartAtLogin() {
         let service = SMAppService.mainApp
         do {
             switch service.status {
             case .enabled, .requiresApproval:
                 try service.unregister()
+                UserDefaults.standard.set(true, forKey: Self.optedOutKey)
                 os_log(.info, "Start at login: unregistered")
             case .notRegistered, .notFound:
                 try service.register()
+                UserDefaults.standard.set(false, forKey: Self.optedOutKey)
                 os_log(.info, "Start at login: registered")
             @unknown default:
                 try service.register()
+                UserDefaults.standard.set(false, forKey: Self.optedOutKey)
                 os_log(.info, "Start at login: registered (unknown service status)")
             }
         } catch {

@@ -1,6 +1,6 @@
 # Split Downloads
 
-Low-disk cluster download rules, content-based slice identity, and multi-peer slice pulls (`supervisor/{cluster.c,launch.c,util.c,update.c}`, `ds4/download_model.sh`, `ds4/gguf-tools/gguf_join_split.c`, `console/app.js`). Verified by `tests/supervisor_c_test.sh` and `tests/console_ui_test.js`.
+Low-disk cluster download rules, content-based slice identity, and multi-peer slice pulls (`supervisor/{cluster.c,launch.c,util.c,update.c}`, `engine/download_model.sh`, `engine/gguf-tools/gguf_join_split.c`, `console/app.js`). Verified by `tests/supervisor_c_test.sh` and `tests/console_ui_test.js`.
 
 ## Trigger & Placement Rules
 
@@ -24,6 +24,6 @@ Low-disk cluster download rules, content-based slice identity, and multi-peer sl
 ## Implementation Status
 
 - **Step 1 (done):** Content-based slice identity for split downloads only, safe range serving from `.slice` files, multi-Mac slice pulls (`slice_pull_worker`), and `placement_can_slice` for tensor-parallel leaders (verified on Thunderbolt hardware with MBP-led `glm53-q4` tensor launch).
-- **Step 2 (in progress):** Offline 1 GiB block-hash generator (`ds4/gguf-tools/generate_block_hashes.py`), pinned block-hash manifest (`ds4/block_hashes.json`, 10 of 11 catalog targets populated and verified against pinned artifact hashes; `ergo-mxfp4` pending), pinned Hugging Face commit SHAs, and `Jucee.app` bundle wiring (`launcher/Makefile`).
+- **Step 2 (in progress):** Offline 1 GiB block-hash generator (`engine/gguf-tools/generate_block_hashes.py`), pinned block-hash manifest (`engine/block_hashes.json`, 10 of 11 catalog targets populated and verified against pinned artifact hashes; `ergo-mxfp4` pending), pinned Hugging Face commit SHAs, and `Jucee.app` bundle wiring (`launcher/Makefile`).
 - **Step 3 (in progress):** Unified 1 GiB single-Mac relay download with companion downloads, legal V4.1 pipeline cuts, and Pipeline SSD streaming on sliced models (single-file `glm53-q2` split download plus Tensor and Pipeline launches verified on Thunderbolt hardware; sharded hardware run on `ergo-mxfp4` pending operator approval), explicit-Launch 1 GiB Hugging Face top-ups (`serve_split_topup`, `split_topup_range`), grouped split partial cleanup (`split_partial_remove`), whole-file delegation, and plain-language refusals for non-streamable split downloads and whole-file fallbacks.
 - **Step 4 (in progress):** Console pre-click split/delegation preview (`downloadPlacement`, including per-Mac Tensor disk-only table accounting and stream-only family refusal), waiting-for-Mac pause state (`renderFetchBar`), peer slice visibility across 3+ Macs, and grouped split partial downloads with one confirmed cluster Delete (`renderPartials`), pending final live Console walkthrough and sharded verification.

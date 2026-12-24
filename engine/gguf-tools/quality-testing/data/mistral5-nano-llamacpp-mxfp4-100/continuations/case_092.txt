@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Write a simple SQL query that counts rows per category." I'll provide simple SQL query. Should consider table/column names generic. Could say assuming table `products` and column `category`: SELECT category, COUNT(*) AS row_count FROM products GROUP BY category; Perhaps concise.

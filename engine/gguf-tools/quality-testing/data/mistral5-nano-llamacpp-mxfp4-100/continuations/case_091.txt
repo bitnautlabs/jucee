@@ -1,0 +1,1 @@
+[THINK]I need to respond to user plain language confidence interval. Should be concise clear. Should explain range plausible values, procedure repeated samples, not probability true parameter in interval after computed perhaps avoid nuance too much. Example 95% CI for average 10 to 12 means method captures true value 95% repeated samples,

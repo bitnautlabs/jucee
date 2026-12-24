@@ -425,7 +425,7 @@ void engine_settings_save(void) {
     }
     pthread_mutex_unlock(&g_engine_mu);
     if (!write_file_atomic(path, out.ptr ? out.ptr : "", out.len))
-        log_line("engine: settings could not be written to %s: %s", path, strerror(errno));
+        log_line("engine: failed to write settings to %s: %s", path, strerror(errno));
     buf_free(&out);
     pthread_mutex_unlock(&g_engine_save_mu);
 }

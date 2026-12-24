@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Descrivi come testare un parser da riga di comando con casi limite." I'll describe how to test a command-line parser with edge cases. I'll provide a structured practical guide. Could include unit tests, integration CLI, table-driven cases, categories: empty input,

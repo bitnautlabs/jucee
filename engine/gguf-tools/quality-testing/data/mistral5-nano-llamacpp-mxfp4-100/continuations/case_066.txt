@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Describe how to test a command-line parser with edge cases." I'll provide a helpful description. Should think about scope. I should explain systematic testing: define grammar/spec, unit tests, table-driven cases, categories: empty input, missing args, extra args, unknown flags,

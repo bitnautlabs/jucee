@@ -62,7 +62,7 @@ machine alone, for every model its file holds:
       fewer drafts kept are a slower decode and count as a loss; the two
       figures only say where to look. A model that passed on the same
       machine, with no file changed since that reaches its family, is not
-      measured again (ds4/docs/TESTING.md, "A gate model that passed before").
+      measured again (engine/docs/TESTING.md, "A gate model that passed before").
   record MODEL...    accept the figures as the model's new level: store them in
       the history and as the previous ones, the anchor too when the model has
       none, and start the baseline over from them. A model's first reading
@@ -968,8 +968,21 @@ def main(argv):
                  + drafting(got, rec.get("previous"), "stepLongRuns", "keptLongRuns", "at long context a target step"))
         clock_note = format_gpu_clock_long(got.get("gpuClockLong"))
         stall_note = gate_reach.format_pre_gpu_start_stalls(got.get("preGpuStartStalls"), host)
+        roof_note = ""
+        if how != "stream":
+            try:
+                node = sup_info.get("node") if isinstance(sup_info, dict) else None
+                chip_bw = gate_reach.chip_peak_bw_gbs(node.get("chipId") if isinstance(node, dict) else None)
+                if chip_bw:
+                    ent_now = entry_of(host, mid)
+                    active_bytes = gate_reach.active_weight_bytes_from_gguf(
+                        ent_now.get("gguf") if isinstance(ent_now, dict) else None
+                    )
+                    roof_note = gate_reach.format_roofline_note(got.get("decodeTexts"), active_bytes, chip_bw)
+            except Exception:
+                roof_note = ""
         slow, verdict = judge(history, got)
-        print(f"{said}{steps}{clock_note}{stall_note}; {verdict}", flush=True)
+        print(f"{said}{steps}{clock_note}{stall_note}{roof_note}; {verdict}", flush=True)
         if slow and mode == "check":
             prefix = f"{mid} ({fallback['note']}): " if fallback and fallback.get("note") else f"{mid}: "
             failures.append(prefix + "; ".join(slow.values()) + steps + clock_note + stall_note + already_open(history, slow) +

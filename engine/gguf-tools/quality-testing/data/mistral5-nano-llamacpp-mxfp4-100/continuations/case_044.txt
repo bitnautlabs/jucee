@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "How would you test that a file-backed mmap is not repeatedly remapped?" Should infer context perhaps code performance testing. I'll explain how to test repeated mmap calls, instrumentation, strace, counters, mocks, perf, page faults? Should distinguish remapping vs

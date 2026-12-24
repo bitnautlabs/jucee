@@ -3,9 +3,9 @@
 What this repository runs as of 2026-12-06 (v0.2.0; the quoted refusals and RDMA checked 2026-10-27, the load checks of §1.1 2026-10-31): the quants, the models and their
 sizes, and the systems. It runs on Apple Silicon only; the CUDA and ROCm
 backends were removed. The authorities this is read from: the download catalog
-(`ds4/download_model.sh --list-tsv`, the same list the console reads),
-[`ds4/docs/MODELS.md`](ds4/docs/MODELS.md), the guides in `ds4/docs/`, and the
-engine's own gates in `ds4/ds4.c`. Where a document and
+(`engine/download_model.sh --list-tsv`, the same list the console reads),
+[`engine/docs/MODELS.md`](engine/docs/MODELS.md), the guides in `engine/docs/`, and the
+engine's own gates in `engine/ds4.c`. Where a document and
 the engine disagree, the engine is what is written here.
 
 Sizes are GiB. **File** is the catalog's on-disk figure; **Measured** is a copy
@@ -42,17 +42,19 @@ its role does not list stops the load:
 
 | Role | Formats | Check |
 | --- | --- | --- |
-| Routed experts, DeepSeek V4 and V4.1, GLM | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `tensor_expect_routed_expert` (`ds4/ds4.c`), from `weights_validate_deepseek4_layout` (both DeepSeek families) and `ds4/models/glm53/` |
-| Routed experts, Qwen3.8 | The same, and `F16`, `F32`, `Q4_0` | `tensor_expect_qwen4_expert_layout` (`ds4/ds4.c`) |
-| Routed experts, Muse Spark | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `muse_expert_types` (`ds4/models/muse/ds4_muse.c`) |
-| Routed experts, HY4-Flash | `Q4_K` + `Q6_K`/`Q4_K`, or `Q8_0` | `hy4_expect_expert_types` (`ds4/models/hy4/ds4_hy4.c`) |
-| Routed experts, Amazon Ergo | `IQ2_XXS`, `Q2_K`, `MXFP4` (`BF16` router/output, `F32` `token_embd`) | `ergo_expert_type_ok` (`ds4/models/ergo/ds4_ergo.c`) |
-| Dense projections, DeepSeek V4 and V4.1 | `Q8_0`, `Q4_K`, `Q4_0` | `tensor_type_is_dense_quant` (`ds4/ds4.c`) |
-| Dense projections, GLM | `Q8_0`, `Q4_K`, `Q4_0`, `BF16` | `tensor_type_is_glm_dense_quant` (`ds4/ds4.c`) |
-| Dense weights, Qwen3.8 | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, `F32` | `tensor_type_is_qwen4_dense` (`ds4/ds4.c`) |
-| Dense weights, Muse Spark | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16` | `muse_dense_types` (`ds4/models/muse/ds4_muse.c`) |
-| Dense projections, Amazon Ergo (attention, shared expert, leading dense layers) | `BF16`, `Q8_0` | `ergo_expect_dense` (`ds4/models/ergo/ds4_ergo.c`) |
-| Index tables | `I8`: V4.1's Engram rows (the FP8 row above, 264 bytes a row); `I32`: V4's hash-routing table | `ds4/models/dsv41/ds4_dsv41.c`, `ds4/models/dsv4/ds4_dsv4.c` |
+| Routed experts, DeepSeek V4 and V4.1, GLM | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `tensor_expect_routed_expert` (`engine/ds4.c`), from `weights_validate_deepseek4_layout` (both DeepSeek families) and `engine/models/glm53/` |
+| Routed experts, Qwen3.8 | The same, and `F16`, `F32`, `Q4_0` | `tensor_expect_qwen4_expert_layout` (`engine/ds4.c`) |
+| Routed experts, Muse Spark | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `muse_expert_types` (`engine/models/muse/ds4_muse.c`) |
+| Routed experts, HY4-Flash | `Q4_K` + `Q6_K`/`Q4_K`, or `Q8_0` | `hy4_expect_expert_types` (`engine/models/hy4/ds4_hy4.c`) |
+| Routed experts, Amazon Ergo | `IQ2_XXS`, `Q2_K`, `MXFP4` (`BF16` router/output, `F32` `token_embd`) | `ergo_expert_type_ok` (`engine/models/ergo/ds4_ergo.c`) |
+| Routed experts, Mistral 5 Nano | `IQ2_XXS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `MXFP4` | `mistral5_expect_expert` (`engine/models/mistral5/ds4_mistral5.c`) |
+| Dense projections, DeepSeek V4 and V4.1 | `Q8_0`, `Q4_K`, `Q4_0` | `tensor_type_is_dense_quant` (`engine/ds4.c`) |
+| Dense projections, GLM | `Q8_0`, `Q4_K`, `Q4_0`, `BF16` | `tensor_type_is_glm_dense_quant` (`engine/ds4.c`) |
+| Dense weights, Qwen3.8 | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, `F32` | `tensor_type_is_qwen4_dense` (`engine/ds4.c`) |
+| Dense weights, Muse Spark | `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16` | `muse_dense_types` (`engine/models/muse/ds4_muse.c`) |
+| Dense projections, Amazon Ergo (attention, shared expert, leading dense layers) | `BF16`, `Q8_0` | `ergo_expect_dense` (`engine/models/ergo/ds4_ergo.c`) |
+| Dense projections, Mistral 5 Nano (GDP, MQA, indexer, shared expert, embedding, output, MTP) | `Q8_0`, `Q4_K`, `Q4_0`, `Q5_K`, `Q6_K`, `F16`, `BF16` | `mistral5_expect_dense` (`engine/models/mistral5/ds4_mistral5.c`) |
+| Index tables | `I8`: V4.1's Engram rows (the FP8 row above, 264 bytes a row); `I32`: V4's hash-routing table | `engine/models/dsv41/ds4_dsv41.c`, `engine/models/dsv4/ds4_dsv4.c` |
 
 `Q4_1` is read only by Qwen3.8's reference row reader (`qwen4_ref_row`), and no
 role lists it.
@@ -102,6 +104,7 @@ under `jucee/*`.
 | `ergo-q2` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · `Q2_K` down | `Q8_0` attention, shared expert and dense leading layers; `BF16` output head and router; `F32` token embeddings (8.00) read off the disk; eight shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 43 GiB free disk while joining). Fits one 512 GB Mac resident, across 384 GB+ of Macs as a tensor world or pipeline, or on 64 GB+ Macs with SSD streaming (§3.2). | 326.54 | 326.54 | 318.54 |
 | `ergo-iq2-mxfp4` | Amazon Ergo (1.1T, 55B active) | `IQ2_XXS` up · lossless native `MXFP4` down | `Q8_0` attention, shared expert and dense leading layers; `BF16` output head and router; `F32` token embeddings (8.00) read off the disk; ten shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 45 GiB free disk while joining). Fits one 512 GB Mac resident, across 512 GB+ of Macs as a tensor world or pipeline, or on 128 GB+ Macs with SSD streaming (§3.2). | 428.92 | 428.92 | 420.92 |
 | `ergo-mxfp4` | Amazon Ergo (1.1T, 55B active) | `MXFP4` losslessly repacked from `Amazon-FMR/Ergo` | `BF16` attention, shared expert, dense leading layers and output head; `F32` token embeddings (8.00) read off the disk; fifteen shards joined into one file by the downloader from `jucee/Amazon-Ergo-GGUF` (allow 43 GiB free disk while joining). Fits 768 GB+ of Macs resident or 128 GB+ Macs with SSD streaming (§3.2). | 583.00 | 583.00 | 575.00 |
+| `mistral5-mxfp4` | Mistral 5 Nano (95B, 7B active) | `MXFP4` losslessly repacked from `mistralai/NemoChonk-Nano-95B-A7B-Preview` | `Q8_0` GDP, MQA, indexer, shared expert, embedding, output head and built-in MTP layer (`blk.40`); `F32` norms, wide residual gates and router. Fits one 96 / 128 GB Mac resident, one 64 GB Mac with SSD streaming, or N >= 2 Macs as a tensor world, pipeline or co-prefill cluster (§3.2). | 51.39 | 51.39 | 51.39 |
 
 `glm53-q4` (`GLM-5.3-Flash-Q4_K-AttnQ8.gguf`) is now downloaded directly from `jucee/GLM-5.3-Flash-GGUF`; the recipe that builds it from an upstream BF16-attention Q4 file stays in the tree:
 
@@ -135,10 +138,10 @@ The catalog's "about 2.3" for `glm53full-dflash2` is under what the file
 measures (2.50). GLM 5.3 Flash and Qwen3.8 carry their own MTP drafters inside
 the main GGUF (`--mtp`), so they need no second file for MTP.
 
-### 1.4 Combinations you can build with `ds4/gguf-tools`
+### 1.4 Combinations you can build with `engine/gguf-tools`
 
 None of these are released. Each is an experiment until it passes the quality
-suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
+suite ([`engine/gguf-tools/README.md`](engine/gguf-tools/README.md)).
 
 | Family | Tool | Knobs |
 | --- | --- | --- |
@@ -169,14 +172,15 @@ suite ([`ds4/gguf-tools/README.md`](ds4/gguf-tools/README.md)).
 | Muse Spark Open (816B, 42B active) | `muse-spark` | UD-IQ2_XXS, MXFP4, Q8_0 (10-shard split) | 210.08 | 814 | Yes, separate encoder | DFlash 2 (4.43) |
 | HY4-Flash (219B, 11.6B active) | `hy_v4_flash` | Q4_K_M, Q8_0 | 157 (97.78 resident) | 213.14 (154.13 resident) | Yes, separate encoder | DFly2 (0.84) |
 | Amazon Ergo (1.1T, 55B active) | `ergo` | IQ2_XXS/Q2_K, IQ2_XXS/MXFP4, MXFP4 | 326.54 (318.54 resident) | 583.00 (575.00 resident) | No | DSpark (`ergo-dspark`, 3.32) |
+| Mistral 5 Nano (95B, 7B active) | `mistral5` | MXFP4 | 51.39 | 51.39 | No | Built-in MTP (`blk.40`) |
 
 What fits where, from the guides (resident unless noted):
 
 | Machine | Starting point |
 | --- | --- |
-| 64 GB Mac | Qwen3.8 Q2 at 8K context (chat and short requests; not enough for coding agents) |
-| 96 GB Mac | Qwen3.8 Q2 |
-| 128 GB Mac | GLM 5.3 Flash Q2 with modest context; Qwen3.8 Q4 (full 262K context); V4.1 Q2 with SSD streaming; HY4-Flash Q4_K_M (check that the model and its caches fit) |
+| 64 GB Mac | Qwen3.8 Q2 at 8K context (chat and short requests; not enough for coding agents); Mistral 5 Nano MXFP4 with SSD streaming |
+| 96 GB Mac | Mistral 5 Nano MXFP4 (resident); Qwen3.8 Q2 |
+| 128 GB Mac | Mistral 5 Nano MXFP4 (resident); GLM 5.3 Flash Q2 with modest context; Qwen3.8 Q4 (full 262K context); V4.1 Q2 with SSD streaming; HY4-Flash Q4_K_M (check that the model and its caches fit) |
 | Two 128 GB Macs (tensor) | GLM 5.3 Flash Q4; V4.1 Q2; HY4-Flash Q8_0 (or as a pipeline) |
 | Two 128 GB Macs (pipeline) | Muse Spark Open UD-IQ2_XXS |
 | 256 GB Mac | GLM 5.3 Flash Q4; V4.1 Q2; HY4-Flash Q8_0; Muse Spark Open UD-IQ2_XXS |
@@ -226,7 +230,7 @@ says so. The app gives each Thunderbolt port its own address itself
 | GLM 5.2 (parked) | Yes | Two Macs (IQ2_XXS tested) | Yes | No |
 | GLM 5.3 | Yes | Two Macs: the `IQ2_XXS`, `Q2_K` and `Q4_K` layouts are accepted, given the memory | Yes; DFlash 2 drafts across stages | No |
 | GLM 5.3 Flash | Yes | Two or more Macs; DFly2 (or built-in MTP fallback): the leader drafts the block and every rank verifies it | Yes; DFly2 (or built-in MTP fallback) drafts across stages | Yes |
-| Qwen3.8 Flash Next | No | Two or more Macs; MTP split across the ranks, the image input and steering on every rank; batched sessions run the native batch, each layer's FFN gate carrying every session's row | Yes; MTP drafts on the head stage and every stage verifies; the image input rides on the coordinator, the stage from layer 0 | Yes |
+| Qwen3.8 Flash Next | Yes, one Mac alone; not with Tensor, Pipeline or built-in MTP | Two or more Macs; MTP split across the ranks, the image input and steering on every rank; batched sessions run the native batch, each layer's FFN gate carrying every session's row | Yes; MTP drafts on the head stage and every stage verifies; the image input rides on the coordinator, the stage from layer 0 | Yes |
 | Muse Spark Open | Yes | Two or more Macs: whole experts a rank by the planner's shares, one FFN gate a layer; attention, the router and the head whole on every rank; DFlash 2: the leader drafts the block and every rank verifies it | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DFlash 2 drafts across stages | Yes |
 | HY4-Flash | Yes | Two or more Macs: by default the leader runs the whole graph and every other rank serves its share of the routed experts; with the attention split every rank runs the whole graph; DFly2 and the image input on every rank | Yes; DFly2 drafts across stages; the image input rides on the stage from layer 0 | Yes |
 | Amazon Ergo | Yes | Two or more Macs: asymmetric expert, KV-head, FFN, and vocab splits; DSpark drafts on the leader and every rank verifies through armed RDMA verify windows | Yes; a stage starts at any layer, one `n_embd` row a token crosses; DSpark drafts across stages | No |
@@ -241,3 +245,11 @@ DFly2 drafts for DeepSeek V4.1 Flash, GLM 5.3 Flash and HY4-Flash; DFlash 2
 drafts for Muse Spark Open and full GLM 5.3; built-in MTP drafts for Qwen3.8
 Flash Next and GLM 5.3 Flash; DSpark drafts for Amazon Ergo (`ergo-dspark`) and
 parked DeepSeek V4 Flash checkpoints (not PRO).
+
+With SSD streaming on, streamed drafters are on by default for Muse Spark Open
+(DFlash 2), Amazon Ergo (DSpark) and single-Mac full GLM 5.3 (DFlash 2);
+`DS4_STREAMED_DRAFTERS=0` opts out. DeepSeek V4.1 Flash DFly2 remains opt-in
+for SSD streaming because its low-residency 128 GB MBP case regressed even with
+the larger cache. GLM 5.3 Flash streaming keeps built-in MTP fallback;
+Qwen3.8 Flash Next streaming MTP and HY4-Flash streaming drafting are not
+supported.

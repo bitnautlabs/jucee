@@ -2,7 +2,7 @@
 """nll.py HOST MODEL_ID FIXTURE OUT.json -- per-token scores of a fixture through the app (score_continuation),
 written to OUT.json as {case: [[token, logprob], ...]}, each case's mean NLL printed as it comes and the set's
 SCORE line last. HOST is mbp, studio, another machine's name or an address (jw.py's hosts); FIXTURE is a folder
-holding a manifest.tsv, or the name of one under ds4/gguf-tools/quality-testing/data. NLL_BODY, a JSON object,
+holding a manifest.tsv, or the name of one under engine/gguf-tools/quality-testing/data. NLL_BODY, a JSON object,
 is merged into every request: a set's own fields, a null dropping one (Muse Spark's set: reasoning_effort high
 and no thinking field, as its README says)."""
 import json, os, sys, time

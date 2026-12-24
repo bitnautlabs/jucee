@@ -1,6 +1,6 @@
 # Tests
 
-End-to-end control-plane suites (`tests/`). None of these suites load a real model — engine correctness and speed live in `ds4/Makefile` and app gates (`ds4/docs/TESTING.md`).
+End-to-end control-plane suites (`tests/`). None of these suites load a real model — engine correctness and speed live in `engine/Makefile` and app gates (`engine/docs/TESTING.md`).
 
 ## Suites
 
@@ -16,6 +16,6 @@ Each stand-in isolates one boundary without launching real weights (inspect `--h
 - `tests/fake_model_server.py` — fake OpenAI/Anthropic/fd-3 engine (`tests/status_say.py` helper) for lifecycle, streaming, batching, and failover tests.
 - `tests/v1m_server.py` / `tests/legacy_server.py` — simulate older or alternate supervisor APIs for peer compatibility tests.
 - `tests/slow_file_server.py` — throttled HTTP transfer server for download progress, pause/resume, and cancel tests.
-- `tests/fake_downloader.sh` — mock `download_model.sh` (`--list-tsv` schema parity with `ds4/download_model.sh` is checked by `scripts/repo-lint.py`).
+- `tests/fake_downloader.sh` — mock `download_model.sh` (`--list-tsv` schema parity with `engine/download_model.sh` is checked by `scripts/repo-lint.py`).
 - `tests/make_fake_gguf.py` — generates tiny valid GGUF headers (`--set smoke|console|trunk|exps|stages|slots|cache`) for registry and planner tests.
 - Always isolate `$HOME` to a temporary work directory in E2E scripts so tests never touch the operator's `~/.jucee`.

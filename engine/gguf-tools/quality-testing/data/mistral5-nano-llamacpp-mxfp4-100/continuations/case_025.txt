@@ -1,0 +1,1 @@
+[THINK]I'll respond explaining ring buffer wraps and avoid overwriting unread data. Should decide scope. User general. I'll explain circular buffer indices modulo capacity, read/write pointers, full/empty distinction, overwrite policy vs guard. Include pseudocode perhaps C-like. Should be clear. Could mention capacity N, write index w

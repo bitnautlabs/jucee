@@ -156,7 +156,7 @@
         "tensorParallel": false,
         "ctx": 32768,
         "benchmark": "20261012-214502-3f1a",
-        "launch": ["/Applications/Jucee.app/Contents/Resources/ds4-server", "--model", "/Volumes/Models/DeepSeek-V4-Flash-Q4.gguf", "--ctx", "32768", "--layers", "0:21", "--dspark", "--mtp-model", "/Volumes/Models/DeepSeek-V4-Flash-DSpark-support.gguf", "--port", "8080"]
+        "launch": ["/Applications/Jucee.app/Contents/Resources/jucee-engine", "--model", "/Volumes/Models/DeepSeek-V4-Flash-Q4.gguf", "--ctx", "32768", "--layers", "0:21", "--dspark", "--mtp-model", "/Volumes/Models/DeepSeek-V4-Flash-DSpark-support.gguf", "--port", "8080"]
       },
       "build": {
         "git": "jucee-supervisor-2458914",
@@ -203,7 +203,7 @@
         "tensorParallel": false,
         "ctx": 32768,
         "benchmark": "20261012-214502-3f1a",
-        "launch": ["/Applications/Jucee.app/Contents/Resources/ds4-server", "--model", "/Volumes/Models/DeepSeek-V4-Flash-Q4.gguf", "--ctx", "32768", "--layers", "22:output"]
+        "launch": ["/Applications/Jucee.app/Contents/Resources/jucee-engine", "--model", "/Volumes/Models/DeepSeek-V4-Flash-Q4.gguf", "--ctx", "32768", "--layers", "22:output"]
       },
       "build": {
         "git": "jucee-supervisor-2458914",

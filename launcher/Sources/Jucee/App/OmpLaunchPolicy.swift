@@ -13,6 +13,12 @@ enum OmpLaunchPolicy {
         for row in rows {
             guard let rawID = row["id"] as? String else { continue }
             let listed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let running = row["running"] as? Bool {
+                if running, !listed.isEmpty {
+                    return listed
+                }
+                continue
+            }
             if listed.hasSuffix(runningSuffix) {
                 let unmarked = String(listed.dropLast(runningSuffix.count))
                     .trimmingCharacters(in: .whitespacesAndNewlines)

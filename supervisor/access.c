@@ -336,7 +336,7 @@ bool api_key_set_everywhere(const char *k, bool *made_cluster, int *told, int *o
     api_key_message(&msg, cluster_epoch());
     cluster_tell_all("/cluster/apikey/epoch", msg.ptr, told, others);
     buf_free(&msg);
-    log_line("cluster: the API key was set, version %ld; %d of %d other Macs told", cluster_epoch(), *told, *others);
+    log_line("cluster: updated API key to v%ld (%d/%d peers notified)", cluster_epoch(), *told, *others);
     return true;
 }
 

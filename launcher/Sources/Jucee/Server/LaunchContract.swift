@@ -7,9 +7,17 @@ enum LaunchContract {
     static let defaultPort = 47291
     static let legacyPort = 8000
 
-    static let consoleLinePrefix = "ds4-server: console "
+    static let messagePrefixes = [
+        "jucee-supervisor: ",
+        "jucee-engine: ",
+        "ds4-server: ",
+    ]
 
-    static let noConsoleLine = "ds4-server: no console found"
+    static let consoleLinePrefix = messagePrefixes[0] + "console "
+    static let consoleLinePrefixes = messagePrefixes.map { $0 + "console " }
+
+    static let noConsoleLine = messagePrefixes[0] + "no console found"
+    static let noConsoleLines = messagePrefixes.map { $0 + "no console found" }
 
     struct Plan: Equatable {
         var serverURL: URL
@@ -73,7 +81,7 @@ enum LaunchContract {
             if FileManager.default.fileExists(atPath: script.path) {
                 serverURL = script
             } else {
-                serverURL = resourceURL.appendingPathComponent("ds4-server")
+                serverURL = resourceURL.appendingPathComponent("jucee-engine")
             }
         } else {
             return nil
@@ -108,8 +116,8 @@ enum LaunchContract {
 
     static func consoleURL(fromLine line: String) -> URL? {
         let bare = line.hasSuffix("\r") ? String(line.dropLast()) : line
-        guard bare.hasPrefix(consoleLinePrefix) else { return nil }
-        let token = bare.dropFirst(consoleLinePrefix.count)
+        guard let prefix = consoleLinePrefixes.first(where: { bare.hasPrefix($0) }) else { return nil }
+        let token = bare.dropFirst(prefix.count)
             .prefix { !$0.isWhitespace }
         guard var components = URLComponents(string: String(token)),
               components.scheme == "http",
@@ -124,12 +132,16 @@ enum LaunchContract {
 
     static func isNoConsoleLine(_ line: String) -> Bool {
         let bare = line.hasSuffix("\r") ? String(line.dropLast()) : line
-        return bare.hasPrefix(noConsoleLine)
+        return noConsoleLines.contains(where: { bare.hasPrefix($0) })
     }
 
     static func serverMessage(fromLine line: String) -> String? {
         let bare = line.hasSuffix("\r") ? String(line.dropLast()) : line
-        guard let range = bare.range(of: "ds4-server: ", options: .backwards) else { return nil }
+        let matched = messagePrefixes.compactMap { prefix -> (Range<String.Index>, String)? in
+            guard let r = bare.range(of: prefix, options: .backwards) else { return nil }
+            return (r, prefix)
+        }.max(by: { $0.0.lowerBound < $1.0.lowerBound })
+        guard let (range, _) = matched else { return nil }
         let message = bare[range.upperBound...]
         guard !message.isEmpty, !message.hasPrefix("console ") else { return nil }
         return String(message)
@@ -141,7 +153,8 @@ enum LaunchContract {
 
     static func isDS4Server(commandLine: String) -> Bool {
         if commandLine.split(separator: " ").contains(where: {
-            URL(fileURLWithPath: String($0)).lastPathComponent == "ds4-server"
+            let name = URL(fileURLWithPath: String($0)).lastPathComponent
+            return name == "jucee-engine" || name == "ds4-server"
         }) { return true }
         return commandLine.split(separator: " ").contains {
             $0.hasSuffix(supervisorScript) || $0.hasSuffix(legacySupervisorScript)

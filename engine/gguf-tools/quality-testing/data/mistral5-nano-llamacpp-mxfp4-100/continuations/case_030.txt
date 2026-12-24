@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Data una lista ordinata, descrivi la ricerca binaria del punto di inserimento." User wants describe binary search insertion point. I'll explain algorithm, perhaps pseudocode, complexity, duplicates convention. Should be concise but sufficient. I should respond in Italian. Should think what

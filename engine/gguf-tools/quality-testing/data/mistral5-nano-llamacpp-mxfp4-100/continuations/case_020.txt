@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Given a sorted array, describe how binary search finds the insertion point." I'll explain binary search insertion point, likely lower_bound/upper_bound, sorted array, find position where target should be inserted maintaining order. I'll describe algorithm, comparisons, invariants, duplicates, complexity

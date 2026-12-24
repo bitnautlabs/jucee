@@ -1,0 +1,1 @@
+[THINK]I need to respond with a short derivative of x squared = 2x. Keep it concise. Ensure no extra.[/THINK]The derivative of \(x^2\) is \(2x\).</s>

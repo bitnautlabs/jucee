@@ -1,0 +1,14 @@
+# chat prompt goldens made by gguf-tools/gen_mistral5_golden.py; prompt:
+#   prompt<TAB>effort<TAB>system<TAB>user<TAB>ids
+#   conversation<TAB>effort<TAB>escaped records separated by \x1e<TAB>ids
+#   rendered<TAB>escaped text<TAB>ids
+#   sysrendered<TAB>effort<TAB>escaped rendered<TAB>ids
+prompt	high		Hello	1,36,3745,69242,1322,7435,1719,1449,1557,1418,34037,23665,37,3,21424,4
+prompt	low	Be helpful.	Hi	1,17,5123,30469,1046,18,36,3745,69242,1322,7435,1719,1449,1557,1418,2358,23665,37,3,25415,4
+prompt	max	Ты — полезный ассистент.	2+2 = ?\nRéponse en français, s'il te plaît.	1,17,196933,3206,83606,5726,63039,3533,4113,1046,18,36,3745,69242,1322,7435,1719,1449,1557,1418,5332,23665,37,3,1050,1043,1050,1354,19719,38024,2925,1424,21697,1044,1269,9189,1734,198508,1046,4
+conversation	high	user\tWhat is 2+2?\x1eassistant\t[THINK]2+2 = 4[/THINK]The answer is 4.\x1euser\tAnd 3+3?	1,36,3745,69242,1322,7435,1719,1449,1557,1418,34037,23665,37,3,14603,1460,1032,1050,1043,1050,1063,4,34,1050,1043,1050,1354,1032,1052,35,2599,5873,1460,1032,1052,1046,2,3,6890,1032,1051,1043,1051,1063,4
+conversation	high	user\tHi\x1eassistant\tHello!\x1euser\tBye	1,36,3745,69242,1322,7435,1719,1449,1557,1418,34037,23665,37,3,25415,4,21424,1033,2,3,1066,3467,4
+conversation	low	system\tBe terse.\x1esystem\tAnswer in English.\x1euser\tHello\x1eassistant\tHi.\x1euser\tNext	1,17,5123,1265,14716,1046,18,17,22566,1320,12938,1046,18,36,3745,69242,1322,7435,1719,1449,1557,1418,2358,23665,37,3,21424,4,25415,1046,2,3,14844,4
+conversation	max	user\tWeather in Paris?\x1eassistant\t[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}\x1etool\tsunny\x1euser\tThanks	1,36,3745,69242,1322,7435,1719,1449,1557,1418,5332,23665,37,3,54892,1320,13125,1063,4,9,1751,1095,45333,32,3745,27348,1557,1418,65852,23665,2,7,44915,7167,8,3,30839,4
+rendered	<s>[AVAILABLE_TOOLS][{"function": {"description": "Get weather", "name": "get_weather", "parameters": {"properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}}, "type": "function"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS][INST]Thanks[/INST]	1,5,1091,3745,3980,1557,6333,8490,1557,1418,4180,29317,1588,1418,2061,1557,1418,1751,1095,45333,1588,1418,27766,1557,6333,58455,1557,6333,27348,1557,6333,4999,1557,1418,3711,23665,2424,1418,21036,1557,10003,27348,26477,1418,4999,1557,1418,6692,23665,2424,1418,4999,1557,1418,3980,171811,6,36,3745,69242,1322,7435,1719,1449,1557,1418,34037,23665,37,3,54892,1320,13125,1063,4,9,1751,1095,45333,32,3745,27348,1557,1418,65852,23665,2,7,44915,7167,8,3,30839,4
+sysrendered	high	You are a coding agent with a read tool.	1,17,8683,1907,1263,38322,19815,1724,1263,5325,6689,1046,18,36,3745,69242,1322,7435,1719,1449,1557,1418,34037,23665,37,3,25415,4

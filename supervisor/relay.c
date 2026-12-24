@@ -275,7 +275,7 @@ void load_hold_load(void) {
     snprintf(g_load_hold_by, sizeof(g_load_hold_by), "%s", by);
     g_load_hold_idle = idle > 0 && idle <= LOAD_HOLD_MAX_SECONDS ? idle : 0;
     pthread_mutex_unlock(&g_load_hold_mu);
-    log_line("load hold: the machines are held %s %s until %lld, by a hold given before this process started",
+    log_line("load hold: machines reserved %s %s until %lld (set before restart)",
              g_load_hold_idle ? "for" : "by", by[0] ? by : "a queue job", (long long)until);
 }
 
@@ -522,7 +522,7 @@ static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
             double moved = last_moved > spoken ? last_moved : spoken;
             if (now_sec() - moved > cap) {
                 snprintf(cause, sizeof(cause), "idle");
-                log_line("the engine has said nothing for %.0f s; ending the relayed answer", cap);
+                log_line("the engine has been silent for %.0f s; ending relayed response", cap);
                 break;
             }
             continue;
@@ -571,7 +571,7 @@ static void relay_stream_watch(int cfd, int fd, int pid, const char *peer_name,
         relayed_bytes += (size_t)n;
     }
     if (client_gone) {
-        log_line("relay: the client closed the request; the engine's answer is stopped");
+        log_line("relay: client disconnected; stopping engine response");
         close(fd);
         close(cfd);
         return;
@@ -1056,9 +1056,9 @@ static load_outcome request_load(const char *asked, load_result *r) {
             pthread_mutex_unlock(&g_load_decide_mu);
             char name[128];
             machine_name(r->node, name, sizeof(name));
-            log_line("load: a request naming %s goes to %s on %s, which %s; nothing is stopped for it",
+            log_line("load: routing request for %s to %s on %s (%s); keeping it running",
                      asked, r->model, name,
-                     strcmp(r->model, model) == 0 ? "serves it" : "loads the same weights");
+                     strcmp(r->model, model) == 0 ? "already serving it" : "same weights");
             return strcmp(r->node, g_node.node_id) == 0 ? LOAD_HERE : LOAD_THERE;
         }
     }
@@ -1099,7 +1099,7 @@ static load_outcome request_load(const char *asked, load_result *r) {
                          : "A queue job is running here, so no model can load until it is done.");
         r->held = true;
         pthread_mutex_unlock(&g_load_decide_mu);
-        log_line("load: a request naming %s does not load it: %s", asked, r->why);
+        log_line("load: won't load %s for request: %s", asked, r->why);
         return LOAD_REFUSED;
     }
     buf q = {0};
@@ -1174,12 +1174,12 @@ static load_outcome request_load(const char *asked, load_result *r) {
         const bool here = !strcmp(r->node, g_node.node_id);
         char name[128];
         machine_name(r->node, name, sizeof(name));
-        log_line("load: a request naming %s loads %s, led by %s (%s)%s", asked, model, name,
+        log_line("load: loading %s (requested as %s), led by %s (%s)%s", model, asked, name,
                  jv_s(jv_get(chosen, "placement")),
-                 displace ? ", in place of the runs that were in its way" : "");
+                 displace ? ", replacing conflicting runs" : "");
         out = here ? LOAD_HERE : LOAD_THERE;
     }
-    if (out == LOAD_REFUSED) log_line("load: a request naming %s does not load it: %s", asked, r->why);
+    if (out == LOAD_REFUSED) log_line("load: won't load %s for request: %s", asked, r->why);
     jv_free(chosen);
     pthread_mutex_unlock(&g_load_decide_mu);
     return out;
@@ -1243,7 +1243,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
             json_escape(&nb, name);
             const size_t skip = (size_t)(at - body) + strlen("\"model\":null");
             buf_append(&nb, body + skip, blen - skip);
-            log_line("relay: a request naming no model is read as %s", name);
+            log_line("relay: request omitted model name; defaulting to %s", name);
             relay_or_reload(cfd, method, path, ctype, nb.ptr, nb.len, routed);
             buf_free(&nb);
             return;
@@ -1262,7 +1262,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
                 json_escape(&nb, reg);
                 const size_t skip = (size_t)(at - body) + strlen(token);
                 buf_append(&nb, body + skip, blen - skip);
-                log_line("relay: a request naming \"%s\" is read as %s", asked, reg);
+                log_line("relay: mapped requested model \"%s\" to %s", asked, reg);
                 relay_or_reload(cfd, method, path, ctype, nb.ptr, nb.len, routed);
                 buf_free(&nb);
                 return;
@@ -1277,7 +1277,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
                          host, sizeof(host), &port)) {
             char routed_path[1024];
             snprintf(routed_path, sizeof(routed_path), "%s?machine=%s", path, node);
-            log_line("relay: a request naming %s goes to %s, which is serving it",
+            log_line("relay: forwarding request for %s to %s",
                      asked, name);
             relay_peer(cfd, method, routed_path, ctype, body, blen, host, port);
             return;
@@ -1297,8 +1297,8 @@ void relay_or_reload(int cfd, const char *method, const char *path,
             (here ? there_at > here_at && reload_superseded(observed, here_model, name) : reload_unclaimed(observed))) {
             char routed_path[1024];
             snprintf(routed_path, sizeof(routed_path), "%s?machine=%s", path, node);
-            log_line("relay: a request naming %s goes to %s, which remembers it "
-                     "and brings it back", asked, name);
+            log_line("relay: forwarding request for %s to %s to auto-reload it",
+                     asked, name);
             relay_peer(cfd, method, routed_path, ctype, body, blen, host, port);
             return;
         }
@@ -1321,7 +1321,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
         pthread_mutex_unlock(&g_reload_mu);
         char said[256], why[512];
         load_hold_said(said, sizeof(said), held_by, load_hold_waiting_idle() != 0);
-        log_line("reload: %s is not brought back: %s", kept, said);
+        log_line("reload: couldn't reload %s: %s", kept, said);
         snprintf(why, sizeof(why), "%s %s comes back with the next request after that.", said, kept);
         respond_held(cfd, why);
         close(cfd);
@@ -1378,7 +1378,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
     if (!wait) {
         if (!idle && !routed && strcmp(method, "POST") == 0 && asked[0] &&
             !serving_name_matches(asked, loaded)) {
-            log_line("relay: refused a request naming %s: not served here (running %s)",
+            log_line("relay: refused request for %s: not running here (serving %s)",
                      asked, loaded[0] ? loaded : "another model");
             respond_model_not_found(cfd, path, asked);
             close(cfd);
@@ -1420,27 +1420,22 @@ void relay_or_reload(int cfd, const char *method, const char *path,
             snprintf(kept, sizeof(kept), "%s", g_reload_model);
             pthread_mutex_unlock(&g_reload_mu);
             if (!remembered)
-                log_line("no model is running for a request naming %s: nothing "
-                         "was served here that a request could bring back", asked);
+                log_line("no model running for request %s (no previous launch saved for auto-reload)", asked);
             else if (!named)
-                log_line("no model is running for a request naming %s: the launch "
-                         "remembered here is %s, which is not the name that was asked",
+                log_line("no model running for request %s (saved auto-reload launch is %s)",
                          asked, kept);
             else if (running)
-                log_line("no model is running for a request naming %s: a request "
-                         "is already bringing %s back", asked, kept);
+                log_line("no model running for request %s (already auto-reloading %s)", asked, kept);
             else if (!armed) {
                 char said[512] = "";
                 pthread_mutex_lock(&g_instance_mu);
                 snprintf(said, sizeof(said), "%s", g_instance.last_error);
                 pthread_mutex_unlock(&g_instance_mu);
-                log_line("no model is running for a request naming %s: an earlier "
-                         "ask for %s did not bring it back (%s); the next request "
-                         "tries again", asked, kept,
-                         said[0] ? said : "the launch did not come up");
+                log_line("no model running for request %s (previous reload of %s failed: %s; next request will retry)",
+                         asked, kept,
+                         said[0] ? said : "launch failed");
             } else
-                log_line("no model is running for a request naming %s: this "
-                         "machine is read-only and starts nothing", asked);
+                log_line("no model running for request %s (this machine is read-only)", asked);
         }
         pthread_mutex_lock(&g_instance_mu);
         bool handed_on = g_instance.state == RUN_STARTING &&
@@ -1476,7 +1471,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
             free(replay);
             replay = NULL;
             reload_finish(replay_owner, true);
-            log_line("reload: %s is not started again: %s", model, busy);
+            log_line("reload: skipped reloading %s: %s", model, busy);
             respond_error(cfd, 503, "reload_waits", busy);
             close(cfd);
             return;
@@ -1545,7 +1540,7 @@ void relay_or_reload(int cfd, const char *method, const char *path,
                         free(clean);
                         free(replay);
                         replay = NULL;
-                        log_line("reload: %s is restoring its layers via %s:%d because a request asked for it",
+                        log_line("reload: auto-reloading %s (restoring layers via %s:%d)",
                                  model, via_host, via_port);
                         char wait_why[512] = "";
                         const bool ok = reload_wait_restored(model, prior_run, prior_pull, wait_why, sizeof(wait_why));
@@ -1579,12 +1574,12 @@ void relay_or_reload(int cfd, const char *method, const char *path,
         replay = NULL;
         if (!deferred) reload_finish(replay_owner, status != 202);
         if (status != 202) {
-            log_line("reload: %s did not start again: %s", model, why);
+            log_line("reload: failed to reload %s: %s", model, why);
             respond_error(cfd, 502, "reload_refused", why);
             close(cfd);
             return;
         }
-        log_line("reload: %s is loading again because a request asked for it", model);
+        log_line("reload: auto-reloading %s for incoming request", model);
     }
 
     time_t deadline = time(NULL) + g_cfg.ready_timeout;
@@ -1829,11 +1824,10 @@ int load_hold_put(const char *body, time_t *until, char *why, size_t why_cap) {
     }
     if (was && strcmp(was_by, by) == 0 && was_waiting == (idle != 0)) return 200;
     if (idle)
-        log_line("load hold: the machines are held for %s, which waits for them; a run idle for %d s is unloaded, "
-                 "and chat requests that would load a model are refused for %lld s",
+        log_line("load hold: reserving machines for %s (idle models unload after %d s; auto-load requests paused for %lld s)",
                  by[0] ? by : "a queue job", idle, seconds);
     else
-        log_line("load hold: the machines are held by %s for %lld s; chat requests that would load a model are refused until then",
+        log_line("load hold: machines reserved by %s for %lld s (auto-load requests paused)",
                  by[0] ? by : "a queue job", seconds);
     return 200;
 }
@@ -1845,7 +1839,7 @@ int load_hold_clear(char *why, size_t why_cap) {
         snprintf(why, why_cap, "The hold could not be removed from this machine.");
         return 500;
     }
-    if (held) log_line("load hold: the hold by %s is released; chat requests load models again",
+    if (held) log_line("load hold: released reservation by %s; auto-load requests resumed",
                        by[0] ? by : "a queue job");
     return 200;
 }
@@ -1875,10 +1869,15 @@ static void v1_own_name(const char *own, char *out, size_t cap) {
 }
 
 void v1_label(const char *id, const char *header_name, char *out, size_t cap) {
+    const package_meta *meta = package_for(id);
+    if (meta && meta->name && meta->name[0]) {
+        if (meta->quant && meta->quant[0]) snprintf(out, cap, "%s %s", meta->name, meta->quant);
+        else snprintf(out, cap, "%s", meta->name);
+        return;
+    }
     if (!header_name || !header_name[0]) { snprintf(out, cap, "%s", id); return; }
     char name[256];
     v1_own_name(header_name, name, sizeof(name));
-    const package_meta *meta = package_for(id);
     if (meta && meta->quant && meta->quant[0]) snprintf(out, cap, "%s %s", name, meta->quant);
     else snprintf(out, cap, "%s", name);
 }
@@ -1912,7 +1911,7 @@ static void v1_engine_row(buf *b, const char *entry) {
     }
     registry_free(&reg);
     char named[400];
-    snprintf(named, sizeof(named), "%s (running)", label);
+    snprintf(named, sizeof(named), "%s", label);
     const char *rest = strchr(entry, '{');
     rest = rest ? rest + 1 : entry;
     const char *old = strstr(rest, "\"name\":\"");
@@ -2041,16 +2040,19 @@ static void models_registry_rows(buf *b, bool *first) {
     const int n = v1_rows(rows, V1_MODELS_MAX);
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < n; i++) {
-            const bool running = strcmp(rows[i].id, rows[i].base) != 0;
-            if (running != (pass == 0)) continue;
+            if (rows[i].running != (pass == 0)) continue;
             if (!*first) buf_putc_write(b, ',');
             *first = false;
+            const int max_out = (rows[i].ctx > 0 && rows[i].ctx < 65536) ? rows[i].ctx : 65536;
             buf_puts(b, "{\"id\":");
-            json_escape(b, rows[i].id);
+            json_escape(b, rows[i].base);
             buf_puts(b, ",\"object\":\"model\",\"owned_by\":\"jucee\",\"name\":");
-            json_escape(b, rows[i].id);
-            buf_printf(b, ",\"vision\":%s,\"context_length\":%d,\"top_provider\":{\"context_length\":%d}}",
-                       rows[i].vision ? "true" : "false", rows[i].ctx, rows[i].ctx);
+            json_escape(b, rows[i].base);
+            buf_printf(b, ",\"running\":%s,\"vision\":%s,\"architecture\":{\"input_modalities\":[%s],\"output_modalities\":[\"text\"]},\"context_length\":%d,\"max_completion_tokens\":%d,\"top_provider\":{\"context_length\":%d,\"max_completion_tokens\":%d},\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}}",
+                       rows[i].running ? "true" : "false",
+                       rows[i].vision ? "true" : "false",
+                       rows[i].vision ? "\"text\",\"image\"" : "\"text\"",
+                       rows[i].ctx, max_out, rows[i].ctx, max_out);
         }
     }
     free(rows);

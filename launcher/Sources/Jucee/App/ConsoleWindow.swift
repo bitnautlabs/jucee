@@ -27,6 +27,7 @@ final class ConsoleWindow: NSObject {
 
     static let airDropHandler = "juceeAirDrop"
     static let thunderboltHandler = "juceeThunderbolt"
+    static let systemSettingsHandler = "juceeSystemSettings"
     static let terminalHandler = "juceeTerminal"
     static let setupHandler = "juceeSetup"
     private static let ownHosts = ["127.0.0.1", "localhost", "::1"]
@@ -154,6 +155,10 @@ final class ConsoleWindow: NSObject {
                 source: "window.juceeThunderbolt = \(Self.thunderboltStateJSON());",
                 injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
+        configuration.userContentController.add(self, name: Self.systemSettingsHandler)
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: "window.juceeSystemSettings = { localNetwork: true, firewall: \(ThunderboltSetup.shared.available ? "true" : "false") };",
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -811,6 +816,28 @@ extension ConsoleWindow: WKScriptMessageHandler {
             guard message.body as? String == "setup",
                   Self.isOwnConsole(host: origin.host, port: origin.port) else { return }
             ThunderboltSetup.shared.setUpFromPage()
+            return
+        }
+        if message.name == Self.systemSettingsHandler {
+            let origin = message.frameInfo.securityOrigin
+            guard origin.protocol == "http",
+                  Self.isOwnConsole(host: origin.host, port: origin.port),
+                  let action = message.body as? String else { return }
+            if action == "localNetwork" {
+                let primary = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?privacy-localnetwork")
+                let fallback = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")
+                if let url = primary, NSWorkspace.shared.open(url) { return }
+                if let url = fallback { NSWorkspace.shared.open(url) }
+            } else if action == "firewall" {
+                if ThunderboltSetup.shared.available {
+                    ThunderboltSetup.shared.allowFirewall()
+                } else if let url = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
+                    NSWorkspace.shared.open(url)
+                }
+            } else if action == "openFirewall",
+                      let url = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
             return
         }
         guard message.name == Self.airDropHandler,

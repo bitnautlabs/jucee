@@ -1,0 +1,110 @@
+# input (C escapes: \\ \t \n \r \xHH), a tab, the pieces' byte lengths; made by
+# gguf-tools/gen_mistral5_golden.py from the Mistral 5 Tekken n4-v6 config.pattern,
+# regex 2026.12.10
+Hello world	5 6
+Hello Hello HELLO hEllo HELLo	5 6 6 2 4 6
+HELLOworld hellOWORLD	10 5 6
+HTTPServer XMLHttpRequest iPhone eBay	10 8 7 2 5 2 3
+AªA ªA Aª ª	3 1 3 1 4 3
+́A ́ Áb ́abc ́	2 1 3 5 6 3
+éx ä̈b café naïve résumé Ångström	4 7 6 7 9 11
+ǅabc ǅ Ǆabc Ǆ ǆabc ǆ	5 3 6 3 6 3
+don't DON'T Don't it's IT'S we're WE'RE I've I'VE I'm I'M you'll YOU'LL they'd THEY'D	3 2 4 2 4 2 3 2 3 2 3 3 3 3 2 3 2 3 2 2 2 2 4 3 4 3 5 2 5 2
+rock'n'roll o'clock 'quoted' "quoted"	4 2 5 2 6 2 6 1 2 6 1
+1 12 123 1234 12345 1234567890 3.14159 1,000,000 2026-10-18 v2.0	1 1 2 1 3 1 1 3 1 2 3 1 1 3 3 3 1 1 1 2 3 1 1 1 3 1 3 1 1 3 1 2 1 2 2 1 1 1
+123456789012345678901234567890	3 3 3 3 3 3 3 3 3 3
+a1234567b 1a 12a 123a 1234a 12345a	1 1 3 3 1 1 1 1 1 2 1 1 3 1 1 1 3 1 1 2 3 1
+١٢٣٤٥ ١٢٣٤ ١٢٣ ١٢ ١	4 6 1 2 6 1 6 1 4 1 2
+①②③④⑤ Ⅷ½² 3 x²+y³	6 9 1 7 1 1 2 2 2 2
+ 123 abc456def 7th 1st 2nd	1 3 4 3 3 1 1 2 1 1 2 1 1 2
+   	3
+ 	1
+  x	1 2
+x  	1 2
+x  y	1 1 2
+a  b   c    d	1 1 2 2 2 3 2
+\t\tx	1 2
+\tx\ty	2 2
+a\tb\tc	1 2 2
+\n	1
+\n\n\n	3
+ \n	2
+\n 	1 1
+\n  	1 2
+  \n	3
+a \n b\n  c  \n\nd	1 2 2 1 1 2 4 1
+line one\nline two\r\nline three\n\nparagraph\r\n\r\nend	4 4 1 4 4 2 4 6 2 9 4 3
+trailing spaces   \nleading\n   indented\n\t\ttabbed	8 7 4 7 1 2 9 1 1 7
+a b a　b x  y end 	1 3 2 4 2 3 4 4 2
+a   b a line  a\x0bb\x0cc ab	1 4 2 2 7 3 2 2 2 2 3
+ ́	3
+a​b a‍b ﻿hello soft­hyphen	1 4 2 4 4 5 5 8
+emoji 😀 and 🚀🚀 and 👍🏽 and ✨	5 5 4 9 4 9 4 4
+👨‍👩‍👧 family	18 7
+你好，世界 abc你好 你好abc 世界 123日本語!カタカナ	6 9 10 10 7 1 3 9 13
+日本語のテキスト 中文文本 한국어 텍스트	24 13 10 10
+Привет мир ПРИВЕТ МИР Ελληνικά ΕΛΛΗΝΙΚΑ	12 7 13 7 17 17
+مرحبا بالعالم العربية ١٢٣	10 15 15 1 6
+मानक हिन्दी क्ष त्र	12 19 10 10
+שלום עולם αβγδ	8 9 9
+x = y + z; if (a && b) { return 1; } // comment	1 2 2 2 2 1 3 2 1 3 2 1 2 7 1 1 1 2 3 8
+foo(bar, baz) [1, 2, 3] {"k": "v"}	3 4 1 4 1 2 1 1 1 1 1 1 1 1 3 1 2 2 1 2
+path/to/file.txt http://example.com/a/b/c ~/models/x	4 3 5 4 5 3 7 4 2 2 2 3 6 2
+!//\n\n?\r\n/	5 4
+.。\n，、\r\n\n次	5 9 3
+—\n\nx a  —b “quoted”	5 1 2 1 4 1 4 6 3
+Hello—world «guillemets» ¿qué? ¡sí!	5 8 3 10 2 3 4 1 3 3 1
+«guillemets» ‘single’ “double”	12 2 4 6 3 4 6 3
+x\x01\x02y \x01 a\x01\x02 \x01a a\x7fb\x1fc	1 2 1 2 2 2 2 1 2 2 2
+<′hy_start:6124c78e′>user<′hy_middle:6124c78e′>hi	4 2 6 1 1 3 1 2 1 4 4 4 2 7 1 1 3 1 2 1 4 2
+[INST]hello[/INST][THINK]x[/THINK]</s>	5 6 2 4 2 5 2 2 5 3 1 1
+🧑‍💻 🇺🇸 🏳️‍🌈	11 9 15
+	
+你İ½	3 2 2
+́Ⅰ	2 3
+😀bµbzǅ	9 2
+Ⅰ \x0b\r \t²½9½ a\n\t!'	3 5 3 1 2 5 3 1 1 2
+你Ωé0\x0c\tb0 ①é\t	7 1 1 2 1 2 3 2 1
+\x0bZжª½a Z²Ω😀你\x0c½İカ²Ⅰ	6 2 1 4 2 2 7 1 2 5 5
+B　½ 　‍あ日b​!½²ǅ\n①	1 3 2 3 3 10 4 4 2 3 3
+\n½​ǅ ?\x0cB'​\rΩéz0‍\x0c﻿	1 2 5 3 1 2 5 5 1 3 1 3
+!zあAa日'Ab日あ²\x0c½Ⅰ	5 5 9 2 1 5
+ß½'\x0b'你µ\r½	2 2 1 1 6 1 2
+9 　​½́ª你́ж	1 3 3 3 2 11
+ \tª0カz	3 3 1 4
+́'9é́z①9Z١\n\x0c😀ßZ\x0b 	2 1 1 5 4 1 2 1 1 6 1 4
+ıжΩ‍あ Bµ½	4 2 6 4 2
+　½　	3 2 3
+カ①Ⅰİµ	3 6 4
+'١ªb﻿B\x0c,\tA	1 2 3 2 4 1 1 2
+日9カ́?² /!A  	3 1 7 1 2 3 2 2 1 5
+9B\x0b9/µǅ\x0c\t½. ªİ Ω١	1 1 1 1 3 2 1 1 2 1 5 2 3 2
+‍‍ \r١a	6 4 2 1
+​İⅠ\n'/ж①ª0!B‍\r½ǅ	5 3 1 2 2 3 2 1 2 4 2 2
+‍²ж0 ½カß?カ́	3 2 2 1 3 2 5 6
+\x0b😀ǅb‍²\tカ,ªあ \x0b‍Ⅰá	1 7 3 2 4 6 3 1 3 3 3
+ǅあΩ\x0b½ ﻿ 	5 2 1 2 4 3
+\nⅠ'A/BAΩ	1 3 2 5
+ é\x0c あ½‍あ	3 1 6 2 6
+\n	1
+\x0cǅ\t Ⅰあ١/	3 1 3 3 3 2 1
+①½/ 'ı	5 1 3 3
+½‍½①​,ǅ​/你/ ‍0µǅ	2 3 5 4 2 4 3 2 1 2 3 1 2 2
+жBİé 	2 5 2
+Zあ,日Ω?9日\x0bAⅠ́あ	4 4 2 1 1 3 2 3 5
+ǅ日﻿\rⅠB\x0c١ΩA١①İ½①	5 3 3 3 1 1 2 3 5 2 5
+Ω​b	2 4
+ı	2
+b	1
+Z,Aß /﻿ª\r.½ ​\x0b	1 4 2 4 2 1 1 2 3 3 1
+9Ω　é aZ'İ½	1 2 5 4 1 3 2
+ıǅ​😀\r 	4 2 8 3
+/﻿9é ½ ½²	4 1 2 2 2 3 4
+١²zAİı​	4 1 7 3
+½١	4
+ жあ'ß	6 3
+a﻿①ж١😀你a'ı  .  b١	3 3 3 2 2 8 3 3 3 1 3 3 2
+/a\n.0カ	2 1 1 1 3
+ 	2
+﻿﻿\t.9\x0bж①a	6 1 1 1 3 3 1
+​0'0µ	3 1 1 1 2 2

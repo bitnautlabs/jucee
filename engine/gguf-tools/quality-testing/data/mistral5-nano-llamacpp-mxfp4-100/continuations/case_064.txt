@@ -1,0 +1,1 @@
+[THINK]I'll respond explaining the difference between latency and throughput. Should be concise but sufficient. Should define latency time for single operation/request, throughput amount work per unit time. Analogy perhaps single lane vs highway. Include relationship, examples, tradeoff, metrics units. No need to overdo. User simple. I should

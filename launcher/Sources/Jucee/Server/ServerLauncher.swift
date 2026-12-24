@@ -96,7 +96,7 @@ final class ServerLauncher {
     }()
 
     static let logURL = homeDirectory
-        .appendingPathComponent("Library/Logs/Jucee/ds4-server.log")
+        .appendingPathComponent("Library/Logs/Jucee/jucee-engine.log")
 
     private init() {}
 
@@ -135,7 +135,7 @@ final class ServerLauncher {
             return
         }
         guard FileManager.default.isExecutableFile(atPath: plan.serverURL.path) else {
-            lastFailure = "No ds4-server at \(plan.serverURL.path)."
+            lastFailure = "No jucee-engine at \(plan.serverURL.path)."
             move(to: .crashed)
             return
         }
@@ -497,7 +497,7 @@ final class ServerLauncher {
 
     static func bundledServerPath() -> String {
         let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Resources/ds4-server").path
+            .appendingPathComponent("Contents/Resources/jucee-engine").path
         return FileManager.default.fileExists(atPath: bundled) ? bundled : ""
     }
 
@@ -565,7 +565,7 @@ final class ServerLauncher {
         self.plan = plan
         guard let pid = Self.pidListening(onPort: plan.port) else { return false }
         guard LaunchContract.isDS4Server(commandLine: Self.commandLine(of: pid)) else {
-            lastFailure = "port \(plan.port) is held by something that is not ds4-server."
+            lastFailure = "port \(plan.port) is held by something that is not jucee-engine."
             return false
         }
         let already = runningServerIsReplaced(port: plan.port)
@@ -586,7 +586,7 @@ final class ServerLauncher {
         consoleURL = plan.consoleURL
         move(to: .running)
         watchAdopted(pid: pid)
-        os_log(.info, "adopted ds4-server pid %{public}d on port %{public}d", pid, plan.port)
+        os_log(.info, "adopted jucee-engine pid %{public}d on port %{public}d", pid, plan.port)
         return true
     }
 

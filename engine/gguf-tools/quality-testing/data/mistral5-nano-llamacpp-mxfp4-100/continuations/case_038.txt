@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Spiega perche raggruppare gli esperti MoE puo accelerare il prefill." I'll explain why grouping MoE experts can accelerate prefill. Should infer context: Mixture of Experts, prefill processing long prompt, expert routing, batching/grouping experts to

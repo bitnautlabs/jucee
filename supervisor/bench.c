@@ -1001,6 +1001,72 @@ static bool bench_decode_leader(const bench_machine *m) {
     return on;
 }
 
+typedef struct {
+    bool known;
+    bool have_gen;
+    long gen;
+    char stage[32];
+    char file[256];
+    char error[300];
+    bool seen_active;
+    bool seen_clear;
+} bench_pull_watch;
+
+static bool bench_pull_state(const bench_machine *m, bool *active, char *stage, size_t scap,
+                             char *file, size_t fcap, char *error, size_t ecap,
+                             bool *have_gen, long *gen) {
+    if (active) *active = false;
+    if (stage && scap) stage[0] = '\0';
+    if (file && fcap) file[0] = '\0';
+    if (error && ecap) error[0] = '\0';
+    if (have_gen) *have_gen = false;
+    if (gen) *gen = 0;
+    char ip[64] = "";
+    int port = m->port;
+    if (m->self) { snprintf(ip, sizeof(ip), "%s", bench_self_ip()); port = g_cfg.port; }
+    else if (!peer_ip(m->host, m->port, ip, sizeof(ip))) snprintf(ip, sizeof(ip), "%s", m->host);
+    buf reply = {0};
+    const int status = bench_http("GET", ip, port, "/models/pull", NULL, &reply, 10);
+    if (status != 200) { buf_free(&reply); return false; }
+    if (active) *active = json_top_bool(reply.ptr, "active") == 1;
+    if (stage && scap) {
+        json_top_field(reply.ptr, "stage", stage, scap);
+        if (strcmp(stage, "null") == 0) stage[0] = '\0';
+    }
+    if (file && fcap) {
+        json_top_field(reply.ptr, "file", file, fcap);
+        if (strcmp(file, "null") == 0) file[0] = '\0';
+    }
+    if (error && ecap) {
+        json_top_field(reply.ptr, "error", error, ecap);
+        if (strcmp(error, "null") == 0) error[0] = '\0';
+    }
+    if (have_gen && gen) {
+        char gtext[32] = "";
+        json_top_field(reply.ptr, "generation", gtext, sizeof(gtext));
+        if (gtext[0] && strcmp(gtext, "null") != 0) {
+            char *end = NULL;
+            const long v = strtol(gtext, &end, 10);
+            if (end && *end == '\0') { *have_gen = true; *gen = v; }
+        }
+    }
+    buf_free(&reply);
+    return true;
+}
+
+static void bench_pull_baseline(const bench_run *r, bench_pull_watch base[BENCH_MACHINES_MAX]) {
+    memset(base, 0, sizeof(*base) * BENCH_MACHINES_MAX);
+    for (int i = 0; i < r->machine_count; i++) {
+        bool active = false;
+        base[i].known = bench_pull_state(&r->machines[i], &active,
+                                         base[i].stage, sizeof(base[i].stage),
+                                         base[i].file, sizeof(base[i].file),
+                                         base[i].error, sizeof(base[i].error),
+                                         &base[i].have_gen, &base[i].gen);
+        if (base[i].known && active) base[i].seen_active = true;
+    }
+}
+
 static bool bench_pull_words(const bench_machine *m, char *file, size_t fcap,
                              char *error, size_t ecap) {
     char ip[64] = "";
@@ -1020,22 +1086,72 @@ static bool bench_pull_words(const bench_machine *m, char *file, size_t fcap,
 
 static bool bench_run_pulling(const bench_run *r) {
     for (int i = 0; i < r->machine_count; i++) {
-        char file[256] = "", error[300] = "";
-        (void)bench_pull_words(&r->machines[i], file, sizeof(file), error, sizeof(error));
-        if (file[0]) return true;
+        bool active = false;
+        if (bench_pull_state(&r->machines[i], &active, NULL, 0, NULL, 0, NULL, 0, NULL, NULL) && active)
+            return true;
     }
     return false;
 }
 
-static void bench_pull_why(const bench_run *r, char *why, size_t why_cap) {
+static bool bench_pull_is_fresh_error(const bench_pull_watch *b, const char *stage,
+                                      const char *file, const char *error,
+                                      bool have_gen, long gen) {
+    if (!error || !error[0]) return false;
+    if (!b || !b->known) return true;
+    if (b->seen_active || b->seen_clear) return true;
+    if (have_gen && b->have_gen && gen != b->gen) return true;
+    return strcmp(stage, b->stage) != 0 || strcmp(file, b->file) != 0 || strcmp(error, b->error) != 0;
+}
+
+static bool bench_pull_failed(const bench_run *r, bench_pull_watch base[BENCH_MACHINES_MAX],
+                              char *why, size_t why_cap) {
+    for (int i = 0; i < r->machine_count; i++) {
+        bool active = false, have_gen = false;
+        long gen = 0;
+        char stage[32] = "", file[256] = "", error[300] = "";
+        if (!bench_pull_state(&r->machines[i], &active, stage, sizeof(stage),
+                              file, sizeof(file), error, sizeof(error), &have_gen, &gen))
+            continue;
+        if (active) { base[i].seen_active = true; continue; }
+        if (strcmp(stage, "failed") != 0 || !error[0]) { base[i].seen_clear = true; continue; }
+        if (bench_pull_is_fresh_error(&base[i], stage, file, error, have_gen, gen)) {
+            snprintf(why, why_cap, "%s: %s", r->machines[i].name, error);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void bench_pull_why_fresh(const bench_run *r, const bench_pull_watch *base,
+                                 char *why, size_t why_cap) {
     for (int i = 0; i < r->machine_count; i++) {
         char pf[256] = "", pe[300] = "";
         if (!bench_pull_words(&r->machines[i], pf, sizeof(pf), pe, sizeof(pe))) continue;
+        if (base) {
+            bool active = false, have_gen = false;
+            long gen = 0;
+            char stage[32] = "", file[256] = "", error[300] = "";
+            if (bench_pull_state(&r->machines[i], &active, stage, sizeof(stage),
+                                 file, sizeof(file), error, sizeof(error), &have_gen, &gen)) {
+                if (active) continue;
+                if (!bench_pull_is_fresh_error(&base[i], stage[0] ? stage : "failed",
+                                               file[0] ? file : pf, error[0] ? error : pe,
+                                               have_gen, gen))
+                    continue;
+            } else if (base[i].known && !base[i].seen_active && !base[i].seen_clear &&
+                       strcmp(pe, base[i].error) == 0 && strcmp(pf, base[i].file) == 0) {
+                continue;
+            }
+        }
         const size_t len = strlen(why);
-        snprintf(why + len, why_cap - len, "%sThe weights of %s did not arrive: %s",
-                 len ? " " : "", pf[0] ? pf : "the model file", pe);
+        snprintf(why + len, why_cap - len, "%s%s: %s",
+                 len ? " " : "", r->machines[i].name, pe);
         return;
     }
+}
+
+static void bench_pull_why(const bench_run *r, char *why, size_t why_cap) {
+    bench_pull_why_fresh(r, NULL, why, why_cap);
 }
 
 static void bench_stop_run(bench_run *r) {
@@ -1052,7 +1168,7 @@ static void bench_stop_run(bench_run *r) {
         buf reply = {0};
         const int status = bench_http("DELETE", ip, port, "/instance", "{\"by\":\"the benchmark\"}",
                                       &reply, 120);
-        log_line("benchmark %s: %s was asked to stop (%d)", r->id, m->name, status);
+        log_line("benchmark %s: asked %s to stop (%d)", r->id, m->name, status);
         buf_free(&reply);
     }
     const double deadline = now_sec() + 15.0;
@@ -2238,7 +2354,7 @@ static void bench_finish(bench_run *r, const char *status, const char *error,
         if (rename(tmp, path) != 0) unlink(tmp);
     }
     buf_free(&b);
-    log_line("benchmark %s: %s%s%s", r->id, status, error && error[0] ? " — " : "",
+    log_line("benchmark %s: %s%s%s", r->id, status, error && error[0] ? ": " : "",
              error && error[0] ? error : "");
 }
 
@@ -2333,6 +2449,8 @@ static void *bench_thread(void *arg) {
         if (*rest != '}') buf_putc_write(&body, ',');
         buf_puts(&body, rest);
         free(launch);
+        bench_pull_watch pull_base[BENCH_MACHINES_MAX];
+        bench_pull_baseline(r, pull_base);
         buf reply = {0};
         const int st = bench_http("POST", bench_self_ip(), g_cfg.port,
                                   r->leader.self && !via[0] ? "/instance" : "/cluster/launch",
@@ -2347,12 +2465,17 @@ static void *bench_thread(void *arg) {
             goto out;
         }
         r->launched = true;
+        bool waiting_for_pull = false;
+        char *leader_raw = reply.ptr ? json_top_raw(reply.ptr, "leader") : NULL;
+        if (leader_raw && json_bool(leader_raw, "downloading") == 1) waiting_for_pull = true;
+        free(leader_raw);
         char *workers = reply.ptr ? json_top_raw(reply.ptr, "workers") : NULL;
         const char *w_end = NULL;
         for (const char *o = bench_next_object(workers ? workers + 1 : NULL, &w_end); o;
              o = bench_next_object(w_end, &w_end)) {
             char *one = strndup(o, (size_t)(w_end - o));
             if (!one) break;
+            if (json_bool(one, "downloading") == 1) waiting_for_pull = true;
             if (json_bool(one, "ok") != 1 && json_bool(one, "downloading") != 1) {
                 char host[160] = "", detail[256] = "";
                 json_field(one, "host", host, sizeof(host));
@@ -2366,11 +2489,11 @@ static void *bench_thread(void *arg) {
         free(workers);
         buf_free(&reply);
         if (strcmp(status, "failed") == 0) goto out;
-    }
 
-    {
         bench_say("loading", "Loading %s", r->model);
-        const double until = now_sec() + BENCH_LAUNCH_WAIT_S;
+        const double load_started = now_sec();
+        const double until = load_started + BENCH_LAUNCH_WAIT_S;
+        double pull_idle_since = 0.0;
         bool ready = false;
         while (now_sec() < until) {
             if (bench_cancelled()) { status = "stopped"; goto out; }
@@ -2378,16 +2501,43 @@ static void *bench_thread(void *arg) {
             if (bench_instance(&r->leader, state, sizeof(state), run, sizeof(run), err, sizeof(err),
                                mark, sizeof(mark))) {
                 const bool ours = strcmp(mark, r->id) == 0;
+                const run_state st_now = run_state_from_name(state);
                 if (ours && run[0] && !r->run_id[0]) snprintf(r->run_id, sizeof(r->run_id), "%s", run);
-                if (ours && run_state_from_name(state) == RUN_READY) { ready = true; break; }
-                if (r->run_id[0] && (run_state_from_name(state) == RUN_FAILED || run_state_from_name(state) == RUN_OFF ||
-                                     strcmp(run, r->run_id) != 0)) {
-                    snprintf(why, sizeof(why), "The run %s%s%s", run_state_from_name(state) == RUN_FAILED
+                if (ours && st_now == RUN_READY) { ready = true; break; }
+                if ((r->run_id[0] && (st_now == RUN_FAILED || st_now == RUN_OFF ||
+                                      strcmp(run, r->run_id) != 0)) ||
+                    (ours && st_now == RUN_FAILED)) {
+                    snprintf(why, sizeof(why), "The run %s%s%s", st_now == RUN_FAILED
                              ? "failed" : "stopped before it answered", err[0] ? ": " : "", err);
-                    if (!err[0]) bench_pull_why(r, why, sizeof(why));
+                    if (!err[0]) bench_pull_why_fresh(r, pull_base, why, sizeof(why));
                     status = "failed";
                     goto out;
                 }
+            }
+            if (!r->run_id[0] && waiting_for_pull) {
+                if (bench_pull_failed(r, pull_base, why, sizeof(why))) {
+                    status = "failed";
+                    goto out;
+                }
+                if (bench_run_pulling(r)) {
+                    pull_idle_since = 0.0;
+                } else {
+                    if (pull_idle_since == 0.0) pull_idle_since = now_sec();
+                    else if (now_sec() - pull_idle_since >= 15.0) {
+                        bench_pull_why_fresh(r, pull_base, why, sizeof(why));
+                        if (!why[0])
+                            snprintf(why, sizeof(why), "%s did not start %s after the transfer ended.",
+                                     r->leader.name, r->model);
+                        status = "failed";
+                        goto out;
+                    }
+                }
+            } else if (!r->run_id[0] && !waiting_for_pull && now_sec() - load_started >= 60.0) {
+                bench_pull_why_fresh(r, pull_base, why, sizeof(why));
+                if (!why[0])
+                    snprintf(why, sizeof(why), "%s did not start %s.", r->leader.name, r->model);
+                status = "failed";
+                goto out;
             }
             char quiet_state[16] = "";
             int quiet = -1;
@@ -2845,7 +2995,7 @@ static int bench_start(const char *body, buf *reply, char *why, size_t why_cap, 
         return 500;
     }
     pthread_detach(t);
-    log_line("benchmark %s: %s on %d machine%s, %s leads", g_bench.id, r->model,
+    log_line("benchmark %s: starting %s on %d machine%s (leader: %s)", g_bench.id, r->model,
              r->machine_count, r->machine_count == 1 ? "" : "s", r->leader.name);
     buf_puts(reply, "{\"id\":");
     json_escape(reply, g_bench.id);

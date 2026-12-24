@@ -1,3 +1,5 @@
+import Foundation
+
 enum StartAtLoginStatus: Equatable {
     case enabled
     case needsApproval
@@ -20,5 +22,18 @@ enum StartAtLoginPolicy {
         case .notRegistered:
             return Row(isOn: false, registers: true)
         }
+    }
+
+    static func clusterKeyURL(home: URL) -> URL {
+        home.appendingPathComponent(".jucee/cluster.key")
+    }
+
+    static func shouldAutoRegister(
+        arguments: [String],
+        hasClusterKey: Bool,
+        optedOut: Bool
+    ) -> Bool {
+        if optedOut { return false }
+        return arguments.contains("--start-at-login") || hasClusterKey
     }
 }

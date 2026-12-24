@@ -21,10 +21,10 @@ if [ -f "$DST" ]; then
     exit 1
 fi
 
-TMP_LIB="$HERE/ds4/gguf-tools/libds4quants.dylib"
-cc -O3 -shared -fPIC "$HERE/ds4/gguf-tools/quants.c" -o "$TMP_LIB" -lm -lpthread
+TMP_LIB="$HERE/engine/gguf-tools/libds4quants.dylib"
+cc -O3 -shared -fPIC "$HERE/engine/gguf-tools/quants.c" -o "$TMP_LIB" -lm -lpthread
 mkdir -p "$(dirname "$DST")"
-exec python3 "$HERE/ds4/gguf-tools/deepseek41_mxfp4_to_q2.py" \
+exec python3 "$HERE/engine/gguf-tools/deepseek41_mxfp4_to_q2.py" \
     --src "$SRC" \
     --dst "$DST" \
     --imatrix "$IMATRIX" \

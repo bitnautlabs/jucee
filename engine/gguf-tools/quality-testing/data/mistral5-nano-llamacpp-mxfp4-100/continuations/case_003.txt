@@ -1,0 +1,1 @@
+[THINK]I'll respond to the user: "Derive why RMSNorm needs a sum of squares and a scaling pass." Should infer context. User wants derivation why RMSNorm needs sum of squares and scaling pass. I'll explain RMSNorm formula, mean square, variance-like normalization, scale invariance, epsilon, gamma,

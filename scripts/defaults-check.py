@@ -9,7 +9,8 @@ OFF = {"spec_prefill": ["specPrefill"], "batched_session": ["batchedSession"], "
        "extra_args, extra_env": ["extraArgs", "extraEnv"], "mtp_draft": ["mtpDraft"], "prefill_chunk": ["prefillChunk"],
        "threads": ["threads"]}
 SWITCH = {"glm5-next": "dflash", "glm-dsa": "dflash", "deepseek4": "dspark", "deepseek41": "dflash",
-          "qwen4exp": "mtp", "muse-spark": "dflash", "hy_v4_flash": "dflash", "ergo": "dspark"}
+          "qwen4exp": "mtp", "muse-spark": "dflash", "hy_v4_flash": "dflash", "ergo": "dspark",
+          "mistral5": "mtp"}
 off, drafts = [], {}
 for l in open(TSV):
     if l.startswith("#") or not l.strip(): continue
@@ -36,7 +37,7 @@ for h in sys.argv[1:]:
                 bad += 1; print(f"{h}: {m['id']}: {k} is {v!r}; shipped, it is off or empty (supervisor/defaults.tsv)")
         if drafts.get(arch):
             sw = SWITCH.get(arch)
-            if not (m.get(sw) is True and (arch == "qwen4exp" or m.get("mtpModel"))):
+            if not (m.get(sw) is True and (arch in ("qwen4exp", "mistral5") or m.get("mtpModel"))):
                 bad += 1; print(f"{h}: {m['id']} ({arch}) drafts as shipped, but its entry has {sw}={m.get(sw)} "
                                 f"mtpModel={m.get('mtpModel') or '(none)'} (supervisor/defaults.tsv)")
 print(f"defaults check: {bad} disagree" if bad else "defaults check: every entry as shipped")

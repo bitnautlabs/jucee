@@ -80,7 +80,7 @@ for you. Check [Requirements](#requirements) for memory and disk space.
    vision encoder. Already have a supported GGUF file? Use **Add model**.
 3. **Click Launch.** **Auto** picks the run mode and how to split the model
    across your Macs. If it doesn't fit, the plan tells you why and offers SSD
-   streaming (all models except Qwen3.8 Flash Next).
+   streaming (all six model families; Qwen3.8 Flash Next on one Mac).
 4. **Connect your tools.** Chat in the **Chat** tab, click **Open project in
    omp** for the built-in coding agent, or point any OpenAI-compatible app at:
 
@@ -117,7 +117,7 @@ to `~/.codex/config.toml` and run
 `codex --model qwen38-q4k -c model_provider=jucee`. Once your Macs form a
 cluster, other devices need the cluster's API key from **Engine settings**.
 Full setup for Claude Code, Codex, Pi and OpenCode:
-[`ds4/docs/CLIENTS.md`](ds4/docs/CLIENTS.md).
+[`engine/docs/CLIENTS.md`](engine/docs/CLIENTS.md).
 
 </details>
 
@@ -190,7 +190,7 @@ at what its memory can hold**, so the smaller Mac never runs out of memory, and
 other. That is how a 256 GB Mac Studio and a 128 GB MacBook Pro ran DeepSeek
 V4.1 Flash `MXFP4` (278 GiB, more than either Mac holds) at 64.8 tokens per
 second, while exo's even split of GLM-5.3 Flash crashed the MacBook Pro.
-Details: [`ds4/docs/FEATURES.md`](ds4/docs/FEATURES.md).
+Details: [`engine/docs/FEATURES.md`](engine/docs/FEATURES.md).
 
 ### Co-Prefill
 
@@ -255,9 +255,10 @@ Every case: [`docs/NODE_LOSS.md`](docs/NODE_LOSS.md).
   prompts and answers never leave it.
 - **No tracking.** Jucee has no analytics or crash reporting, and nothing it
   sends names you or your Macs.
-- **It only goes online to:** download models from Hugging Face, check GitHub
-  for new versions, and, on a Mac signed in to iCloud, keep your encrypted
-  cluster key in your private iCloud database. When a benchmark of a model
+- **It only goes online to:** download models from Hugging Face, check jucee.ai
+  (or GitHub) for new versions and optional announcements (silent when offline),
+  and, on a Mac signed in to iCloud, keep your encrypted cluster key in your
+  private iCloud database. When a benchmark of a model
   from Jucee's catalog finishes, a released Jucee sends the result to Community
   Benchmarks: each Mac's product, chip and memory, the model and the measured
   numbers, without machine names, addresses, file names or prompts, plus a
@@ -332,7 +333,7 @@ Jucee is one app made of four parts, all in this repository:
 | [`launcher/`](launcher/) | Menu bar app (Swift) | Starts and stops everything else, shows the console in a native window, shares the cluster key through iCloud, and installs updates. |
 | [`supervisor/`](supervisor/) | Background server (C) | Serves the console and the API, keeps the list of models, decides how to split a model across Macs, starts the engines, copies model files between Macs, and checks updates. |
 | [`console/`](console/) | Web console (plain HTML, CSS and JavaScript) | The screens you use: Topology, Models, Chat, Benchmark, Metrics, Requests and Logs. No build step and no outside dependencies. |
-| [`ds4/`](ds4/) | Inference engine (C and Metal) | Runs the model on the GPU. Includes the speculative drafters, the Thunderbolt and network code for multi-Mac runs, and the model downloader. It started as DwarfStar. |
+| [`engine/`](engine/) | Inference engine (C and Metal) | Runs the model on the GPU. Includes the speculative drafters, the Thunderbolt and network code for multi-Mac runs, and the model downloader. It started as DwarfStar. |
 
 On **Launch**, the supervisor weighs each Mac's free memory, link speeds and
 model part sizes, then starts the engine on each Mac (copying missing files
@@ -392,8 +393,8 @@ test one screen, add `--only topology` (or `--only topology,logs`) after
 | [`docs/APP_BUNDLE.md`](docs/APP_BUNDLE.md) | What's inside the app, Thunderbolt setup and how updates install |
 | [`docs/CONSOLE.md`](docs/CONSOLE.md) | Console design rules and how the launch planner works |
 | [`docs/PROXY.md`](docs/PROXY.md) | Why the supervisor and the engine are separate |
-| [`ds4/docs/FEATURES.md`](ds4/docs/FEATURES.md) | Engine features: Neural Accelerators, speculative decoding, SSD streaming, prompt cache, run modes |
-| [`ds4/docs/CLIENTS.md`](ds4/docs/CLIENTS.md) | Connecting chat apps and coding agents |
+| [`engine/docs/FEATURES.md`](engine/docs/FEATURES.md) | Engine features: Neural Accelerators, speculative decoding, SSD streaming, prompt cache, run modes |
+| [`engine/docs/CLIENTS.md`](engine/docs/CLIENTS.md) | Connecting chat apps and coding agents |
 | [`supervisor/README.md`](supervisor/README.md) | Supervisor API routes and internals |
 | [`launcher/README.md`](launcher/README.md) | Menu bar app, native window and update installer |
 | [`console/README.md`](console/README.md) | Running and developing the console |
@@ -402,7 +403,7 @@ test one screen, add `--only topology` (or `--only topology,logs`) after
 
 Pull requests and bug reports are welcome. Start with
 [`CONTRIBUTING.md`](CONTRIBUTING.md). For engine and Metal kernel work, also
-read [`ds4/CONTRIBUTING.md`](ds4/CONTRIBUTING.md). Questions and ideas go to
+read [`engine/CONTRIBUTING.md`](engine/CONTRIBUTING.md). Questions and ideas go to
 [GitHub Discussions](https://github.com/bitnautlabs/jucee/discussions). To
 report a security issue, follow [`SECURITY.md`](SECURITY.md).
 
@@ -410,15 +411,15 @@ report a security issue, follow [`SECURITY.md`](SECURITY.md).
 
 Jucee's engine started as DwarfStar (the `ds4` project by Salvatore Sanfilippo
 and contributors) and is developed further in this repository (see
-[`ds4/README.md`](ds4/README.md)). DwarfStar builds on `llama.cpp` and GGML for
+[`engine/README.md`](engine/README.md)). DwarfStar builds on `llama.cpp` and GGML for
 kernels, quantization formats and the GGUF file format. Other third-party code
 is credited in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## License
 
 Jucee is licensed under Apache 2.0 (see [`LICENSE`](LICENSE) and
-[`NOTICE`](NOTICE)). The engine in `ds4/` keeps its original MIT license
-([`ds4/LICENSE`](ds4/LICENSE)). Third-party components keep their own
+[`NOTICE`](NOTICE)). The engine in `engine/` keeps its original MIT license
+([`engine/LICENSE`](engine/LICENSE)). Third-party components keep their own
 licenses.
 
 ## Trademarks

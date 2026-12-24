@@ -1074,7 +1074,7 @@ function orchestrateBrief(task: string): string {
         "2. Review what comes back: the whole diff against main and the code around each hunk. It does what the brief asked and " +
         "nothing else, and touches nothing that judges a change (the gates, their prompt and reference files, the guards, the " +
         "runner, clients/, scripts/). It keeps AGENTS.md's rules: no comments; an operation more than one family runs lives in " +
-        "ds4/core/, and a family's own kernel carries its layer: tag; every family gets the change or the commit says why not; " +
+        "engine/core/, and a family's own kernel carries its layer: tag; every family gets the change or the commit says why not; " +
         "nothing assumes two machines; the batched path gets what one-request decode gets; nothing personal; a GPU or transport " +
         "change carries a Source: line. It is correct: buffers sized for every row count (1, 2-8, a full chunk, a chunk's " +
         "remainder), barriers on every split, no stale buffer read after an earlier request, error paths, overflow, races " +

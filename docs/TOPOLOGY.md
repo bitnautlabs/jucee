@@ -25,4 +25,4 @@ Topology visualization and multi-Mac placement rules (`console/app.js` + `superv
   - Allow manual exclusion of small Macs in mixed clusters rather than forcing every peer into a split.
   - Ignore link RTT when ordering pipeline routes (bandwidth and memory fit dominate).
   - Distinguish hard facts (refuse launch) from memory/link estimates (warn, do not disable — including on unmeasured links).
-  - Keep `tests/*_graph_bytes.json` regenerated whenever engine allocations change (`ds4/tests/*_graph_bytes.c`).
+  - Keep `tests/*_graph_bytes.json` regenerated whenever engine allocations change (`engine/tests/*_graph_bytes.c`).

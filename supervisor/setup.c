@@ -108,13 +108,15 @@ pthread_mutex_t g_account_mu = PTHREAD_MUTEX_INITIALIZER;
 
 #define THUNDERBOLT_CHECK_EVERY 60
 
-#define THUNDERBOLT_CHECK_RETRY 5
+#define THUNDERBOLT_CHECK_RETRY 30
 
 int g_tb_ready = -1;
 
 static pthread_mutex_t g_wiz_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static wizard_add g_wiz;
+
+static char g_wiz_unkeyed_note[512];
 
 static char g_wiz_shown_host[256];
 
@@ -177,7 +179,7 @@ static bool wizard_hostkey(const char *host, char *line, size_t line_cap, char *
                            char *why, size_t why_cap);
 static void wizard_say(const char *step, const char *said, bool done, bool ok);
 bool wizard_own_key(char hex[65], bool *made);
-static void wizard_drop_key(void);
+static void wizard_drop_key_if(const char *expected_hex);
 static void *wizard_add_thread(void *arg);
 static void thunderbolt_all_set(int i, const char *state, const char *said);
 static void *thunderbolt_all_thread(void *arg);
@@ -278,7 +280,7 @@ void cluster_leave_here(void) {
     pthread_mutex_lock(&g_account_mu);
     if (g_account.status[0]) snprintf(g_account.cluster, sizeof(g_account.cluster), "none");
     pthread_mutex_unlock(&g_account_mu);
-    log_line("cluster: no API key; this Mac trusts its network again");
+    log_line("cluster: API key cleared; trusting local network");
 }
 
 static bool wizard_name_ok(const char *s, bool host) {
@@ -425,7 +427,7 @@ bool wizard_own_key(char hex[65], bool *made) {
         arc4random_buf(key, sizeof(key));
         if (cluster_key_write(key)) {
             if (made) *made = true;
-            log_line("wizard: this machine made its cluster key");
+            log_line("wizard: generated cluster key");
         } else if (!cluster_key(key)) {
             memset(key, 0, sizeof(key));
             return false;
@@ -436,12 +438,136 @@ bool wizard_own_key(char hex[65], bool *made) {
     return true;
 }
 
-static void wizard_drop_key(void) {
+static void wizard_drop_key_if(const char *expected_hex) {
     char path[MAX_PATH_LEN];
     const char *at = strrchr(g_cfg.registry, '/');
     if (at) snprintf(path, sizeof(path), "%.*s/cluster.key", (int)(at - g_cfg.registry), g_cfg.registry);
     else snprintf(path, sizeof(path), "cluster.key");
-    if (unlink(path) == 0) log_line("wizard: the add did not finish; this machine's new cluster key is taken back");
+    if (expected_hex && expected_hex[0]) {
+        uint8_t now[32];
+        char now_hex[65];
+        if (!cluster_key(now)) return;
+        hex_of(now, 32, now_hex);
+        memset(now, 0, sizeof(now));
+        const bool same = timingsafe_bcmp(now_hex, expected_hex, 64) == 0;
+        memset(now_hex, 0, sizeof(now_hex));
+        if (!same) return;
+    }
+    if (unlink(path) == 0) log_line("wizard: setup didn't finish; reverted new cluster key");
+}
+
+typedef struct {
+    char name[128];
+    char host[256];
+    char ip[64];
+    int port;
+} unkeyed_peer;
+
+static int wizard_snapshot_unkeyed_peers(const char *skip_host, int skip_port, unkeyed_peer *out, int cap) {
+    if (!out || cap <= 0) return 0;
+    const bool skip_ours = skip_host && skip_host[0] ? local_address_is_ours(skip_host) : false;
+    int n = 0;
+    pthread_mutex_lock(&g_peers_mu);
+    for (int i = 0; i < g_peer_count && n < cap; i++) {
+        const peer *p = &g_peers[i];
+        if (!p->answered || p->offline) continue;
+        if (p->node_id[0] && g_node.node_id[0] && strcmp(p->node_id, g_node.node_id) == 0) continue;
+        if (skip_host && skip_host[0] && (skip_port <= 0 || p->port == skip_port) &&
+            peer_named_by(p, skip_host, skip_ours))
+            continue;
+        if (!p->supervisor[0] || !strstr(p->supervisor, "\"clusterKeyed\":false")) continue;
+        const char *phost = p->host[0] ? p->host : p->ip;
+        if (!phost[0]) continue;
+        snprintf(out[n].name, sizeof(out[n].name), "%s", p->name[0] ? p->name : phost);
+        snprintf(out[n].host, sizeof(out[n].host), "%s", phost);
+        snprintf(out[n].ip, sizeof(out[n].ip), "%s", p->ip);
+        out[n].port = p->port;
+        n++;
+    }
+    pthread_mutex_unlock(&g_peers_mu);
+    return n;
+}
+
+static bool wizard_try_ssh_key_peer(const unkeyed_peer *ep, const char *ours) {
+    if (!ep || !ours || strlen(ours) != 64) return false;
+    const struct passwd *pw = getpwuid(getuid());
+    const char *me = pw && pw->pw_name ? pw->pw_name : "";
+    if (!me[0] || !wizard_name_ok(me, false)) return false;
+    char state[MAX_PATH_LEN];
+    state_dir(state, sizeof(state));
+    if (!state[0] || strchr(state, '"')) return false;
+    const char *home = getenv("HOME");
+    char o_known[MAX_PATH_LEN * 2 + 64];
+    if (home && home[0] && !strchr(home, '"'))
+        snprintf(o_known, sizeof(o_known), "UserKnownHostsFile=\"%s/known_hosts\" \"%s/.ssh/known_hosts\"", state, home);
+    else
+        snprintf(o_known, sizeof(o_known), "UserKnownHostsFile=\"%s/known_hosts\"", state);
+    const char *cands[2] = {ep->host, (ep->ip[0] && strcmp(ep->ip, ep->host) != 0) ? ep->ip : NULL};
+    for (int c = 0; c < 2; c++) {
+        const char *h = cands[c];
+        if (!h || !h[0] || !wizard_name_ok(h, true)) continue;
+        char target[340];
+        snprintf(target, sizeof(target), "%s@%s", me, h);
+        char *const a[] = {
+            "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", o_known,
+            "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+            "-o", "ConnectTimeout=5", target,
+            "umask 077; IFS= read -r k && [ ${#k} -eq 64 ] && mkdir -p ~/.jucee && "
+            "if [ ! -f ~/.jucee/cluster.key ]; then printf '%s\\n' \"$k\" > ~/.jucee/cluster.key.new && "
+            "mv -f ~/.jucee/cluster.key.new ~/.jucee/cluster.key && echo keyed-ok; "
+            "elif [ \"$(head -c 64 ~/.jucee/cluster.key 2>/dev/null)\" = \"$k\" ]; then echo keyed-ok; fi",
+            NULL
+        };
+        char in[68];
+        snprintf(in, sizeof(in), "%s\n", ours);
+        buf out = {0};
+        const int rc = wizard_run(a, NULL, in, &out, 15.0);
+        memset(in, 0, sizeof(in));
+        const bool keyed = rc == 0 && out.ptr && strstr(out.ptr, "keyed-ok") != NULL;
+        buf_free(&out);
+        if (keyed) {
+            log_line("wizard: propagated new cluster key to existing peer %s over trusted SSH", ep->name);
+            if (cluster_epoch() > 0 && ep->port > 0) {
+                buf msg = {0};
+                api_key_message(&msg, cluster_epoch());
+                (void)peer_post(ep->ip[0] ? ep->ip : ep->host, ep->port, "/cluster/apikey/epoch", msg.ptr, NULL);
+                buf_free(&msg);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void wizard_propagate_unkeyed_peers(const unkeyed_peer *peers, int count, const char *ours,
+                                           char *note, size_t note_cap) {
+    if (note && note_cap) note[0] = '\0';
+    if (!peers || count <= 0) return;
+    char missed_names[384] = "";
+    char first_missed[128] = "";
+    int missed = 0;
+    for (int i = 0; i < count; i++) {
+        if (wizard_try_ssh_key_peer(&peers[i], ours)) continue;
+        if (missed == 0) snprintf(first_missed, sizeof(first_missed), "%s", peers[i].name);
+        const size_t used = strlen(missed_names);
+        if (used + strlen(peers[i].name) + 3 < sizeof(missed_names))
+            snprintf(missed_names + used, sizeof(missed_names) - used, "%s%s", missed ? ", " : "", peers[i].name);
+        missed++;
+    }
+    peers_wake_probe();
+    if (missed > 0) {
+        log_line("wizard: existing peer(s) still need cluster key via Add machines: %s", missed_names);
+        if (note && note_cap) {
+            if (missed == 1)
+                snprintf(note, note_cap,
+                         "%s still has no cluster key. Open Add machines and click Secure next to %s so it stays connected.",
+                         first_missed, first_missed);
+            else
+                snprintf(note, note_cap,
+                         "%s still have no cluster key. Open Add machines and click Secure next to each Mac so they stay connected.",
+                         missed_names);
+        }
+    }
 }
 
 static void *wizard_add_thread(void *arg) {
@@ -508,21 +634,33 @@ static void *wizard_add_thread(void *arg) {
         wizard_say("contact", "That machine is not a Mac.", true, false);
         goto done;
     }
-    char ours[65];
-    if (!wizard_own_key(ours, &made_key)) {
-        wizard_say("key", "This machine's cluster key could not be made.", true, false);
-        goto done;
+    char ours[65] = "";
+    uint8_t key_bytes[32];
+    const bool was_keyed = cluster_key(key_bytes);
+    unkeyed_peer prev_unkeyed[PEER_MAX];
+    const int prev_unkeyed_n = was_keyed ? 0 : wizard_snapshot_unkeyed_peers(host, g_cfg.port, prev_unkeyed, PEER_MAX);
+    if (was_keyed) {
+        hex_of(key_bytes, 32, ours);
+        memset(key_bytes, 0, sizeof(key_bytes));
     }
     if (keyed_there) {
-        buf theirs = {0};
-        char *const a[] = {"ssh", WIZ_OPTS, target, "cat ~/.jucee/cluster.key", NULL};
-        const int rc = wizard_run(a, NULL, NULL, &theirs, 30.0);
-        const bool same = rc == 0 && theirs.ptr && strncmp(theirs.ptr, ours, 64) == 0;
-        buf_free(&theirs);
+        bool same = false;
+        if (was_keyed) {
+            buf theirs = {0};
+            char *const a[] = {"ssh", WIZ_OPTS, target, "cat ~/.jucee/cluster.key", NULL};
+            const int rc = wizard_run(a, NULL, NULL, &theirs, 30.0);
+            same = rc == 0 && theirs.ptr && strncmp(theirs.ptr, ours, 64) == 0;
+            buf_free(&theirs);
+        }
         if (!same) {
+            memset(key_bytes, 0, sizeof(key_bytes));
             wizard_say("key", "That Mac is already in another cluster. Sign in to the same Apple Account in System Settings, or open Jucee on that Mac and add this Mac from Add machines.", true, false);
             goto done;
         }
+    }
+    if (!was_keyed) {
+        arc4random_buf(key_bytes, sizeof(key_bytes));
+        hex_of(key_bytes, 32, ours);
     }
     if (!has_jucee) {
         wizard_say("copy", "", false, false);
@@ -564,7 +702,26 @@ static void *wizard_add_thread(void *arg) {
             goto done;
         }
     }
+    char unkeyed_note[512] = "";
     wizard_say("key", "", false, false);
+    if (!was_keyed) {
+        uint8_t raced[32];
+        if (cluster_key(raced)) {
+            hex_of(raced, 32, ours);
+            memset(raced, 0, sizeof(raced));
+        } else if (cluster_key_write(key_bytes)) {
+            made_key = true;
+            log_line("wizard: generated cluster key");
+        } else if (cluster_key(raced)) {
+            hex_of(raced, 32, ours);
+            memset(raced, 0, sizeof(raced));
+        } else {
+            memset(key_bytes, 0, sizeof(key_bytes));
+            wizard_say("key", "This machine's cluster key could not be made.", true, false);
+            goto done;
+        }
+        memset(key_bytes, 0, sizeof(key_bytes));
+    }
     {
         char *const a[] = {"ssh", WIZ_OPTS, target,
                            "umask 077; mkdir -p ~/.jucee && cat > ~/.jucee/cluster.key.new && "
@@ -581,16 +738,25 @@ static void *wizard_add_thread(void *arg) {
         }
         key_there = true;
     }
+    if (made_key && prev_unkeyed_n > 0)
+        wizard_propagate_unkeyed_peers(prev_unkeyed, prev_unkeyed_n, ours, unkeyed_note, sizeof(unkeyed_note));
     wizard_say("thunderbolt", "", false, false);
     {
-        char *const a[] = {"ssh", WIZ_OPTS, target,
-                           "s=/Applications/Jucee.app/Contents/Resources/installer/jucee-thunderbolt-setup.sh; "
-                           "if /bin/bash \"$s\" --check >/dev/null 2>&1; then echo tb-ready; "
-                           "elif w=$(sudo -S -p '' /bin/bash \"$s\" --install '/Library/Application Support/Jucee' "
-                           "2>&1); then echo tb-ready; "
-                           "else printf 'tb-why %s\\n' \"$(printf '%s\\n' \"$w\" | tail -n 1)\"; fi; "
-                           "r=$(rdma_ctl status 2>/dev/null) && echo \"rdma-ctl $r\"; "
-                           "ibv_devices 2>/dev/null | grep -q rdma_ && echo rdma-listed; exit 0", NULL};
+        const char *fw_cmd = password[0]
+            ? "sudo -S -p '' /bin/bash \"$s\" --firewall >/dev/null 2>&1 || true; echo tb-ready; "
+            : "sudo -n /bin/bash \"$s\" --firewall >/dev/null 2>&1 || true; echo tb-ready; ";
+        char tb_cmd[768];
+        snprintf(tb_cmd, sizeof(tb_cmd),
+                 "s=/Applications/Jucee.app/Contents/Resources/installer/jucee-thunderbolt-setup.sh; "
+                 "if /bin/bash \"$s\" --check >/dev/null 2>&1; then "
+                 "%s"
+                 "elif w=$(sudo -S -p '' /bin/bash \"$s\" --install '/Library/Application Support/Jucee' "
+                 "2>&1); then echo tb-ready; "
+                 "else printf 'tb-why %%s\\n' \"$(printf '%%s\\n' \"$w\" | tail -n 1)\"; fi; "
+                 "r=$(rdma_ctl status 2>/dev/null) && echo \"rdma-ctl $r\"; "
+                 "ibv_devices 2>/dev/null | grep -q rdma_ && echo rdma-listed; exit 0",
+                 fw_cmd);
+        char *const a[] = {"ssh", WIZ_OPTS, target, tb_cmd, NULL};
         char in[260];
         snprintf(in, sizeof(in), "%s\n", password);
         buf_free(&out);
@@ -620,11 +786,13 @@ static void *wizard_add_thread(void *arg) {
                      said[0] ? " " : "");
         pthread_mutex_lock(&g_wiz_mu);
         snprintf(g_wiz.thunderbolt, sizeof(g_wiz.thunderbolt), "%s", said);
+        snprintf(g_wiz_unkeyed_note, sizeof(g_wiz_unkeyed_note), "%s", unkeyed_note);
         pthread_mutex_unlock(&g_wiz_mu);
     }
     wizard_say("start", "", false, false);
     {
-        char *const a[] = {"ssh", WIZ_OPTS, target, "open -g -a /Applications/Jucee.app --args --background", NULL};
+        char *const a[] = {"ssh", WIZ_OPTS, target,
+                           "open -g -a /Applications/Jucee.app --args --background --start-at-login", NULL};
         buf_free(&out);
         if (wizard_run(a, NULL, NULL, &out, 30.0) != 0) {
             wizard_say("start", "the app could not be opened there: no one is logged in on that Mac (one with no screen "
@@ -637,19 +805,27 @@ static void *wizard_add_thread(void *arg) {
         if (http_get_body(host, g_cfg.port, "/supervisor", body, sizeof(body)) &&
             strstr(body, "\"clusterKeyed\":true"))
             ok = true;
-        else
+        else {
+            if (i == 4) {
+                wizard_say("start", "Waiting for Jucee to answer... If a Local Network or Firewall prompt appeared "
+                           "on that Mac's screen, click Allow.", false, false);
+            }
             sleep(2);
+        }
     }
     if (ok && cluster_epoch() > 0) {
         buf msg = {0};
         api_key_message(&msg, cluster_epoch());
         if (peer_post(host, g_cfg.port, "/cluster/apikey/epoch", msg.ptr, NULL) == 200)
-            log_line("wizard: %s has the cluster's API key, version %ld", host, cluster_epoch());
+            log_line("wizard: sent API key v%ld to %s", cluster_epoch(), host);
         buf_free(&msg);
     }
-    wizard_say(ok ? "done" : "start", ok ? "" : "the app started there did not answer in 90 s", true, ok);
+    wizard_say(ok ? "done" : "start",
+               ok ? "" : "the app started there did not answer in 90 s (check its screen for a Local Network or Firewall Allow prompt)",
+               true, ok);
 done:
-    if (made_key && !key_there) wizard_drop_key();
+    if (made_key && !key_there) wizard_drop_key_if(ours);
+    memset(key_bytes, 0, sizeof(key_bytes));
     {
         char *const a[] = {"ssh", "-o", o_control, "-O", "exit", target, NULL};
         buf_free(&out);
@@ -901,7 +1077,7 @@ static void account_route(int fd, const char *method, const char *body) {
     snprintf(g_account.cluster, sizeof(g_account.cluster), "%s", cluster);
     snprintf(g_account.proof, sizeof(g_account.proof), "%s", proof);
     pthread_mutex_unlock(&g_account_mu);
-    if (took) log_line("account: this Mac took its Apple Account's cluster key");
+    if (took) log_line("account: loaded cluster key from Apple Account");
     buf b = {0};
     buf_puts(&b, "{\"status\":");
     json_escape(&b, status);
@@ -1153,6 +1329,10 @@ bool wizard_route(int fd, const char *method, const char *path, const char *quer
             buf_puts(&b, ",\"thunderbolt\":");
             json_escape(&b, g_wiz.thunderbolt);
         }
+        if (g_wiz_unkeyed_note[0]) {
+            buf_puts(&b, ",\"unkeyedNote\":");
+            json_escape(&b, g_wiz_unkeyed_note);
+        }
         if (g_wiz.has_jucee >= 0)
             buf_puts(&b, g_wiz.has_jucee ? ",\"steps\":[\"contact\",\"key\",\"thunderbolt\",\"start\"]"
                                          : ",\"steps\":[\"contact\",\"copy\",\"install\",\"key\",\"thunderbolt\",\"start\"]");
@@ -1176,6 +1356,7 @@ bool wizard_route(int fd, const char *method, const char *path, const char *quer
         refused = "That Mac's key was not the one shown. Ask for it again.";
     if (!refused) {
         memset(&g_wiz, 0, sizeof(g_wiz));
+        g_wiz_unkeyed_note[0] = '\0';
         g_wiz.active = true;
         g_wiz.has_jucee = -1;
         snprintf(g_wiz.host, sizeof(g_wiz.host), "%s", host);
@@ -1377,12 +1558,17 @@ bool join_route(int fd, const char *method, const char *path, const char *body) 
             respond_error(fd, 409, "no_join", "That Mac's code has expired. Start again.");
             return true;
         }
-        char hexkey[65];
+        uint8_t probe_before[32];
+        const bool was_keyed_join = cluster_key(probe_before);
+        memset(probe_before, 0, sizeof(probe_before));
+        unkeyed_peer prev_unkeyed[PEER_MAX];
+        const int prev_unkeyed_n = was_keyed_join ? 0 : wizard_snapshot_unkeyed_peers(host, port, prev_unkeyed, PEER_MAX);
+        char hexkey[65] = "";
         uint8_t key[32], ct[32], pad[32], mac[32];
         bool made_key = false;
         const bool have = wizard_own_key(hexkey, &made_key) && bytes_of_hex(hexkey, key, 32);
-        memset(hexkey, 0, sizeof(hexkey));
         if (!have) {
+            memset(hexkey, 0, sizeof(hexkey));
             if (j.priv) CFRelease(j.priv);
             memset(&j, 0, sizeof(j));
             respond_error(fd, 500, "no_key", "This machine's cluster key could not be made.");
@@ -1406,19 +1592,30 @@ bool join_route(int fd, const char *method, const char *path, const char *body) 
             char why[256] = "";
             if (reply.ptr) json_field(reply.ptr, "message", why, sizeof(why));
             buf_free(&reply);
-            if (made_key) wizard_drop_key();
+            if (made_key) wizard_drop_key_if(hexkey);
+            memset(hexkey, 0, sizeof(hexkey));
             respond_error(fd, 502, "join_refused", why[0] ? why : "That Mac did not take the key.");
             return true;
         }
         buf_free(&reply);
-        log_line("join: %s is in this cluster", host);
+        log_line("join: %s joined the cluster", host);
+        char unkeyed_note[512] = "";
+        if (made_key && prev_unkeyed_n > 0)
+            wizard_propagate_unkeyed_peers(prev_unkeyed, prev_unkeyed_n, hexkey, unkeyed_note, sizeof(unkeyed_note));
+        memset(hexkey, 0, sizeof(hexkey));
         if (cluster_epoch() > 0) {
             buf msg = {0};
             api_key_message(&msg, cluster_epoch());
             (void)peer_post(host, port, "/cluster/apikey/epoch", msg.ptr, NULL);
             buf_free(&msg);
         }
-        buf_puts(&b, "{\"ok\":true}");
+        if (unkeyed_note[0]) {
+            buf_puts(&b, "{\"ok\":true,\"unkeyedNote\":");
+            json_escape(&b, unkeyed_note);
+            buf_puts(&b, "}");
+        } else {
+            buf_puts(&b, "{\"ok\":true}");
+        }
         respond_json(fd, 200, &b);
         buf_free(&b);
         return true;
@@ -1541,7 +1738,7 @@ bool join_route(int fd, const char *method, const char *path, const char *body) 
     if (refused) { buf_free(&b); respond_error(fd, 409, "join_refused", refused); return true; }
     respond_json(fd, 200, &b);
     buf_free(&b);
-    if (keyp) log_line("join: this Mac took a cluster's key");
+    if (keyp) log_line("join: saved cluster key");
     return true;
 }
 

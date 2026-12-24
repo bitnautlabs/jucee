@@ -1,0 +1,1 @@
+[THINK]I should respond to the user: "Explain why one large Metal buffer can be worse than multiple overlapping views." Should infer context Metal graphics API, buffer views? Should explain performance, memory, cache, synchronization, aliasing, resource heaps? Should be precise. User asks conceptual. Should discuss one large Metal buffer

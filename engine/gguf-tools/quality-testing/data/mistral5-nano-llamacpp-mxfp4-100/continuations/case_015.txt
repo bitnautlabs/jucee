@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Scrivi pseudocodice per inserire un elemento in un heap binario." I'll provide pseudocode insertion binary heap. Should decide min/max heap mention. I can give generic max-heap and note min swap comparison. Should be concise but enough. Pseudocode with array

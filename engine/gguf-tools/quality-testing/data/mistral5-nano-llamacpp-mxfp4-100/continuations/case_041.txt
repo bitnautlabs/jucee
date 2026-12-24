@@ -1,0 +1,1 @@
+[THINK]I should respond to the user question: "Why can small logit differences change a greedy continuation?" Should infer context likely language model decoding, greedy continuation, logits, argmax, near ties, numerical precision, sampling? I'll explain. Should be clear concise but enough. I should discuss greedy decoding picks arg

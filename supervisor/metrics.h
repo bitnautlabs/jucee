@@ -5,6 +5,7 @@
 #include "shared.h"
 
 void node_load(void);
+void chip_hw_estimate(const char *chip, int cores_in, int *cores_out, double *bw_out);
 double cpu_usage_percent(void);
 double gpu_usage_percent(void);
 void sensors_read(sensor_readings *out);

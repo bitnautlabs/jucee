@@ -26,4 +26,4 @@ if [ "$size" != "$WEIGHTS_BYTES" ]; then
     exit 1
 fi
 
-python3 "$HERE/ds4/gguf-tools/dflash2_convert.py" "$SRC" "$DST" --q8 --name Muse-Spark-Open-DFlash2
+python3 "$HERE/engine/gguf-tools/dflash2_convert.py" "$SRC" "$DST" --q8 --name Muse-Spark-Open-DFlash2

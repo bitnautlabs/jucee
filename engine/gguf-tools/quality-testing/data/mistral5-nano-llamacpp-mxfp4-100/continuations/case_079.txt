@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Scrivi una breve checklist per revisionare lifetime di memoria in una PR." Means write a brief checklist for reviewing memory lifetimes in a PR. Likely C/C++ Rust? I'll provide concise checklist. Could include ownership, allocation/deallocation, references,

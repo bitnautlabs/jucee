@@ -42,7 +42,7 @@ jobs:
           else
             echo "macos_fast=false" >> "$GITHUB_OUTPUT"
           fi
-          if grep -qE '^(supervisor/|tests/(supervisor|node_loss_e2e|app_update_e2e|fake_model_server|make_fake_gguf|status_say|fake_downloader\.sh|legacy_server\.py|slow_file_server\.py|v1m_server\.py|fixtures/|.*_graph_bytes\.json)|ds4/(download_model\.sh|gguf-tools/|.*\.h$)|launcher/Sources/Jucee/Resources/installer/jucee-install-update\.sh$|bench/|console/(mock/|index\.html$|app\.js$|styles\.css$|favicon\.png$|jucee-mark\.png$)|scripts/log-text-guard\.sh$|docs/STATES\.md$|Makefile$|\.github/workflows/ci\.yml$)' "$changed"; then
+          if grep -qE '^(supervisor/|tests/(supervisor|node_loss_e2e|app_update_e2e|fake_model_server|make_fake_gguf|status_say|fake_downloader\.sh|legacy_server\.py|slow_file_server\.py|v1m_server\.py|fixtures/|.*_graph_bytes\.json)|engine/(download_model\.sh|gguf-tools/|.*\.h$)|launcher/Sources/Jucee/Resources/installer/jucee-install-update\.sh$|bench/|console/(mock/|index\.html$|app\.js$|styles\.css$|favicon\.png$|jucee-mark\.png$)|scripts/log-text-guard\.sh$|docs/STATES\.md$|Makefile$|\.github/workflows/ci\.yml$)' "$changed"; then
             echo "supervisor=true" >> "$GITHUB_OUTPUT"
           else
             echo "supervisor=false" >> "$GITHUB_OUTPUT"
@@ -81,7 +81,7 @@ jobs:
       - name: Clean-environment syntax check on bundled shell scripts
         run: |
           set -euo pipefail
-          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n ds4/download_model.sh
+          env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n engine/download_model.sh
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -n launcher/Sources/Jucee/Resources/installer/jucee-install-update.sh
           env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash -n launcher/Sources/Jucee/Resources/installer/jucee-thunderbolt-setup.sh
 
@@ -99,13 +99,13 @@ jobs:
         run: cd tests && npm ci && DS4_TEST_SPEED=0.1 node console_ui_test.js --fixtures
 
       - name: Build engine binaries
-        run: make -C ds4 -j"$(sysctl -n hw.ncpu)" ds4 ds4-server ds4-gguf-join
+        run: make -C engine -j"$(sysctl -n hw.ncpu)" ds4 jucee-engine jucee-gguf-join
 
       - name: Engine family contract test
-        run: make -C ds4 test-family-contract
+        run: make -C engine test-family-contract
 
       - name: Downloader and GGUF joiner unit suite
-        run: make -C ds4 test-download-model
+        run: make -C engine test-download-model
 
   lint-and-fast:
     runs-on: ubuntu-latest

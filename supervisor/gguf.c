@@ -1,5 +1,5 @@
 #include "gguf.h"
-#include "../ds4/gguf-tools/quants.h"
+#include "../engine/gguf-tools/quants.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -286,8 +286,8 @@ static int routed_expert_role(const char *name, uint32_t *layer) {
     rest++;
     *layer = (uint32_t)n;
     return strcmp(rest, "ffn_gate_exps.weight") == 0 ? 1
-         : strcmp(rest, "ffn_up_exps.weight") == 0 ? 2
-         : strcmp(rest, "ffn_down_exps.weight") == 0 ? 4 : 0;
+         : strcmp(rest, "ffn_up_exps.weight") == 0 || strcmp(rest, "moe_experts.w1.weight") == 0 ? 2
+         : strcmp(rest, "ffn_down_exps.weight") == 0 || strcmp(rest, "moe_experts.w2.weight") == 0 ? 4 : 0;
 }
 
 enum { GGUF_Q2_K = 10, GGUF_Q4_K = 12, GGUF_IQ2_XXS = 16 };
@@ -367,11 +367,11 @@ static bool stream_finish_page(gguf_header *g, const int16_t *groups, uint8_t n,
 }
 
 static bool stream_page_profile(gguf_header *g, tensor_payload_entry *items, size_t count, uint64_t start,
-                                uint64_t end, bool tied, bool ergo) {
+                                uint64_t end, bool tied, bool ergo, bool mistral5) {
     qsort(items, count, sizeof(*items), cmp_payload_off);
     bool seen[GGUF_MAX_LAYERS] = {0}, token = false, head = false;
     uint8_t expert[GGUF_MAX_LAYERS] = {0};
-    const uint8_t need_experts = ergo ? 2 : 3;
+    const uint8_t need_experts = (ergo || mistral5) ? 2 : 3;
     const uint64_t page = (uint64_t)getpagesize();
     uint64_t previous_end = 0, pending = 0;
     int16_t groups[GGUF_MAX_STREAM_PAGE_GROUPS];
@@ -448,10 +448,13 @@ static bool mandatory_layer_tensor(const char *name, bool norms, bool dense, boo
     const char *field = strchr(name + 4, '.');
     return field && ((norms && (!strcmp(field, ".attn_norm.weight") || !strcmp(field, ".ffn_norm.weight"))) ||
                      (dense && (!strcmp(field, ".ffn_gate.weight") || !strcmp(field, ".ffn_up.weight") ||
-                                !strcmp(field, ".ffn_down.weight"))) ||
+                                !strcmp(field, ".ffn_down.weight") || !strcmp(field, ".ffn_w1.weight") ||
+                                !strcmp(field, ".ffn_w2.weight"))) ||
                      (experts && (!strcmp(field, ".ffn_gate_exps.weight") ||
                                   !strcmp(field, ".ffn_up_exps.weight") ||
-                                  !strcmp(field, ".ffn_down_exps.weight"))));
+                                  !strcmp(field, ".ffn_down_exps.weight") ||
+                                  !strcmp(field, ".moe_experts.w1.weight") ||
+                                  !strcmp(field, ".moe_experts.w2.weight"))));
 }
 
 static void dspark_shape(gguf_header *g) {
@@ -597,6 +600,40 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
             }
             if (!walked) break;
             out->token_count = count;
+        } else if (type == 8 && strcmp(key, "mistral5.layer_pattern") == 0) {
+            char pat[1024] = "";
+            if (!rd_string(f, pat, sizeof(pat))) { walked = false; break; }
+            int64_t mix[GGUF_MAX_LAYERS] = {0}, ffn[GGUF_MAX_LAYERS] = {0};
+            uint32_t nb = 0;
+            bool ok_pat = pat[0] != '\0';
+            for (size_t k = 0; ok_pat && pat[k]; k++) {
+                const char c = pat[k];
+                if (c == 'M' || c == '*') {
+                    if (nb >= GGUF_MAX_LAYERS) { ok_pat = false; break; }
+                    mix[nb] = c == 'M' ? 1 : 2;
+                    ffn[nb] = 0;
+                    nb++;
+                } else if (c == '-' || c == 'E') {
+                    if (nb == 0 || ffn[nb - 1] != 0) { ok_pat = false; break; }
+                    ffn[nb - 1] = c == '-' ? 1 : 2;
+                } else {
+                    ok_pat = false;
+                }
+            }
+            if (ok_pat && nb > 0) {
+                if (out->shape_array_count < GGUF_SHAPE_ARRAYS) {
+                    __typeof__(out->shape_array[0]) *a = &out->shape_array[out->shape_array_count++];
+                    snprintf(a->key, sizeof(a->key), "mistral5.layer_mixer_types");
+                    a->count = nb;
+                    memcpy(a->value, mix, nb * sizeof(mix[0]));
+                }
+                if (out->shape_array_count < GGUF_SHAPE_ARRAYS) {
+                    __typeof__(out->shape_array[0]) *a = &out->shape_array[out->shape_array_count++];
+                    snprintf(a->key, sizeof(a->key), "mistral5.layer_ffn_types");
+                    a->count = nb;
+                    memcpy(a->value, ffn, nb * sizeof(ffn[0]));
+                }
+            }
         } else if (shape_key(key) && (type_is_int(type) || type == 9)) {
             if (!shape_take(f, out, key, type, strict)) { walked = false; break; }
         } else if (!skip_value(f, type)) {
@@ -646,16 +683,24 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
         const bool glm = !strcmp(arch, "glm5-next"), qwen = !strcmp(arch, "qwen4exp");
         const bool v4 = !strcmp(arch, "deepseek4"), glm_any = glm || !strcmp(arch, "glm-dsa");
         const bool ergo = !strcmp(arch, "ergo");
-        const bool stream_arch = v41 || v4 || muse || glm_any || ergo;
+        const bool mistral5 = !strcmp(arch, "mistral5");
+        const bool stream_arch = v41 || v4 || muse || glm_any || ergo || mistral5;
         const char *head_norm = qwen ? "output_hc_norm.weight" : "output_norm.weight";
         int64_t glm_dense = -1;
         int64_t ergo_dense = ergo ? 1 : -1;
+        const int64_t *m5_ffn = NULL;
+        uint32_t m5_ffn_n = 0;
         for (uint32_t k = 0; glm && k < out->shape_count; k++)
             if (!strcmp(out->shape[k].key, "glm5-next.leading_dense_block_count"))
                 glm_dense = out->shape[k].value;
         for (uint32_t k = 0; ergo && k < out->shape_count; k++)
             if (!strcmp(out->shape[k].key, "ergo.leading_dense_block_count"))
                 ergo_dense = out->shape[k].value;
+        for (uint32_t k = 0; mistral5 && k < out->shape_array_count; k++)
+            if (!strcmp(out->shape_array[k].key, "mistral5.layer_ffn_types")) {
+                m5_ffn = out->shape_array[k].value;
+                m5_ffn_n = out->shape_array[k].count;
+            }
         if (!offsets || !experts) { free(offsets); free(experts); offsets = NULL; experts = NULL; }
         for (uint64_t i = 0; i < tensors; i++) {
             char name[256] = "";
@@ -762,11 +807,14 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                 if (isolated_payload(type, bytes)) payload[i].isolated = bytes;
                 const int32_t layer = groups[i];
                 const bool glm_layer = glm && glm_dense >= 0;
-                if ((layer >= 0 && mandatory_layer_tensor(name, v41 || muse || glm || ergo,
-                      (glm_layer && layer < glm_dense) || (ergo && layer < ergo_dense),
+                const int64_t m5f = (mistral5 && m5_ffn && layer >= 0 && (uint32_t)layer < m5_ffn_n)
+                    ? m5_ffn[layer] : 0;
+                if ((layer >= 0 && mandatory_layer_tensor(name, v41 || muse || glm || ergo || mistral5,
+                      (glm_layer && layer < glm_dense) || (ergo && layer < ergo_dense) || (mistral5 && m5f == 1),
                       v41 || muse || qwen || (glm_layer && layer >= glm_dense) ||
-                      (ergo && layer >= ergo_dense))) ||
-                    ((v41 || muse || glm || qwen || ergo) && !strcmp(name, head_norm))) payload[i].mandatory = bytes;
+                      (ergo && layer >= ergo_dense) || (mistral5 && m5f == 2))) ||
+                    ((v41 || muse || glm || qwen || ergo || mistral5) && !strcmp(name, head_norm)))
+                    payload[i].mandatory = bytes;
             }
             if (ergo_disk_embed)
                 disk_only_sum += stored_bytes;
@@ -774,7 +822,7 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                 first_disk_only = offset;
         }
         bool any_slot = false;
-        const uint8_t want_slot_parts = ergo ? 6 : 7;
+        const uint8_t want_slot_parts = (ergo || mistral5) ? 6 : 7;
         for (uint32_t l = 0; l < out->expert_slot_layers; l++) {
             if (truncated || slot_parts[l] != want_slot_parts) out->expert_slot_bytes[l] = 0;
             any_slot = any_slot || out->expert_slot_bytes[l];
@@ -913,7 +961,7 @@ static void gguf_read_file(FILE *f, gguf_header *out, bool strict) {
                     }
                     if (payload && stream_arch)
                         out->stream_measured = stream_page_profile(out, payload, (size_t)tensors, data_start, data_end,
-                                                                  glm_any && !head.present, ergo);
+                                                                  glm_any && !head.present, ergo, mistral5);
                     out->layers_measured = true;
                     for (uint32_t l = 0; l < out->block_count; l++)
                         if (!out->layer_bytes[l]) out->layers_measured = false;

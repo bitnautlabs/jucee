@@ -12,8 +12,10 @@ final class ThunderboltSetup {
     private(set) var lastError = ""
 
     private var offeredThisRun = false
+    private var allowingFirewall = false
     private var timer: Timer?
     private let queue = DispatchQueue(label: "com.jucee.thunderbolt-setup")
+    private let firewallQueue = DispatchQueue(label: "com.jucee.firewall-setup")
     var onChange: (() -> Void)?
 
     private static let installDir = "/Library/Application Support/Jucee"
@@ -32,6 +34,27 @@ final class ThunderboltSetup {
             with prompt "Jucee wants to set up the Thunderbolt ports." \
             with administrator privileges
             """
+    }
+
+    static func firewallAppleScript(scriptPath: String) -> String {
+        let escapedScript = escapeAppleScriptString(scriptPath)
+        return """
+            do shell script "/bin/bash " & quoted form of "\(escapedScript)" & \
+            " --firewall" \
+            with prompt "Jucee wants to allow its engine through macOS Firewall." \
+            with administrator privileges
+            """
+    }
+
+    static func formatFailureMessage(why: String, scriptErr: String) -> String {
+        let trimmedErr = scriptErr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWhy = why.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedErr.isEmpty, !trimmedWhy.isEmpty, trimmedErr != trimmedWhy {
+            return trimmedErr + "\n\n" + trimmedWhy.replacingOccurrences(of: "; ", with: "\n")
+        }
+        if !trimmedErr.isEmpty { return trimmedErr }
+        if !trimmedWhy.isEmpty { return trimmedWhy.replacingOccurrences(of: "; ", with: "\n") }
+        return "Thunderbolt is not set up yet."
     }
 
     private var script: URL? {
@@ -109,6 +132,42 @@ final class ThunderboltSetup {
         apply(fromPage: true)
     }
 
+    func allowFirewall() {
+        guard let script, !allowingFirewall else { return }
+        allowingFirewall = true
+        let source = Self.firewallAppleScript(scriptPath: script.path)
+        firewallQueue.async { [weak self] in
+            guard let self else { return }
+            guard let appleScript = NSAppleScript(source: source) else {
+                DispatchQueue.main.async { self.allowingFirewall = false }
+                return
+            }
+            var error: NSDictionary?
+            _ = appleScript.executeAndReturnError(&error)
+            let cancelled = error?[NSAppleScript.errorNumber] as? Int == -128
+            let msg = error?[NSAppleScript.errorMessage] as? String ?? (error.map { "\($0)" } ?? "")
+            DispatchQueue.main.async {
+                self.allowingFirewall = false
+                if error != nil, !cancelled {
+                    os_log(.error, "firewall: allow script failed: %{public}@", msg)
+                    let alert = NSAlert()
+                    alert.messageText = "Could not allow Jucee in Firewall"
+                    alert.informativeText = msg.isEmpty
+                        ? "Open System Settings > Network > Firewall > Options to review incoming connections."
+                        : msg
+                    alert.addButton(withTitle: "Open Firewall Settings")
+                    alert.addButton(withTitle: "Cancel")
+                    if alert.runModal() == .alertFirstButtonReturn,
+                       let url = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } else if !cancelled {
+                    os_log(.info, "firewall: allowed jucee-supervisor, jucee-engine, and ds4")
+                }
+            }
+        }
+    }
+
     private func apply(fromPage: Bool) {
         guard let script, !applying else {
             onChange?()
@@ -155,16 +214,15 @@ final class ThunderboltSetup {
                         self.lastError = ""
                         os_log(.info, "thunderbolt: set up")
                     } else {
-                        self.lastError = why.isEmpty ? (scriptErr.isEmpty ? "Thunderbolt is not set up yet." : scriptErr) : why
+                        self.lastError = Self.formatFailureMessage(why: why, scriptErr: scriptErr)
                         os_log(.error, "thunderbolt: still not set up: %{public}@", self.lastError)
                         if !fromPage {
                             let failed = NSAlert()
                             failed.messageText = "Thunderbolt is not set up yet"
                             failed.informativeText = """
-                                \(self.lastError.replacingOccurrences(of: "; ", with: "\n"))
+                                \(self.lastError)
 
-                                Close System Settings if it is open, then choose Set Up \
-                                Thunderbolt… from the Jucee menu.
+                                Choose Set Up Thunderbolt… from the Jucee menu to try again.
                                 """
                             ThunderboltSetupPrompt.tell(failed)
                         }

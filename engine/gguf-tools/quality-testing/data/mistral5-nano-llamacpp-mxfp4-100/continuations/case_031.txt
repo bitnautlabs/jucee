@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User: "Scrivi una breve funzione C che limita un intero a un intervallo." I'll write a short C function clamping an integer to an interval. I'll provide code concise, perhaps int clamp(int x,int min,int max){ if(x<min)return min; if

@@ -8,8 +8,11 @@ API, never by a launcher (CONTRIBUTING.md, "Every model runs through the app"). 
                                      on HOST alone when it is named: only keys still holding what jw wrote; a key
                                      someone changed since is left alone and the line says so
   release HOST                       inside a both-Mac queue job, hand HOST (mbp or studio) back to the queue: stop
-                                     this job's run there, put back the job's settings there, and wait (30 s) for the
+                                     this job's run there, put back the job's settings there, prune idle worker
+                                     slices on mbp whose whole weights stay on the Studio, and wait (30 s) for the
                                      dispatcher to take it; the job's later jw commands hold the other Mac alone
+  prune-slices [HOST]                remove idle non-onlyCopy worker .gguf slices on HOST (default mbp) whose whole
+                                     weights are on the other Mac (JW_KEEP_WORKER_SLICES=1 skips auto-pruning)
   register HOST ID FROM key=value .. a new entry ID on HOST with FROM's settings and the given ones (model=FILE ...)
   launch-alone HOST ID               POST /instance on HOST, wait until it serves
   launch-body HOST FILE              POST /instance on HOST with FILE's launch body (a Benchmark body's "launch", or a
@@ -187,7 +190,7 @@ JW_WORKER_ADDR dials the worker at that address instead of its route; JW_TRANSPO
 transport; JW_TP_SHARES, JW_TP_DENSE, JW_TP_PREFILL and JW_TP_PREFILL_DENSE pin its split, and
 JW_ALLOW_UNPINNED=1 lets a world above two ranks through without one.
 """
-import fcntl, hashlib, importlib.util, inspect, json, os, plistlib, pwd, re, shlex, shutil, signal, socket, statistics, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import fcntl, hashlib, importlib.util, inspect, json, os, plistlib, pwd, re, shlex, shutil, signal, socket, statistics, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 from pathlib import Path
@@ -325,9 +328,32 @@ def peer_named(name):
 def studio():
     if peer_rows() is None:
         raise SystemExit("this Mac's supervisor did not answer /peers, so the Studio's address is not known")
-    p = peer_named("studio")
+    want = os.environ.get("JW_STUDIO")
+    if want:
+        p = peer_named(want)
+        if p and peer_addr(p):
+            return peer_addr(p)
+        raise SystemExit(f"no machine on this Mac's /peers answers to JW_STUDIO={want!r}")
+    p = peer_named("studio 1")
+    if not p:
+        p = peer_named("studio")
     if not p or not peer_addr(p):
         raise SystemExit("no machine on this Mac's /peers is named Studio, and there is not just one other machine")
+    return peer_addr(p)
+
+
+def studio2():
+    if peer_rows() is None:
+        raise SystemExit("this Mac's supervisor did not answer /peers, so Studio 2's address is not known")
+    want = os.environ.get("JW_STUDIO2")
+    if want:
+        p = peer_named(want)
+        if p and peer_addr(p):
+            return peer_addr(p)
+        raise SystemExit(f"no machine on this Mac's /peers answers to JW_STUDIO2={want!r}")
+    p = peer_named("studio 2")
+    if not p or not peer_addr(p):
+        raise SystemExit("no machine on this Mac's /peers is named Studio 2")
     return peer_addr(p)
 
 
@@ -336,6 +362,8 @@ def host_of(name):
         return MBP
     if name.lower() == "studio":
         return studio()
+    if name.lower() == "studio2":
+        return studio2()
     for p in other_rows():
         if name in peer_aliases(p):
             return peer_addr(p)
@@ -595,17 +623,19 @@ def cmd_settings(mid, *kvs):
     if unknown_keys(kvs): return False
     keep_settings = os.environ.get("JW_SETTINGS_KEEP") == "1"
     if not keep_settings: journal(lambda rows: (rows, None))
-    only = os.environ.get("JW_SETTINGS_ONLY")
     lane = os.environ.get("JW_LANE")
-    if lane in ("mbp", "studio"):
-        other = studio() if lane == "mbp" else MBP
-        st_code, inst = call(other, "/instance", timeout=5, tries=1)
-        if (st_code == 200 and isinstance(inst, dict) and inst.get("modelId") == mid and
-                inst.get("state") not in (None, "", "off", "failed")):
-            print(f"FAIL {other} is currently running {mid}, so changing its synced setting on {lane} would replicate to {other}")
-            return False
+    if lane in ("mbp", "studio", "studio2"):
+        own = host_of(lane)
+        for other in machine_hosts():
+            if other == own:
+                continue
+            st_code, inst = call(other, "/instance", timeout=5, tries=1)
+            if (st_code == 200 and isinstance(inst, dict) and inst.get("modelId") == mid and
+                    inst.get("state") not in (None, "", "off", "failed")):
+                print(f"FAIL {other} is currently running {mid}, so changing its synced setting on {lane} would replicate to {other}")
+                return False
     ok = True
-    hosts = (host_of(only),) if only else (MBP, studio())
+    hosts = tuple(settings_hosts())
     before = {host: entry(host, mid) for host in dict.fromkeys(hosts + tuple(machine_hosts()))}
     for host in hosts:
         e = entry(host, mid)
@@ -1390,7 +1420,7 @@ def machine_hosts():
 
 def settings_hosts():
     only = os.environ.get("JW_SETTINGS_ONLY")
-    return [host_of(only)] if only else [MBP, studio()]
+    return [host_of(only)] if only else machine_hosts()
 
 
 def ssh_name(host):
@@ -1794,7 +1824,12 @@ def arm_quality_capture(body, gate, studio, model, installed, *, allow_pair=Fals
     if strategy != "single" and not (allow_pair and strategy == "tensor"):
         return False
     lead, launch = body["leader"], body["launch"]
-    if lead["host"] != studio.host or lead["nodeId"] != studio.node:
+    equiv = getattr(studio, "equivalent_nodes", {studio.node})
+    node_hosts = getattr(studio, "node_hosts", {studio.node: studio.host})
+    if lead["nodeId"] not in equiv:
+        return False
+    expected_host = node_hosts.get(lead["nodeId"])
+    if not expected_host or lead["host"] != expected_host:
         return False
     e = model
     if (any(e.get(k) not in (None, "", False) for k in
@@ -2095,6 +2130,7 @@ def cmd_arms(path):
         ok = run_arms(arms, arm_job)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        prune_arms_worker_slices(arms)
         released = update_hold(held, False)
     return ok and released
 
@@ -2121,6 +2157,103 @@ def run_arms(arms, arm_job):
             return False
         if not ok: return False
     print(f"arms: {len(arms)} ran, 0 failed", flush=True)
+    return True
+
+
+def prune_worker_slices(worker_host, whole_host=None, model_ids=None):
+    if os.environ.get("JW_KEEP_WORKER_SLICES") == "1":
+        return 0
+    worker = host_of(worker_host)
+    if whole_host:
+        whole = host_of(whole_host)
+    else:
+        try:
+            whole = other_of(worker)
+        except SystemExit:
+            return 0
+    if not worker or not whole or worker == whole:
+        return 0
+    s_whole, d_whole = call(whole, "/models", timeout=10, tries=1)
+    whole_models = (d_whole or {}).get("models") if s_whole == 200 and isinstance(d_whole, dict) else None
+    if not isinstance(whole_models, list):
+        return 0
+    whole_by_id = {}
+    for m in whole_models:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        mfile = os.path.basename(str(m.get("model") or ""))
+        if mid and mfile and m.get("onDisk") is True and not m.get("sliced"):
+            whole_by_id[mid] = mfile
+    if not whole_by_id:
+        return 0
+    wanted_ids = set(model_ids) if model_ids is not None else set(whole_by_id)
+    wanted_whole = {mid: whole_by_id[mid] for mid in wanted_ids if mid in whole_by_id}
+    if not wanted_whole:
+        return 0
+    wanted_files = set(wanted_whole.values())
+    s_wm, d_wm = call(worker, "/models", timeout=10, tries=1)
+    w_models = (d_wm or {}).get("models") if s_wm == 200 and isinstance(d_wm, dict) else []
+    worker_whole_files = {
+        os.path.basename(str(m.get("model") or ""))
+        for m in (w_models if isinstance(w_models, list) else ())
+        if isinstance(m, dict) and m.get("onDisk") is True and not m.get("sliced")
+    }
+    s_sl, d_sl = call(worker, "/models/slices", timeout=10, tries=1)
+    slices = (d_sl or {}).get("slices") if s_sl == 200 and isinstance(d_sl, dict) else None
+    if not isinstance(slices, list):
+        return 0
+    cleaned = 0
+    for sl in slices:
+        if not isinstance(sl, dict) or sl.get("onlyCopy"):
+            continue
+        sl_file = sl.get("model")
+        sl_id = sl.get("modelId")
+        if not isinstance(sl_file, str) or not sl_file or sl_file in worker_whole_files:
+            continue
+        if sl_id:
+            if sl_id not in wanted_whole or wanted_whole[sl_id] != sl_file:
+                continue
+        elif sl_file not in wanted_files:
+            continue
+        if sl.get("inUse"):
+            wait_state(worker, ("off", "failed"), 30)
+        ds, _ = call(worker, f"/models/slices?model={urllib.parse.quote(sl_file, safe='')}",
+                     None, "DELETE", timeout=60, tries=1)
+        if ds == 200:
+            gib = float(sl.get("bytes") or 0) / (1024 ** 3)
+            print(f"{worker}: cleaned worker slice {sl_file} ({gib:.1f} GiB)", flush=True)
+            cleaned += 1
+    return cleaned
+
+
+def prune_arms_worker_slices(arms):
+    by_pair = {}
+    for arm in arms or ():
+        body = arm.get("_body") if isinstance(arm, dict) else None
+        if not isinstance(body, dict):
+            continue
+        lead = (body.get("leader") or {}).get("host")
+        mid = body.get("modelId") or (body.get("launch") or {}).get("modelId")
+        if not lead or not mid:
+            continue
+        for m in body.get("machines") or ():
+            wh = m.get("host") if isinstance(m, dict) else None
+            if wh and wh != lead:
+                by_pair.setdefault((lead, wh), set()).add(mid)
+        for w in (body.get("launch") or {}).get("workers") or ():
+            wh = w.get("host") if isinstance(w, dict) else None
+            wmid = (w.get("modelId") if isinstance(w, dict) else None) or mid
+            if wh and (wh not in (lead, "localhost", "127.0.0.1") or (wh == "127.0.0.1" and lead != "127.0.0.1")):
+                by_pair.setdefault((lead, wh), set()).add(wmid)
+    total = 0
+    for (lead, wh), mids in by_pair.items():
+        total += prune_worker_slices(wh, whole_host=lead, model_ids=mids)
+    return total
+
+
+def cmd_prune_slices(host="mbp"):
+    prune_worker_slices(host)
     return True
 
 
@@ -2253,7 +2386,7 @@ KT_ENGINE = re.compile(r"(core|models)/|ds4[^/]*\.[chm]$")
 KT_LOOSE_ENGINE = re.compile(r"\.(c|h|m|metal|inc)$|^Makefile$|(^|/)(core|models)/")
 KT_OUTSIDE = re.compile(r"gguf/|_gate\.sh|\bpython3\b|DS4_TEST_MODEL|DS4_TEST_MTP|DS4_DSPARK_MODEL|DS4_QWEN4_SNAPSHOT|DS4_HY4_MODEL")
 KT_MODEL = "$(DS4_TEST_MODEL)"
-KT_TEST_SOURCE = re.compile(r"ds4/tests/test_[A-Za-z0-9_]+\.c")
+KT_TEST_SOURCE = re.compile(r"(?:engine|ds4)/tests/test_[A-Za-z0-9_]+\.c")
 STUDIO_TEST_BUILDS = os.path.expanduser("~/jucee-work/studio-test")
 KT_SESSIONS = os.path.expanduser("~/jucee-work/sessions")
 KT_EXPORTED = ".kt-commit"
@@ -2284,8 +2417,22 @@ def model_family(target, rules, recipes):
     return found.pop() if len(found) == 1 else None
 
 
+def engine_dir_name(root, rev=None):
+    if rev is None:
+        return "engine" if os.path.exists(os.path.join(root, "engine", "Makefile")) else "ds4"
+    return "engine" if git_text(root, "ls-tree", "--name-only", rev, "--", "engine/Makefile") else "ds4"
+
+
+def engine_rel(path):
+    for prefix in ("engine/", "ds4/"):
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return None
+
+
 def kt_graph(root, text=None):
-    rules, recipes = gate_reach.make_rules(os.path.join(root, "ds4"), text)
+    eng = engine_dir_name(root)
+    rules, recipes = gate_reach.make_rules(os.path.join(root, eng), text)
     graph = {"closure": {}, "kernel": set(), "model": {}, "rules": rules, "recipes": recipes,
              "listed": set().union(*rules.values())}
     for target in (t for t in rules if re.fullmatch(r"test-[a-z0-9-]+", t)):
@@ -2305,9 +2452,9 @@ def kt_graph(root, text=None):
 
 
 def kt_reach(files, graph, root=None, old=None, new=None):
-    changed = {f[len("ds4/"):] for f in files if f.startswith("ds4/") and not f.endswith(".md")}
+    changed = {rel for f in files if (rel := engine_rel(f)) is not None and not f.endswith(".md")}
     mk_targets = (gate_reach.makefile_changed_targets(root, old, new)
-                  if root and old and "ds4/Makefile" in files else None)
+                  if root and old and ("engine/Makefile" in files or "ds4/Makefile" in files) else None)
     if mk_targets is not None:
         changed.discard("Makefile")
     loose = {f for f in changed - graph["listed"] if KT_LOOSE_ENGINE.search(f)}
@@ -2317,7 +2464,7 @@ def kt_reach(files, graph, root=None, old=None, new=None):
 
     out = {t for t in graph["kernel"] if meets(graph["closure"][t], changed)}
     for t, family in graph["model"].items():
-        mine = {f for f in changed if f.startswith("tests/") or gate_reach.reaches("ds4/" + f, family, "long-path")}
+        mine = {f for f in changed if f.startswith("tests/") or gate_reach.reaches("engine/" + f, family, "long-path")}
         if family and meets(graph["closure"][t], mine):
             out.add(t)
     if mk_targets is not None:
@@ -2456,10 +2603,15 @@ def kt_unpassed(root, tip, targets, graph):
     return out
 
 
-def kt_orphans(root, files, graph):
+def kt_orphans(root, files, graph, base=None):
     built = set().union(*graph["closure"].values())
+    existed = set()
+    if base:
+        for d in ("engine", "ds4"):
+            listing = git_text(root, "ls-tree", "-r", "--name-only", base, "--", f"{d}/tests") or ""
+            existed.update(engine_rel(p) for p in listing.splitlines() if engine_rel(p))
     return [f for f in files if KT_TEST_SOURCE.fullmatch(f) and os.path.exists(os.path.join(root, f))
-            and f[len("ds4/"):] not in built]
+            and engine_rel(f) not in built and engine_rel(f) not in existed]
 
 
 def recipe_words(recipe):
@@ -2469,12 +2621,76 @@ def recipe_words(recipe):
 
 def kt_unnamed(root, branch, files, graph):
     unnamed = {t for t, family in graph["model"].items() if not family}
-    if not unnamed or "ds4/Makefile" not in files:
+    if not unnamed or ("engine/Makefile" not in files and "ds4/Makefile" not in files):
         return []
     base = git_text(root, "merge-base", "main", branch)
-    text = git_text(root, "show", f"{base}:ds4/Makefile") if base else None
+    text = git_text(root, "show", f"{base}:{engine_dir_name(root, base)}/Makefile") if base else None
     old = kt_graph(root, text + "\n")["recipes"] if text is not None else {}
     return sorted(t for t in unnamed if recipe_words(graph["recipes"].get(t)) != recipe_words(old.get(t)))
+
+
+def single_family_of_paths(files):
+    if not files:
+        return None
+    fams = set()
+    for f in files:
+        if f.startswith(("engine/models/", "ds4/models/")):
+            parts = f.split("/")
+            if len(parts) >= 3 and parts[2]:
+                fams.add(parts[2])
+                continue
+        if f.startswith(("engine/tests/test_", "ds4/tests/test_")) and f.endswith(".c"):
+            continue
+        return None
+    return next(iter(fams)) if len(fams) == 1 else None
+
+
+def sibling_disjoint_family_problem(root):
+    if not root or os.environ.get("JW_ALLOW_SINGLE_FAMILY") == "1":
+        return None
+    main_sha = git_text(root, "rev-parse", "main")
+    if not main_sha:
+        return None
+    head_base = git_text(root, "merge-base", "main", "HEAD")
+    if head_base != main_sha:
+        return None
+    own_files = set(kt_branch_files(root, "HEAD") or [])
+    dirty_raw = git_text(root, "diff", "--name-only", "HEAD")
+    if dirty_raw:
+        own_files |= {line.strip() for line in dirty_raw.splitlines() if line.strip()}
+    own_fam = single_family_of_paths(own_files)
+    if not own_fam:
+        return None
+    wt_raw = git_text(root, "worktree", "list", "--porcelain")
+    if not wt_raw:
+        return None
+    real_root = os.path.realpath(root)
+    cur_wt, cur_branch, siblings = None, None, []
+    for line in wt_raw.splitlines() + [""]:
+        if not line:
+            if cur_wt and os.path.realpath(cur_wt) != real_root and cur_branch and cur_branch != "refs/heads/main":
+                siblings.append((cur_wt, cur_branch.removeprefix("refs/heads/")))
+            cur_wt, cur_branch = None, None
+        elif line.startswith("worktree "):
+            cur_wt = line[9:].strip()
+        elif line.startswith("branch "):
+            cur_branch = line[7:].strip()
+    for wt_path, wt_branch in siblings:
+        if not os.path.isdir(wt_path):
+            continue
+        if git_text(wt_path, "merge-base", "main", "HEAD") != main_sha:
+            continue
+        sib_files = set(kt_branch_files(wt_path, "HEAD") or [])
+        sib_dirty = git_text(wt_path, "diff", "--name-only", "HEAD")
+        if sib_dirty:
+            sib_files |= {line.strip() for line in sib_dirty.splitlines() if line.strip()}
+        sib_fam = single_family_of_paths(sib_files)
+        if sib_fam and sib_fam != own_fam:
+            return (f"single-family branch ({own_fam}) while disjoint sibling family worktree "
+                    f"{wt_branch} ({sib_fam}) is active off current main; combine Phase-A-proven "
+                    f"family commits onto one switched batch branch before running full kt or install "
+                    f"(or set JW_ALLOW_SINGLE_FAMILY=1)")
+    return None
 
 
 def cmd_kt(*targets):
@@ -2509,6 +2725,11 @@ def cmd_kt(*targets):
               f"are queued once by python3 clients/jw.py kt")
         return False
     if not targets:
+        if not kernel_only:
+            sib_err = sibling_disjoint_family_problem(root)
+            if sib_err:
+                print(f"FAIL {sib_err}")
+                return False
         files = kt_branch_files(root, "HEAD")
         if files is None:
             print("FAIL the branch's difference to main could not be read")
@@ -2550,7 +2771,7 @@ def cmd_kt(*targets):
 
 
 def kt_held(name):
-    for path in ("mbp.q", "studio.q", "both.q", "running/mbp", "running/studio"):
+    for path in ("mbp.q", "studio.q", "studio2.q", "both.q", "all.q", "running/mbp", "running/studio", "running/studio2"):
         try:
             with open(os.path.join(QUEUE, path)) as f:
                 if any(line.split("\t", 1)[0].strip() == name for line in f): return True
@@ -2588,7 +2809,8 @@ def kt_export(root, folder, head, commit):
         os.remove(mark)
     except OSError:
         had = None
-    diff = git_text(root, "diff", "--name-status", "--no-renames", had, head, "--", "ds4", "scripts") if had else None
+    eng = engine_dir_name(root, head)
+    diff = git_text(root, "diff", "--name-status", "--no-renames", had, head, "--", eng, "scripts") if had else None
     rows = [line.split("\t", 1) for line in diff.splitlines()] if diff is not None else None
     if rows is not None and len(rows) <= KT_EXPORT_FILES_MAX:
         gone = [path for status, path in rows if status.startswith("D")]
@@ -2608,7 +2830,7 @@ def kt_export(root, folder, head, commit):
         shutil.rmtree(folder)
         print(f"kt-run: {folder} removed, {why}; it is exported whole and built again", flush=True)
     os.makedirs(folder)
-    return kt_unpack(root, head, folder, ["ds4", "scripts"])
+    return kt_unpack(root, head, folder, [eng, "scripts"])
 
 
 def kt_binaries(targets, graph):
@@ -2726,6 +2948,68 @@ def kt_make_target(ds4, target, timeout=None, cpu_only=False):
         return target, False
 
 
+def kt_temp_roots():
+    roots = []
+    for raw in ("/tmp", "/private/tmp", tempfile.gettempdir()):
+        if not raw or not os.path.isdir(raw):
+            continue
+        real = os.path.realpath(raw)
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+
+def kt_temp_snapshot():
+    snap = {}
+    for root in kt_temp_roots():
+        try:
+            snap[root] = set(os.listdir(root))
+        except OSError:
+            snap[root] = set()
+    return snap
+
+
+def kt_cleanup_temp_ggufs(before):
+    uid = os.getuid()
+    removed = 0
+    for root in kt_temp_roots():
+        had = (before or {}).get(root, set())
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            if name in had or not name.startswith("ds4"):
+                continue
+            full = os.path.join(root, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if st.st_uid != uid:
+                continue
+            if os.path.isfile(full) and name.endswith(".gguf"):
+                try:
+                    os.unlink(full)
+                    removed += 1
+                except OSError:
+                    pass
+            elif os.path.isdir(full) and not os.path.islink(full):
+                has_gguf = False
+                for dpath, _, fnames in os.walk(full):
+                    for fn in fnames:
+                        if fn.endswith(".gguf"):
+                            has_gguf = True
+                            try:
+                                os.unlink(os.path.join(dpath, fn))
+                                removed += 1
+                            except OSError:
+                                pass
+                if has_gguf:
+                    shutil.rmtree(full, ignore_errors=True)
+    return removed
+
+
 def cmd_kt_run(commit, *targets):
     root = git_text(os.getcwd(), "rev-parse", "--show-toplevel")
     head = git_text(root, "rev-parse", "--verify", "-q", f"{commit}^{{commit}}") if root else None
@@ -2750,13 +3034,14 @@ def cmd_kt_run(commit, *targets):
         print(f"FAIL another kt-run of {branch} is using {folder}")
         return False
     tree = git_text(root, "rev-parse", f"{head}^{{tree}}")
+    temp_before = kt_temp_snapshot()
     finished = False
     signal.signal(signal.SIGTERM, stop_on_term)
     try:
         if not kt_export(root, folder, head, commit):
             print(f"FAIL {commit}'s ds4/ and scripts/ could not be exported to {folder}")
             return False
-        ds4 = os.path.join(folder, "ds4")
+        ds4 = os.path.join(folder, engine_dir_name(root, head))
         graph = kt_graph(folder)
         bins = kt_binaries(targets, graph)
         if bins and subprocess.run(["make", "-C", ds4, f"-j{KT_PARALLEL}", *bins]).returncode != 0:
@@ -2807,6 +3092,7 @@ def cmd_kt_run(commit, *targets):
         return ok
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        kt_cleanup_temp_ggufs(temp_before)
         if not finished:
             shutil.rmtree(folder, ignore_errors=True)
             print(f"kt-run: {folder} removed, the run did not end", flush=True)
@@ -2832,7 +3118,7 @@ def cmd_kt_clean(branch):
 
 def kt_queued_only(name):
     queued = False
-    for path in ("mbp.q", "studio.q", "both.q"):
+    for path in ("mbp.q", "studio.q", "studio2.q", "both.q", "all.q"):
         try:
             with open(os.path.join(QUEUE, path)) as f:
                 if any(line.split("\t", 1)[0].strip() == name for line in f):
@@ -2842,7 +3128,7 @@ def kt_queued_only(name):
             pass
     if not queued:
         return False
-    for path in ("running/mbp", "running/studio"):
+    for path in ("running/mbp", "running/studio", "running/studio2"):
         try:
             with open(os.path.join(QUEUE, path)) as f:
                 if any(line.strip() == name for line in f):
@@ -2852,9 +3138,42 @@ def kt_queued_only(name):
     return True
 
 
+def active_job_log(name):
+    logs_dir = os.path.join(QUEUE, "logs")
+    prefix = f"{name}-"
+    best, best_mtime = None, -1.0
+    try:
+        names = os.listdir(logs_dir)
+    except OSError:
+        return None
+    for fn in names:
+        if not (fn.startswith(prefix) and fn.endswith(".log")):
+            continue
+        full = os.path.join(logs_dir, fn)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if st.st_mtime >= best_mtime:
+            best_mtime = st.st_mtime
+            best = full
+    return best
+
+
+def is_pure_install_job_name(name):
+    low = name.lower()
+    return "install" in low and not any(k in low for k in ("gate", "arms", "kt", "speed", "quality", "long"))
+
+
 def cmd_kt_wait(name, seconds="3600"):
     limit = float(seconds)
+    uncapped = os.environ.get("JW_KT_WAIT_UNCAPPED") == "1"
+    pure_install = is_pure_install_job_name(name)
+    effective_limit = min(limit, 600.0) if (pure_install and not uncapped) else limit
+    stall_cap = 360.0 if (pure_install and not uncapped) else None
     deadline = None
+    last_size = None
+    last_growth = None
     while True:
         try:
             with open(os.path.join(QUEUE, "done.log")) as f:
@@ -2865,11 +3184,35 @@ def cmd_kt_wait(name, seconds="3600"):
             break
         if kt_queued_only(name):
             deadline = None
+            last_size = None
+            last_growth = None
         else:
+            now_t = time.time()
             if deadline is None:
-                deadline = time.time() + limit
-            if time.time() >= deadline:
-                print(f"FAIL {name} had not ended after {seconds} s")
+                deadline = now_t + effective_limit
+            if stall_cap is not None:
+                active_log = active_job_log(name)
+                if active_log:
+                    try:
+                        sz = os.path.getsize(active_log)
+                    except OSError:
+                        sz = None
+                    if sz is not None:
+                        if last_size is None or sz != last_size:
+                            last_size = sz
+                            last_growth = now_t
+                        elif last_growth is not None and (now_t - last_growth) >= stall_cap:
+                            print(f"FAIL {name} log stalled for {int(now_t - last_growth)} s: {active_log}")
+                            try:
+                                with open(active_log, errors="replace") as lf:
+                                    for tail_line in lf.read().splitlines()[-10:]:
+                                        print(f"  {tail_line}")
+                            except OSError:
+                                pass
+                            return False
+            if now_t >= deadline:
+                shown = int(effective_limit) if effective_limit != limit else seconds
+                print(f"FAIL {name} had not ended after {shown} s")
                 return False
         time.sleep(10)
     log = re.search(r" log=(\S+)", line)
@@ -2900,8 +3243,8 @@ def cmd_kt_check(branch):
     if missing:
         said = [f"{t} ({why}, on the Studio)" if t in graph["model"] else f"{t} ({why})" for t, why in missing]
         fails.append(f"FAIL tests not passed at {tip}: {', '.join(said)}; queue them: cd {root} && python3 clients/jw.py kt")
-    for f in kt_orphans(root, files, graph):
-        fails.append(f"FAIL {f} builds but no test- target runs it; add one to ds4/Makefile")
+    for f in kt_orphans(root, files, graph, base=base):
+        fails.append(f"FAIL {f} builds but no test- target runs it; add one to {engine_dir_name(root)}/Makefile")
     for t in kt_unnamed(root, branch, files, graph):
         fails.append(f"FAIL {t} loads $(DS4_TEST_MODEL) and neither its target, its binaries nor its recipe names a "
                      f"family ({', '.join(FAMILIES)}); name one, so the test is owed and runs on that family's gate model")
@@ -2945,7 +3288,7 @@ def gate_kernel_paths(root, base, tip):
     if mod is not None:
         return list(mod.kernel_paths(Path(root), base, tip))
     diff = (git_text(root, "diff", "--name-only", base, tip) or "").splitlines()
-    return [f for f in diff if f.startswith("ds4/") and not f.startswith(("ds4/tests/", "ds4/gguf-tools/", "ds4/docs/"))
+    return [f for f in diff if f.startswith(("engine/", "ds4/")) and not f.startswith(("engine/tests/", "engine/gguf-tools/", "engine/docs/", "ds4/tests/", "ds4/gguf-tools/", "ds4/docs/"))
             and f.endswith((".c", ".h", ".m", ".metal", ".inc"))]
 
 
@@ -3342,11 +3685,12 @@ def cmd_studio_recipe(*args):
 
 
 def studio_recipe_run(root, build, remote, commit, host, name, sets):
-    archive = subprocess.Popen(["git", "-C", root, "archive", "HEAD", *STUDIO_RECIPE_PATHS], stdout=subprocess.PIPE)
+    recipe_paths = ("recipes", f"{engine_dir_name(root, 'HEAD')}/gguf-tools")
+    archive = subprocess.Popen(["git", "-C", root, "archive", "HEAD", *recipe_paths], stdout=subprocess.PIPE)
     unpacked = subprocess.run(["tar", "-x", "-C", build], stdin=archive.stdout)
     archive.stdout.close()
     if archive.wait() != 0 or unpacked.returncode != 0:
-        print(f"FAIL {commit}'s {' and '.join(STUDIO_RECIPE_PATHS)} could not be exported to {build}")
+        print(f"FAIL {commit}'s {' and '.join(recipe_paths)} could not be exported to {build}")
         return False
     ssh = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_name(host)]
     made = shlex.quote(remote)
@@ -3369,13 +3713,14 @@ def studio_recipe_run(root, build, remote, commit, host, name, sets):
 
 
 def studio_test_run(root, build, remote, commit, head, tree, host, targets, assigns, graph, chosen, rows, given):
-    archive = subprocess.Popen(["git", "-C", root, "archive", head, "ds4", "scripts"], stdout=subprocess.PIPE)
+    eng = engine_dir_name(root, head)
+    archive = subprocess.Popen(["git", "-C", root, "archive", head, eng, "scripts"], stdout=subprocess.PIPE)
     unpacked = subprocess.run(["tar", "-x", "-C", build], stdin=archive.stdout)
     archive.stdout.close()
     if archive.wait() != 0 or unpacked.returncode != 0:
-        print(f"FAIL {commit}'s ds4/ and scripts/ could not be exported to {build}")
+        print(f"FAIL {commit}'s {eng}/ and scripts/ could not be exported to {build}")
         return False
-    ds4 = os.path.join(build, "ds4")
+    ds4 = os.path.join(build, eng)
     recipes = []
     for t in targets:
         deps = sorted(graph["rules"][t])
@@ -3404,7 +3749,7 @@ def studio_test_run(root, build, remote, commit, head, tree, host, targets, assi
             break
         model = chosen[t]["id"] if chosen[t] else ((rows.get(given) or {}).get("id") or given if given else None)
         print(f"studio {t}{f' on {model}' if model else ''}: {recipe}", flush=True)
-        remote_cmd = studio_remote_cmd(remote, recipe, limit)
+        remote_cmd = studio_remote_cmd(remote, recipe, limit, folder=eng)
         try:
             rc = subprocess.run([*ssh, remote_cmd], timeout=limit + 30).returncode
             if rc == 124:
@@ -3452,7 +3797,7 @@ def cmd_reach(*files):
             print(f"{family} {gate} gate: {'reached by ' + ', '.join(hit) if hit else 'not reached'}")
     graph = kt_graph(root)
     base = git_text(root, "merge-base", "main", "HEAD")
-    mk_diff = base and "ds4/Makefile" in (git_text(root, "diff", "--name-only", base) or "").splitlines()
+    mk_diff = base and any(m in (git_text(root, "diff", "--name-only", base) or "").splitlines() for m in ("engine/Makefile", "ds4/Makefile"))
     reached = kt_reach(files, graph, root=root, old=base, new=None) if mk_diff else kt_reach(files, graph)
     kernel = sorted(reached - set(graph["model"]))
     model = [f"{t} ({graph['model'][t]})" for t in sorted(reached) if t in graph["model"]]
@@ -3460,7 +3805,7 @@ def cmd_reach(*files):
     print(f"model tests on the Studio ({len(model)}): {', '.join(model) or 'none'}")
     console_hits = gate_reach.console_ui_reached(files)
     print(f"console UI fixtures: {'reached by ' + ', '.join(console_hits) if console_hits else 'not reached'}")
-    if any_gpu_gate and not kernel and not model and not any(f.startswith("ds4/") for f in files):
+    if any_gpu_gate and not kernel and not model and not any(f.startswith(("engine/", "ds4/")) for f in files):
         print("note: 0 kernel files reached; if this change is copy/UI/plumbing-only (no engine, launch, or split math changes), confirm with your reviewer and use 'Gates: none - <reason>' instead of running GPU gates")
     return True
 
@@ -4036,7 +4381,16 @@ def command_problem(words, cwd, known):
         if not script: return f"{program} with no script reads a script from nowhere"
         return script_problem(script, cwd, known) or gate_reach_problem(script, rest, cwd, known)
     if "/" in words[0]:
-        return program_problem(words[0], cwd, known) or gate_reach_problem(words[0], words[1:], cwd, known)
+        prob = program_problem(words[0], cwd, known) or gate_reach_problem(words[0], words[1:], cwd, known)
+        if prob:
+            return prob
+        if os.path.basename(words[0]) == "install-dmg.sh":
+            inst_path = full_path(words[0], cwd)
+            checkout = os.path.dirname(os.path.dirname(os.path.dirname(inst_path))) if inst_path else cwd
+            sib_err = sibling_disjoint_family_problem(checkout)
+            if sib_err:
+                return sib_err
+        return None
     return None
 
 
@@ -4088,7 +4442,7 @@ def job_problem(command):
     for i, token in enumerate(tokens[:-1]):
         if tokens[i + 1].startswith("()") or tokens[i + 1:i + 3] == ["(", ")"]:
             return f"{token}() defines a shell function in a job line; the tools do this (jw.py arms, wait-build, profile)"
-    state = {"cwd": None}
+    state = {"cwd": None, "saw_long_path": False, "released_after_long_path": False}
     known = {}
     def finish(words):
         while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
@@ -4100,7 +4454,20 @@ def job_problem(command):
             target = plain_word(words[1], known)
             state["cwd"] = None if "$" in target else full_path(target, state["cwd"])
             return None
-        return command_problem(words, state["cwd"], known)
+        prob = command_problem(words, state["cwd"], known)
+        if prob:
+            return prob
+        flat = [os.path.basename(plain_word(w, known)) for w in words]
+        raw_words = [plain_word(w, known) for w in words]
+        if "long-path-gate.py" in flat:
+            state["saw_long_path"] = True
+            state["released_after_long_path"] = False
+        elif state["saw_long_path"] and "jw.py" in flat and "release" in raw_words:
+            state["released_after_long_path"] = True
+        elif state["saw_long_path"] and "speed-gate.py" in flat and not state["released_after_long_path"]:
+            return ("long-path-gate.py followed by speed-gate.py without 'python3 clients/jw.py release mbp' "
+                    "holds the second Mac idle during single-Mac speed-gate; insert 'python3 clients/jw.py release mbp' between them")
+        return None
     words = []
     all_tokens = tokens + [";"]
     idx = 0
@@ -4168,9 +4535,10 @@ def cmd_stop_host(host):
 
 def cmd_release(lane):
     run = os.environ.get("JW_JOB", "").split("/")[0]
-    other = {"mbp": "studio", "studio": "mbp"}.get(lane)
-    if not run or not other or os.environ.get("JW_LANE") or not (lane_held(lane, run) and lane_held(other, run)):
-        print("FAIL release runs inside a both-Mac queue job and names mbp or studio")
+    lanes = ("studio", "studio2", "mbp")
+    others = [m for m in lanes if m != lane and lane_held(m, run)] if run and lane in lanes else []
+    if not run or lane not in lanes or os.environ.get("JW_LANE") or not (lane_held(lane, run) and others):
+        print("FAIL release runs inside a multi-Mac queue job and names mbp, studio or studio2")
         return False
     with open(os.path.join(QUEUE, "running", lane)) as f: name = f.read().strip()
     if cmd_stop_host(lane) not in ("off", "failed"):
@@ -4179,6 +4547,10 @@ def cmd_release(lane):
     if not cmd_settings_restore(run, lane):
         print(f"FAIL the job's settings on {lane} were not all put back, so it is not handed back")
         return False
+    if lane == "mbp":
+        prune_worker_slices(MBP)
+    elif lane == "studio2":
+        prune_worker_slices(studio2(), studio())
     with open(os.path.join(QUEUE, "running", f".release-{lane}"), "w") as f: f.write(run + "\n")
     deadline = time.time() + 30
     while lane_held(lane, run) and time.time() < deadline:
@@ -4186,7 +4558,8 @@ def cmd_release(lane):
     if lane_held(lane, run):
         print(f"FAIL the dispatcher did not take {lane} back within 30 s")
         return False
-    print(f"released {lane}: {name} goes on with the {other} alone", flush=True)
+    kept = " and ".join(others)
+    print(f"released {lane}: {name} goes on with {kept} alone", flush=True)
     return True
 
 
@@ -4398,7 +4771,8 @@ def muse_int(value, least=0):
 def muse_build(bundle):
     resources = os.path.join(os.path.expanduser(bundle), "Contents", "Resources")
     result = {}
-    for role, name in (("supervisor", "supervisor/jucee-supervisor"), ("server", "ds4-server"), ("worker", "ds4")):
+    server_bin = "jucee-engine" if os.path.exists(os.path.join(resources, "jucee-engine")) else "ds4-server"
+    for role, name in (("supervisor", "supervisor/jucee-supervisor"), ("server", server_bin), ("worker", "ds4")):
         digest = hashlib.sha256()
         with open(os.path.join(resources, name), "rb") as f:
             for block in iter(lambda: f.read(1 << 20), b""):

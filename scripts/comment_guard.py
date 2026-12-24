@@ -2,7 +2,7 @@
 import ast, bisect, io, re, subprocess, sys, tokenize
 from dataclasses import dataclass
 
-VENDORED = re.compile(r"^ds4/(third_party/|linenoise\.|rax)")
+VENDORED = re.compile(r"^engine/(third_party/|linenoise\.|rax)")
 KIND_BY_EXTENSION = {
     ".c": "c", ".h": "c", ".m": "c", ".metal": "c", ".inc": "c", ".css": "css",
     ".js": "js", ".mjs": "js", ".ts": "js", ".swift": "swift", ".py": "py", ".sh": "sh",

@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian explaining B-tree insertion including splits and root. Should be clear, perhaps define order, min/max keys, algorithm, examples. Should consider conventions. User asks "Spiega come funziona l'inserimento in un B-tree, inclusi split e radice." I should explain standard B-tree insertion top-down or

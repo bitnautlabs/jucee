@@ -1,0 +1,1 @@
+[THINK]I should respond to user: "A user reports generation slows at long context. List the first five measurements to take." Should infer context likely LLM inference performance. I'll list first five measurements to take. Should be concise but useful. Should consider what exactly: generation slows at long context, diagnose. Measurements

@@ -10,5 +10,5 @@ if [ -f "$DST" ]; then
     exit 1
 fi
 
-cd "$HERE/ds4"
+cd "$HERE/engine"
 DS4_GGUF_DIR=$MODELS ./download_model.sh glm53full-dflash2 "$@"

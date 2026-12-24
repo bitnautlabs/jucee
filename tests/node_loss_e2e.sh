@@ -58,7 +58,7 @@ ctx = 8192
 EOF
 
 mkdir -p "$WORK/engine"
-cat > "$WORK/engine/ds4-server" <<EOF
+cat > "$WORK/engine/jucee-engine" <<EOF
 #!/bin/sh
 say() { python3 "$HERE/status_say.py" "\$1" 2>/dev/null; }
 case " \$* " in
@@ -120,8 +120,8 @@ while kill -0 \$child 2>/dev/null; do
   sleep 0.2
 done
 EOF
-chmod +x "$WORK/engine/ds4-server"
-cp "$WORK/engine/ds4-server" "$WORK/engine/ds4"
+chmod +x "$WORK/engine/jucee-engine"
+cp "$WORK/engine/jucee-engine" "$WORK/engine/ds4"
 
 start() {
   name=$1; port=$2; shift 2
@@ -133,7 +133,7 @@ start() {
     --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
     --registry "$WORK/models.ini" --log "$home/sup.log" \
     --nodes-file "$home/nodes.json" --lost-after "$LOST_AFTER" \
-    --self "$WORK/engine/ds4-server" > "$home/out" 2>&1 &
+    --self "$WORK/engine/jucee-engine" > "$home/out" 2>&1 &
   eval "PID_$name=\$!"
   PIDS="$PIDS $!"
   for _ in $(seq 1 50); do
@@ -524,7 +524,7 @@ start_peered() {
     --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" \
     --registry "$WORK/models.ini" --log "$home/sup.log" \
     --nodes-file "$home/nodes.json" --lost-after "$LOST_AFTER" \
-    --self "$WORK/engine/ds4-server" > "$home/out" 2>&1 &
+    --self "$WORK/engine/jucee-engine" > "$home/out" 2>&1 &
   eval "PID_$name=\$!"
   PIDS="$PIDS $!"
   for _ in $(seq 1 50); do
@@ -700,7 +700,7 @@ freeze "$PID_Work"
 wait_for $((LOST_AFTER + 20)) "$L" 'i.get("failover") is not None and i["state"] == "ready"'; noticed=$(since "$gone")
 now_via=$(inst "$L")
 if printf '%s' "$(field "$now_via" failover)" | grep -q 'stopped answering' \
-  && grep -q "launch: 127.0.0.1:$L was asked to lead" "$WORK/Hold/sup.log"; then
+  && grep -q "launch: asked 127.0.0.1:$L to lead" "$WORK/Hold/sup.log"; then
   ok "failover with viaHost launches through the surviving holder"
   rvia=ok
 else

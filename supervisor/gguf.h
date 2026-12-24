@@ -26,6 +26,7 @@ static inline bool gguf_arch_supported(const char *arch) {
         || strcmp(arch, "muse-spark") == 0
         || strcmp(arch, "qwen35") == 0
         || strcmp(arch, "ergo") == 0
+        || strcmp(arch, "mistral5") == 0
         || gguf_arch_is_hy4(arch);
 }
 

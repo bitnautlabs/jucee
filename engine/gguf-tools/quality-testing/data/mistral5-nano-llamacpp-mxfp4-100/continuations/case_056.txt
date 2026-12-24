@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Qual e il ruolo del router in un layer mixture-of-experts?" I'll explain router in MoE layer. Should be clear concise but enough. Should discuss input token representation, computes scores/logits over experts, top-k gating, weights, dispatch tokens to experts

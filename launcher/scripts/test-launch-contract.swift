@@ -46,8 +46,8 @@ struct LaunchContractCheck {
             "launch argv must match the contract exactly"
         )
         try requireEqual(bundlePlan.serverURL.path,
-                         resources.appendingPathComponent("ds4-server").path,
-                         "the server rule is Bundle.main.resourceURL/ds4-server")
+                         resources.appendingPathComponent("jucee-engine").path,
+                         "the server rule is Bundle.main.resourceURL/jucee-engine")
         try requireEqual(bundlePlan.modelsDir.path, "/Users/tester/Models",
                          "models are ~/Models, the only large-file directory")
 
@@ -128,12 +128,12 @@ struct LaunchContractCheck {
         let overridden = try requireNotNil(
             LaunchContract.plan(
                 resourceURL: resources,
-                env: [LaunchContract.serverOverrideEnv: "~/ds4/ds4-server"],
+                env: [LaunchContract.serverOverrideEnv: "~/engine/ds4-server"],
                 homeDirectory: home
             ),
             "DS4_SERVER must resolve"
         )
-        try requireEqual(overridden.serverURL.path, "/Users/tester/ds4/ds4-server",
+        try requireEqual(overridden.serverURL.path, home.appendingPathComponent("engine/ds4-server").path,
                          "DS4_SERVER is a dev override and wins over the bundle")
 
         let noBundle = try requireNotNil(
@@ -236,7 +236,7 @@ struct LaunchContractCheck {
         try require(LaunchContract.isDS4Server(commandLine:
             "/Applications/DS4.app/Contents/Resources/ds4-server --supervise --port 8000"),
             "the bundled supervisor is ours to adopt")
-        try require(LaunchContract.isDS4Server(commandLine: "/Users/me/src/ds4/ds4-server --port 8000"),
+        try require(LaunchContract.isDS4Server(commandLine: "/opt/src/engine/ds4-server --port 8000"),
             "a dev-tree supervisor is still a ds4-server")
         try require(!LaunchContract.isDS4Server(commandLine: "/opt/bridge --serve"),
             "adoption must not take ownership of whatever holds the port")
@@ -252,6 +252,27 @@ struct LaunchContractCheck {
         try require(LaunchContract.isDS4Server(commandLine:
             "/Applications/Jucee.app/Contents/Resources/supervisor/ds4-supervisor --supervise"),
             "the previous build's supervisor, under its old name, is still ours to adopt")
+        try require(LaunchContract.isDS4Server(commandLine:
+            "/Applications/Jucee.app/Contents/Resources/jucee-engine --port 8000"),
+            "the renamed engine binary is ours to adopt")
+        try require(!LaunchContract.isDS4Server(commandLine: "/usr/bin/my-jucee-engine-old"),
+            "a basename that merely contains jucee-engine is not jucee-engine")
+        try requireNotNil(
+            LaunchContract.consoleURL(fromLine:
+                "jucee-supervisor: console http://127.0.0.1:47291/  (/Applications/Jucee.app/Contents/Resources/console)"),
+            "the new supervisor console line must parse")
+        try require(LaunchContract.isNoConsoleLine("jucee-supervisor: no console found"),
+            "the new supervisor no-console line must be recognizable")
+        try requireEqual(
+            LaunchContract.serverMessage(fromLine:
+                "jucee-supervisor: port 47291 is taken by foo") ?? "",
+            "port 47291 is taken by foo",
+            "the new supervisor fatal line yields its reason")
+        try requireEqual(
+            LaunchContract.serverMessage(fromLine:
+                "jucee-engine: failed to listen on 127.0.0.1:47291: Address already in use") ?? "",
+            "failed to listen on 127.0.0.1:47291: Address already in use",
+            "a jucee-engine fatal line yields its reason")
         try require(!LaunchContract.buildIsOurs(reported: "ds4-supervisor-6c49b7e6f",
                                                 appVersion: "1d20ab4fb-caa3d9cf3"),
                     "and, being another build, it is the one to replace")

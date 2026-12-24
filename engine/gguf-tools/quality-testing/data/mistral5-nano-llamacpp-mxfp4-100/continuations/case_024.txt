@@ -1,0 +1,1 @@
+[THINK]I should respond to user: "Describe a safe format for storing a model checkpoint header." Should infer context. User wants safe format for storing model checkpoint header. Could be ML checkpoint security, avoid pickle, use JSON header with metadata, magic, version, lengths, hashes, no executable code, atomic writes, etc

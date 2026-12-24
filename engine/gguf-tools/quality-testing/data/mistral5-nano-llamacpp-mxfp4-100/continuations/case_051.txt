@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks: "Perche piccole differenze nei logit possono cambiare una continuazione greedy?" Means why small differences in logits can change greedy continuation? I'll explain argmax sensitivity, near ties, compounding autoregressive, numerical precision, sampling? Greedy picks argmax

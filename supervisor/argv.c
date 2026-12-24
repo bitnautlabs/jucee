@@ -60,7 +60,7 @@ void argv_add_words(argv_list *v, const char *text) {
         }
         if (n + 1 < sizeof(word)) word[n++] = c;
     }
-    if (quote) log_line("engine args: a %c quote was never closed; the rest is one word", quote);
+    if (quote) log_line("engine args: unclosed %c quote; treating the rest as one argument", quote);
     if (n || started) { word[n] = '\0'; argv_add(v, word); }
 }
 

@@ -823,6 +823,7 @@ static const char *share_family(const char *text) {
     if (share_ci_has(text, "muse")) return "muse";
     if (share_ci_has(text, "hy4") || share_ci_has(text, "hy_v4") || share_ci_has(text, "hunyuan")) return "hy4";
     if (share_ci_has(text, "ergo")) return "ergo";
+    if (share_ci_has(text, "mistral")) return "mistral";
     return "other";
 }
 
@@ -1496,7 +1497,7 @@ static bool share_record(const char *id, const jv *opts, bool automatic, bool wi
     const bool ok = jv_is_obj(rec) && share_payload(rec, opts, automatic, with_mac, out, no);
     jv_free(rec);
     if (!ok && strcmp(no->type, "privacy_check") == 0)
-        log_line("benchmark %s: export refused by the privacy check", id);
+        log_line("benchmark %s: export blocked by privacy check", id);
     return ok;
 }
 
@@ -1607,7 +1608,7 @@ static share_answer share_post(const char *id, const char *payload) {
     share_answer a = {SHARE_NO_URL, 0, NULL};
     const char *url = share_url();
     if (!url) {
-        log_line("benchmark %s: upload skipped, the test server address is not a local one", id);
+        log_line("benchmark %s: skipped upload (test server URL must be localhost)", id);
         return a;
     }
     char seconds[8];
@@ -1650,8 +1651,8 @@ static share_answer share_post(const char *id, const char *payload) {
         const int len = why ? (int)strcspn(why, "\r\n") : 0;
         const bool unsent = sent == 0;
         log_line("benchmark %s: %s%s%.*s", id,
-                 unsent ? "upload failed, couldn't connect to Community Benchmarks"
-                        : "upload not confirmed, no reply from Community Benchmarks",
+                 unsent ? "upload failed (couldn't reach Community Benchmarks)"
+                        : "upload unconfirmed (no response from Community Benchmarks)",
                  why ? ": " : "", len > 200 ? 200 : len, why ? why : "");
         buf_free(&said);
         a.how = unsent ? SHARE_UNSENT : SHARE_NO_REPLY;
@@ -1662,7 +1663,7 @@ static share_answer share_post(const char *id, const char *payload) {
     a.code = code;
     a.ans = jv_parse(text);
     buf_free(&said);
-    log_line("benchmark %s: sent to Community Benchmarks, which answered %d", id, code);
+    log_line("benchmark %s: uploaded to Community Benchmarks (HTTP %d)", id, code);
     return a;
 }
 
@@ -1837,7 +1838,7 @@ static void share_upload_write(const char *id, const share_upload *u) {
         }
         unlink(tmp);
     }
-    log_line("benchmark %s: couldn't save how its upload went", id);
+    log_line("benchmark %s: failed to save upload status", id);
     jb_free(&b);
 }
 
@@ -1934,9 +1935,9 @@ static void share_try(const char *id, share_upload *u) {
     }
     jv_free(a.ans);
     if (strcmp(u->state, "retry") == 0)
-        log_line("benchmark %s: upload will be tried again in %.0f s", id, ceil(u->next - now));
+        log_line("benchmark %s: retrying upload in %.0f s", id, ceil(u->next - now));
     else if (strcmp(u->state, "gave_up") == 0)
-        log_line("benchmark %s: upload stopped after %d tries", id, u->tries);
+        log_line("benchmark %s: gave up uploading after %d tries", id, u->tries);
     share_upload_write(id, u);
 }
 
@@ -2013,7 +2014,7 @@ static void *share_sweep_main(void *arg) {
     const unsigned pause = share_fast() ? 1 : SHARE_SWEEP_SECONDS;
     if (!g_cfg.allow_control) log_line("benchmark uploads: off, this Jucee is read-only");
     else if (!share_upload_wanted()) log_line("benchmark uploads: off, turned off in Engine settings");
-    else if (share_auto_on()) log_line("benchmark uploads: on, finished runs go to Community Benchmarks by themselves");
+    else if (share_auto_on()) log_line("benchmark uploads: on, finished runs upload automatically");
     else log_line("benchmark uploads: off, %s", share_official_why);
     sleep(share_fast() ? 1 : 30);
     for (;;) {

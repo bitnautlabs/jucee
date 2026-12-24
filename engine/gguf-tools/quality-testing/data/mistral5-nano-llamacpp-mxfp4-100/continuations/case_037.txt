@@ -1,0 +1,1 @@
+[THINK]I'll respond in Italian. User asks "Che cos'e una matrice di importanza nella quantizzazione low-bit?" Should explain importance matrix in low-bit quantization. Should be accurate, likely LLM quantization context. Importance matrix diagonal of Fisher information / second moment of activations, used in quantization methods like LLM.int

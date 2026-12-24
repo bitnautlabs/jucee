@@ -10,7 +10,7 @@ SRC_DIR=$MODELS/Muse-Spark-Open-816B-A42B-Q8_0-split
 SRC=$SRC_DIR/Muse-Spark-Open-816B-A42B-Q8_0-00001-of-00010.gguf
 IMATRIX=${IMATRIX:-$SRC_DIR/imatrix_unsloth.gguf}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-T=$HERE/ds4/gguf-tools
+T=$HERE/engine/gguf-tools
 
 case $GATEUP in
     iq2_xxs) GU=IQ2XXS ;;
@@ -30,7 +30,7 @@ esac
 DST=$MODELS/Muse-Spark-Open-816B-A42B-${GU}GateUp-${DN}Down$SUFFIX.gguf
 
 for f in "$SRC" "$IMATRIX"; do
-    [ -f "$f" ] || { echo "$f is not there (./ds4/download_model.sh muse-spark-q8-split fetches both)" >&2; exit 1; }
+    [ -f "$f" ] || { echo "$f is not there (./engine/download_model.sh muse-spark-q8-split fetches both)" >&2; exit 1; }
 done
 if [ -f "$DST" ]; then
     echo "$DST already exists" >&2
