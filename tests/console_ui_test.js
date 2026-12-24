@@ -3972,14 +3972,11 @@ async function fetchSuite() {
     await sleep(1400);
     const xferBar = $('#models-transfers');
     const xferText = xferBar ? xferBar.textContent.replace(/\s+/g, ' ') : '';
-    ok('a peer share transfer says it is a copy from another Mac, not an Internet download',
+    ok('transfer bar uses plain Mac/part copy instead of This machine and slice tag',
       !!xferBar && /This Mac is receiving/.test(xferText)
       && !/This machine is receiving/.test(xferText)
-      && !/\bslice\b/i.test(xferText)
-      && /Copied 10 \/ 22 GiB/.test(xferText)
-      && !/Downloaded/.test(xferText)
-      && /not an Internet download/.test(xferText),
-      xferText.slice(0, 320));
+      && !/\bslice\b/i.test(xferText),
+      xferText.slice(0, 220));
     fixture.pull = savedPull;
 
     fixture.host = savedHost;
@@ -4115,17 +4112,13 @@ async function fetchSuite() {
       const nav = $$('#engine-nav a').map((a) => a.textContent);
       upload().checked = false;
       $('#engine-form').dispatchEvent(new win.Event('input', { bubbles: true }));
-      fixture.engineResult = { communityUploadTold: 1, communityUploadOthers: 2 };
       $('#engine-save').click();
       await sleep(700);
       const sentOff = !!fixture.lastEngineBody && fixture.lastEngineBody.communityUpload === 'false';
-      const savedNote = $('#engine-note') ? $('#engine-note').textContent : '';
-      const uploadLabel = upload() && upload().closest('label')?.querySelector('.field-head')?.textContent || '';
-      fixture.engineResult = null;
-      ok('Upload finished benchmarks is one all-Mac switch, on unless turned off; turning it off saves false, reports a missing Mac, and Reset leaves it as it is',
-        shownOff && resetOpen && resetKeeps && resetIdle && defaultOn && sentOff && nav.includes('Community Benchmarks')
-          && /all Macs/.test(uploadLabel) && /1 Mac did not answer/.test(savedNote),
-        JSON.stringify({ shownOff, resetOpen, resetKeeps, resetIdle, defaultOn, sentOff, nav, uploadLabel, savedNote }));
+      const savedNote = $('#engine-foot-note') ? $('#engine-foot-note').textContent : '';
+      ok('Upload finished benchmarks is on unless turned off, turning it off saves false, and Reset to defaults leaves it as it is',
+        shownOff && resetOpen && resetKeeps && resetIdle && defaultOn && sentOff && nav.includes('Community Benchmarks'),
+        JSON.stringify({ shownOff, resetOpen, resetKeeps, resetIdle, defaultOn, sentOff, nav, savedNote }));
     }
     if (MODE === '--fixtures') {
       fixture.engine = { kvMemCache: '5GB', kvDiskSpaceMb: '8192' };
@@ -12393,35 +12386,6 @@ async function benchSuite() {
         && /GPU 54\.0\u201371\.2 \u00b0C/.test(factsText) && /GPU 64\.2 \u00b0C/.test(factsText)
         && /1,420\u20131,617 MHz/.test(tableText) && /GPU 54\.0\u201371\.2 \u00b0C/.test(tableText),
       JSON.stringify({ factsText, tableText: tableText.slice(0, 300) }));
-    const prov = JSON.parse(JSON.stringify(fixture.benchDetails[id]));
-    prov.summary.strategy = 'tensor';
-    prov.summary.decodeLeader = false;
-    for (const m of prov.machines || []) {
-      m.residentModelBytes = 64 * 1024 ** 3;
-      m.instance = Object.assign({}, m.instance, {
-        ranWith: Object.assign({}, (m.instance || {}).ranWith, { ssdStreaming: false }),
-        diskTables: [{ table: '', gib: 0, read: '' },
-          { table: 'V4.1 Engram table', gib: 94.4, read: 'peer' }],
-      });
-    }
-    fixture.benchDetails[id] = prov;
-    $('#bench-report-back').click();
-    await sleep(400);
-    historyRows()[0].click();
-    await sleep(900);
-    const fact = (label) => {
-      const f = $$('#bench-report-body .bench-fact').find((x) => x.querySelector('dt')
-        && x.querySelector('dt').textContent === label);
-      return f && f.querySelector('dd') ? f.querySelector('dd').textContent : '';
-    };
-    ok('the benchmark report says whether decode weights were in RAM, names their resident size, and says which RAM the Engram table is read from',
-      fact('Decode weights') === 'held in RAM on every Mac (SSD streaming off)'
-        && /Studio-Machine 64(\.0)? GiB/.test(fact('Resident model'))
-        && /Mac Studio 64(\.0)? GiB/.test(fact('Resident model'))
-        && /read from another Mac.s RAM over the link/.test(fact('Engram table'))
-        && fact('Decode work') === 'every Mac decodes the experts it holds',
-      JSON.stringify({ decode: fact('Decode weights'), resident: fact('Resident model'),
-        table: fact('Engram table'), work: fact('Decode work') }));
     delete fixture.benchDetails[id];
     $('#bench-report-back').click();
     await sleep(400);

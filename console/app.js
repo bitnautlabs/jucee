@@ -3147,7 +3147,7 @@ function renderTransfers() {
     const pct = transferPercent(d);
     const from = machineAt(d.from);
     const stats = [];
-    if (d.have > 0 && d.total > 0) stats.push([d.slice ? 'Copied' : 'Downloaded', fmtBytesPair(d.have, d.total)]);
+    if (d.have > 0 && d.total > 0) stats.push(['Downloaded', fmtBytesPair(d.have, d.total)]);
     if (d.rate !== null && d.rate > 0) {
       stats.push(['Speed', fmtBytes(d.rate) + '/s']);
       if (d.total > d.have) stats.push(['Time left', fmtDuration((d.total - d.have) / d.rate)]);
@@ -3195,7 +3195,7 @@ function renderTransfers() {
     live.name.textContent = d.file || 'a model';
     live.name.title = d.file || '';
     live.sliceTag.hidden = !d.slice;
-    live.sliceTag.textContent = d.slice ? 'its share' : '';
+    live.sliceTag.textContent = d.slice ? 'part' : '';
     live.stepTag.hidden = !d.steps;
     live.stepTag.textContent = d.steps ? ('file ' + d.step + ' of ' + d.steps) : '';
     live.pctEl.hidden = pct === null;
@@ -3219,13 +3219,9 @@ function renderTransfers() {
       + 'will not come.';
     live.track.classList.toggle('indeterminate', pct === null);
     live.fill.style.transform = 'scaleX(' + (pct === null ? 1 : Math.max(0, Math.min(100, pct)) / 100) + ')';
-    live.stage.hidden = !(d.reconnecting || d.slice);
+    live.stage.hidden = !d.reconnecting;
     live.stage.textContent = d.reconnecting
-      ? ('Reconnecting to ' + (from || 'the sender') + ', what has arrived is kept')
-      : d.slice
-        ? 'This is a copy of its share from ' + (from || (t.self ? 'another Mac' : 'this Mac'))
-          + (route ? ' over ' + route : '') + ', not an Internet download.'
-        : '';
+      ? ('Reconnecting to ' + (from || 'the sender') + ', what has arrived is kept') : '';
     live.statsEl.hidden = stats.length === 0;
     populateFetchStats(live.statsEl, stats);
     ordered.push(bar);
@@ -4567,8 +4563,8 @@ const ENGINE_FIELDS = [
     tip: 'How many concurrent conversations the model keeps in memory, each with its own state. 1 keeps one.' },
   { key: 'memoryGuardAggressive', group: 'ram', label: 'Aggressive memory guard', type: 'checkbox',
     tip: 'Gives every launch more of this machine’s memory: macOS keeps 4 GiB free instead of 6, other apps keep a fifth of their memory instead of half, and the balanced guard’s 10 GiB minimum is off.' },
-  { key: 'communityUpload', group: 'community', label: 'Upload finished benchmarks — all Macs', type: 'checkbox', defaultOn: true, keepOnReset: true,
-    tip: 'Sends each finished benchmark to Community Benchmarks on jucee.ai. One choice applies to every Mac in this cluster; offline Macs catch up when they return.' },
+  { key: 'communityUpload', group: 'community', label: 'Upload finished benchmarks', type: 'checkbox', defaultOn: true, keepOnReset: true,
+    tip: 'Sends each finished benchmark to Community Benchmarks on jucee.ai.' },
   { key: 'kvDiskDir', group: 'disk', label: 'Cache folder', placeholder: KV_DISK_DEFAULT_DIR, wide: true,
     tip: 'Where saved conversations are kept, so an earlier conversation resumes without re-reading it.' },
   { key: 'kvDiskSpaceMb', group: 'disk', label: 'On disk', placeholder: '4', unit: 'GB',
@@ -5659,31 +5655,11 @@ async function doEngineSave(event) {
   if (engineSaving || engineLoading || !engineIsDirty() || !(registry && registry.canControl)) return;
   const body = Object.fromEntries(ENGINE_FIELDS.map(f => [f.key, engineFieldValue(f)]));
   const submitted = engineValues();
-  const uploadChanged = Object.fromEntries(JSON.parse(engineBaseline)).communityUpload
-    !== body.communityUpload;
   engineSaving = true; engineError = ''; engineSaved = ''; syncEngineActions();
   try {
-    const result = await postJSON('engine', body);
+    await postJSON('engine', body);
     engineBaseline = submitted;
-    if (uploadChanged) {
-      const off = body.communityUpload === 'false';
-      const told = result && Number.isFinite(Number(result.communityUploadTold))
-        ? Number(result.communityUploadTold) : null;
-      const others = result && Number.isFinite(Number(result.communityUploadOthers))
-        ? Number(result.communityUploadOthers) : null;
-      const tail = off ? 'off' : 'on';
-      engineSaved = told !== null && others !== null
-        ? told < others
-          ? 'Settings saved for this Mac. Upload finished benchmarks is ' + tail + ' here; '
-            + (others - told) + (others - told === 1 ? ' Mac did' : ' Macs did')
-            + ' not answer and will catch up when they return.'
-          : 'Settings saved. Upload finished benchmarks is ' + tail
-            + ' on every Mac that is online; any Mac that is offline catches up when it returns.'
-        : 'Settings saved. Upload finished benchmarks is ' + tail
-          + ' on this Mac; online peers receive this choice too.';
-    } else {
-      engineSaved = 'Settings saved. The TTL and Upload finished benchmarks apply right away; the engine reads the rest on the next start.';
-    }
+    engineSaved = 'Settings saved. The TTL and Upload finished benchmarks apply right away; the engine reads the rest on the next start.';
   } catch (err) {
     engineError = err.message;
   } finally {
@@ -17638,11 +17614,8 @@ function benchRanWithFacts(r) {
 }
 
 const BENCH_TABLE_READS = new Map([
-  ['memory', 'kept warm in RAM (page cache)'],
-  ['ssd', 'read from SSD on demand'],
-  ['ssd uncached', 'read from SSD uncached'],
-  ['leader', 'read from the lead Mac’s RAM over the link'],
-  ['peer', 'read from another Mac’s RAM over the link'],
+  ['memory', 'RAM'], ['ssd', 'SSD'], ['ssd uncached', 'SSD (uncached)'],
+  ['leader', 'From the leader'], ['peer', 'From another Mac'],
 ]);
 
 function benchTableStorageFacts(data) {
@@ -17653,9 +17626,9 @@ function benchTableStorageFacts(data) {
     const machine = m.name || (m.node || {}).friendlyName || m.nodeId || '';
     for (const t of tables) {
       const mode = t && BENCH_TABLE_READS.get(t.read);
-      if (!mode || !t.table) continue;
-      const name = /engram/i.test(t.table) ? 'Engram table' : /n-gram/i.test(t.table)
-        ? 'N-gram table' : 'Lookup table';
+      if (!mode) continue;
+      const name = /engram/i.test(t.table) ? 'Engram table storage' : /n-gram/i.test(t.table)
+        ? 'N-gram table storage' : 'Table storage';
       if (!groups.has(name)) groups.set(name, new Map());
       const reads = groups.get(name);
       if (!reads.has(machine)) reads.set(machine, new Set());
@@ -17669,40 +17642,10 @@ function benchTableStorageFacts(data) {
   });
 }
 
-function benchDecodeStorageFacts(data) {
-  const machines = (data && data.machines) || [];
-  if (!machines.length) return [];
-  const nameOf = (m) => m.name || (m.node && m.node.friendlyName) || m.nodeId || 'machine';
-  const known = [];
-  for (const m of machines) {
-    const rw = m && m.instance && m.instance.ranWith;
-    if (rw && typeof rw.ssdStreaming === 'boolean') known.push([nameOf(m), rw.ssdStreaming]);
-  }
-  if (!known.length) return [];
-  const allRam = known.every(([, streamed]) => !streamed);
-  const allSsd = known.every(([, streamed]) => streamed);
-  const storage = allRam
-    ? 'held in RAM on every Mac (SSD streaming off)'
-    : allSsd ? 'read from SSD on every Mac'
-      : known.map(([who, streamed]) => who + ': ' + (streamed ? 'read from SSD' : 'held in RAM')).join(' · ');
-  const facts = [['Decode weights', storage]];
-  const resident = machines.map((m) => {
-    const bytes = measured(m && m.residentModelBytes);
-    return bytes === null ? null : nameOf(m) + ' ' + fmtBytes(bytes);
-  }).filter(Boolean);
-  if (resident.length === machines.length) facts.push(['Resident model', resident.join(' · ')]);
-  if (data && data.summary && data.summary.strategy === 'tensor') {
-    facts.push(['Decode work', data.summary.decodeLeader
-      ? 'one Mac decodes for the whole run' : 'every Mac decodes the experts it holds']);
-  }
-  return facts;
-}
-
 function benchSettingsFacts(data) {
   const atOnce = data && data.tests && data.tests.performance && measured(data.tests.performance.atOnce);
   return benchRanWithFacts(benchRanWith(data))
-    .concat(atOnce > 1 ? [['Concurrent requests', fmtInt(atOnce)]] : [],
-      benchDecodeStorageFacts(data), benchTableStorageFacts(data));
+    .concat(atOnce > 1 ? [['Concurrent requests', fmtInt(atOnce)]] : [], benchTableStorageFacts(data));
 }
 
 function benchPromptScheme(summary) {
