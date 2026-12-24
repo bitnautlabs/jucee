@@ -846,10 +846,16 @@ static int share_catalog_file(const char *id, char *out, size_t cap) {
     return count <= 0 ? -1 : out[0] ? 1 : 0;
 }
 
+static const char *share_catalog_id(const char *model_id) {
+    if (model_id && strcmp(model_id, "glm-5.3-flash-q4_k-attnq8") == 0) return "glm53-q4";
+    return model_id;
+}
+
 static bool share_put_model(jb *b, const jv *rec, const jv *leader, const share_list *names,
                             jb *free_text, bool automatic, share_refusal *no) {
     const char *model_id = jv_str(share_get(share_get(rec, "summary"), "modelId"));
-    const package_meta *pm = model_id ? package_for(model_id) : NULL;
+    const char *catalog_id = share_catalog_id(model_id);
+    const package_meta *pm = catalog_id ? package_for(catalog_id) : NULL;
     if (automatic && !pm) {
         no->why = "Only models from Jucee's catalog upload by themselves. Share this one by hand to check it first.";
         return false;

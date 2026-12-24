@@ -18394,10 +18394,20 @@ auto_idle() {
 : > "$AUTO_DIR/got"
 auto_answer 201 '{"id":"abcdefgh34","status":"published","provenance":"official"}'
 auto_stub_start
+cat > "$AUTO_DIR/downloader.sh" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--list-tsv" ]; then
+  "$WORK/fake-downloader.sh" --list-tsv
+  printf 'glm53-q4\tGLM 5.3 Flash Q4_K\t173 GiB\tjucee/GLM-5.3-Flash-GGUF\tGLM-5.3-Flash-Q4_K-AttnQ8.gguf\t\t1\n'
+  exit 0
+fi
+exec "$WORK/fake-downloader.sh" "\$@"
+EOF
+chmod +x "$AUTO_DIR/downloader.sh"
 JUCEE_TEST_SHARE_AUTO=1 JUCEE_TEST_SHARE_FAST=1 FAKE_CHAT_SECONDS=0.05 FAKE_TOKENS_BY_WORDS=1 \
 "$BIN" --port "$AUTO_PORT" --host 127.0.0.1 --no-advertise --allow-control \
   --service "_ds4u$AUTO_PORT._tcp" --nodes-file "$AUTO_DIR/nodes.json" \
-  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$WORK/fake-downloader.sh" \
+  --dashboard-dir "$HERE/../console" --models-dir "$WORK/models" --downloader "$AUTO_DIR/downloader.sh" \
   --registry "$AUTO_DIR/auto.ini" --log "$AUTO_DIR/auto.log" \
   --self "$AUTO_DIR/engine.sh" > "$AUTO_DIR/auto.out" 2>&1 &
 SUP_AUTO=$!
@@ -18745,6 +18755,27 @@ del=$(auto_post "/bench/results/$OK_ID" '' DELETE)
 [ "$del" = 200 ] && [ ! -e "$AUTO_DIR/benchmarks/$OK_ID.upload" ] && [ ! -e "$AUTO_DIR/benchmarks/$OK_ID.json" ] \
   && ok "deleting a run deletes how its upload went" \
   || bad "deleting a run deletes how its upload went" "HTTP $del"
+ALIAS_ID=20200103-000000-autoalias
+python3 - "$AUTO_DIR/benchmarks/$AUTO_ID.json" "$AUTO_DIR/benchmarks/$ALIAS_ID.json" <<'PY'
+import json, sys
+rec = json.load(open(sys.argv[1]))
+rec = json.loads(json.dumps(rec).replace("ds4f-q2", "glm-5.3-flash-q4_k-attnq8")
+                                   .replace("deepseek-q2.gguf", "GLM-5.3-Flash-Q4_K-AttnQ8.gguf"))
+for m in rec.get("machines") or []:
+    m.setdefault("build", {})["git"] = "jucee-supervisor-0000000"
+rec["summary"]["id"] = "20200103-000000-autoalias"
+json.dump(rec, open(sys.argv[2], "w"))
+PY
+: > "$AUTO_DIR/got"
+auto_queue "$ALIAS_ID"
+auto_wait "$ALIAS_ID" published
+alias_export=$(curl -s --noproxy '*' "http://127.0.0.1:$AUTO_PORT/bench/results/$ALIAS_ID/export" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["model"].get("catalogId", ""))' 2>/dev/null)
+[ "$(auto_field "$ALIAS_ID" state)" = published ] && [ "$(auto_got)" = 1 ] \
+  && [ -n "$(auto_field "$ALIAS_ID" run)" ] && [ "$alias_export" = glm53-q4 ] \
+  && ok "an older official GLM file under its legacy registry id auto-uploads as catalog package glm53-q4" \
+  || bad "an older official GLM file under its legacy registry id auto-uploads as catalog package glm53-q4" \
+         "state=$(auto_field "$ALIAS_ID" state) got=$(auto_got) export=$alias_export $(auto_field "$ALIAS_ID" message) build=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print([(m.get("build") or {}).get("git") for m in d.get("machines",[])])' "$AUTO_DIR/benchmarks/$ALIAS_ID.json" 2>/dev/null)"
 stop_pid "$SUP_AUTO"
 SUP_AUTO=
 auto_queue "$FIVE_ID"
