@@ -8216,7 +8216,8 @@ function showLogin(note) {
   const name = wizard.name;
   const what = wizard.hasJucee
     ? name + ' will share this Mac’s cluster key, so only your Macs can use them.'
-    : 'Jucee will be installed on ' + name + ' and share this Mac’s cluster key.';
+    : 'Jucee will be installed on ' + name
+      + (wizard.wasKeyed ? ' and share this Mac’s cluster key.' : '.');
   const how = !wizard.keyLogin ? 'Sign in with an administrator account on ' + name + '.'
     : !wizard.passwordNeeded ? 'Signs in with your SSH key. No password needed.'
     : 'Signs in with your SSH key. Enter ' + name + '’s Mac login password once to set up Thunderbolt.';
