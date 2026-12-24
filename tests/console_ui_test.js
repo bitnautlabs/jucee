@@ -8053,6 +8053,7 @@ async function wizardSuite() {
     (more && more.sup) || {}) } }, (more && more.peer) || {});
   fixture.peers = Object.assign({}, savedPeers, { peers: (savedPeers.peers || []).concat([
     mac('Mac Studio 1', 'Studio1.local', 'Apple M3 Ultra', 512, false),
+    mac('Already Joined', 'joined.local', 'Apple M3 Ultra', 512, false, { peer: { member: true } }),
     mac('Mac mini', 'mini.local', 'Apple M4', 32, false),
     mac('MacBook Air', 'air.local', 'Apple M3', 24, true),
     mac('Spare Mac', 'spare.local', 'Apple M1', 16, false, { peer: { offline: true } })]) });
@@ -8069,8 +8070,9 @@ async function wizardSuite() {
   const listed = $$('#add-machines-list li').map(said);
   const want = ['Mac Studio 1|Apple M3 Ultra · 512 GiB|Secure', 'Mac mini|Apple M4 · 32 GiB|Secure',
     'Mac mini 2020|Macmini9,1|Install'];
-  ok("only Macs there is something to do on are listed: running Jucee to secure, and to install; none already keyed (+2 more)",
+  ok("only Macs there is something to do on are listed: running Jucee to secure, and to install; none already keyed or already in the cluster (+2 more)",
     (listed.join(' / ') === want.join(' / '))
+    && !rowOf('Already Joined')
     && ($$('#add-machines-list .add-machines-group-title').length === 2
       && !rowOf('Spare Mac'))
     && ($$('#add-machines-list li button').length > 0

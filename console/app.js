@@ -8063,7 +8063,7 @@ function renderAddMachinesList(c, quiet) {
   const remote = new Set(((c && c.remoteLogin) || []).filter((m) => m && m.host).map((m) => lower(m.host)));
   const running = new Set(others.map((p) => lower(p.host)));
   const macs = ((c && c.remoteLogin) || []).filter((m) => m && m.host && !running.has(lower(m.host)));
-  const open = others.filter((p) => !p.probe.supervisor.clusterKeyed);
+  const open = others.filter((p) => !p.probe.supervisor.clusterKeyed && p.member !== true);
   const shownNames = new Set([
     ...others.map((p) => lower(joinName(p))),
     ...macs.map((m) => lower(m.name)),
