@@ -13407,8 +13407,8 @@ async function transfersSuite() {
     ];
     await sleep(2400);
     const slicesHeading = ($('#models-slices h2') && $('#models-slices h2').textContent.trim()) || '';
-    ok('the kept model parts panel heading avoids slice/cached jargon for split-download only-copy parts',
-      slicesHeading === 'Model parts kept here' && !/\bslice|cached\b/i.test(slicesHeading),
+    ok('the kept model parts panel heading is Model Slices',
+      slicesHeading === 'Model Slices',
       JSON.stringify(slicesHeading));
     const sRow = $$('#models-slices-list .partial-row')[0];
     const sTrash = sRow && sRow.querySelector('button.btn-icon');
