@@ -4,10 +4,11 @@
 
 <h1 align="center">Jucee</h1>
 
-<p align="center"><b>Cluster your Macs for local AI in a few clicks, even when they don't match.</b></p>
+<p align="center"><b>Big, juicy models. Meet your Macs.</b></p>
+
+<p align="center">The easiest way to cluster your Macs for local AI. Add a Mac in a few clicks, then run huge open-weight models on one machine or across Macs of different sizes.</p>
 
 <p align="center">
-  <a href="https://github.com/bitnautlabs/jucee/actions/workflows/ci.yml"><img src="https://github.com/bitnautlabs/jucee/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/bitnautlabs/jucee/releases/latest"><img src="https://img.shields.io/github/v/release/bitnautlabs/jucee?label=release" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple" alt="Platform: Apple Silicon"></a>
